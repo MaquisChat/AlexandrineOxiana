@@ -429,6 +429,40 @@ describe("the private-address rule at the proxy", () => {
     expect(f.connections).toBe(1);
   });
 
+  it("tries the checked addresses of a name one after the other, plain and through a tunnel (R1170)", async () => {
+    const f = await fixture(); // on 127.0.0.1 only: nobody answers at 127.0.0.9
+    const r = table({ "two.example": ["127.0.0.9", "127.0.0.1"], "three.example": ["::1", "127.0.0.9", "127.0.0.1"], "none.example": ["127.0.0.9", "127.0.0.8"] });
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyPublicLoopbackPorts: [f.port] });
+    expect(statusOf(await get(p, `http://two.example:${f.port}/`))).toBe(200);
+    expect(statusOf(await get(p, `http://three.example:${f.port}/`))).toBe(200);
+    const t = await tunnel(p, `two.example:${f.port}`);
+    expect(t.status).toBe(200);
+    t.socket.destroy();
+    expect(statusOf(await get(p, `http://none.example:${f.port}/`))).toBe(502);
+    expect(r.calls).toEqual(["two.example", "three.example", "two.example", "none.example"]); // one lookup each
+    expect(p.stats().refused).toEqual([]);
+  });
+
+  it("gives each address but the last two seconds, or its share of the connect time-out if that is less (R1170)", async () => {
+    const f = await fixture();
+    const connect = vi.spyOn(net, "connect");
+    try {
+      const waits: unknown[] = [];
+      for (const connectMs of [undefined, 1_000]) {
+        const p = await proxyOf({
+          allowLoopback: false, ...LIMITS, resolve: async () => ["127.0.0.9", "127.0.0.1"], testOnlyPublicLoopbackPorts: [f.port],
+          ...(connectMs === undefined ? {} : { testOnlyTimeouts: { connectMs } }),
+        });
+        expect(statusOf(await get(p, `http://two.example:${f.port}/`))).toBe(200);
+        const options = connect.mock.calls.map((c) => c[0] as unknown as net.TcpNetConnectOpts).filter((o) => typeof o === "object").at(-1)!;
+        waits.push(options.autoSelectFamilyAttemptTimeout);
+      }
+      expect(waits).toEqual([2_000, 500]);
+    } finally {
+      connect.mockRestore();
+    }
+  });
+
   it("port 8080 and port 22 are refused; 80 and 443 pass", async () => {
     const tcp = await tcpFixture((s) => s.once("data", () => s.end("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")));
     const r = table({ "site.example": ["93.184.216.34"] });
@@ -1692,6 +1726,25 @@ describe("the record of refusals is bounded in characters (R865, point 3)", () =
 });
 
 describe("two test gaps of the second look (R865, M5)", () => {
+  it("passes on 200 KB of header lines, but not 300 KB, plain and upgrade (R1170)", async () => {
+    const lines = (kb: number) => Array.from({ length: kb }, (_, i) => `Set-Cookie: c${i}=${"x".repeat(1_004 - String(i).length)}\r\n`).join("");
+    const up = await rawUpstream((path) => (path.startsWith("/ws")
+      ? `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n${lines(Number(path.slice(3)))}\r\n`
+      : `HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n${lines(Number(path.slice(1)))}\r\n`));
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: async () => ["127.0.0.1"], testOnlyPublicLoopbackPorts: [up.port] });
+    for (const [kb, plain, upgrade] of [[200, 200, 101], [300, 502, 502]] as const) {
+      const answer = await get(p, `http://site.example:${up.port}/${kb}`);
+      expect(statusOf(answer)).toBe(plain);
+      expect(answer.match(/set-cookie: /gi)?.length ?? 0).toBe(plain === 200 ? kb : 0);
+      expect(statusOf(await ws(p, `http://site.example:${up.port}/ws${kb}`))).toBe(upgrade);
+    }
+  });
+
+  it("cuts a request with more header lines than it reads, without an answer that could pass for the site's (R1170)", async () => {
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: async () => ["93.184.216.34"], testOnlyConnect: () => new net.Socket() });
+    expect(await get(p, "http://site.example/", `Cookie: ${"x".repeat(20_000)}\r\n`)).toBe("");
+  });
+
   it("an upstream 407 WITHOUT Proxy-Authenticate gets the fixed 502, plain and upgrade", async () => {
     const answers: Record<string, string> = {
       "/407": "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",

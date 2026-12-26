@@ -3,6 +3,8 @@ import type { CDPSession, Page } from "playwright-core";
 import { BROWSER_CAPTURE_LIMITS } from "../browser-capture.js";
 
 const PAGE_SCROLL_MS = 10_000;
+// A browser shows the text in another font after three seconds without the page's own.
+const PAGE_FONTS_MS = 5_000;
 const PAGE_PICTURE_MAX_HEIGHT_PX = 16_384;
 const PAGE_PDF_MAX_PAGES = 100;
 const PAGE_PDF_MAX_BYTES = 50 * 1024 * 1024;
@@ -52,6 +54,16 @@ async function scroll(session: CDPSession, evaluate: (expression: string) => Pro
     await delay(Math.min(120, Math.max(0, until - performance.now())), undefined, { signal: stop });
   }
   await move(0);
+}
+
+/** Whether every font asked for so far has arrived or failed. Waits only a little for one that does neither. */
+async function fontsSettled(evaluate: (expression: string) => Promise<unknown>, stop: AbortSignal) {
+  const until = performance.now() + PAGE_FONTS_MS;
+  while (await evaluate('Reflect.get(Document.prototype, "fonts", document).status') === "loading") {
+    if (performance.now() >= until) return false;
+    await delay(100, undefined, { signal: stop });
+  }
+  return true;
 }
 
 // page.pdf() buffers the entire result. Read Chromium's print stream in
@@ -131,7 +143,8 @@ export async function renderPage(page: Page, stop: AbortSignal): Promise<Rendere
     // Playwright waits for a body when measuring a full-page screenshot.
     // SVG documents and pages that removed their body have none.
     const hasBody = await evaluate('!!Reflect.get(Document.prototype, "body", document)');
-    const png = hasBody
+    // It also waits, up to its own time limit, for fonts that may never arrive.
+    const png = hasBody && await fontsSettled(evaluate, stop)
       ? await page.screenshot({ type: "png", fullPage: true, clip, signal: stop })
       : Buffer.from((await session.send("Page.captureScreenshot", {
           format: "png", captureBeyondViewport: true, clip: { ...clip, scale: 1 },

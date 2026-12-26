@@ -2,8 +2,8 @@
  * The page browser's filtering proxy: EVERY connection of that browser goes through it (Ruling R851).
  *
  * For each request it resolves the host ITSELF (one lookup per connection, bounded in time), checks EVERY
- * address it got against the shell's rule (`addressAllowed`), and connects to the first checked address — by
- * the IP literal, never by the name, so that no second lookup can answer something else (rebinding). It
+ * address it got against the shell's rule (`addressAllowed`), and connects to the checked addresses, one after
+ * the other until one answers — never by the name, so that no second lookup can answer something else (rebinding). It
  * serves only `CONNECT host:port` (a tunnel: no TLS interception, nothing rewritten inside) and absolute-URI
  * requests with scheme `http` (each on a fresh upstream connection; `Upgrade` passed through after the same
  * checks); only to `PAGE_FETCH_PORTS`. It listens on 127.0.0.1 only and asks for a random user name and
@@ -18,6 +18,8 @@ import { addressAllowed, PAGE_FETCH_PORTS } from "./address.js";
 
 /** How long a connect to the checked address may take. */
 export const PROXY_CONNECT_TIMEOUT_MS = 10_000;
+/** How long one checked address may take when the name has more of them to try; the last one has the rest of the time. */
+const NEXT_ADDRESS_MS = 2_000;
 /** How long a connection (either side) may carry nothing before it is ended. */
 export const PROXY_IDLE_TIMEOUT_MS = 30_000;
 /** How long the proxy waits for its own lookup of a name; after it, the request is `unresolved`. */
@@ -59,7 +61,7 @@ export interface FetchProxyOptions {
   testOnlyExtraPorts?: readonly number[];
   /** TESTS ONLY: shortened time-outs. */
   testOnlyTimeouts?: { connectMs?: number; idleMs?: number; resolveMs?: number; headerMs?: number };
-  /** TESTS ONLY: opens the upstream connection to the checked address in place of `net.connect`. */
+  /** TESTS ONLY: opens the upstream connection to the first checked address in place of `net.connect`. */
   testOnlyConnect?: (ip: string, port: number) => net.Socket;
 }
 
@@ -68,6 +70,9 @@ interface Target {
   host: string;
   port: number;
 }
+
+/** The header lines of a site's plain http answer, together: as much as the browser itself takes (Node's own limit is 16 KB). */
+const ANSWER_HEADER_BYTES = 256 * 1024;
 
 const REASON_403 = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const REASON_407 = 'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="page"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n';
@@ -135,8 +140,17 @@ async function systemResolve(host: string): Promise<string[]> {
 /** Refuses any lookup: the upstream connection is always opened by an IP literal. */
 const noLookup = ((_host: string, _o: unknown, cb: (err: Error) => void): void => cb(new Error("no lookup"))) as unknown as net.LookupFunction;
 
-function defaultConnect(ip: string, port: number): net.Socket {
-  return net.connect({ host: ip, port, lookup: noLookup, autoSelectFamily: false });
+/** Connects to `ips`, which are all checked. Node tries them in turn; its lookup is answered here, with these alone. */
+function defaultConnect(ips: readonly string[], port: number, connectMs: number): net.Socket {
+  if (ips.length === 1) return net.connect({ host: ips[0]!, port, lookup: noLookup, autoSelectFamily: false });
+  const checked = ips.map((address) => ({ address, family: net.isIP(address) }));
+  return net.connect({
+    host: "checked.invalid",
+    port,
+    lookup: (_host, _o, cb) => cb(null, checked),
+    autoSelectFamily: true,
+    autoSelectFamilyAttemptTimeout: Math.min(NEXT_ADDRESS_MS, Math.ceil(connectMs / ips.length)),
+  });
 }
 
 /** `CONNECT` authority-form: `host:port` or `[v6]:port`; the port a plain decimal number up to 65535 (then checked). */
@@ -231,7 +245,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
   const password = randomBytes(16).toString("hex");
   const expected = createHash("sha256").update(`${username}:${password}`, "utf8").digest();
   const resolve = t.resolve ?? systemResolve;
-  const connectUpstream = t.testOnlyConnect ?? defaultConnect;
+  const testConnect = t.testOnlyConnect;
   const publicLoopbackPorts = new Set(t.testOnlyPublicLoopbackPorts ?? []);
   const ports = new Set([...PAGE_FETCH_PORTS, ...publicLoopbackPorts, ...(t.testOnlyExtraPorts ?? [])]);
   const connectMs = t.testOnlyTimeouts?.connectMs ?? PROXY_CONNECT_TIMEOUT_MS;
@@ -361,10 +375,10 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
 
   /**
    * Everything before a connect: the count, the limits, the target, the port, the lookup and the rule.
-   * Answers the checked address to connect to, or a refusal (already recorded), or "gone" when the proxy
+   * Answers the checked addresses to connect to, or a refusal (already recorded), or "gone" when the proxy
    * closed or the client left meanwhile.
    */
-  async function admit(key: string | undefined, target: Target | undefined, client: net.Socket): Promise<{ ip: string } | Refusal | "gone"> {
+  async function admit(key: string | undefined, target: Target | undefined, client: net.Socket): Promise<{ ips: string[] } | Refusal | "gone"> {
     requests++;
     // The two limits are in stats() once each (a page cannot grow it), and under every address they refuse.
     if (overflowed) {
@@ -384,12 +398,12 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
     if (closed || client.destroyed) return "gone";
     if (ips === undefined || ips.length === 0) return refuse("unresolved");
     if (!ips.every((ip) => allowed(ip, target.port))) return refuse("private-address");
-    return { ip: ips[0]! };
+    return { ips };
   }
 
-  /** The upstream connection to the checked address, with its connect and idle time-outs; tied to its client. */
-  function openUpstream(ip: string, port: number, client: net.Socket): net.Socket {
-    const up = connectUpstream(ip, port);
+  /** The upstream connection to one of the checked addresses, with its connect and idle time-outs; tied to its client. */
+  function openUpstream(ips: string[], port: number, client: net.Socket): net.Socket {
+    const up = testConnect ? testConnect(ips[0]!, port) : defaultConnect(ips, port, connectMs);
     track(up);
     own(client, up);
     const end = (): void => void up.destroy();
@@ -467,9 +481,11 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
   server.on("timeout", (s: net.Socket) => shield(() => s.destroy(), () => s.destroy())());
   server.on("connection", (s: net.Socket) => shield(() => s.destroy(), () => track(s))());
   // A request the parser cannot read: the fixed refusal, nothing recorded (its credentials are unknown).
-  server.on("clientError", (_err: Error, s: net.Socket) =>
+  // One with more header lines than Node reads (16 KB; many cookies) is a browser's own and gets no answer at all:
+  // the browser would show the refusal as the site's page (FR-1077).
+  server.on("clientError", (err: NodeJS.ErrnoException, s: net.Socket) =>
     shield(() => s.destroy(), () => {
-      if (s.writable) s.end(REASON_403);
+      if (s.writable && err.code !== "HPE_HEADER_OVERFLOW") s.end(REASON_403);
       s.destroy();
     })(),
   );
@@ -518,7 +534,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
           }
           const { url, target } = parsed!;
           key = boundedKey(keyOfUrl(url));
-          const up = openUpstream(a.ip, target.port, client);
+          const up = openUpstream(a.ips, target.port, client);
           x.up = up;
           // An upstream that closes before any answer head was written ends the exchange at once (R865, M1): a failed
           // connect, and an answer Node's client swallows without an event (a 101 with Upgrade to a plain request).
@@ -536,6 +552,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
               path: `${url.pathname}${url.search}`,
               headers: headerPairs(req.rawHeaders, url).flat(),
               setHost: false,
+              maxHeaderSize: ANSWER_HEADER_BYTES,
               createConnection: () => up,
             });
             out.on("error", shield(x.fail, () => x.fail()));
@@ -597,7 +614,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
             return;
           }
           const { url, target } = parsed!;
-          const up = openUpstream(a.ip, target.port, client);
+          const up = openUpstream(a.ips, target.port, client);
           x.up = up;
           let connected = false;
           up.once("connect", shield(x.fail, () => {
@@ -611,6 +628,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
               path: `${url.pathname}${url.search}`,
               headers: headerPairs(req.rawHeaders, url).flat(),
               setHost: false,
+              maxHeaderSize: ANSWER_HEADER_BYTES,
               createConnection: () => up,
             });
             out.on("error", shield(x.fail, () => x.fail()));
@@ -671,7 +689,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
             client.end(REASON_403);
             return;
           }
-          const up = openUpstream(a.ip, target!.port, client);
+          const up = openUpstream(a.ips, target!.port, client);
           x.up = up;
           let connected = false;
           up.once("connect", shield(x.fail, () => {
