@@ -76,6 +76,58 @@ describe("deriveLibraryAccess: the four forms, in the plan's order", () => {
     expect(deriveLibraryAccess("https://resolver.example.edu/openurl/44EX;jsessionid=SESSION-SECRET?rft_id=info:doi/10.1/x")).toEqual(OU);
   });
 
+  // FR-1040: the forms are those of the public list of resolvers (Alma/Primo VE, Primo, EBSCO); the libraries are made up.
+  it("a resolver link that names its library after the question mark keeps the name", () => {
+    const Q = "url_ver=Z39.88-2004&rft_id=info:doi/10.1/x";
+    const rows: Array<[string, string]> = [
+      [`https://zorblatt.primo.exlibrisgroup.com/discovery/openurl?institution=99ZBL_INST&vid=99ZBL_INST:ZBL_V1&${Q}`, "https://zorblatt.primo.exlibrisgroup.com/discovery/openurl?institution=99ZBL_INST&vid=99ZBL_INST:ZBL_V1"],
+      [`https://search.example.ac.uk/openurl?${Q}&institution=99ZBL`, "https://search.example.ac.uk/openurl?institution=99ZBL"],
+      [`https://search.example.ac.uk/openurl/99ZBL/ZBL_services_page?vid=ZBL_VU2&${Q}`, "https://search.example.ac.uk/openurl/99ZBL/ZBL_services_page?vid=ZBL_VU2"],
+      [`https://resolver.ebscohost.com/openurl?custid=s0000001&groupid=main&authtype=ip,guest&profile=eds&${Q}`, "https://resolver.ebscohost.com/openurl?custid=s0000001&groupid=main&authtype=ip,guest&profile=eds"],
+      [`https://resolver.ebscohost.com/openurl?custId=s0000001&authType=ip%2Cshib&${Q}`, "https://resolver.ebscohost.com/openurl?custId=s0000001&authType=ip,shib"],
+    ];
+    for (const [link, base] of rows) {
+      const a = deriveLibraryAccess(link);
+      expect(a, link).toEqual({ kind: "openurl", base });
+      expect(isLibraryAccess(a), base).toBe(true);
+      expect(libraryAddressFor(a!, work({ doi: "10.1038/171737a0", isbn: ["9780674212770"] }))).toBe(`${base}&url_ver=Z39.88-2004&rft_id=info:doi/10.1038%2F171737a0&rft.isbn=9780674212770`);
+      // What the screen says is as before: the place, without the names.
+      expect(libraryAccessPlace(a!)).toBe(base.slice("https://".length).split("?")[0]);
+    }
+  });
+
+  it("nothing else of the query is kept: no session, ticket, password or address, and no name in another form", () => {
+    const at = (q: string) => deriveLibraryAccess(`https://resolver.example.edu/openurl/44EX?rft_id=x&${q}`);
+    for (const q of [
+      "sid=SESSION-SECRET",
+      "ticket=ST-1",
+      "user=ada&password=pw",
+      "url=https://evil.example/",
+      "vid=",
+      "vid=a%26b%3Dc",
+      "vid=a%2Fb",
+      "vid=a%20b",
+      "vid=%3Cx%3E",
+      "vid=ü",
+      `vid=${"z".repeat(65)}`,
+      "vid=0123456789abcdef0123",
+      "vid=ZBL:aB3dE5fG7hJ9kL1mN3pQ",
+      "custid=3f2504e0-4f89-11d3-9a0c-0305e82c3301",
+      "institution=ada@example.edu",
+    ]) expect(at(q), q).toEqual(OU);
+    // One of each name, the first; at most 64 characters.
+    expect(at("vid=ONE&vid=TWO&VID=THREE")).toEqual({ kind: "openurl", base: `${OU.base}?vid=ONE` });
+    expect(at(`vid=${"z".repeat(64)}`)).toEqual({ kind: "openurl", base: `${OU.base}?vid=${"z".repeat(64)}` });
+  });
+
+  it("a resolver on a host with hyphens is a resolver, not a sign-in proxy", () => {
+    expect(deriveLibraryAccess("https://zbl-de.primo.exlibrisgroup.com/discovery/openurl?institution=99ZBL_INST&vid=99ZBL_INST:V1&url_ver=Z39.88-2004")).toEqual({
+      kind: "openurl",
+      base: "https://zbl-de.primo.exlibrisgroup.com/discovery/openurl?institution=99ZBL_INST&vid=99ZBL_INST:V1",
+    });
+    expect(deriveLibraryAccess("https://zbl-de.primo.exlibrisgroup.com/openurl/99ZBL/V1?rft.issn=1234-5678")).toEqual({ kind: "openurl", base: "https://zbl-de.primo.exlibrisgroup.com/openurl/99ZBL/V1" });
+  });
+
   it("a plain publisher link is not a library address", () => {
     expect(deriveLibraryAccessWhy("https://www.jstor.org/stable/123")).toEqual({ refused: "not-library" });
     expect(deriveLibraryAccess("https://doi.org/10.1038/171737a0")).toBeNull();
@@ -182,6 +234,15 @@ describe("isLibraryAccess: only what deriveLibraryAccess could give (a PUT never
       { kind: "openathens", base: "https://go.openathens.net/redirector/example.edu?url=x" },
       { kind: "openathens", base: "https://evil.example/redirector/example.edu?url=" },
       { kind: "openurl", base: "https://resolver.example.edu/openurl?sid=x" },
+      { kind: "openurl", base: "https://resolver.example.edu/openurl?vid=V1&sid=x" },
+      { kind: "openurl", base: "https://resolver.example.edu/openurl?vid=V1&vid=V2" },
+      { kind: "openurl", base: "https://resolver.example.edu/openurl?vid=0123456789abcdef0123" },
+      { kind: "openurl", base: "https://resolver.example.edu/openurl?vid=a%2Fb" },
+      { kind: "openurl", base: "https://resolver.example.edu/openurl?vid" },
+      { kind: "openurl", base: "https://resolver.example.edu/openurl?vid=V1&" },
+      { kind: "openurl", base: "https://resolver.example.edu/openurl?" },
+      { kind: "openurl", base: "https://resolver.example.edu/openurl?vid=V1#x" },
+      { kind: "ezproxy-login", base: "https://ezproxy.lib.example.edu/login?vid=V1&url=" },
       { kind: "openurl", base: "https://resolver.example.edu/openurl#x" },
       { kind: "openurl", base: "https://resolver.example.edu/openurl;jsessionid=x" },
       { kind: "openurl", base: "https://Resolver.example.edu/openurl" },
