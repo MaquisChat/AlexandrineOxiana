@@ -79,6 +79,13 @@ function setTitle(db: Database.Database, itemId: number, value: string): void {
   db.prepare("UPDATE itemData SET valueID = ? WHERE itemID = ? AND fieldID = (SELECT fieldID FROM fields WHERE fieldName = 'title')").run(v, itemId);
 }
 
+/** The fixture with its further items (FR-1022) takes the place of the plain one. */
+async function withMore(): Promise<void> {
+  const files = { pdf: await readFile(fx.storagePdf), linkedPdf: await readFile(fx.linkedPdf), linkedDir };
+  dataDir = join(tmp, "Zotero with more");
+  fx = buildZoteroFixture(dataDir, { ...files, more: { pdf: await buildPdf({ extra: "a crowded street" }) } });
+}
+
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-zotero-"));
   dataDir = join(tmp, "Zotero");
@@ -459,15 +466,15 @@ describe("R75: adapter review round 1", () => {
     expect(byKey(items, "CCCC3333")!.referenceMetadata?.issued).toBe("2020");
   });
 
-  it("citation keys: BBT, then Zotero's own field, then Extra (Citation Key or legacy bibtex:), else none", async () => {
+  it("citation keys: Zotero's own field, then BBT, then Extra (Citation Key or legacy bibtex:), else none", async () => {
     zoteroEdit((db) => {
-      db.prepare("INSERT INTO fields (fieldID, fieldName) VALUES (100, 'citationKey')").run();
+      const own = (db.prepare("SELECT fieldID AS id FROM fields WHERE fieldName = 'citationKey'").get() as { id: number }).id;
       db.prepare("INSERT INTO itemDataValues (valueID, value) VALUES (900, 'whoWater2021'), (901, 'okaforNative'), (902, 'Citation Key: extraLoses'), (903, 'bibtex: doeVendors2020')").run();
-      db.prepare("INSERT INTO itemData (itemID, fieldID, valueID) VALUES (3, 100, 900), (1, 100, 901)").run();
+      db.prepare("INSERT INTO itemData (itemID, fieldID, valueID) VALUES (3, ?, 900), (1, ?, 901)").run(own, own);
       db.prepare("INSERT INTO itemData (itemID, fieldID, valueID) VALUES (3, (SELECT fieldID FROM fields WHERE fieldName = 'extra'), 902), (5, (SELECT fieldID FROM fields WHERE fieldName = 'extra'), 903)").run();
     });
     const items = await collect(zoteroLocalAdapter(dataDir));
-    expect(byKey(items, "AAAA1111")!.referenceMetadata?.citationKey).toBe("okaforFeedingCity2024"); // BBT first
+    expect(byKey(items, "AAAA1111")!.referenceMetadata?.citationKey).toBe("okaforNative"); // native field over BBT (FR-1022)
     expect(byKey(items, "CCCC3333")!.referenceMetadata?.citationKey).toBe("whoWater2021"); // native field over Extra
     expect(byKey(items, "EEEE5555")!.referenceMetadata?.citationKey).toBe("doeVendors2020"); // legacy bibtex: line
     expect(byKey(items, "DDDD4444")!.referenceMetadata?.citationKey).toBeUndefined();
@@ -556,6 +563,25 @@ describe("R77: review round 2 (adapter)", () => {
     const ok = planAnnotations(sf, [big("zotero:K1", 12 * 1024 * 1024), big("zotero:K2", 3 * 1024 * 1024)], make);
     expect(ok.updated).toHaveLength(1);
     expect(ok.added).toHaveLength(1);
+  });
+});
+
+describe("FR-1022: what Zotero holds and the app has a place for", () => {
+  const meta = (items: ScanItem[], k: string) => byKey(items, k)!.referenceMetadata!;
+
+  it("the citation key Zotero itself holds counts before the one in an old Better BibTeX file; where it holds none, all is as before", async () => {
+    await withMore();
+    const items = await collect(zoteroLocalAdapter(dataDir));
+    const c = byKey(items, "CASE2222")!;
+    const s = byKey(items, "STATUTE2")!; // a key of Zotero's own and no other
+    // The version tokens are the ones an import before FR-1022 recorded (frozen from that code): no item is read again for this.
+    expect([c.version, s.version]).toEqual([{ id: "1/CASE2222", version: "v1-2b7c3c1a1234a9a5" }, { id: "1/STATUTE2", version: "v1-b67b7face78b799e" }]);
+    expect(c.referenceMetadata?.citationKey).toBe("okaforIsland1998"); // not okafor_island_old
+    expect(c.externalKeys?.citekey).toBe("okaforIsland1998");
+    expect(s.referenceMetadata?.citationKey).toBe("streetTrading2003");
+    expect(meta(items, "AAAA1111").citationKey).toBe("okaforFeedingCity2024"); // Better BibTeX's file
+    expect(meta(items, "BBBB2222").citationKey).toBe("adebayo2019markets"); // the line in Extra
+    expect(meta(items, "CCCC3333").citationKey).toBeUndefined(); // generated when stored
   });
 });
 

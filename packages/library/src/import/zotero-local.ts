@@ -32,8 +32,10 @@
  *     and embedded images are not files and are skipped;
  *   - reader annotations (highlight, underline, note, image, ink, text) → annotations anchored in
  *     their PDF (page = position.pageIndex + 1, rectangles) or EPUB (CFI) — zoteroAnnotation();
- *   - citation key: Better BibTeX's database, then a "Citation Key:" line in Extra, else none (the
- *     library generates family + year + first title word, unique within the project).
+ *   - citation key: the one Zotero itself holds (its field `citationKey`), then Better BibTeX's database
+ *     (the file of an older version can lie beside Zotero's own key, FR-1022), then a "Citation Key:" line in
+ *     Extra, else none (the library generates family + year + first title word, unique within the project).
+ *     The order is R1169's; R75 had set the database first.
  *
  * Incremental: each item's `version` token combines Zotero's item version with the modification
  * times of the item and everything under it (Zotero only raises `version` when it syncs, so a
@@ -561,10 +563,15 @@ async function* scanZotero(dataDir: string, o: Required<Pick<ZoteroLocalOptions,
       const creators = att ? [] : q.creators(it.id);
       const tags = q.tags(it.id);
       const { fields, extra } = recordFields(att ? "attachment" : it.type, fieldMap, creators, tags);
-      // BBT's database, then Zotero's own citationKey field, then Extra, else generated later.
-      const native = text(fieldMap.get("citationKey"));
-      const citekey = snap.bbt.get(it.key) ?? (native && native.length <= 200 && !/\s/u.test(native) ? native : undefined) ?? extraCitationKey(extra);
-      stamp.push(`citekey:${citekey ?? ""}`);
+      // Zotero's own citationKey field, then BBT's database, then Extra, else generated later (R1169, FR-1022; R75 had
+      // BBT's database first).
+      const held = text(fieldMap.get("citationKey"));
+      const native = held && held.length <= 200 && !/\s/u.test(held) ? held : undefined;
+      const bbt = snap.bbt.get(it.key);
+      const inExtra = extraCitationKey(extra);
+      const citekey = native ?? bbt ?? inExtra;
+      // The token names the key in the order used before FR-1022, so that no item already imported looks changed for it.
+      stamp.push(`citekey:${bbt ?? native ?? inExtra ?? ""}`);
       if (citekey) fields.citekey = citekey;
       const related = q.related(it.id);
       const paths = snap.collectionPaths.get(it.id) ?? [];
