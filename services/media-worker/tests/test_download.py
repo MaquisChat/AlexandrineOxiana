@@ -421,6 +421,23 @@ def test_each_picture_that_failed_has_its_own_cause():
     assert map_error(f"{refused}\n[download][error] Failed to download 2 we got 429 Too Many Requests.jpg") == "EXTRACTOR_ERROR"
 
 
+def test_instagrams_401_is_a_slow_down_only_with_the_browsers_sign_in(worker, tmp_path, monkeypatch):
+    refused = "[instagram][error] HttpError: '401 Unauthorized' for 'https://www.instagram.com/api/v1/media/3700000000000000000/info/'"
+    alone = picture_job(worker, monkeypatch, tmp_path / "c", refused)
+    assert alone["error"]["code"] == "LOGIN_REQUIRED"
+    signed = picture_job(worker, monkeypatch, tmp_path / "d", "[cookies][info] Extracted 1 cookies from Firefox\n" + refused, cookiesFromBrowser="firefox")
+    assert signed["error"]["code"] == "RATE_LIMITED"
+
+
+@pytest.mark.parametrize("stderr,code", [
+    ("ERROR: [tiktok:user] market.429: Unable to extract something", "EXTRACTOR_ERROR"),
+    ("[tiktok][error] https://www.tiktok.com/@market.404/video/7000000000000000002: Received unknown error code 10999 ('')", "EXTRACTOR_ERROR"),
+    ("[instagram][error] Unable to download data:  OSError: [Errno 28] No space left on device: '/out/7_01 429 days at sea.jpg.part'", "DISK_FULL"),
+])
+def test_words_of_the_person_or_the_post_do_not_decide(stderr, code):
+    assert map_error(stderr) == code
+
+
 def test_a_list_of_the_picture_tool_says_more_and_only_its_error_lines_are_kept(worker, tmp_path, monkeypatch, caplog):
     from ao_worker.download import build_gallerydl_args
 

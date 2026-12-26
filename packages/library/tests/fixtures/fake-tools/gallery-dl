@@ -21,8 +21,7 @@ const mode = process.env.FAKE_TOOL_MODE || "ok";
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "..", "capture");
 
 if (mode === "login") {
-  console.error("[instagram][error] HttpError: 'Redirect to login page' - login required");
-  console.error("ERROR: login required");
+  console.error("[instagram][error] HTTP redirect to login page (https://www.instagram.com/accounts/login/)");
   process.exit(4);
 }
 if (mode === "notfound") {

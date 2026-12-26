@@ -321,6 +321,14 @@ describe("captureUrl", () => {
     expect(repo.listSourceIds(p.id)).toEqual([]);
   });
 
+  it("a picture post that Instagram answers with its sign-in page needs a sign-in (FR-1029)", async () => {
+    const p = await project();
+    process.env.FAKE_TOOL_MODE = "login";
+    const out = await capture.captureUrl(p.id, IG, { transcribe: false });
+    expect(out).toEqual({ url: IG, status: "failed", errorCode: "LOGIN_REQUIRED", reason: LOGIN_SENTENCE });
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
   it("FR-665: a link whose address held a secret the app does not keep: its fetch's failure says so; the secret is kept nowhere", async () => {
     const p = await project();
     const SECRET = "SeCrEtVaLuE0123456789abcdefXYZ";

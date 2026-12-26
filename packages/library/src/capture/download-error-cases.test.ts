@@ -10,12 +10,13 @@ import { describe, expect, it } from "vitest";
 import { ERROR_PATTERNS, mapError } from "./testing.js";
 
 const CASES_FILE = fileURLToPath(new URL("../../../../services/media-worker/tests/fixtures/download-error-cases.json", import.meta.url));
-const CASES = JSON.parse(readFileSync(CASES_FILE, "utf8")) as Array<{ stderr: string; code: string; why: string }>;
+const CASES = JSON.parse(readFileSync(CASES_FILE, "utf8")) as Array<{ stderr: string; code: string; why: string; signedIn?: true }>;
 
 describe("the stand-in worker names the shared download error cases as the worker does (FR-773)", () => {
   it("every case is well formed", () => {
     expect(CASES.length).toBeGreaterThan(0);
-    for (const c of CASES) {
+    for (const { signedIn, ...c } of CASES) {
+      expect(signedIn ?? true).toBe(true); // the job used the browser's sign-in
       expect(Object.keys(c).sort()).toEqual(["code", "stderr", "why"]);
       for (const v of Object.values(c)) expect(typeof v === "string" && v.length > 0).toBe(true);
     }
@@ -23,7 +24,7 @@ describe("the stand-in worker names the shared download error cases as the worke
 
   // One test per case, so that a drift reports every case it touches.
   it.each(CASES)("$why", (c) => {
-    expect(mapError(c.stderr)).toBe(c.code);
+    expect(mapError(c.stderr, c.signedIn)).toBe(c.code);
   });
 
   // The cases cannot show a pattern that only one of the two tables has (FR-1029): the tables themselves must be the same.

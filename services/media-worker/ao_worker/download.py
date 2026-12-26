@@ -91,7 +91,7 @@ _ERROR_PATTERNS = [
         r"\b429\b|too many requests|rate[- ]?limit|HTTP ?Error:? '?5\d\d|content isn'?t available, try again later", re.I)),
     ("LOGIN_REQUIRED", re.compile(
         r"sign in to confirm|log ?in required|login required|requires? (a )?log ?in|--cookies|authentication|"
-        r"age[- ]?restricted|you need to log in|log in to", re.I)),
+        r"age[- ]?restricted|you need to log in|log in to|HTTP redirect to (login|challenge) page", re.I)),
     ("DISK_FULL", re.compile(r"No space left on device|ENOSPC|disk (is )?full", re.I)),
     ("NETWORK_LOST", re.compile(
         r"urlopen error|timed out|Failed to resolve '|Failed to establish a new connection|"
@@ -162,12 +162,25 @@ _CAUSE_RE = re.compile(
     r"WARNING: \[tiktok:user\] [^:]+: Unable to download user webpage:) (.*?)(?: for '.*)?$")
 
 
-def map_error(stderr: str) -> str:
+# Two answers of Instagram of which gallery-dl writes only the number. 401 is "Please wait a few minutes before you try
+# again" for a person who is signed in; 400 at a post's details means that the post is gone.
+_IG_401_RE = re.compile(r"(?:\[instagram\]\[error\] |gallery_dl\.exception\.)HttpError: '401 Unauthorized'")
+_IG_400_RE = re.compile(r"\[instagram\]\[error\] HttpError: '400 Bad Request' for 'https://www\.instagram\.com/api/v1/media/\d+/info/'")
+# Addresses, the name or number after yt-dlp's "ERROR: [site]", and the file that a system's error names are words of the
+# person or of the post: they never decide what a line means.
+_NOT_THE_TOOLS_RE = re.compile(r"https?://[^\s'\"]+|(?<=\] )(?<!\]\[error\] )[^\s:]+(?=: )|(?<=: )'/.*")
+
+
+def map_error(stderr: str, signed_in: bool = False) -> str:
     # yt-dlp writes `ERROR: ...`, gallery-dl `[instagram][error] ...`; warnings are not the failure.
     every = _SPLIT_ERROR_RE.sub(r"\1 ", stderr).splitlines()
     lines = [l for l in every if _GDL_ERROR_RE.match(l)] or [l for l in every if "ERROR" in l]
     named = [l for l in lines if not _NAMELESS_RE.match(l)]
-    code = _code_of("\n".join(named) if named else stderr) if named or not lines else "EXTRACTOR_ERROR"
+    code = _code_of(_NOT_THE_TOOLS_RE.sub("", "\n".join(named)) if named else stderr) if named or not lines else "EXTRACTOR_ERROR"
+    if code == "EXTRACTOR_ERROR" and any(_IG_400_RE.match(l) for l in named):
+        return "NOT_FOUND_OR_REMOVED"
+    if code == "EXTRACTOR_ERROR" and any(_IG_401_RE.match(l) for l in every):
+        return "RATE_LIMITED" if signed_in else "LOGIN_REQUIRED"
     if code != "EXTRACTOR_ERROR" or len(named) == len(lines):
         return code
     if any(_SLOWED_RE.match(l) for l in every):
@@ -672,7 +685,7 @@ def run(job: Job, ctx: JobContext) -> dict:
         meta["commentsUnsupported"] = True
     enumeration = bool(params.get("flatList") or params.get("metadataOnly"))
     if rc != 0:
-        code = map_error(stderr)
+        code = map_error(stderr, signed_in=bool(params.get("cookiesFromBrowser")))
         said = stderr.strip().splitlines()
         if "--verbose" in argv:  # it also writes whole pages, tokens and the browser's folders: only its error lines are kept
             said = [l for l in said if _GDL_ERROR_RE.match(l)]

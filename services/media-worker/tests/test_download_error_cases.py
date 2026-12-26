@@ -24,14 +24,15 @@ TABLE_CODES = {code for code, _ in download._ERROR_PATTERNS} | {"EXTRACTOR_ERROR
 def test_every_case_is_well_formed():
     assert isinstance(CASES, list) and CASES
     for case in CASES:
-        assert set(case) == {"stderr", "code", "why"}, case
-        assert all(isinstance(case[k], str) and case[k] for k in case), case
+        # `signedIn` (true only): the job used the browser's sign-in
+        assert set(case) - {"signedIn"} == {"stderr", "code", "why"} and case.get("signedIn", True) is True, case
+        assert all(isinstance(case[k], str) and case[k] for k in case if k != "signedIn"), case
         assert case["code"] in download.ERROR_CODES, case
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c["why"] for c in CASES])
 def test_the_worker_names_each_case(case):
-    assert map_error(case["stderr"]) == case["code"]
+    assert map_error(case["stderr"], **({"signed_in": True} if case.get("signedIn") else {})) == case["code"]
 
 
 def test_every_code_of_the_table_has_a_case():

@@ -46,7 +46,7 @@ export const ERROR_PATTERNS: Array<[string, RegExp]> = [
   ["GEO_BLOCKED", /not (made this video )?available in your (country|region|location)|geo[- ]?(restrict|block)/i],
   // 5xx: the server asks to be tried later (before NOT_FOUND_OR_REMOVED: "Service Unavailable").
   ["RATE_LIMITED", /\b429\b|too many requests|rate[- ]?limit|HTTP ?Error:? '?5\d\d|content isn'?t available, try again later/i],
-  ["LOGIN_REQUIRED", /sign in to confirm|log ?in required|login required|requires? (a )?log ?in|--cookies|authentication|age[- ]?restricted|you need to log in|log in to/i],
+  ["LOGIN_REQUIRED", /sign in to confirm|log ?in required|login required|requires? (a )?log ?in|--cookies|authentication|age[- ]?restricted|you need to log in|log in to|HTTP redirect to (login|challenge) page/i],
   ["DISK_FULL", /No space left on device|ENOSPC|disk (is )?full/i],
   [
     "NETWORK_LOST",
@@ -73,13 +73,19 @@ const NAMELESS_RE = /^\[[^\]\s]+\]\[error\] (?:An unexpected error occurred: Unb
 const SLOWED_RE = /^\[[^\]\s]+\]\[(?:info|warning)\] .*429 Too Many Requests/;
 const CAUSE_RE = /^(?:\[downloader\.\w+\]\[warning\]|gallery_dl\.exception\.HttpError:|WARNING: \[tiktok:user\] [^:]+: Unable to download user webpage:) (.*?)(?: for '.*)?$/;
 
+const IG_401_RE = /^(?:\[instagram\]\[error\] |gallery_dl\.exception\.)HttpError: '401 Unauthorized'/;
+const IG_400_RE = /^\[instagram\]\[error\] HttpError: '400 Bad Request' for 'https:\/\/www\.instagram\.com\/api\/v1\/media\/\d+\/info\/'/;
+const NOT_THE_TOOLS_RE = /https?:\/\/[^\s'"]+|(?<=\] )(?<!\]\[error\] )[^\s:]+(?=: )|(?<=: )'\/.*/g;
+
 /** The worker's `map_error`: the error lines (yt-dlp `ERROR:`, gallery-dl `[x][error]`), else the whole text; for lines that name no cause, what stands before them. */
-export function mapError(stderr: string): string {
+export function mapError(stderr: string, signedIn = false): string {
   const every = downloaderLines(stderr.replace(SPLIT_ERROR_RE, "$1 "));
   const own = every.filter((l) => GDL_ERROR_RE.test(l));
   const lines = own.length ? own : every.filter((l) => l.includes("ERROR"));
   const named = lines.filter((l) => !NAMELESS_RE.test(l));
-  const code = named.length || !lines.length ? codeOf(named.length ? named.join("\n") : stderr) : "EXTRACTOR_ERROR";
+  const code = named.length || !lines.length ? codeOf(named.length ? named.join("\n").replace(NOT_THE_TOOLS_RE, "") : stderr) : "EXTRACTOR_ERROR";
+  if (code === "EXTRACTOR_ERROR" && named.some((l) => IG_400_RE.test(l))) return "NOT_FOUND_OR_REMOVED";
+  if (code === "EXTRACTOR_ERROR" && every.some((l) => IG_401_RE.test(l))) return signedIn ? "RATE_LIMITED" : "LOGIN_REQUIRED";
   if (code !== "EXTRACTOR_ERROR" || named.length === lines.length) return code;
   if (every.some((l) => SLOWED_RE.test(l))) return "RATE_LIMITED";
   const causes = new Set<string>();
@@ -283,7 +289,7 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
   const meta: Record<string, unknown> = { files, infoJson: infos, comments, tool, toolVersion: version, partial: false };
   if (p.includeComments && tool !== "yt-dlp") meta.commentsUnsupported = true;
   if (r.code !== 0) {
-    const code = mapError(r.stderr);
+    const code = mapError(r.stderr, !!p.cookiesFromBrowser);
     if (!downloadKept(tool, p, code, files, infos)) {
       // ffmpeg went away while the job ran: named as the missing tool.
       if (code === "TOOL_NOT_INSTALLED") return { status: "failed", error: { code, message: "ffmpeg is not installed", tool: "ffmpeg" } };
