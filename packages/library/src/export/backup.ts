@@ -1079,21 +1079,23 @@ export const isBackupTempName = (name: string): boolean => name === basename(nam
 /**
  * Package-internal (retention, FR-1163): what is certain of a backup that has only its temporary name, `n`, in the `Backups`
  * folder `dir` of an old copy: its project, and the files it holds where they are listed. By the record it was made under
- * (`pending`, of the backups' state file there), else by its own backup.json; undefined: neither tells. Read only.
+ * (`pending`, of the backups' state file there; only a well-formed one, see pendingOf) once that lists the files, else by its
+ * own backup.json, else the project alone, by the record; undefined: neither tells. Read only.
  */
 export async function tempOwnerAt(dir: string, n: string, pending: unknown): Promise<{ projectId: string; assets?: unknown; absent?: unknown } | undefined> {
-  for (const op of isObject(pending) ? Object.values(pending) : []) {
-    if (!isObject(op) || op.kind !== "create" || op.tmp !== n || typeof op.projectId !== "string") continue;
-    const entry = isObject(op.entry) ? op.entry : {};
-    return { projectId: op.projectId, assets: entry.assets, absent: entry.absent };
+  let recorded: { projectId: string } | undefined;
+  for (const op of Object.values(pendingOf(pending))) {
+    if (op.kind !== "create" || op.tmp !== n) continue;
+    if (Array.isArray(op.entry?.assets)) return { projectId: op.projectId, assets: op.entry.assets, absent: op.entry.absent };
+    recorded = { projectId: op.projectId };
   }
-  if (nameOfTemp(n).endsWith(".enc")) return undefined;
+  if (nameOfTemp(n).endsWith(".enc")) return recorded;
   try {
     const raw = await readArchiveEntry(join(dir, n), "backup.json", BACKUP_JSON_BYTES);
     const h: unknown = raw && JSON.parse(raw.toString("utf8"));
-    return isObject(h) && typeof h.projectId === "string" ? { projectId: h.projectId, assets: h.assets, absent: h.absent } : undefined;
+    return isObject(h) && typeof h.projectId === "string" ? { projectId: h.projectId, assets: h.assets, absent: h.absent } : recorded;
   } catch {
-    return undefined; // cut off, or not given by the disk
+    return recorded; // cut off, or not given by the disk
   }
 }
 

@@ -472,14 +472,22 @@ describe("R409 (c): the old place's Backups and trash are looked at", () => {
   describe("FR-1163: a backup under its temporary name in the old copy", () => {
     const HOLDS = "still holds the destroyed data and was not destroyed";
     const MAY = "may still hold";
-    /** The old copy with nothing left of its project but one backup, which has only its temporary name; `other`: it is another project's. */
-    async function stray(o: { encrypted?: boolean; other?: boolean } = {}) {
+    /** The old copy with nothing left of its project but one backup, which has only its temporary name; `other`: it is another project's; `early`: made before the file existed; `absent`: made while the file lay under another name. */
+    async function stray(o: { encrypted?: boolean; other?: boolean; early?: boolean; absent?: boolean } = {}) {
       const p = await makeProject(kit, GOV, o.encrypted === true, "Interviews");
+      if (o.early) await backupProject(kit.repo, p.id);
       const asset = (await rawSource(p)).assets[0]!;
+      const original = join(kit.lib.root, ...asset.path.split("/"));
+      if (o.absent) {
+        await rename(original, `${original}.other`);
+        await kit.reopen();
+      }
       const other = await makeProject(kit, GOV, false, "Others");
       if (o.other) await rawSource(other);
-      const made = await backupProject(kit.repo, o.other ? other.id : p.id);
+      if (!o.early) await backupProject(kit.repo, o.other ? other.id : p.id);
       const entry = (await listBackups(kit.repo, o.other ? other.id : p.id))[0]!;
+      const made = { path: join(kit.lib.root, "Backups", entry.file) };
+      if (o.absent) await rename(`${original}.other`, original);
       const dest = join(kit.tmp, "Moved");
       await executeMove(kit.lib, dest, { deps: deps(), env: env(), sourceRepo: kit.repo });
       const repo = await openAt(dest);
@@ -491,7 +499,7 @@ describe("R409 (c): the old place's Backups and trash are looked at", () => {
       const record = (more: Record<string, unknown> = {}) =>
         writeFile(join(dir, "backups-state.json"), JSON.stringify({ formatVersion: 1, owners: {}, failures: {}, pending: { b1: { kind: "create", projectId: entry.projectId, at: MOVED_AT, tmp, file: basename(made.path), ...more } } }));
       kit.clock.now = DUE;
-      return { p, repo, asset, dir, file: join(dir, tmp), entry, record, said: async () => (await destroyRaw(repo, p.id, [asset.id], "tester")).original.oldCopies as { status: string; note: string } };
+      return { p, other, repo, asset, dir, file: join(dir, tmp), entry, record, said: async () => (await destroyRaw(repo, p.id, [asset.id], "tester")).original.oldCopies as { status: string; note: string } };
     }
 
     it("a whole archive on no record tells its project and its files itself: the copy is named, and stays named until the file is gone; the file is not touched", async () => {
@@ -523,6 +531,56 @@ describe("R409 (c): the old place's Backups and trash are looked at", () => {
       if (cut) await writeFile(x.file, (await readFile(x.file)).subarray(0, cut));
       if (what.includes("names only")) await x.record();
       expect(await x.said()).toMatchObject({ status: "pending", note: expect.stringContaining(MAY) });
+    });
+
+    it("whole, its record names only its project: the archive tells its files itself, and the copy is named for certain", async () => {
+      const x = await stray();
+      await x.record();
+      expect(await x.said()).toMatchObject({ status: "pending", note: expect.stringContaining(HOLDS) });
+    });
+
+    it("whole, its record names only its project, and it was made before the destroyed file existed: the copy is not named", async () => {
+      const x = await stray({ early: true });
+      await x.record();
+      expect(await x.said()).toMatchObject({ status: "none" });
+    });
+
+    it.each([["whole", false], ["sealed", true]] as const)("%s, its record contradicts itself about the project: the record is not believed, and the copy is named", async (_what, encrypted) => {
+      const x = await stray({ encrypted });
+      await x.record({ projectId: x.other.id, entry: x.entry });
+      expect(await x.said()).toMatchObject({ status: "pending", note: expect.stringContaining(encrypted ? MAY : HOLDS) });
+    });
+
+    it("cut off, beside the record of another project's temporary file: that record says nothing of it, and the copy is named as one that may", async () => {
+      const x = await stray();
+      await writeFile(x.file, (await readFile(x.file)).subarray(0, 40));
+      const name = "Others - backup - modified 2026-11-10 0930.zip";
+      await x.record({ projectId: x.other.id, tmp: `${name}.tmp-ffffffffffff`, file: name });
+      expect(await x.said()).toMatchObject({ status: "pending", note: expect.stringContaining(MAY) });
+    });
+
+    it.each([["its own word", false], ["its record", true]] as const)("made while the file lay under another name, by %s: the copy is named (FR-1069)", async (_what, recorded) => {
+      const x = await stray({ absent: true });
+      expect(x.entry).toMatchObject({ assets: [], absent: [x.asset.id] });
+      if (recorded) {
+        await writeFile(x.file, (await readFile(x.file)).subarray(0, 40));
+        await x.record({ entry: x.entry });
+      }
+      expect(await x.said()).toMatchObject({ status: "pending", note: expect.stringContaining(HOLDS) });
+    });
+
+    it("the place of a deleted old copy that holds only such a file is not empty", async () => {
+      const x = await stray();
+      const rec = (await listPendingOldCopies(deps()))[0]!;
+      const split = (id: string) => ({ ...rec, split: true, movedFolders: [], movedProjectIds: [id] }) as PendingOldCopy;
+      expect(await oldPlaceLook(rec)).toBe("holds");
+      expect(await oldPlaceLook(split(x.p.id))).toBe("holds");
+      expect(await oldPlaceLook(split(x.other.id))).toBe("none");
+      await writeFile(x.file, (await readFile(x.file)).subarray(0, 40));
+      expect(await oldPlaceLook(rec)).toBe("holds");
+      expect(await oldPlaceLook(split(x.p.id))).toBe("cannot-tell");
+      await rm(x.file);
+      expect(await oldPlaceLook(rec)).toBe("none");
     });
 
     it("another project's, by its own word: the copy is not named", async () => {
