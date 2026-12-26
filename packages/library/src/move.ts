@@ -625,12 +625,12 @@ const readJsonMaybe = (p: string): Promise<unknown> =>
  * manifest entry's, or, where the manifest does not list it, the state's `owners`, or the record of a backup not settled
  * yet whose own file it is, unless it is certainly unfinished (FR-1142) (undefined where none tells). Where such a backup
  * has no file of its own under its name (another file has it, or it was never given), `names` has its temporary file; where
- * that is gone too and it cannot be told whether the backup was finished, the file under its name counts as its own: it may
- * be that archive, changed since. A
+ * that is gone too and it cannot be told whether the backup was finished, the file under its name counts as its own unless
+ * it names another project: it may be that archive, changed since. A
  * manifest or state that cannot be read or parsed is as one that is absent (`manifest`/`state` undefined).
  */
 async function backupOwnersAt(root: string): Promise<{ dir: string; names: string[]; ownerOf: (n: string) => string | undefined; manifest: unknown; listed?: Record<string, unknown>[]; state: unknown }> {
-  const { isBackupFileName, finishedByLog, isOurs, pendingOf, BACKUPS_MANIFEST, BACKUPS_STATE } = await import("./export/backup.js");
+  const { isBackupFileName, finishedByLog, isOurs, mayBeBackupOf, pendingOf, BACKUPS_MANIFEST, BACKUPS_STATE } = await import("./export/backup.js");
   const dir = join(root, "Backups");
   const names = (await fsp.readdir(dir).catch(() => [] as string[])).filter(isBackupFileName).sort();
   const manifest = await readJsonMaybe(join(dir, BACKUPS_MANIFEST));
@@ -643,7 +643,7 @@ async function backupOwnersAt(root: string): Promise<{ dir: string; names: strin
     const own = await isOurs(join(dir, op.file), op.tmp ? join(dir, op.tmp) : undefined, op.entry?.sha256).catch(() => false);
     const finished = await finishedByLog(root, id, op).catch(() => undefined);
     const temp = !own && op.tmp !== undefined && (await isFile(join(dir, op.tmp))) ? op.tmp : undefined;
-    const at = temp ?? (own || finished === undefined ? op.file : undefined);
+    const at = temp ?? (own || (finished === undefined && op.entry && (await mayBeBackupOf(join(dir, op.file), op.entry))) ? op.file : undefined);
     if (!at || finished === false) continue;
     unsettled.set(at, op.projectId);
     if (temp) names.push(temp);

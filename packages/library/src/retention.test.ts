@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { newId, verifyChain, type Project, type SourceFile } from "@ao/core";
@@ -504,7 +504,7 @@ describe("FR-832's test gap (design FR837R892 G3): a destruction's pending viewi
 });
 
 describe("FR-1142: a backup of which the log cannot tell whether it was finished", () => {
-  it.each(["before-commit", "before-manifest"] as const)("(%s) is named by a destruction as one that may hold the data, and is removed as one that does", async (point) => {
+  it.each(["at-commit", "before-manifest"] as const)("(%s) is named by a destruction as one that may hold the data, and is removed as one that does", async (point) => {
     const p = await makeProject(kit, GOV(false), false, "Unsure");
     const sf = await rawSource(p);
     backupSeams.crashAt = point;
@@ -526,7 +526,7 @@ describe("FR-1142: a backup of which the log cannot tell whether it was finished
 
   const backupsNow = async () => (await readdir(abs("Backups"))).filter((n) => n.includes(" - backup - modified ")).sort();
   /** A project with one listed backup from before its recording, and a second one, with it, that stopped at `point` and cannot be told. */
-  async function undecided(point: "before-commit" | "before-manifest", before: (name: string) => Promise<void> = async () => {}) {
+  async function undecided(point: "at-commit" | "before-manifest", before: (name: string) => Promise<void> = async () => {}) {
     const p = await makeProject(kit, GOV(false), false, "Unsure");
     await backupProject(kit.repo, p.id);
     const listed = await backupsNow();
@@ -545,7 +545,7 @@ describe("FR-1142: a backup of which the log cannot tell whether it was finished
   }
 
   it("another file has its name: it is given the next one, and a destruction names and removes it there", async () => {
-    const u = await undecided("before-commit", async (name) => {
+    const u = await undecided("at-commit", async (name) => {
       await rm(abs(`Backups/${name}`));
       await writeFile(abs(`Backups/${name}`), "another file");
     });
@@ -571,6 +571,21 @@ describe("FR-1142: a backup of which the log cannot tell whether it was finished
     kit.clock.now = new Date("2026-12-02T10:15:00.000Z");
     const r = await destroyRaw(u.again, u.p.id, [u.sf.assets[0]!.id], "tester");
     expect(r.original.backups).toMatchObject({ status: "unknown-pending", containing: [`Backups/${u.name}`] });
+  });
+
+  it("a backup of another project under its name is not named, and stays", async () => {
+    const other = await makeProject(kit, GOV(false), false, "Other");
+    await backupProject(kit.repo, other.id);
+    const theirs = (await backupsNow())[0]!;
+    const digest = sha(await readFile(abs(`Backups/${theirs}`)));
+    const u = await undecided("before-manifest", async (name) => {
+      await rm(abs(`Backups/${name}`));
+      await rename(abs(`Backups/${theirs}`), abs(`Backups/${name}`));
+    });
+    kit.clock.now = new Date("2026-12-02T10:15:00.000Z");
+    const r = await destroyRaw(u.again, u.p.id, [u.sf.assets[0]!.id], "tester");
+    expect(r.original.backups).toMatchObject({ containing: [] });
+    expect(sha(await readFile(abs(`Backups/${u.name}`)))).toBe(digest);
   });
 
   it("a destruction in another project does not name it", async () => {
