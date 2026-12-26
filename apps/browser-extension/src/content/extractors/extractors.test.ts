@@ -196,7 +196,7 @@ describe("a page that moved inside its site keeps nothing of the post before (FR
     }
     // The block names another video: neither the canonical link nor the first address speaks for it.
     const canonical = `<link rel="canonical" href="${SECOND}">`;
-    expect(extractPage(page(watch("FAKEvid0002", "The second film") + block(FIRST), canonical), SECOND, selectors, SECOND)).toMatchObject({ mediaUrls: [] });
+    expect(extractPage(page(watch("FAKEvid0002", "The second film") + block(FIRST), canonical), SECOND, selectors, SECOND)).toEqual({ platform: "youtube", kind: "video", canonicalUrl: SECOND, postId: "FAKEvid0002", caption: "The second film", mediaUrls: [] });
     // A block that names no video, on a page loaded for the first one, or on a page of which nobody knows.
     for (const loaded of [FIRST, undefined]) {
       const r = extractPage(page(watch("FAKEvid0002", "The second film") + block()), SECOND, selectors, loaded);
@@ -260,6 +260,9 @@ describe("TikTok: markup that stands in no layer (FR-1082)", () => {
   it("a player that stands in the list of videos says nothing about a block outside it", () => {
     const list = `<article data-e2e="recommend-list-item-container"><div id="xgwrapper-1-7300000000000000002"></div><a href="/@second.example"><p>Second</p></a><div data-e2e="video-desc">Second words</div><strong data-e2e="like-count">20</strong></article>`;
     expect(extractPage(page(block("").body.innerHTML + list), VIDEO, selectors, "https://www.tiktok.com/@first.example/video/7300000000000000001")).toEqual({ ...nothing, displayName: "Second", caption: "Second words", counts: { likes: 20 } });
+    // Without a number of its own the list's video gets none, not the other block's.
+    const bare = list.replace(/<strong.*<\/strong>/, "");
+    expect(extractPage(page(block("").body.innerHTML + bare), VIDEO, selectors, "https://www.tiktok.com/@first.example/video/7300000000000000001")).toEqual({ ...nothing, displayName: "Second", caption: "Second words" });
   });
 
   it("the player of this video, or a page loaded for it, or a layer that names no player, is read", () => {
@@ -531,7 +534,7 @@ it("the number of YouTube likes does not depend on the language of the page, and
     ["\u092a\u0938\u0902\u0926 1,234 \u0939\u091c\u093c\u093e\u0930", "12 \u0932\u093e\u0916", undefined],
     ["1 234 \u0442\u044b\u0441.", "1,2 \u043c\u043b\u043d", undefined],
     ["1.234 Tsd. andere", "1,2 Mio.", undefined],
-    ...["1.234 Tausend", "1.234 juta lainnya", "1.234 rb", "1.234 ribu orang", "1.234 tri\u1ec7u", "1.234 ngh\u00ecn", "1.234 mi de pessoas", "1.234 mi", "1,234 \u0e1e\u0e31\u0e19", "1,234 \u0e25\u0e49\u0e32\u0e19", "1,234 \u0647\u0632\u0627\u0631", "1,234 \u0622\u0644\u0627\u0641", "1,234 \u05d0\u05dc\u05e3", "1 234 \u0445\u0438\u043b."].map((l) => [l, "1,2", undefined] as const),
+    ...["1.234 Tausend", "1.234 tausend", "1.234\u00a0juta", "1.234\u00a0ribu", "1.234 Juta", "1.234 Ribu", "1.234 juta lainnya", "1.234 rb", "1.234 ribu orang", "1.234 tri\u1ec7u", "1.234 ngh\u00ecn", "1.234 mi de pessoas", "1.234 mi", "1,234 \u0e1e\u0e31\u0e19", "1,234 \u0e25\u0e49\u0e32\u0e19", "1,234 \u0647\u0632\u0627\u0631", "1,234 \u0622\u0644\u0627\u0641", "1,234 \u05d0\u05dc\u05e3", "1 234 \u0445\u0438\u043b."].map((l) => [l, "1,2", undefined] as const),
     // Words that begin alike are not such words.
     ...["1 234 k\u00e4ytt\u00e4j\u00e4n kanssa", "1 234 tykk\u00e4yst\u00e4", "1.234 orang lainnya", "1.234 jin\u00fdch", "1.234 mi\u0142ych"].map((l) => [l, "1,2", 1234] as const),
     ["1 234 muuta", "1,2 t.", 1234],
