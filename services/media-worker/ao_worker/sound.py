@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import io
 import logging
+import re
 import time
-from itertools import islice, takewhile
 from typing import Callable
 
 log = logging.getLogger("ao_worker.sound")
@@ -22,7 +22,8 @@ SAMPLE_RATE = 16000
 SLACK_SEC = 0.25
 # No more silence than this is put in for one file, whatever its time stamps say (2 hours: 230 MB of samples).
 MAX_SILENCE_SEC = 2 * 3600
-# A stretch of wrong time stamps is known by the right ones that come after it; looked for in so many changes.
+# A stretch of wrong time stamps is known by the right ones that come after it; looked for in so many changes. (With no
+# limit, a file whose every time stamp is wrong would take minutes.)
 LOOK_AHEAD = 50
 # A change of the time stamps that is turned back within so many seconds was a wrong one, whatever the right one is.
 SOON_SEC = 5
@@ -33,10 +34,14 @@ MAX_READ_ERRORS = 3000
 # Forms without time stamps of their own. The library counts the time from the pieces, at the rate of the first one, which
 # is wrong after a join; here only the length of the damaged pieces is counted.
 WITHOUT_STAMPS = ("aac", "ac3", "dts", "eac3", "loas", "mp3")
+# The library reads ahead by less than this many bytes.
+READ_AHEAD = 1 << 17
 # A mix below this level (root mean square of full scale; -54 dB) is nearly silent. A channel is taken in its place when it
 # is so many times louder: then the channels cancelled each other.
 NEARLY_SILENT = 0.002
 CANCELLED = 10
+# The head of an ID3 tag: its version, its marks and its length in four bytes of seven bits.
+_TAG = re.compile(rb"ID3[\2-\4]..[\0-\x7f]{4}", re.DOTALL)
 
 
 class NoSound(Exception):
@@ -46,76 +51,113 @@ class NoSound(Exception):
 class _File:
     """The open file, as the media library reads it. The library gets no path to open and no protocol to open one with, so
     a play list or a script in a recording's clothes reads no other file and makes no request (FR-877). `begin`: the
-    library sees the file from this byte on. `next`: where a joined file begins that has to be opened on its own."""
+    library sees the file from this byte on. `next`: the byte where the next joined file begins, once it is known."""
 
     def __init__(self, file, check_cancelled: Callable[[], None], begin: int = 0):
         self.name = file.name  # the library looks at the ending of the name when it guesses the form
-        self._file, self._check, self._begin = file, check_cancelled, begin
+        self._file, self._check, self.begin = file, check_cancelled, begin
         self.next: int | None = None
         file.seek(begin)
 
     def seek(self, to: int, whence: int = 0) -> int:
-        return self._file.seek(to + self._begin if whence == 0 else to, whence) - self._begin
+        return self._file.seek(to + self.begin if whence == 0 else to, whence) - self.begin
 
     def tell(self) -> int:
-        return self._file.tell() - self._begin
+        return self._file.tell() - self.begin
 
     def read(self, size: int) -> bytes:
         self._check()
         return self._file.read(size)
 
-    def find_next_ogg(self, after: int) -> bool:
-        """Whether a joined Ogg file begins behind this byte; `next` is then its place. Its first page has the version 0,
-        the mark of a beginning and the time 0."""
+    def find_next_ogg(self, after: int) -> None:
+        """Looks for a joined Ogg file behind this byte; `next` is then its place. Its first page has the version 0, the
+        mark of a beginning and the time 0."""
         back, size = self.tell(), 1 << 20
         at = after + 1
-        while True:
+        while self.next is None:
             self.seek(at)
             data = self.read(size)
             i = data.find(b"OggS\0")
             while 0 <= i <= len(data) - 14:
                 if data[i + 5] & 2 and data[i + 6:i + 14] == bytes(8):
-                    self.next = self._begin + at + i
-                    return True
+                    self.next = self.begin + at + i
+                    break
                 i = data.find(b"OggS\0", i + 1)
             if len(data) < size:
-                self.seek(back)
-                return False
+                break
             at += size - 13  # a page's head can lie across two pieces
+        self.seek(back)
+
+    def tags(self) -> list[tuple[int, int]]:
+        """(begin, end) of the ID3 tags in the file, as joined MP3 files have them in the middle. A tag's length stands in
+        its head, and sound, another tag or the end of the file comes after it."""
+        back, size = self.tell(), 1 << 20
+        length = self.seek(0, 2)
+        out: list[tuple[int, int]] = []
+        for begin in range(0, length, size):
+            self.seek(begin)
+            for found in _TAG.finditer(self.read(size + 9)):
+                at, head = begin + found.start(), found[0]
+                if out and at < out[-1][1]:
+                    continue
+                end = at + 10 + (head[6] << 21 | head[7] << 14 | head[8] << 7 | head[9]) + (10 if head[5] & 16 else 0)
+                self.seek(end)
+                after = self.read(3)
+                if end == length or after == b"ID3" or (len(after) == 3 and after[0] == 0xFF and after[1] >= 0xE0):
+                    if out and out[-1][1] == at:
+                        at = out.pop()[0]
+                    out.append((at, end))
+        self.seek(back)
+        return out
 
 
 def _packets(container, stream, source: _File, count: dict):
-    """The packets of the sound up to the end of the file; a place that cannot be read is passed over. The library cannot
-    go on with a joined Ogg file whose sound has another form: the reading ends at its beginning, `source.next`."""
+    """The packets of the sound up to the end of the file; a place that cannot be read is passed over. The library loses
+    the rest of a joined Ogg file when its sound has another form or codec: the reading ends where the next file begins,
+    `source.next`. It also takes bytes of a cover picture in the middle of joined MP3 files for sound: they are left out.
+    (Its reader of raw AAC passes over such tags by itself, and the places that it gives are wrong after one.)"""
     import av
 
-    errors = place = read_to = 0
-    joined = container.format.name == "ogg"  # whether a joined file can still come
+    errors = read_to = 0
+    looked = container.format.name != "ogg"  # whether the next joined file has been looked for
+    tags = source.tags()[::-1] if container.format.name == "mp3" else []
     while True:
         try:
             for packet in container.demux(stream):
-                if packet.size:  # an empty one tells the decoder that the file has ended
-                    errors = 0
-                    place = place if packet.pos is None else packet.pos
-                    yield packet
-            return
-        except (av.error.FFmpegError, IndexError) as e:  # IndexError: PyAV, when damage looked like a new stream
+                if not packet.size:  # an empty one tells the decoder that the file has ended
+                    continue
+                errors = 0
+                if packet.pos is not None:
+                    if not looked:  # behind the first sound: the streams of one file all begin before it
+                        looked = True
+                        source.find_next_ogg(packet.pos)
+                    if source.next is not None and source.begin + packet.pos >= source.next:
+                        return
+                    while tags and tags[-1][1] <= packet.pos:
+                        tags.pop()
+                    if tags and tags[-1][0] <= packet.pos:
+                        continue
+                yield packet
+            break
+        except (av.error.FFmpegError, IndexError):  # IndexError: PyAV, when damage looked like a new stream
             count["unreadable"] += 1
-            if joined and isinstance(e, av.error.PatchWelcomeError):
-                if source.find_next_ogg(place):
-                    return
-                joined = False
+            if source.next is not None and source.begin + source.tell() > source.next + READ_AHEAD:
+                return
             errors = errors + 1 if source.tell() <= read_to else 1
             read_to = max(read_to, source.tell())
             if errors >= MAX_READ_ERRORS:
-                return
+                break
+    if not looked:
+        source.find_next_ogg(0)
 
 
-def _silences(changes: list[tuple[int, float]], stated: float | None, read: int) -> list[tuple[int, int]]:
+def _silences(changes: list[tuple[int, float]], stated: float | None, read: int,
+              check_cancelled: Callable[[], None] = lambda: None) -> list[tuple[int, int]]:
     """(sample, number of samples) of the silences to put in. `changes`: from this sample on, the time stamps are so many
     seconds ahead of the samples read; `read`: the number of samples. A clock that goes back (joined files) is read on from
     where it was; so is one after whose jump the sound would not fit in the file's stated length or in MAX_SILENCE_SEC. A
-    change is passed over when the clock is right again after it, or when it is turned back within SOON_SEC."""
+    change is passed over when the clock is right again after it, or when it is turned back within SOON_SEC. A clock that then
+    stands before the time it had without the jump is no such proof: that is the next of the joined files."""
     # A file that holds more sound than it states (joined files state the length of the first) limits only the jump's place.
     fits = stated is not None and read / SAMPLE_RATE <= stated + 1
     out: list[tuple[int, int]] = []
@@ -126,11 +168,12 @@ def _silences(changes: list[tuple[int, float]], stated: float | None, read: int)
         jump = offset - ahead
         if abs(jump) <= SLACK_SEC:
             continue
-        if any(abs(later + correction - ahead) <= SLACK_SEC for _, later in changes[i + 1:i + 1 + LOOK_AHEAD]):
+        check_cancelled()
+        near = changes[i + 1:i + 1 + LOOK_AHEAD]
+        if any(abs(later + correction - ahead) <= SLACK_SEC for _, later in near):
             continue
-        until = at + SOON_SEC * SAMPLE_RATE
-        soon = [x + correction for _, x in takewhile(lambda c: c[0] <= until, islice(changes, i + 1, None))]  # noqa: B023
-        if any(x < offset - SLACK_SEC if jump > 0 else x > ahead for x in soon):
+        soon = [x + correction for n, x in near if n <= at + SOON_SEC * SAMPLE_RATE]
+        if any(ahead < x < offset - SLACK_SEC if jump > 0 else x > ahead for x in soon):
             continue
         too_long = stated is not None and (read if fits else at) / SAMPLE_RATE + offset > stated + 1
         if jump < 0 or offset > MAX_SILENCE_SEC or too_long:
@@ -200,7 +243,8 @@ def _read(path: str, check_cancelled: Callable[[], None], apart: bool = False):
                 if layout is None:
                     raise
                 count["unreadable"] += 1
-                source = _File(file, check_cancelled, source.next) if source.find_next_ogg(0) else None
+                source.find_next_ogg(0)
+                source = None if source.next is None else _File(file, check_cancelled, source.next)
                 continue
             with container:
                 if not container.streams.audio or container.streams.audio[0].codec_context is None:
@@ -268,7 +312,7 @@ def _read(path: str, check_cancelled: Callable[[], None], apart: bool = False):
     samples = np.frombuffer(raw.getbuffer(), dtype=np.int16).reshape(-1, channels if apart else 1)
     if not len(samples):
         raise NoSound()
-    silences = _silences(changes, stated, len(samples))
+    silences = _silences(changes, stated, len(samples), check_cancelled)
     if silences:
         whole = np.zeros((len(samples) + sum(n for _, n in silences), samples.shape[1]), dtype=np.int16)
         begins = [0, *(min(at, len(samples)) for at, _ in silences), len(samples)]

@@ -10,6 +10,7 @@ import logging
 import random
 import socket
 import threading
+import time
 import wave
 from fractions import Fraction
 from pathlib import Path
@@ -82,14 +83,15 @@ def make(path: Path, codec: str, rate: int, *, layout: str = "mono", seconds: in
     return path
 
 
-def damage(path: Path, first: float, last: float, fill: str) -> None:
-    """Overwrites the bytes of the coded sound packets that begin between these seconds."""
+def damage(path: Path, first: float, last: float, fill: str, keep: int = 0) -> None:
+    """Overwrites the bytes of the coded sound packets that begin between these seconds, after the first `keep` of each."""
     with av.open(str(path)) as c:
         places = [(p.pos, p.size) for p in c.demux(audio=0) if p.size and first <= float(p.pts * p.time_base) < last]
     assert places
     data = bytearray(path.read_bytes())
     chance = random.Random(7)
     for pos, size in places:
+        pos, size = pos + keep, size - keep
         data[pos:pos + size] = {"zeros": bytes(size), "ones": b"\xff" * size, "random": bytes(chance.randrange(256) for _ in range(size))}[fill]
     path.write_bytes(data)
 
@@ -164,6 +166,7 @@ FORMS = {
     "aac": ("a.aac", dict(codec="aac", rate=44100, fmt="adts")),
     "opus": ("a.opus", dict(codec="libopus", rate=48000, layout="stereo", fmt="ogg")),
     "ogg": ("a.ogg", dict(codec="vorbis", rate=44100, layout="stereo", options={"strict": "-2"})),
+    "ogg with a picture": ("a.ogv", dict(codec="vorbis", rate=44100, layout="stereo", fmt="ogg", options={"strict": "-2"}, picture="libvpx")),
     "flac, 44.1 kHz stereo": ("a.flac", dict(codec="flac", rate=44100, layout="stereo")),
     "flac, 8 kHz": ("a.flac", dict(codec="flac", rate=8000)),
     "amr": ("a.amr", dict(codec="libopencore_amrnb", rate=8000)),
@@ -269,6 +272,31 @@ def test_one_damaged_packet_of_an_mp3_does_not_end_the_reading(tmp_path, hear):
     assert [(round(s, 0), pitch) for s, pitch in tones_in(audio)] == tones(20)
 
 
+@pytest.mark.parametrize("name,how,keep", [
+    ("talk.mp3", dict(codec="libmp3lame", rate=44100, layout="stereo"), 4),
+    ("talk.aac", dict(codec="aac", rate=44100, fmt="adts"), 7),
+])
+def test_a_damaged_second_in_a_form_without_time_stamps_keeps_its_length_where_its_packets_are_found(tmp_path, hear, name, how, keep):
+    """The heads of the packets are whole, so the library still finds each one."""
+    path = make(tmp_path / name, seconds=20, **how)
+    damage(path, 8.6, 9.6, "ones", keep)
+    found = tones_in(hear(path))
+    assert [(round(s), pitch) for s, pitch in found] == [t for t in tones(20) if t[0] != 9.0]
+    assert all(abs(s - round(s)) <= 0.2 for s, _ in found)
+
+
+@pytest.mark.parametrize("holes", [[(1, 70_000), (2, 70_000), (3, 70_000), (4, 70_000)], [(1, 300_000)]], ids=["four", "a long one"])
+def test_errors_at_different_places_do_not_add_up_to_the_limit_of_one_place(tmp_path, hear, monkeypatch, holes):
+    path = make(tmp_path / "talk.opus", "libopus", 48000, fmt="ogg", seconds=60, options={"b": "200000"})
+    data = bytearray(path.read_bytes())
+    for fifth, size in holes:
+        data[fifth * len(data) // 5:fifth * len(data) // 5 + size] = bytes(size)
+    assert any(data[-50_000:])
+    path.write_bytes(data)
+    monkeypatch.setattr(sound, "MAX_READ_ERRORS", 3)
+    assert tones_in(hear(path))[-1] == tones(60)[-1]
+
+
 # ---------- time that is missing: silence stands in its place ----------
 
 
@@ -324,6 +352,10 @@ def test_a_gap_of_less_than_half_a_second_keeps_the_times_after_it(tmp_path, hea
     ("stereo-then-mono.opus", dict(codec="libopus", rate=48000, layout="stereo", fmt="ogg"), dict(codec="libopus", rate=48000, fmt="ogg")),
     ("44-then-48.ogg", dict(codec="vorbis", rate=44100, layout="stereo", options={"strict": "-2"}),
      dict(codec="vorbis", rate=48000, layout="stereo", options={"strict": "-2"})),
+    ("opus-then-vorbis.ogg", dict(codec="libopus", rate=48000, fmt="ogg"), dict(codec="vorbis", rate=44100, layout="stereo", options={"strict": "-2"})),
+    ("vorbis-then-opus.ogg", dict(codec="vorbis", rate=44100, layout="stereo", options={"strict": "-2"}), dict(codec="libopus", rate=48000, fmt="ogg")),
+    ("flac-then-opus.ogg", dict(codec="flac", rate=48000, fmt="ogg"), dict(codec="libopus", rate=48000, fmt="ogg")),
+    ("opus-then-flac.ogg", dict(codec="libopus", rate=48000, fmt="ogg"), dict(codec="flac", rate=48000, fmt="ogg")),
     ("44-then-48.aac", dict(codec="aac", rate=44100, fmt="adts"), dict(codec="aac", rate=48000, fmt="adts")),
 ])
 def test_joined_files_are_read_to_the_end(tmp_path, hear, name, first, second):
@@ -342,6 +374,52 @@ def test_joined_ogg_files_of_different_forms_give_the_samples_of_each(tmp_path, 
     joined = tmp_path / "joined.opus"
     joined.write_bytes(mono.read_bytes() + stereo.read_bytes() + mono.read_bytes())
     assert np.array_equal(hear(joined), np.concatenate([hear(mono), hear(stereo), hear(mono)]))
+
+
+def test_a_joined_ogg_file_between_two_of_another_codec_is_read_too(tmp_path, hear):
+    """The library can go on with the third file, and passes over the second without a word."""
+    opus = make(tmp_path / "1.ogg", "libopus", 48000, fmt="ogg", seconds=10)
+    vorbis = make(tmp_path / "2.ogg", "vorbis", 44100, layout="stereo", options={"strict": "-2"}, seconds=12)
+    joined = tmp_path / "joined.ogg"
+    joined.write_bytes(opus.read_bytes() + vorbis.read_bytes() + opus.read_bytes())
+    assert np.array_equal(hear(joined), np.concatenate([hear(opus), hear(vorbis), hear(opus)]))
+
+
+@pytest.mark.parametrize("layout", ["mono", "stereo"])
+@pytest.mark.parametrize("left_out", [(2.6, 4.6), (4.6, 8.6)], ids=["early", "in the last seconds"])
+def test_a_gap_in_the_first_of_joined_ogg_files_keeps_the_times_after_it(tmp_path, hear, layout, left_out):
+    first = make(tmp_path / "1.opus", "libopus", 48000, fmt="ogg", seconds=12, left_out=left_out)
+    second = make(tmp_path / "2.opus", "libopus", 48000, fmt="ogg", seconds=10, layout=layout)
+    joined = tmp_path / "joined.opus"
+    joined.write_bytes(first.read_bytes() + second.read_bytes())
+    assert tones_in(hear(joined)) == [t for t in tones(12) if not left_out[0] <= t[0] < left_out[1]] + [(s + 12, pitch) for s, pitch in tones(10)]
+
+
+def test_a_joined_ogg_file_that_cannot_be_opened_does_not_end_the_reading(tmp_path, hear):
+    mono = make(tmp_path / "1.opus", "libopus", 48000, fmt="ogg", seconds=10)
+    stereo = make(tmp_path / "2.opus", "libopus", 48000, fmt="ogg", seconds=12, layout="stereo")
+    joined = tmp_path / "joined.opus"
+    joined.write_bytes(mono.read_bytes() + stereo.read_bytes().replace(b"OpusHead", b"\xff" * 8) + stereo.read_bytes())
+    assert tones_in(hear(joined)) == tones(10) + [(s + 10, pitch) for s, pitch in tones(12)]
+
+
+@pytest.mark.parametrize("name,how", [
+    ("talk.mp3", dict(codec="libmp3lame", rate=44100, layout="stereo")),
+    ("talk.aac", dict(codec="aac", rate=44100, fmt="adts")),
+])
+def test_a_cover_picture_between_joined_files_is_no_sound_and_no_missing_time(tmp_path, hear, name, how):
+    """The bytes of a picture hold beginnings that look like those of sound. The picture stands in an ID3 tag, as music
+    programs write it; here it is made of chance bytes, as a PNG picture nearly is."""
+    whole = make(tmp_path / f"1-{name}", seconds=10, **how).read_bytes()
+    own = 10 + int.from_bytes(whole[6:10], "big") if whole[:3] == b"ID3" else 0  # a tag of a few bytes, from the library
+    picture = b"\0image/png\0\3\0" + random.Random(3).randbytes(1_500_000)
+    frame = b"APIC" + len(picture).to_bytes(4, "big") + b"\0\0" + picture
+    tag = b"ID3\3\0\0" + bytes(len(frame) >> bits & 127 for bits in (21, 14, 7, 0)) + frame
+    joined = tmp_path / name
+    joined.write_bytes((tag + whole[own:]) * 3)
+    found = tones_in(hear(joined))
+    assert [(round(s), pitch) for s, pitch in found] == [(s + 10 * k, pitch) for k in range(3) for s, pitch in tones(10)]
+    assert all(abs(s - round(s)) <= 0.2 for s, _ in found)
 
 
 # ---------- wrong time stamps ----------
@@ -386,10 +464,15 @@ def test_a_jump_that_leaves_no_room_for_the_sound_after_it_is_not_believed(tmp_p
     ([(10, 20.0), (11, 30.0), (12, 5.0)], [(12, 5)]),
     ([(10, 5.0), (30, -30.0)], [(10, 5)]),  # a gap, and later a joined file
     ([(10, -10.0), (30, -5.0)], [(30, 5)]),  # a joined file, and later a gap in it
+    ([(5, 4.0), (8, -8.0)], [(5, 4)]),  # a gap in the last seconds before a joined file
 ])
 def test_a_short_run_of_wrong_stamps_beside_a_gap_moves_nothing_after_it(changes, silence):
     found = sound._silences([(at * RATE, ahead) for at, ahead in changes], 60.0, 50 * RATE)
     assert found == [(at * RATE, n * RATE) for at, n in silence]
+
+
+def test_a_gap_in_joined_files_that_state_the_length_of_the_first_is_kept():
+    assert sound._silences([(5 * RATE, 4.0), (11 * RATE, -11.0)], 15.0, 30 * RATE) == [(5 * RATE, 4 * RATE)]
 
 
 @pytest.mark.parametrize("wrong", [60_000, 1_000], ids=["ahead", "back"])
@@ -400,9 +483,9 @@ def test_a_stretch_with_wrong_stamps_leaves_the_rest_at_its_times(tmp_path, hear
     at = 0
     for _ in range(3):  # the third cluster: its time is a number of two bytes, in thousandths of a second
         at = data.index(b"\x1f\x43\xb6\x75", at + 1)
-    time = data.index(b"\xe7\x82", at) + 2
-    assert 9_000 < int.from_bytes(data[time:time + 2], "big") < 11_000
-    data[time:time + 2] = wrong.to_bytes(2, "big")
+    place = data.index(b"\xe7\x82", at) + 2
+    assert 9_000 < int.from_bytes(data[place:place + 2], "big") < 11_000
+    data[place:place + 2] = wrong.to_bytes(2, "big")
     patched_length = data.index(b"\x44\x89\x88") + 3  # the file states no wrong length either: two minutes
     data[patched_length:patched_length + 8] = np.array(120_000.0, dtype=">f8").tobytes()
     path.write_bytes(data)
@@ -529,6 +612,22 @@ def test_many_wrong_jumps_never_add_up_to_more_than_the_limit(monkeypatch):
     monkeypatch.setattr(sound, "MAX_SILENCE_SEC", 100)
     changes = [(k * RATE, 60.0 * k) for k in range(1, 200)]
     assert sum(n for _, n in sound._silences(changes, None, 200 * RATE)) <= 100 * RATE
+
+
+def test_a_file_whose_every_time_stamp_is_wrong_takes_no_more_than_seconds_and_can_be_cancelled():
+    changes = [(k * 320, -0.3 * k) for k in range(200_000)]  # over an hour of sound
+    begun = time.process_time()
+    assert sound._silences(changes, None, 200_000 * 320) == []
+    assert time.process_time() - begun < 20  # about 2 s; it took over a minute when every change looked at all the others
+    calls = []
+
+    def check():
+        calls.append(1)
+        if len(calls) == 20:
+            raise JobCancelled()
+
+    with pytest.raises(JobCancelled):
+        sound._silences(changes, None, 200_000 * 320, check)
 
 
 # ---------- the length that the file states ----------

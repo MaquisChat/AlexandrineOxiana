@@ -162,6 +162,18 @@ def test_a_stretch_is_read_again_only_where_its_voice_is(write):
     assert [round(c["seconds"], 1) for c in model.calls] == [30.0, 2.9]
 
 
+@pytest.mark.parametrize("turns,neighbours", [
+    ([(10.0, 10.8, "de"), (11.5, 14.0, "en"), (14.6, 15.0, "de")], (True, True)),  # bits of the lines on both sides
+    ([(11.0, 11.8, "en"), (12.5, 15.0, "en")], (False, False)),  # its own first word, 1.8 s after the line
+    ([(10.0, 12.5, "en"), (13.2, 14.0, "en")], (False, False)),  # its own last word, 1.8 s before the next line
+])
+def test_only_a_bit_of_speech_right_beside_a_line_can_be_that_lines(write, turns, neighbours):
+    write(talk(1, []), Interpreter())  # puts the stand-in voice filter in place
+    lines = [{"start": 0.0, "end": 10.0}, {"start": 15.0, "end": 25.0}]
+    (stretch,) = transcribe.unread_stretches(talk(25, turns).astype(np.float32) / 32768, [(0.0, 25.0)], lines)
+    assert stretch[2:] == neighbours
+
+
 def test_the_second_reading_uses_the_language_that_a_person_named_and_not_the_one_it_hears(write):
     model = Interpreter()
     got = write(talk(30, INTERVIEW[:3]), model, language="de")
