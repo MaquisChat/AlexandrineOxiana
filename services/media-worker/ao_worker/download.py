@@ -99,7 +99,9 @@ _ERROR_PATTERNS = [
         r"Downloaded \d+ bytes, expected \d+ bytes|Network is unreachable|No route to host|"
         r"Temporary failure in name resolution|Name or service not known|nodename nor servname|"
         r"getaddrinfo failed|Remote end closed connection|IncompleteRead|"
-        r"Did not get any data blocks|fragment \d+ not found", re.I)),
+        r"Did not get any data blocks|fragment \d+ not found|Network is down|"
+        # yt-dlp's curl part (TikTok): no name, no connection, or one that broke; "timed out" stands above.
+        r"curl: \((?:6|7|16|18|35|52|55|56|92)\)", re.I)),
     ("NOT_FOUND_OR_REMOVED", re.compile(
         r"video unavailable|requested post not available|has been removed|\b404\b|not found|does not exist|no longer available|"
         r"has been deleted|account (has been )?(terminated|suspended)|unavailable", re.I)),
@@ -160,6 +162,8 @@ _SLOWED_RE = re.compile(r"\[[^\]\s]+\]\[(?:info|warning)\] .*429 Too Many Reques
 _CAUSE_RE = re.compile(
     r"(?:\[downloader\.\w+\]\[warning\]|gallery_dl\.exception\.HttpError:|"
     r"WARNING: \[tiktok:user\] [^:]+: Unable to download user webpage:) (.*?)(?: for '.*)?$")
+# Another address of the same picture is tried: what stopped the one before is a cause of that picture too.
+_FALLBACK_RE = re.compile(r"\[download\]\[info\] Trying fallback URL #(\d+)")
 
 
 # gallery-dl's own words for a post that is not there: after "429 Too Many Requests" they are not to be believed.
@@ -169,12 +173,14 @@ _GONE_WORDS_RE = re.compile(r"\[[^\]\s]+\]\[error\] .*Requested post not availab
 _IG_401_RE = re.compile(r"(?:\[instagram\]\[error\] |gallery_dl\.exception\.)HttpError: '401 Unauthorized'")
 _IG_400_RE = re.compile(r"\[instagram\]\[error\] HttpError: '400 Bad Request' for 'https://www\.instagram\.com/api/v1/media/\d+/info/'")
 # Addresses, the name or number after yt-dlp's "ERROR: [site]", and the file that a system's error names are words of the
-# person or of the post: they never decide what a line means.
-_NOT_THE_TOOLS_RE = re.compile(r"https?://[^\s'\"]+|(?<=\] )(?<!\]\[error\] )[^\s:]+(?=: )|(?<=: )'/.*")
+# person or of the post, and the name of a membership level is the channel owner's: they never decide what a line means.
+# (Python writes a file's name in double quotes when an apostrophe is in it.)
+_NOT_THE_TOOLS_RE = re.compile(r"https?://[^\s'\"]+|(?<=\] )(?<!\]\[error\] )[^\s:]+(?=: )|(?<=: )['\"]/.*|(?<=members on level: ).*")
 
 
 # What shows that the browser's sign-in was not used, although it was asked for: the password store refused, the platform
 # does not know the sign-in any more, the browser's store could not be read, or it holds none (yt-dlp says that on stdout).
+# Not seen: a browser that is signed out but still holds other cookies of the site; neither tool's lines tell it apart.
 _NO_COOKIES_RE = re.compile(r"^(?:\[cookies\]\[info\] )?Extracted 0 cookies from ", re.M)
 _NOT_SIGNED_IN_RE = re.compile(
     r"^WARNING: (?:find-generic-password failed|cannot decrypt v10 cookies|.*account cookies are no longer valid)|"
@@ -189,8 +195,7 @@ def map_error(stderr: str, signed_in: bool = False) -> str:
     lines = [l for l in every if _GDL_ERROR_RE.match(l)] or [l for l in every if "ERROR" in l]
     named = [l for l in lines if not _NAMELESS_RE.match(l)]
     code = _code_of(_NOT_THE_TOOLS_RE.sub("", "\n".join(named)) if named else stderr) if named or not lines else "EXTRACTOR_ERROR"
-    slowed = any(_SLOWED_RE.match(l) for l in every)
-    if slowed and code == "NOT_FOUND_OR_REMOVED" and any(_GONE_WORDS_RE.match(l) for l in named):
+    if code == "NOT_FOUND_OR_REMOVED" and any(_GONE_WORDS_RE.match(l) for l in named) and any(_SLOWED_RE.match(l) for l in every):
         return "RATE_LIMITED"
     if code == "EXTRACTOR_ERROR" and any(_IG_400_RE.match(l) for l in named):
         return "NOT_FOUND_OR_REMOVED"
@@ -198,15 +203,23 @@ def map_error(stderr: str, signed_in: bool = False) -> str:
         return "RATE_LIMITED" if signed_in else "LOGIN_REQUIRED"
     if code != "EXTRACTOR_ERROR" or len(named) == len(lines):
         return code
-    if slowed:
-        return "RATE_LIMITED"
     # Each of these lines has its own cause: the last one before it. One lost connection among several pictures counts.
-    causes, cause = set(), None
+    # A slow-down that was waited out is not the cause of a picture that is refused later; but after one, neither the
+    # tool's stumble nor its "could not be found" is believed.
+    causes, cause, before, slowed = set(), None, set(), False
     for l in every:
-        if m := _CAUSE_RE.match(l):
+        slow = _SLOWED_RE.match(l) is not None
+        slowed = slowed or slow
+        if slow:
+            cause = "RATE_LIMITED"
+        elif m := _CAUSE_RE.match(l):
             cause = _code_of(f"HttpError: {m.group(1)}")
-        elif cause and _NAMELESS_RE.match(l):
-            causes.add(cause)
+        elif m := _FALLBACK_RE.match(l):
+            before = {cause} if m.group(1) == "1" else before | {cause}
+        elif _NAMELESS_RE.match(l):
+            picture = "[error] Failed to download " in l
+            causes |= {cause, *before} if picture or not slowed else {"RATE_LIMITED"}
+            before = set()
     return next((c for c in ("RATE_LIMITED", "NETWORK_LOST") if c in causes), code)
 
 

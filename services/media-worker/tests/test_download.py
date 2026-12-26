@@ -273,7 +273,9 @@ def test_platform_reason_is_given_only_for_codes_the_platform_explains(worker, t
 @pytest.mark.parametrize("words,shown", [
     ("Join this channel to get access to members-only content like this video, and other exclusive perks.", True),
     ("This video is available to this channel's members on level: Supporter (or any higher level). Join this channel to get access to members-only content and other exclusive perks.", True),
+    ("This video is available to this channel's members on level: 429 Club (or any higher level). Join this channel to get access to members-only content and other exclusive perks.", True),
     ("Premieres in 3 hours", True),
+    ("Premiere will begin shortly", True),
     ("This live event will begin in 2 days.", True),
     ("This video requires payment to watch.", True),
     ("This video is DRM protected", True),
@@ -454,6 +456,15 @@ def test_each_picture_that_failed_has_its_own_cause():
     assert map_error(f"{refused}\n[download][error] Failed to download 2 we got 429 Too Many Requests.jpg") == "EXTRACTOR_ERROR"
 
 
+def test_a_wait_that_was_over_does_not_throw_the_post_away(worker, tmp_path, monkeypatch):
+    # gallery-dl waited, then the details and two pictures came; the third is refused for good
+    job = picture_job(worker, monkeypatch, tmp_path / "c", "[instagram][info] Waiting for 1 minutes until 05:29:26 (429 Too Many Requests)\n"
+                      "[downloader.http][warning] '404 Not Found' for 'https://scontent.cdninstagram.invalid/pic2_n.jpg?oh=SIG2'\n"
+                      "[download][error] Failed to download 2.jpg", written="1.jpg,1.jpg.json,3.jpg,3.jpg.json")
+    meta = job["result"]["meta"]
+    assert (meta["partial"], meta["errorCode"], len(meta["files"])) == (True, "EXTRACTOR_ERROR", 2)
+
+
 def test_instagrams_401_is_a_slow_down_only_with_the_browsers_sign_in(worker, tmp_path, monkeypatch):
     refused = "[instagram][error] HttpError: '401 Unauthorized' for 'https://www.instagram.com/api/v1/media/3700000000000000000/info/'"
     alone = picture_job(worker, monkeypatch, tmp_path / "c", refused)
@@ -493,6 +504,12 @@ def test_status_0_with_files_or_without_an_error_line_stays_what_it_was(worker, 
     assert kept["status"] == "done" and kept["result"]["meta"]["partial"] is False
     empty = picture_job(worker, monkeypatch, tmp_path / "d", "[instagram][info] No results for https://www.instagram.com/river.photos/posts/", exit_code=0)
     assert empty["status"] == "done" and empty["result"]["meta"]["files"] == []
+
+
+def test_one_refused_post_does_not_lose_the_others_of_a_list(worker, tmp_path, monkeypatch):
+    listed = picture_job(worker, monkeypatch, tmp_path / "c", f"[tiktok][error] {TIKTOK_POST}: Requested post not available",
+                         exit_code=0, written="1.jpg.json", metadataOnly=True)
+    assert listed["status"] == "done" and len(listed["result"]["meta"]["infoJson"]) == 1
 
 
 def test_after_a_slow_down_a_post_that_is_not_there_is_not_believed():
@@ -535,6 +552,30 @@ def test_a_failure_without_a_cause_is_a_full_disk_when_little_space_is_free(work
         assert job["status"] == "failed" and job["error"]["code"] == code
 
 
+@pytest.mark.parametrize("where,free,size,code", [
+    ("everywhere", 1024 ** 3, 1024 ** 3, "DISK_FULL"),  # two streams of 1 GB do not fit joined into the 1 GB that is free
+    ("everywhere", 3 * 1024 ** 3, 1024 ** 3, "EXTRACTOR_ERROR"),
+    ("work folder", 60 * 1024 ** 2, 1, "DISK_FULL"),
+    ("output folder", 60 * 1024 ** 2, 1, "DISK_FULL"),
+])
+def test_little_space_is_measured_on_both_disks_and_by_the_files_to_join(worker, tmp_path, monkeypatch, where, free, size, code):
+    import collections
+    usage = collections.namedtuple("usage", "total used free")
+    out, real = tmp_path / "c", os.path.getsize
+
+    def disk_usage(p):
+        here = "output folder" if Path(p) == out else "work folder"
+        left = free if where in ("everywhere", here) else 50 * 1024 ** 3
+        return usage(10 ** 12, 10 ** 12 - left, left)
+
+    monkeypatch.setattr(download.shutil, "disk_usage", disk_usage)
+    monkeypatch.setattr(download.os.path, "getsize", lambda p: size if str(p).endswith((".mp4", ".m4a")) else real(p))
+    monkeypatch.setenv("FAKE_YTDLP_STDERR", "ERROR: Postprocessing: Conversion failed!")
+    monkeypatch.setenv("FAKE_YTDLP_WRITE", "abc123.info.json,abc123.f137.mp4,abc123.f140.m4a")
+    job = worker.run("capture.download", URL, str(out), {"tool": "yt-dlp"})
+    assert job["status"] == "failed" and job["error"]["code"] == code
+
+
 NOT_JOINED = "WARNING: You have requested merging of multiple formats but ffmpeg is not installed. The formats won't be merged"
 
 
@@ -553,6 +594,14 @@ def test_an_ffmpeg_that_cannot_start_is_a_missing_tool_never_a_silent_video(work
         assert job["status"] == "failed" and (job["error"]["code"], job["error"]["tool"]) == ("TOOL_NOT_INSTALLED", "ffmpeg")
     else:
         assert job["status"] == "done"
+
+
+@pytest.mark.parametrize("params", [{"flatList": True}, {"metadataOnly": True}])
+def test_a_list_joins_nothing_and_needs_no_ffmpeg(worker, tmp_path, monkeypatch, params):
+    monkeypatch.setenv("FAKE_YTDLP_STDERR", NOT_JOINED)
+    monkeypatch.setenv("FAKE_YTDLP_WRITE", "abc123.info.json")
+    monkeypatch.setenv("FAKE_YTDLP_EXIT", "0")
+    assert worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp", **params})["status"] == "done"
 
 
 @pytest.mark.parametrize("line,used", [

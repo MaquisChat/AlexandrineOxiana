@@ -50,7 +50,7 @@ export const ERROR_PATTERNS: Array<[string, RegExp]> = [
   ["DISK_FULL", /No space left on device|ENOSPC|disk (is )?full/i],
   [
     "NETWORK_LOST",
-    /urlopen error|timed out|Failed to resolve '|Failed to establish a new connection|Connection (reset|refused|aborted|broken)|EOF occurred in violation of protocol|\d+ bytes read, \d+ more expected|Downloaded \d+ bytes, expected \d+ bytes|Network is unreachable|No route to host|Temporary failure in name resolution|Name or service not known|nodename nor servname|getaddrinfo failed|Remote end closed connection|IncompleteRead|Did not get any data blocks|fragment \d+ not found/i,
+    /urlopen error|timed out|Failed to resolve '|Failed to establish a new connection|Connection (reset|refused|aborted|broken)|EOF occurred in violation of protocol|\d+ bytes read, \d+ more expected|Downloaded \d+ bytes, expected \d+ bytes|Network is unreachable|No route to host|Temporary failure in name resolution|Name or service not known|nodename nor servname|getaddrinfo failed|Remote end closed connection|IncompleteRead|Did not get any data blocks|fragment \d+ not found|Network is down|curl: \((?:6|7|16|18|35|52|55|56|92)\)/i,
   ],
   ["NOT_FOUND_OR_REMOVED", /video unavailable|requested post not available|has been removed|\b404\b|not found|does not exist|no longer available|has been deleted|account (has been )?(terminated|suspended)|unavailable/i],
 ];
@@ -72,11 +72,12 @@ const GDL_ERROR_RE = /^\[[^\]\s]+\]\[error\] /i;
 const NAMELESS_RE = /^\[[^\]\s]+\]\[error\] (?:An unexpected error occurred: UnboundLocalError|NotFoundError: Requested \w+ could not be found|Failed to download )|^ERROR: \[tiktok:user\] [^:]+: Unable to extract secondary user ID/;
 const SLOWED_RE = /^\[[^\]\s]+\]\[(?:info|warning)\] .*429 Too Many Requests/;
 const CAUSE_RE = /^(?:\[downloader\.\w+\]\[warning\]|gallery_dl\.exception\.HttpError:|WARNING: \[tiktok:user\] [^:]+: Unable to download user webpage:) (.*?)(?: for '.*)?$/;
+const FALLBACK_RE = /^\[download\]\[info\] Trying fallback URL #(\d+)/;
 
 const GONE_WORDS_RE = /^\[[^\]\s]+\]\[error\] .*Requested post not available$/;
 const IG_401_RE = /^(?:\[instagram\]\[error\] |gallery_dl\.exception\.)HttpError: '401 Unauthorized'/;
 const IG_400_RE = /^\[instagram\]\[error\] HttpError: '400 Bad Request' for 'https:\/\/www\.instagram\.com\/api\/v1\/media\/\d+\/info\/'/;
-const NOT_THE_TOOLS_RE = /https?:\/\/[^\s'"]+|(?<=\] )(?<!\]\[error\] )[^\s:]+(?=: )|(?<=: )'\/.*/g;
+const NOT_THE_TOOLS_RE = /https?:\/\/[^\s'"]+|(?<=\] )(?<!\]\[error\] )[^\s:]+(?=: )|(?<=: )['"]\/.*|(?<=members on level: ).*/g;
 
 const NO_COOKIES_RE = /^(?:\[cookies\]\[info\] )?Extracted 0 cookies from /m;
 const NOT_SIGNED_IN_RE = /^WARNING: (?:find-generic-password failed|cannot decrypt v10 cookies|.*account cookies are no longer valid)|^\[[^\]\s]+\]\[warning\] cookies: /m;
@@ -89,18 +90,27 @@ export function mapError(stderr: string, signedIn = false): string {
   const lines = own.length ? own : every.filter((l) => l.includes("ERROR"));
   const named = lines.filter((l) => !NAMELESS_RE.test(l));
   const code = named.length || !lines.length ? codeOf(named.length ? named.join("\n").replace(NOT_THE_TOOLS_RE, "") : stderr) : "EXTRACTOR_ERROR";
-  const slowed = every.some((l) => SLOWED_RE.test(l));
-  if (slowed && code === "NOT_FOUND_OR_REMOVED" && named.some((l) => GONE_WORDS_RE.test(l))) return "RATE_LIMITED";
+  if (code === "NOT_FOUND_OR_REMOVED" && named.some((l) => GONE_WORDS_RE.test(l)) && every.some((l) => SLOWED_RE.test(l))) return "RATE_LIMITED";
   if (code === "EXTRACTOR_ERROR" && named.some((l) => IG_400_RE.test(l))) return "NOT_FOUND_OR_REMOVED";
   if (code === "EXTRACTOR_ERROR" && every.some((l) => IG_401_RE.test(l))) return signedIn ? "RATE_LIMITED" : "LOGIN_REQUIRED";
   if (code !== "EXTRACTOR_ERROR" || named.length === lines.length) return code;
-  if (slowed) return "RATE_LIMITED";
-  const causes = new Set<string>();
+  const causes = new Set<string | undefined>();
   let cause: string | undefined;
+  let before: Array<string | undefined> = [];
+  let slowed = false;
   for (const l of every) {
+    const slow = SLOWED_RE.test(l);
+    slowed ||= slow;
     const m = CAUSE_RE.exec(l);
-    if (m) cause = codeOf(`HttpError: ${m[1]}`);
-    else if (cause && NAMELESS_RE.test(l)) causes.add(cause);
+    const next = FALLBACK_RE.exec(l);
+    if (slow) cause = "RATE_LIMITED";
+    else if (m) cause = codeOf(`HttpError: ${m[1]}`);
+    else if (next) before = next[1] === "1" ? [cause] : [...before, cause];
+    else if (NAMELESS_RE.test(l)) {
+      const picture = l.includes("[error] Failed to download ");
+      for (const c of picture || !slowed ? [cause, ...before] : ["RATE_LIMITED"]) causes.add(c);
+      before = [];
+    }
   }
   return ["RATE_LIMITED", "NETWORK_LOST"].find((c) => causes.has(c)) ?? code;
 }

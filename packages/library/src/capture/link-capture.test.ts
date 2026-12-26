@@ -368,15 +368,19 @@ describe("captureUrl", () => {
   it("the record says 'signed in' only when the browser's sign-in was used (FR-1032)", async () => {
     const p = await project();
     await repo.acknowledge(p.id, "cookies");
-    const accessOf = async (url: string) => {
-      const out = await capture.captureUrl(p.id, url, { transcribe: false, cookiesFromBrowser: "chrome" });
+    const other = await project();
+    await repo.acknowledge(other.id, "cookies");
+    const accessOf = async (url: string, id = p.id) => {
+      const out = await capture.captureUrl(id, url, { transcribe: false, cookiesFromBrowser: "chrome" });
       expect(out.status).toBe("created");
-      return (await repo.getSource(p.id, out.sourceId!)).source.provenance.access;
+      const { access, legal } = (await repo.getSource(id, out.sourceId!)).source.provenance;
+      return [access, legal.status];
     };
-    expect(await accessOf(IG)).toBe("signed-in-session");
+    expect(await accessOf(IG)).toEqual(["signed-in-session", "unknown"]);
+    expect(await accessOf(YT, other.id)).toEqual(["signed-in-session", "unknown"]);
     process.env.FAKE_NO_SIGN_IN = "1"; // the Mac refuses the password, or nobody is signed in there
-    expect(await accessOf(YT)).toBe("public");
-    expect(await accessOf("https://www.tiktok.com/@fake.dancer/photo/7000000000000000002")).toBe("public");
+    expect(await accessOf(YT)).toEqual(["public", "public"]); // YouTube itself says "public"
+    expect(await accessOf("https://www.tiktok.com/@fake.dancer/photo/7000000000000000002")).toEqual(["public", "unknown"]);
   });
 
   it("FR-665: a link whose address held a secret the app does not keep: its fetch's failure says so; the secret is kept nowhere", async () => {

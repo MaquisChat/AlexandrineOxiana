@@ -5,7 +5,8 @@ packages/library/src/capture/download-error-cases.test.ts against the library's 
 that the two tables cannot drift apart without a test failing.
 
 The texts are what the real tools write (yt-dlp 2026.11.23, gallery-dl 1.32.19), word for word, a carriage
-return included (FR-1029); a text that only an older version writes says so in its `why`. Do not add an
+return included (FR-1029); a text that only an older version writes, or that was put together from
+the sources and not recorded, says so in its `why`. Do not add an
 invented one: the tools' own words are what the table has to read."""
 import json
 from pathlib import Path
