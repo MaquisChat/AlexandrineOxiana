@@ -72,16 +72,33 @@ export function extractPage(doc: Document, url: string, selectors: SelectorsConf
   };
 }
 
+/** Whether the link stands in a card that links to accounts of which none is the page's own (`Alternative.card`). */
+function othersCard(platform: PlatformExtractor, link: Element, card: string, url: string, own: readonly PageIdentity[]): boolean {
+  const accounts = Array.from(link.closest(card)?.querySelectorAll("a[href]") ?? []).flatMap((a) => {
+    const to = absoluteUrl(a.getAttribute("href") ?? undefined, url);
+    const id = to && platform.hosts.includes(to.hostname) ? platform.identify(to) : undefined;
+    return id && id.postId === undefined ? [id] : [];
+  });
+  const isOwn = (a: PageIdentity) => own.some((o) => a.canonical === o.canonical || (a.handle !== undefined && a.handle.toLowerCase() === o.handle?.toLowerCase()));
+  return accounts.length > 0 && !accounts.some(isOwn);
+}
+
 /** Links to posts currently in the page (profile pages), in page order, deduplicated, on the platform only. */
 export function collectPostLinks(doc: ParentNode, url: string, selectors: SelectorsConfig = bundledSelectors(), seen: Set<string> = new Set()): string[] {
   const u = absoluteUrl(url, url);
   const platform = platformFor(url);
   const id = u && platform?.identify(u);
   if (!platform || !id) return [];
-  const alts = selectors.platforms[platform.name].pages[id.kind]?.postLinks ?? [];
+  const page = selectors.platforms[platform.name].pages[id.kind];
+  const alts = page?.postLinks ?? [];
+  // The page's canonical link may name the account in its other form (a channel's number beside its name).
+  const canonical = canonicalOn(doc, url, page, platform.hosts);
+  const named = canonical ? platform.identify(new URL(canonical)) : undefined;
+  const own = named && named.kind === id.kind && (named.handle === undefined || id.handle === undefined) ? [id, named] : [id];
   const out: string[] = [];
   for (const alt of alts) {
-    for (const href of readAll(doc, alt)) {
+    const { card } = alt;
+    for (const href of readAll(doc, alt, card ? { skip: (el) => othersCard(platform, el, card, url, own) } : {})) {
       if (seen.size >= MAX_POST_LINKS) return out;
       const target = absoluteUrl(href, url);
       const link = target && platform.postLink(target);

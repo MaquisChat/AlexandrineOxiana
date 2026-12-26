@@ -264,3 +264,23 @@ describe("any other site: a page that moved inside itself, and a repeated og:tit
     expect(extractPage(doc, "https://news.example/story/1", selectors).caption).toBe("The second story");
   });
 });
+
+describe("the videos a YouTube channel shows (FR-1083)", () => {
+  const OWN = ["FAKEvid0001", "FAKEsho0001", "FAKEvid0003", "FAKEvid0002"].map((id) => `https://www.youtube.com/watch?v=${id}`);
+  const cards = (...inner: string[]) => page(`<ytd-rich-grid-renderer><div id="contents">${inner.map((i) => `<ytd-rich-item-renderer>${i}</ytd-rich-item-renderer>`).join("")}</div></ytd-rich-grid-renderer>`);
+
+  it("notes videos and Shorts of present and older cards, none of a shelf, a suggestion, a player's list or a hidden page", () => {
+    expect(collectPostLinks(fixture("youtube-channel.html"), "https://www.youtube.com/@coastlab.example/videos", selectors)).toEqual(OWN);
+  });
+
+  it("by the channel's number: a card that names channels, and not surely this one, is passed over", () => {
+    const own = "/channel/UCFAKEchannel00000000001";
+    const doc = cards(`<a href="/watch?v=FAKEvid0001">a</a>`, `<a href="/watch?v=FAKEvid0002">b</a><a href="${own}">Own</a>`, `<a href="/watch?v=FAKEoth0001">c</a><a href="/channel/UCFAKEchannel00000000002">Other</a>`, `<a href="/watch?v=FAKEoth0002">d</a><a href="/@another.channel">Other</a>`);
+    expect(collectPostLinks(doc, `https://www.youtube.com${own}`, selectors)).toEqual(OWN.slice(0, 1).concat("https://www.youtube.com/watch?v=FAKEvid0002"));
+  });
+
+  it("keeps nothing but links to videos and Shorts", () => {
+    const doc = cards(`<a href="/playlist?list=PLfake">list</a><a href="https://elsewhere.example/watch?v=FAKEvid0001">x</a><a href="#">y</a>`, `<a href="/shorts/FAKEsho0001">s</a>`);
+    expect(collectPostLinks(doc, "https://www.youtube.com/@coastlab.example/shorts", selectors)).toEqual(["https://www.youtube.com/watch?v=FAKEsho0001"]);
+  });
+});

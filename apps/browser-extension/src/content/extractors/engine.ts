@@ -55,23 +55,27 @@ export interface ShownPost {
   loaded?: boolean;
 }
 
-/** The elements of one alternative; none when it needs a post id or a page loaded for the post and there is none. */
+/** An element inside a part of the page that is switched off (YouTube keeps the pages before in such parts): not shown. */
+const switchedOff = (el: Element): boolean => el.tagName !== "META" && el.tagName !== "LINK" && el.closest("[hidden]") !== null;
+
+/** The shown elements of one alternative; none when it needs a post id or a page loaded for the post and there is none. */
 function elementsOf(doc: ParentNode, alt: Alternative, shown: ShownPost): Element[] {
   if (alt.loaded && !shown.loaded) return [];
-  if (!alt.css.includes("{postId}")) return Array.from(doc.querySelectorAll(alt.css));
   // Every platform's ids are letters, digits, "-" and "_" (its extractor): nothing in one can end the selector's quotes.
-  return shown.postId ? Array.from(doc.querySelectorAll(alt.css.replaceAll("{postId}", shown.postId))) : [];
+  if (alt.css.includes("{postId}") && !shown.postId) return [];
+  return Array.from(doc.querySelectorAll(alt.css.replaceAll("{postId}", shown.postId ?? ""))).filter((el) => !switchedOff(el));
 }
 
 /**
  * Values of one alternative (several elements allowed: lists such as media or post links). With
  * `limit`, reading stops once that many values were accepted by `accept`.
  */
-export function readAll(doc: ParentNode, alt: Alternative, opts: { limit?: number; accept?: (v: string) => string | undefined; shown?: ShownPost } = {}): string[] {
+export function readAll(doc: ParentNode, alt: Alternative, opts: { limit?: number; accept?: (v: string) => string | undefined; shown?: ShownPost; skip?: (el: Element) => boolean } = {}): string[] {
   const out: string[] = [];
   const limit = opts.limit ?? Number.POSITIVE_INFINITY;
   for (const el of elementsOf(doc, alt, opts.shown ?? {})) {
     if (out.length >= limit) break;
+    if (opts.skip?.(el)) continue;
     const raw = rawValue(el, alt.read);
     const v = raw === undefined ? undefined : applyPattern(raw, alt.pattern);
     const accepted = v && (opts.accept ? opts.accept(v) : v);
@@ -173,7 +177,7 @@ export function readCommon(doc: Document, url: string, page: PageSelectors | und
 }
 
 /** The page's canonical link when it stays on one of `hosts`; else undefined. */
-export function canonicalOn(doc: Document, url: string, page: PageSelectors | undefined, hosts: readonly string[] | undefined): string | undefined {
+export function canonicalOn(doc: ParentNode, url: string, page: PageSelectors | undefined, hosts: readonly string[] | undefined): string | undefined {
   const u = absoluteUrl(readOne(doc, page?.fields.canonicalUrl), url);
   if (!u) return undefined;
   if (hosts && !hosts.includes(u.hostname)) return undefined;

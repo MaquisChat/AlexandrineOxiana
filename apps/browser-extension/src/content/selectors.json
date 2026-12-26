@@ -69,7 +69,7 @@
             "canonicalUrl": [{ "css": "link[rel='canonical']", "read": "attr:href" }],
             "displayName": [{ "css": "#page-header h1 .yt-core-attributed-string" }]
           },
-          "postLinks": [{ "css": "ytd-rich-grid-media a#video-title-link[href], ytd-rich-grid-media a#thumbnail[href]", "read": "attr:href" }]
+          "postLinks": [{ "css": "ytd-rich-grid-renderer ytd-rich-item-renderer:not(ytd-rich-section-renderer *) a[href]", "read": "attr:href", "card": "ytd-rich-item-renderer" }, { "css": "ytd-rich-grid-media:not(ytd-rich-section-renderer *) a[href]", "read": "attr:href", "card": "ytd-rich-grid-media" }]
         }
       }
     },

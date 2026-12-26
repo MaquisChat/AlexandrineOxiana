@@ -179,3 +179,9 @@ it("knows one way to choose among several elements: the last (FR-1082)", () => {
   s.platforms.generic.pages.page.fields.caption[0].pick = "first";
   expect(() => validateSelectors(s)).toThrow(/pick/);
 });
+
+it("checks the card of post links as it checks a selector (FR-1083)", () => {
+  const s = clone();
+  s.platforms.youtube.pages.channel.postLinks[0].card = "a >>> b[";
+  expect(() => validateSelectors(s)).toThrow(/card/);
+});

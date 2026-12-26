@@ -36,6 +36,8 @@ export interface Alternative {
   loaded?: boolean;
   /** Several elements may match, and the last one's value counts (a page that repeats a head entry). */
   pick?: "last";
+  /** Post links only: the card one stands in. A card that links to channels, none of them the page's own, is passed over. */
+  card?: string;
 }
 
 export interface PageSelectors {
@@ -231,7 +233,7 @@ function alternatives(v: unknown, path: string): Alternative[] {
   return v.map((a, i) => {
     const p = `${path}[${i}]`;
     if (!isObject(a)) throw new SelectorsError(p, "must be an object");
-    onlyKeys(a, ["css", "read", "pattern", "loaded", "pick"], p);
+    onlyKeys(a, ["css", "read", "pattern", "loaded", "pick", "card"], p);
     if (typeof a.css !== "string") throw new SelectorsError(`${p}.css`, "must be text");
     checkCss(a.css, p);
     const out: Alternative = { css: a.css };
@@ -253,6 +255,11 @@ function alternatives(v: unknown, path: string): Alternative[] {
     if (a.pick !== undefined) {
       if (a.pick !== "last") throw new SelectorsError(`${p}.pick`, 'must be "last"');
       out.pick = a.pick;
+    }
+    if (a.card !== undefined) {
+      if (typeof a.card !== "string") throw new SelectorsError(`${p}.card`, "must be text");
+      checkCss(a.card, `${p}.card`);
+      out.card = a.card;
     }
     return out;
   });
