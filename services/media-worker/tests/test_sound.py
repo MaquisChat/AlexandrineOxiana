@@ -10,6 +10,7 @@ import logging
 import random
 import socket
 import threading
+import wave
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,9 +33,11 @@ def tones(seconds: int) -> list[tuple[float, int]]:
 
 
 def make(path: Path, codec: str, rate: int, *, layout: str = "mono", seconds: int = 12, fmt: str | None = None, picture: str | None = None,
-         options: dict | None = None, late: float = 0.0, left_out: tuple[float, float] = (0.0, 0.0), jump: tuple[float, float] | None = None) -> Path:
+         options: dict | None = None, late: float = 0.0, left_out: tuple[float, float] = (0.0, 0.0), jump: tuple[float, float] | None = None,
+         right: float = 1.0) -> Path:
     """A recording with `tones(seconds)`. `late`: its sound begins so much after its picture; `left_out`: the sound between
-    these seconds is not in the file; `jump` (at, by): from second `at` on, the time stamps are `by` seconds later."""
+    these seconds is not in the file; `jump` (at, by): from second `at` on, the time stamps are `by` seconds later;
+    `right`: the right channel is so many times the left one."""
     t = np.arange(seconds * rate) / rate
     curve = np.zeros(len(t))
     for begin, pitch in tones(seconds):
@@ -42,6 +45,8 @@ def make(path: Path, codec: str, rate: int, *, layout: str = "mono", seconds: in
         curve[on] = 0.5 * np.sin(2 * np.pi * pitch * t[on])
     channels = {"mono": 1, "stereo": 2}[layout]
     samples = np.repeat((curve * 32767).astype(np.int16)[:, None], channels, axis=1)
+    if right != 1.0:
+        samples[:, 1] = samples[:, 1] * right
     with av.open(str(path), "w", format=fmt) as out:
         sound = out.add_stream(codec, rate=rate, options=options or {})
         sound.layout = layout
@@ -437,3 +442,40 @@ def test_a_recording_that_was_cut_short_is_logged_with_both_lengths_and_no_name(
     said = [r.getMessage() for r in caplog.records if "than the file states" in r.getMessage()]
     assert said == ([f"less sound was read than the file states: {read:.1f} s of 40.0 s"] if cut else [])
     assert "interview-with-anna" not in caplog.text
+
+
+# ---------- channels that cancel each other ----------
+
+
+@pytest.mark.parametrize("name,how", [
+    ("balanced.wav", dict(codec="pcm_s16le", rate=48000, right=-1.0)),
+    ("balanced.m4a", dict(codec="aac", rate=44100, fmt="mp4", right=-1.0)),
+    ("nearly.flac", dict(codec="flac", rate=44100, right=-0.98)),
+])
+def test_channels_with_opposite_sign_are_not_read_as_silence(tmp_path, hear, name, how):
+    """The same voice with opposite sign on both channels (a balanced microphone on a stereo input) is silence when mixed."""
+    audio = hear(make(tmp_path / name, layout="stereo", **how))
+    assert tones_in(audio) == tones(12)
+    assert abs(np.abs(audio).max() - 0.5) < 0.05  # the louder channel, as loud as it is
+
+
+def test_only_a_silent_mix_is_read_a_second_time(tmp_path, monkeypatch):
+    opened = []
+    real = av.open
+    ordinary = make(tmp_path / "ordinary.wav", "pcm_s16le", 48000, layout="stereo", right=0.5)
+    one = make(tmp_path / "one.wav", "pcm_s16le", 16000)
+    balanced = make(tmp_path / "balanced.wav", "pcm_s16le", 48000, layout="stereo", right=-1.0)
+    monkeypatch.setattr(av, "open", lambda *a, **k: opened.append(1) or real(*a, **k))
+    for path, times in ((ordinary, 1), (one, 1), (balanced, 2)):
+        opened.clear()
+        sound.read_sound(str(path), lambda: None)
+        assert len(opened) == times, path.name
+
+
+def test_a_silent_stereo_recording_stays_silent(tmp_path, hear):
+    path = tmp_path / "quiet.wav"
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((2, 2, 16000, 0, "NONE", "not compressed"))
+        wav.writeframes(bytes(4 * 16000 * 5))
+    audio = hear(path)
+    assert len(audio) == 5 * RATE and not audio.any()
