@@ -4932,6 +4932,70 @@ describe("FR-1142: a split loses no finished backup that was not listed yet, and
     expect(await pendingOf(f.lib.root)).toEqual([]);
   });
 
+  it.each(["a list that names it", "a log that names it"] as const)("(a) the record of a finished backup is older, its bytes have only their temporary name, and there is %s: it goes along, and is listed at the new place", async (what) => {
+    const f = await fixture();
+    await cutBackup(f, "after-commit");
+    const state = join(dirOf(f.lib.root), "backups-state.json");
+    const s = JSON.parse(await readFile(state, "utf8")) as { pending: Record<string, { file: string; tmp: string; commits: boolean; entry?: object }> };
+    const op = Object.values(s.pending)[0]!;
+    const list = join(dirOf(f.lib.root), "backups-manifest.json");
+    if (what === "a list that names it") {
+      const m = JSON.parse(await readFile(list, "utf8")) as { backups: object[] };
+      m.backups.push(op.entry!);
+      await writeFile(list, JSON.stringify(m));
+      await damageLog(f, '"action":"backup.create"');
+      op.commits = false;
+    } else {
+      delete op.entry; // from before the archive was complete
+      delete (op as { commits?: boolean }).commits;
+    }
+    await writeFile(state, JSON.stringify(s));
+    await rm(join(dirOf(f.lib.root), op.file));
+    const bytes = await sha(join(dirOf(f.lib.root), op.tmp));
+    const dest = join(tmp, "Dest");
+    await split(f, dest);
+    // Nothing of it is destroyed at the old place either.
+    expect(await sha(join(dirOf(f.lib.root), op.tmp))).toBe(bytes);
+    const moved = await openAgain(dest);
+    expect((await listBackups(moved.repo, f.a.id)).map((b) => [b.file, b.sha256])).toContainEqual([op.file, bytes]);
+    expect(await sha(join(dirOf(dest), op.file))).toBe(bytes);
+    expect(await pendingOf(dest)).toEqual([]);
+    expect(await projectWarnings(moved.repo, f.a.id)).not.toContain("backup-failed");
+  });
+
+  it("(a) the record of a finished backup is from before its archive was complete, and only the log names it: the file goes along under its name, and is listed at the new place", async () => {
+    const f = await fixture();
+    await cutBackup(f, "before-manifest");
+    const state = join(dirOf(f.lib.root), "backups-state.json");
+    const s = JSON.parse(await readFile(state, "utf8")) as { pending: Record<string, { file?: string; commits?: boolean; entry?: object }> };
+    const op = Object.values(s.pending)[0]!;
+    const file = op.file!;
+    for (const k of ["file", "commits", "entry"] as const) delete op[k];
+    await writeFile(state, JSON.stringify(s));
+    const dest = join(tmp, "Dest");
+    await split(f, dest);
+    const moved = await openAgain(dest);
+    expect((await listBackups(moved.repo, f.a.id)).map((b) => b.file)).toContain(file);
+    expect(await pendingOf(dest)).toEqual([]);
+  });
+
+  it("(a) the archive of a finished backup not listed yet was changed: it goes along with its record, and the new place says that the backup is missing", async () => {
+    const f = await fixture();
+    await cutBackup(f, "before-manifest");
+    const state = join(dirOf(f.lib.root), "backups-state.json");
+    const op = Object.values((JSON.parse(await readFile(state, "utf8")) as { pending: Record<string, { file: string }> }).pending)[0]!;
+    // One byte of the first file's time in the archive: it can still be read, and names its project.
+    const archive = await readFile(join(dirOf(f.lib.root), op.file));
+    archive[10]! ^= 2;
+    await writeFile(join(dirOf(f.lib.root), op.file), archive);
+    const dest = join(tmp, "Dest");
+    await split(f, dest);
+    expect(await filesOf(dest)).toContain(op.file);
+    const moved = await openAgain(dest);
+    expect(await listBackups(moved.repo, f.a.id)).toHaveLength(2);
+    expect((await stateOf(dest)).failures[f.a.id]?.reason).toBe("The finished backup is missing from the Backups folder; it was not listed.");
+  });
+
   it("(a) an unfinished backup with only its temporary file, of a project whose log cannot be read whole: nothing of it stays at the old place", async () => {
     const f = await fixture();
     await cutBackup(f, "after-zip");
