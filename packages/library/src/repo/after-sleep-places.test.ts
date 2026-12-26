@@ -11,7 +11,7 @@ import { createBulkImport } from "../import/bulk/index.js";
 import { IndexHandle } from "../index/db.js";
 import { createIndexSink } from "../index/sink.js";
 import { HttpClient } from "../lookup/index.js";
-import { executeMove, moveSeams } from "../move.js";
+import { executeMove, finishMoveAt, moveSeams } from "../move.js";
 import { relinkMissing, relinkSeams } from "../reconnect.js";
 import { reasonMac } from "./audit-reasons.js";
 import { KEPT_WARNINGS_FILE } from "./kept-warnings.js";
@@ -20,7 +20,7 @@ import { publishRecorded } from "./repo.js";
 import { restoreSeams } from "./restore.js";
 import type { RepoCore } from "./state.js";
 import { SimulatedCrash, openTestRepo, seams } from "./testing.js";
-import { FAST, OPEN_GOV, PASS, REFUSED, SOON, at, cleanUp, computer, deps, gate, holdAt, lockOfB, log, makeProject, note, openLib, openRepoOn, root, said, silent, sleep10, start, text, w, wait } from "./sleep-test-kit.js";
+import { FAST, OPEN_GOV, PASS, REFUSED, SOON, at, cleanUp, computer, deps, gate, holdAt, holder, lockOfB, log, makeProject, note, openLib, openRepoOn, root, said, silent, sleep10, start, text, w, wait } from "./sleep-test-kit.js";
 
 const env = { homeDir: "/nowhere", platform: "linux", mounts: [{ path: "/", removable: false, network: false }] } as never;
 const silentFor = (ms: number) => {
@@ -393,5 +393,90 @@ describe("a move of the library", () => {
     h.go();
     expect(await o).toMatch(/^MoveVerificationError:/u);
     expect([text("library.json"), existsSync(at(p.folder, "MOVED.json")), await said(note(B.repo, p, "B goes on"))]).toEqual([was, false, "saved"]);
+  });
+  it("the loss is known already and the other has closed again: the old place is not marked", async () => {
+    const p = await start();
+    const A = await computer("A");
+    const dest = join(w.kit.tmp, "Moved");
+    const switching = () => readdirSync(dest).some((n) => n.includes(".tmp-") && readFileSync(join(dest, n), "utf8").includes('"switching"'));
+    const h = holdAt((e) => e.name === "rename" && e.path.startsWith(dest) && switching());
+    const o = move(A, dest);
+    await reached(h, o);
+    await sleep10();
+    const B = await computer("B");
+    await note(B.repo, p, "B's work");
+    await B.lib.close();
+    await w.ticks.get("A")!();
+    expect(A.lib.mode).toBe("read-only");
+    h.go();
+    expect(await o).toMatch(/^MoveVerificationError:/u);
+    expect(existsSync(at("MOVED.json"))).toBe(false);
+  });
+  it("the old place opened anew after its mark, asleep before the mark is written again: refused, the other's lock stands", async () => {
+    await start();
+    const A = await computer("A");
+    const dest = join(w.kit.tmp, "Moved");
+    moveSeams.fail = { at: "journal", after: "mark-old" };
+    expect(await move(A, dest)).not.toBe("saved");
+    await A.lib.close();
+    const lib = await openLib("A");
+    const was = text("MOVED.json");
+    const h = holdAt((e) => e.name === "open" && e.path.includes("MOVED.json.tmp-"));
+    const o = executeMove(lib, dest, { env, deps: deps("A") } as never).then(() => "moved", (e: Error & { code?: string }) => e.code);
+    await reached(h, o);
+    await sleep10();
+    lockOfB();
+    h.go();
+    expect([await o, text("MOVED.json"), holder()]).toEqual(["old-copy-in-use", was, "dev-B"]);
+  });
+});
+
+describe("a split stopped after its first mark, finished at its new place, asleep before the next mark in the old place", () => {
+  /** The finishing by A, held directly before it writes the mark of `open`, the project that has none yet. */
+  async function finishing(over = {}) {
+    w.kit = await makeKit("ao-1151-");
+    const two = [await makeProject(w.kit, OPEN_GOV, false, "P1"), await makeProject(w.kit, OPEN_GOV, false, "P2")];
+    const stays = await makeProject(w.kit, OPEN_GOV, false, "P3");
+    await w.kit.lib.close();
+    const A = await computer("A");
+    const dest = join(w.kit.tmp, "Moved");
+    moveSeams.fail = { at: "split-mark", afterFolders: 1 };
+    expect(await said(executeMove(A.lib, dest, { env, deps: deps("A"), sourceRepo: A.repo, excludeProjectIds: [stays.id] } as never))).not.toBe("saved");
+    await A.lib.close();
+    const marked = (p: { folder: string }) => existsSync(at(p.folder, "MOVED.json"));
+    expect(two.filter(marked).length).toBe(1);
+    const open = two.find((p) => !marked(p))!;
+    const finish = () => finishMoveAt(dest, deps("A", over)).then((r) => (r?.verified ? "finished" : "nothing"), (e: Error & { code?: string; kind?: string }) => e.code ?? e.kind);
+    const h = holdAt((e) => e.name === "open" && e.path.startsWith(at(open.folder, "MOVED.json.tmp-")));
+    const o = finish();
+    await reached(h, o);
+    await sleep10();
+    return { open, marked: () => marked(open), id: () => (JSON.parse(text("library.json")) as { libraryId: string }).libraryId, h, o, finish };
+  }
+  it.each([["and goes on", false], ["and closes again", true]])("another computer works there %s: no mark, the old library keeps its id, and its work is not left behind", async (_name, closes) => {
+    const { open, marked, id, h, o, finish } = await finishing();
+    const B = await computer("B");
+    expect(await said(note(B.repo, open, "B's work"))).toBe("saved");
+    if (closes) await B.lib.close();
+    const was = id();
+    h.go();
+    expect([await o, marked(), id(), holder()]).toEqual(["old-copy-in-use", false, was, closes ? "none" : "dev-B"]);
+    if (!closes) {
+      expect(await said(note(B.repo, open, "B goes on"))).toBe("saved");
+      await B.lib.close();
+    }
+    expect([await finish(), marked()]).toEqual(["source-changed", false]); // what B saved there is seen
+  });
+  it("nobody else came: it ends as always, and the old place's lock is given back", async () => {
+    const { marked, h, o } = await finishing();
+    h.go();
+    expect([await o, marked(), holder()]).toEqual(["finished", true, "none"]);
+  });
+  it("no answer from the old place: not marked; asked again when the drive answers, it ends", async () => {
+    const { marked, h, o, finish } = await finishing(SOON);
+    silentFor(600);
+    h.go();
+    expect([await o, marked(), holder()]).toEqual(["old-copy-unreachable", false, "none"]);
+    expect([await finish(), marked()]).toEqual(["finished", true]);
   });
 });

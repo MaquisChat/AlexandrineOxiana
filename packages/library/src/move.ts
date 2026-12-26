@@ -28,7 +28,7 @@ import { beforePlace, copyFileAtomic, writeFileAtomic } from "./fs/atomic.js";
 import { checkpointTruncate, INDEX_FILE, type IndexHandle } from "./index/db.js";
 import { FINDER_FILES, MOVED_MARKER, MOVE_JOURNAL, entriesBesidesFinderFiles, holdsLibrary, isClosed, lockLost, lockSure, movedAwayKey, openLibraryInternal, projectIdIn, projectMovedAway, type Library, type LibraryJson } from "./library.js";
 import { classifyLocation, type Location, type LocationEnv } from "./location.js";
-import { acquireLock, peekLock, readLock, releaseLock } from "./lock.js";
+import { acquireLock, lockStamp, peekLock, readLock, releaseLock, startHeartbeat } from "./lock.js";
 import {
   OldCopiesUnreadableError,
   addPendingOldCopy,
@@ -1203,8 +1203,8 @@ interface SwitchContext {
   tz?: string;
   actor?: string;
   destRepo?: Repo;
-  /** finishMoveAt holds the old copy's lock already (taken before the destination was opened). */
-  oldLockHeld?: boolean;
+  /** The old copy's lock, which finishMoveAt holds already (taken before the destination was opened). */
+  oldLock?: OldCopyLock | undefined;
   /** Called once the old copy is marked (finishMoveAt releases its lock then). */
   afterMarkOld?: () => Promise<void>;
 }
@@ -1320,16 +1320,12 @@ export async function finishMoveAt(destRoot: string, deps: Deps, opts: { tz?: st
 
   // The old copy's lock first, when it is to be marked again: refused before anything is written anywhere; released as
   // soon as it is marked.
-  let oldLocked = false;
+  let oldLock = markAgain ? await takeOldCopyLock(rec.oldRoot, deps) : undefined;
   const releaseOld = async () => {
-    if (!oldLocked) return;
-    oldLocked = false;
-    await releaseLock(rec.oldRoot, deps);
+    const held = oldLock;
+    oldLock = undefined;
+    await held?.release();
   };
-  if (markAgain) {
-    await takeOldCopyLock(rec.oldRoot, deps);
-    oldLocked = true;
-  }
   let lib: Library | undefined;
   try {
     lib = await openLibraryInternal(dest, deps, {}, { ignoreMoveJournal: true });
@@ -1339,7 +1335,7 @@ export async function finishMoveAt(destRoot: string, deps: Deps, opts: { tz?: st
       throw new MoveNotAllowedError("read-only", `The library's new place could not be opened for writing (${lib.readOnlyReason ?? "another library"})`);
     }
     const repo = await openRepoForMove(lib, new KeyRing(), { clock: deps.clock, ...(opts.tz ? { tz: opts.tz } : {}), ...(opts.actor ? { actor: opts.actor } : {}) });
-    return await runSwitch(dest, j, rec, deps, { destRepo: repo, oldLockHeld: markAgain, afterMarkOld: releaseOld, ...(opts.tz ? { tz: opts.tz } : {}), ...(opts.actor ? { actor: opts.actor } : {}) });
+    return await runSwitch(dest, j, rec, deps, { destRepo: repo, oldLock, afterMarkOld: releaseOld, ...(opts.tz ? { tz: opts.tz } : {}), ...(opts.actor ? { actor: opts.actor } : {}) });
   } finally {
     await lib?.close();
     await releaseOld();
@@ -1495,17 +1491,39 @@ export async function oldCopyMarkedFor(destRoot: string, oldRoot: string, deps: 
   return oldCopyShowsMark(rec, j, "id-or-none").catch(() => false);
 }
 
+/** The old copy's lock, held by this process to mark it, with a heartbeat of its own (FR-1151). */
+interface OldCopyLock {
+  /** Awaited directly before each write into the old copy: throws unless the lock is surely ours still (asleep since, it is asked again). */
+  held(): Promise<void>;
+  release(): Promise<void>;
+}
+
 /**
  * Takes the old copy's lock for this process, to mark it (R247 c). Refused when another computer or process holds it, and
  * when this process already holds it (a library still open here: taking it over would end that hold at its release).
  */
-async function takeOldCopyLock(oldRoot: string, deps: Deps): Promise<void> {
+async function takeOldCopyLock(oldRoot: string, deps: Deps): Promise<OldCopyLock> {
   const held = await readLock(oldRoot);
   if (held !== null && held !== "corrupt" && held.deviceId === deps.deviceId && held.pid === deps.pid) {
     throw new MoveNotAllowedError("old-copy-in-use", "The old copy of the library is still open, so the move cannot be finished now");
   }
+  const inUse = () => new MoveNotAllowedError("old-copy-in-use", "The old copy of the library is open on another computer, so the move cannot be finished now");
+  const takenAt = lockStamp(deps);
   const got = await acquireLock(oldRoot, deps);
-  if (!got.acquired) throw new MoveNotAllowedError("old-copy-in-use", "The old copy of the library is open on another computer, so the move cannot be finished now");
+  if (!got.acquired) throw inUse();
+  let lost = false;
+  const beat = startHeartbeat(oldRoot, deps, () => (lost = true), takenAt);
+  return {
+    async held() {
+      await beat.confirm();
+      if (lost) throw inUse();
+      if (!beat.sure()) throw new MoveFinishRefusedError("old-copy-unreachable", "The old copy gives no answer about its lock", { oldRoot });
+    },
+    async release() {
+      await beat.stop();
+      await releaseLock(oldRoot, deps);
+    },
+  };
 }
 
 async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: Deps, ctx: SwitchContext): Promise<MoveResult> {
@@ -1528,12 +1546,14 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
       throw new SimulatedMoveCrash(`simulated crash after ${name}`);
     }
   };
+  let oldLock = ctx.oldLock;
   /**
    * FR-1151: asleep since the check, another computer may have worked in the old place: what was verified is not what is
    * there, so the old place is not marked and stays the library. Not asked of a source that never had the lock (opened anew
-   * after its mark was written: read-only, "moved"): the old copy's own lock is taken below.
+   * after its mark was written: read-only, "moved"): the old copy's own lock is taken below, and is what is asked then.
    */
   const sourceHeld = async () => {
+    if (oldLock) return oldLock.held();
     if (!ctx.source || resolve(ctx.source.root) !== oldRoot || isClosed(ctx.source)) return;
     if (ctx.source.mode !== "read-write" && !lockLost(ctx.source) && lockSure(ctx.source)) return;
     if (!(await holdsLibrary(ctx.source))) throw new MoveVerificationError(["library.json"], 1, VERIFICATION_FAILED);
@@ -1551,12 +1571,13 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
   // taken for this step and released after it (refused when another holds it).
   await step("mark-old", async () => {
     await sourceHeld();
-    if (ctx.oldLockHeld || (ctx.source && resolve(ctx.source.root) === oldRoot && ctx.source.mode === "read-write" && !isClosed(ctx.source))) return markOld();
-    await takeOldCopyLock(oldRoot, deps);
+    if (oldLock || (ctx.source && resolve(ctx.source.root) === oldRoot && ctx.source.mode === "read-write" && !isClosed(ctx.source))) return markOld();
+    const own = (oldLock = await takeOldCopyLock(oldRoot, deps));
     try {
       await markOld();
     } finally {
-      await releaseLock(oldRoot, deps);
+      oldLock = undefined;
+      await own.release();
     }
   });
   await ctx.afterMarkOld?.();

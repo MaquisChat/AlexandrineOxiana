@@ -2,6 +2,7 @@
 import { existsSync, readdirSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { markOffline, markOnline } from "../library.js";
 import { importChange } from "./repo.js";
 import { SimulatedCrash, seams } from "./testing.js";
 import { NO_ANSWER, PASS, REFUSED, SOON, STORE, at, byHand, cleanUp, computer, gate, holdAt, holder, lockFile, lockOfB, log, markers, note, openLib, openRepoOn, root, said, silent, sleep10, soon, start, text, w, wait, wall, type Call } from "./sleep-test-kit.js";
@@ -353,6 +354,20 @@ describe("asleep as the library opens", () => {
     const lib = await o; const repo = await openRepoOn(lib);
     expect([await said(note(repo, p, "a")), lib.mode, holder(), await log(p)]).toEqual([REFUSED, "read-only", "dev-B", was]);
   });
+  it("the same as the library is taken back after the drive was out", async () => {
+    const p = await start(); const A = await computer("A"); await markOffline(A.lib); let written = false;
+    w.before = (e) => { if (e.name === "rename" && e.path === lockFile()) written = true; };
+    const h = holdAt((e) => written && e.name === "readFile" && e.path === lockFile(), "after");
+    const o = markOnline(A.lib); expect(await Promise.race([h.there.then(() => "there"), o])).toBe("there"); await sleep10(); lockOfB(); h.go(); await o;
+    expect([await said(note(A.repo, p, "a")), A.lib.mode, holder()]).toEqual([REFUSED, "read-only", "dev-B"]);
+  });
+  it("no answer about the lock before library.json goes to its place: it is not written; the library works once the drive answers", async () => {
+    const p = await start(); const h = holdAt((e) => e.name === "open" && e.path.startsWith(at("library.json.tmp-")));
+    const o = openLib("Z", SOON); expect(await Promise.race([h.there.then(() => "there"), o])).toBe("there"); await sleep10();
+    const was = text("library.json"); const end = silent(); h.go();
+    const lib = await o; const now = [lib.mode, text("library.json") === was]; end(); await wait(50);
+    expect([now, await said(note(await openRepoOn(lib), p, "z")), lib.mode]).toEqual([["read-write", true], "saved", "read-write"]);
+  });
   it("before library.json goes to its place: the other computer's stands", async () => {
     await start();
     const h = holdAt((e) => e.name === "open" && e.path.startsWith(at("library.json.tmp-")));
@@ -434,6 +449,15 @@ describe.each(["undone", "closed"] as const)("an interrupted change %s by hand",
     const o = said(choose()); expect(await Promise.race([there.at.then(() => "there"), o])).toBe("there"); await sleep10(); lockOfB();
     writeFileSync(at(file), `${whole}{"b":1}\n`); go.go();
     expect([await o, text(file)]).toEqual([REFUSED, `${whole}{"b":1}\n`]);
+  });
+  it("the writing of its entry fails after waking: the other's entry is not cut away", async () => {
+    const { choose, segment } = await waiting(); const file = segment(); const whole = text(file); let on = true;
+    w.beforeFsync = () => {
+      if (!on || !text(file).includes("txn.resolve")) return;
+      on = false; byHand(() => writeFileSync(at(file), `${whole}{"b":1}\n`)); throw Object.assign(new Error("io"), { code: "EIO" });
+    };
+    const a = await said(choose());
+    expect([on, a === "saved", text(file)]).toEqual([false, false, `${whole}{"b":1}\n`]);
   });
   it("asleep after its entry: the note of the change is left to the other computer", async () => {
     const { choose, segment } = await waiting(); const file = segment();
