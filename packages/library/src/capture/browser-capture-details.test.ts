@@ -518,3 +518,37 @@ describe("the numbers a page showed (FR-1085)", () => {
     expect(sf.source.provenance.platformSnapshot).toEqual({ instagramPermalink: false, pageCounts: { likes: { value: 3, on: "2026-11-10" } } });
   });
 });
+
+describe("a page's date with a time and a zone is kept as its UTC day (FR-1085)", () => {
+  const cases = [
+    ["2026-02-01T20:00:00-08:00", "2026-02-02"],
+    ["2026-02-01T09:00:00-08:00", "2026-02-01"],
+    ["2026-02-01T03:00:00.000+0900", "2026-01-31"],
+    ["2026-01-31T23:59:59Z", "2026-01-31"],
+    // Without a time, or with a time of no stated zone: as written.
+    ["2026-02-01", "2026-02-01"],
+    ["2026-02-01T23:30:00", "2026-02-01"],
+  ] as const;
+
+  it("as the extension read it from a post", async () => {
+    const p = await makeProject(kit, GOV);
+    for (const [postedAt, day] of cases) {
+      const r = await captureBrowserPage(kit.repo, p.id, { url: "https://www.youtube.com/watch?v=FAKEvid0001", screenshotPng: PNG, extracted: { caption: "A film", postedAt } });
+      const sf = await kit.repo.getSource(p.id, r.sourceId);
+      expect([sf.source.issued, ...sf.fieldEvidence.filter((e) => e.field === "/issued").map((e) => e.value)], postedAt).toEqual([day, day]);
+    }
+  });
+
+  it("as the page declares it: both readings agree, and the quote stays what the page wrote", async () => {
+    for (const [postedAt, day] of cases) {
+      const { sf } = await capture(page(meta("citation_title", "A page") + meta("article:published_time", postedAt, "property")), { extracted: { postedAt } });
+      expect(sf.source.issued, postedAt).toBe(day);
+      expect(sf.fieldEvidence.filter((e) => e.field === "/issued").map((e) => [e.value, e.quote]), postedAt).toEqual([[day, undefined], [day, postedAt]]);
+      expect(sf.verification["/issued"]?.status).not.toBe("conflict");
+    }
+  });
+
+  it("an impossible day with a zone stays no date", async () => {
+    expect((await capture(page(meta("article:published_time", "2019-02-30T23:00:00-05:00", "property")))).sf.source.issued).toBeUndefined();
+  });
+});

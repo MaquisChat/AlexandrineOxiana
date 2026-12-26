@@ -133,6 +133,18 @@ function validate(input: BrowserCaptureInput): { url: URL; permalink: string | u
 }
 
 const DAY = /^(\d{4}-\d{2}-\d{2})/;
+const MOMENT = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?) ?(?:Z|([+-]\d{2}):?(\d{2}))$/;
+
+/**
+ * The UTC day of a page's date that has a time and a zone (FR-1085), as the video tool gives the same post's; undefined
+ * for a date without them, which stays as the page wrote it, and for one that is no moment (2019-02-30).
+ */
+function utcDay(v: string): string | undefined {
+  const m = MOMENT.exec(v.trim());
+  if (!m || !EdtfLite.safeParse(m[1]).success) return undefined;
+  const at = Date.parse(`${m[1]}T${m[2]}${m[3] ? `${m[3]}:${m[4]}` : "Z"}`);
+  return Number.isNaN(at) ? undefined : new Date(at).toISOString().slice(0, 10);
+}
 
 /**
  * The day of the extension's `postedAt`, read from the page, so a stranger's value too (Ruling R879): kept only if the
@@ -141,7 +153,7 @@ const DAY = /^(\d{4}-\d{2}-\d{2})/;
  */
 function extensionDay(ex: ExtractedPage): string | undefined {
   const day = ex.postedAt ? DAY.exec(ex.postedAt)?.[1] : undefined;
-  return day && EdtfLite.safeParse(day).success ? day : undefined;
+  return day && EdtfLite.safeParse(day).success ? (utcDay(ex.postedAt!) ?? day) : undefined;
 }
 
 /** The account the extension read: its handle and shown name, or the shown name alone where the page gives no handle (FR-1083). */
@@ -219,7 +231,9 @@ export function pageDeclared(strippedHtml: string | BoundedHtml, at: string, met
   const keptTitle = text(title);
   const keptSite = text(site);
   const creators = x.creators?.length && Creator.array().safeParse(x.creators).success ? x.creators : undefined;
-  const issued = x.issued && EdtfLite.safeParse(x.issued).success ? x.issued : undefined;
+  // The same rule as for the extension's own reading of that date (`extensionDay`), or the two would contradict each other.
+  const day = (q.issued && utcDay(q.issued)) || x.issued;
+  const issued = day && EdtfLite.safeParse(day).success ? day : undefined;
   const evidence: FieldEvidence[] = [];
   const add = (field: string, value: unknown, quote: string) => evidence.push({ field, value, source: { ...PAGE_DECLARED }, quote: cutUnits(quote, DECLARED_QUOTE_CHARS), at });
   if (keptTitle && q.title) add("/title", keptTitle, q.title);
