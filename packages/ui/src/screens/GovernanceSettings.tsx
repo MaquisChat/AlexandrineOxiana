@@ -22,7 +22,7 @@ import { captureBasis } from "@ao/core/blank";
 import { dateRuleZone, dayIn } from "@ao/core/dates";
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
-import { isMap, isScalar, isSeq, parseDocument, type Document } from "yaml";
+import { isAlias, isMap, isScalar, isSeq, type Document } from "yaml";
 import {
   AUTOMATION_TEXT,
   CERTIFICATE_READING_TEXT,
@@ -100,10 +100,13 @@ import {
   hasException,
   isLooser,
   nowUtc,
+  opened,
+  ownLine,
   profileOnEntries,
-  readConfig,
+  readRules,
   requiredBy,
   setIn,
+  setLine,
   setManyIn,
   writeFilesBasis,
   type Config,
@@ -468,14 +471,14 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
 
   const parsed = useMemo((): { cfg: Config | null; error: string | null } => {
     try {
-      return { cfg: readConfig(parseText), error: null };
+      return { cfg: readRules(parseText), error: null };
     } catch (err) {
       return { cfg: null, error: err instanceof Error ? err.message : "governance.yaml cannot be read" };
     }
   }, [parseText]);
   const savedCfg = useMemo(() => {
     try {
-      return saved ? readConfig(saved.yaml) : null;
+      return saved ? readRules(saved.yaml) : null;
     } catch {
       return null;
     }
@@ -496,6 +499,21 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
   const pageOptInPending = waitForEncryption && cfg?.captureMethods?.includes("page_fetch");
 
   /**
+   * FR-1170: whether the text can take this edit. One it has no place for (a section that holds a text or a list) changes
+   * nothing: the screen says so, as for picture comments, and the field goes back to the rules.
+   */
+  const takes = (make: (text: string) => string) => {
+    try {
+      make(text);
+      return true;
+    } catch {
+      setStatus({ kind: "error", message: recheck.message });
+      resetFields();
+      return false;
+    }
+  };
+
+  /**
    * One control changed through the form; `said` names the change in plain words for the reason dialog. `write`, when
    * given, makes the edit to the text in place of setting `control` to `value` (the Elicit box: the same value, written
    * so that everything else in the file stays as it is); the reason is asked exactly as for any other control.
@@ -506,8 +524,14 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
     const profile = belowProfile(cfg, control, value);
     const needsException = profile !== null && !hasException(cfg, control, value);
     const looser = savedCfg ? isLooser(control, getPath(savedCfg, control), value) : true;
+    const edit = write ?? ((t: string) => setIn(t, control, value));
+    const apply = (reason: string, by: string) => {
+      const next = edit(text);
+      return needsException ? addException(next, { control, value, reason, by, at: nowUtc() }) : next;
+    };
+    if (!takes(() => apply("", ""))) return;
     if (!needsException && !looser) {
-      setText((t) => (write ? write(t) : setIn(t, control, value)));
+      setText(edit);
       return;
     }
     setPending({
@@ -521,11 +545,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
             </>
           )
           : `Setting ${control} to ${describe(value)} loosens the project's rules, so it needs a reason.`,
-      apply: (reason: string, by: string) => {
-        let next = write ? write(text) : setIn(text, control, value);
-        if (needsException) next = addException(next, { control, value, reason, by, at: nowUtc() });
-        return next;
-      },
+      apply,
     });
   };
 
@@ -535,7 +555,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
     // so that a profiles list or a control just typed in the editor is neither overwritten nor missed.
     let now: Config;
     try {
-      now = readConfig(text);
+      now = readRules(text);
     } catch {
       return;
     }
@@ -543,9 +563,11 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
     const profiles = on ? [...new Set([...now.profiles, profile])] : now.profiles.filter((p) => p !== profile);
     if (on) {
       // Every requirement of the profile, worked out from the current text, applied in one edit (R119).
-      setText(setManyIn(text, profileOnEntries(now, profile)));
+      const edit = (t: string) => setManyIn(t, profileOnEntries(now, profile));
+      if (takes(edit)) setText(edit(text));
       return;
     }
+    if (!takes((t) => setIn(t, "profiles", profiles))) return;
     setPending({
       message: `Turning off the ${PROFILE_LABEL[profile]} profile removes its requirements, so it needs a reason.`,
       apply: () => setIn(text, "profiles", profiles),
@@ -559,7 +581,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
     // As with profile changes, a save from the raw editor can precede its delayed parse.
     let submitted: Config | null;
     try {
-      submitted = yaml === parseText ? cfg : readConfig(yaml);
+      submitted = yaml === parseText ? cfg : readRules(yaml);
     } catch {
       return;
     }
@@ -774,7 +796,8 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
             onChange={change}
             onClearDefault={(path, write) => {
               setStatus(null);
-              setText((t) => (write ? write(t) : removeIn(t, path)));
+              const edit = write ?? ((t: string) => removeIn(t, path));
+              if (takes(edit)) setText(edit);
             }}
           />
         </ControlCard>
@@ -791,7 +814,8 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
             onChange={change}
             onClearDefault={(path) => {
               setStatus(null);
-              setText((t) => removeIn(t, path));
+              const edit = (t: string) => removeIn(t, path);
+              if (takes(edit)) setText(edit);
             }}
           />
         </ControlCard>
@@ -1304,9 +1328,7 @@ const ELICIT_PROFILE_NOTE: Partial<Record<Profile, string>> = {
 
 /** Edits the YAML text in place with one parse, keeping comments and layout elsewhere. */
 function editYaml(text: string, fn: (doc: Document) => void): string {
-  const doc = parseDocument(text, { uniqueKeys: true }) as Document;
-  if (doc.errors.length) throw new Error(doc.errors[0]!.message.split("\n")[0]);
-  if (!isMap(doc.contents)) doc.contents = doc.createNode({}) as never;
+  const doc = opened(text);
   fn(doc);
   return String(doc);
 }
@@ -1317,27 +1339,30 @@ function editYaml(text: string, fn: (doc: Document) => void): string {
  * declared unless one is already (an existing declaration, with its agreements, is kept as it is). Taken out, nothing
  * else changes: the vendors stay byte for byte (a declared vendor that no operation names allows nothing).
  */
-/** Exactly the entry the Elicit box writes: `- id: elicit`, no other key, no comment anywhere on it. */
+/** Exactly the entry the Elicit box writes: `- id: elicit`, no other key, no comment or anchor anywhere on it. */
 function isBoxEntry(v: unknown): boolean {
   if (!isMap(v) || v.items.length !== 1 || v.get("id") !== ELICIT) return false;
   const pair = v.items[0]!;
-  const nodes = [v, pair.key, pair.value] as { comment?: string | null; commentBefore?: string | null }[];
-  return nodes.every((n) => !n || (!n.comment && !n.commentBefore));
+  const nodes = [v, pair.key, pair.value] as { comment?: string | null; commentBefore?: string | null; anchor?: string }[];
+  return nodes.every((n) => !n || (!n.comment && !n.commentBefore && !n.anchor));
 }
 
 function writeElicit(text: string, on: boolean, current: string[], savedVendors: unknown): string {
   return editYaml(text, (doc) => {
     const path = ["processing", "metadata_lookup"];
-    const list = doc.getIn(path, true);
-    const isElicit = (n: unknown) => isScalar(n) && n.value === ELICIT;
+    const list = ownLine(doc, path, on ? "add" : "set");
+    const isElicit = (n: unknown) => {
+      const node = isAlias(n) ? n.resolve(doc) : n;
+      return isScalar(node) && node.value === ELICIT;
+    };
     if (isSeq(list)) {
       if (on && !list.items.some(isElicit)) list.add(doc.createNode(ELICIT));
       if (!on) list.items = list.items.filter((n) => !isElicit(n));
     } else {
       const rest = current.filter((x) => x !== ELICIT);
-      doc.setIn(path, doc.createNode(on ? [...rest, ELICIT] : rest));
+      setLine(doc, path, on ? [...rest, ELICIT] : rest);
     }
-    const vendors = doc.getIn(["vendors"], true);
+    const vendors = on ? ownLine(doc, ["vendors"], "add") : doc.getIn(["vendors"], true);
     if (!on) {
       // R314 e: a vendor entry for Elicit that this draft added (the saved file had none) goes with the tick.
       if (vendorDeclared(savedVendors) || !isSeq(vendors)) return;
@@ -1347,9 +1372,9 @@ function writeElicit(text: string, on: boolean, current: string[], savedVendors:
       return;
     }
     if (isSeq(vendors)) {
-      if (!vendors.items.some((v) => isMap(v) && v.get("id") === ELICIT)) vendors.add(doc.createNode({ id: ELICIT }));
+      if (!vendorDeclared(vendors.toJS(doc))) vendors.add(doc.createNode({ id: ELICIT }));
     } else if (vendors === undefined || vendors === null || (isScalar(vendors) && vendors.value === null)) {
-      doc.setIn(["vendors"], doc.createNode([{ id: ELICIT }]));
+      setLine(doc, ["vendors"], [{ id: ELICIT }]);
     }
   });
 }

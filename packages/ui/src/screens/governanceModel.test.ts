@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { parseGovernance, parseGovernanceWithWarnings } from "@ao/core/governance/schema";
-import { DEFAULTS, PASTED_PAGE_NEED, captureNeeds, isLooser, pageBasisBorrowed, readConfig, removeIn, setIn, setManyIn, writeFilesBasis } from "./governanceModel";
+import { DEFAULTS, PASTED_PAGE_NEED, addException, captureNeeds, hasException, isLooser, pageBasisBorrowed, readConfig, removeIn, setIn, setManyIn, writeFilesBasis } from "./governanceModel";
 
 describe("governanceModel.setManyIn (R119: one parse per profile toggle)", () => {
   it("sets several controls in one edit, keeping comments", () => {
@@ -255,5 +255,109 @@ localNote: { a: 1 }
     expect(() => writeFilesBasis("a: &a [x, x]\nb: &b [*a, *a, *a, *a]\nc: &c [*b, *b, *b, *b]\nd: [*c, *c, *c, *c, *c, *c]\n", "Public task")).toThrow(/alias/);
     // A value that holds itself has no end to write out for the line that points to it.
     expect(() => writeFilesBasis("consent: {defaultLegalBasis: {manual-upload: &b [*b], web-page: *b}}\n", null)).toThrow(/alias/);
+  });
+});
+
+describe("a rules file with an empty or unusual line (FR-1170)", () => {
+  const SECTIONS = ["residency", "processing", "identifiability", "consent", "retention", "audit", "encryption", "sharing", "protocol", "dmp"];
+  const odd = ["", " text", " 5", " true", " []", " [a, b]", " [null]", " {}"];
+
+  it.each([...SECTIONS, "profiles", "captureMethods", "acquireMethods", "exceptions", "vendors"].flatMap((name) => odd.map((v) => `${name}:${v}`)))("what a capture needs can be said: %s", (yaml) => {
+    const cfg = readConfig(`${yaml}\n`);
+    expect(captureNeeds(cfg, "2026-11-01")).toEqual(expect.any(Array));
+    expect(pageBasisBorrowed(cfg)).toBe(false);
+    expect(hasException(cfg, "audit.enabled", false)).toBe(false);
+  });
+
+  it.each(["protocol: {platforms: }", "protocol: {approvedFrom: 2026}", "protocol: {expires: [2026]}", "consent: {defaultLegalBasis: }", "consent: {defaultLegalBasis: [a]}", "consent: {defaultLegalBasis: {social-media: 5}}"])("nor does a line within a section stop it: %s", (yaml) => {
+    expect(captureNeeds(readConfig(yaml), "2026-11-01")).toEqual(captureNeeds(readConfig(""), "2026-11-01"));
+  });
+
+  it("an empty section asks for what the defaults ask for", () => {
+    const needs = (consent: string) => captureNeeds(readConfig(`captureMethods: [page_fetch]\n${consent}`), "2026-11-01");
+    expect(needs("consent:\n")).toEqual(needs(""));
+    expect(needs("")).toContain(PASTED_PAGE_NEED);
+  });
+
+  const around = (lines: string) => `# Rules reviewed by the ethics office\naudit: { enabled: true } # always\n${lines}# Kept for another program\nlocalNote: { a: 1 }\n`;
+  it.each([
+    ["an empty section", "consent:\n", "consent.requireStatus", true, "consent:\n  requireStatus: true\n"],
+    ["an empty section with a comment", "consent: # to be agreed\n", "consent.requireStatus", true, "consent:\n  requireStatus: true\n  # to be agreed\n"],
+    ["an empty section within a section", "consent:\n  defaultLegalBasis:\n  requireStatus: true # yes\n", "consent.defaultLegalBasis.web-page", "Public", "consent:\n  defaultLegalBasis:\n    web-page: Public\n  requireStatus: true # yes\n"],
+    ["an empty list", "protocol:\n  platforms: # none yet\n  number: A1\n", "protocol.platforms", ["a"], "protocol:\n  platforms:\n    - a\n    # none yet\n  number: A1\n"],
+    ["a value with an anchor that is used below", "protocol:\n  number: &n A1 # ours\ndmp:\n  repository: *n # the same\n", "protocol.number", "B2", "protocol:\n  number: B2 # ours\ndmp:\n  repository: A1 # the same\n"],
+    ["an alias", "protocol:\n  number: &n A1 # ours\ndmp:\n  repository: *n # the same\n", "dmp.repository", "Zenodo", "protocol:\n  number: &n A1 # ours\ndmp:\n  repository: Zenodo # the same\n"],
+    ["a list with an anchor, whose lines have comments", "processing:\n  ocr: &l\n    - local # here\n    - acme # agreed\n  translation: *l\n", "processing.ocr", ["local"], "processing:\n  ocr: &l\n    - local # here\n  translation:\n    - local # here\n    - acme # agreed\n"],
+    ["a list that names one of its own entries twice", "processing:\n  ocr: [ &v acme, *v, local ]\n", "processing.ocr", ["acme", "local"], "processing:\n  ocr: [ &v acme, local ]\n"],
+    ["a section that is an alias", "base: &c\n  requireStatus: true # yes\nconsent: *c # as above\n", "consent.requireStatus", false, "base: &c\n  requireStatus: true # yes\nconsent:\n  requireStatus: false # yes\n  # as above\n"],
+    ["a section that another line repeats", "consent: &c\n  requireStatus: true # yes\nother: *c\n", "consent.requireStatus", false, "consent: &c\n  requireStatus: false # yes\nother:\n  requireStatus: true # yes\n"],
+  ])("a field is set beside every other line as it was: %s", (_, before, path, value, after) => {
+    expect(setIn(around(before), path, value)).toBe(around(after));
+  });
+
+  it.each([
+    "consent:\n# Kept\naudit: {}\n",
+    "consent:\n\n# Kept\naudit: {}\n",
+    "consent:\n# Kept\n\naudit: {}\n",
+    "consent:\n\n# Kept\n# two\n\n# More\naudit: {}\n",
+    "consent: # its own\n# Kept\naudit: {}\n",
+    "protocol:\n  platforms:\n# Kept\naudit: {}\n",
+    "protocol:\n  platforms:\n  # Kept\n  number: A1\n",
+    "protocol:\n  platforms:\n  # Kept\naudit: {}\n",
+    "protocol:\n  platforms:\n  # Kept\n  # two\n\n  number: A1\n",
+    "vendors:\n  - id:\n  # Kept\n  - id: b\n",
+  ])("comments below an empty line stay where they are when something else is set: %j", (yaml) => {
+    expect(setIn(`dmp:\n  repository: A\n${yaml}`, "dmp.repository", "B")).toBe(`dmp:\n  repository: B\n${yaml}`);
+  });
+
+  it("a comment further out than the lines around it stays between them", () => {
+    expect(setIn("protocol:\n  platforms:\n# Kept\n  number: A1\naudit: {}\n", "protocol.number", "B2")).toBe("protocol:\n  platforms:\n  # Kept\n  number: B2\naudit: {}\n");
+  });
+
+  it.each([
+    ["a text with an anchor", "consent:\n  defaultLegalBasis:\n    web-page: &b Public # ours\n    social-media: *b # too\n", "consent.defaultLegalBasis.web-page", "consent:\n  defaultLegalBasis:\n    social-media: Public # too\n"],
+    ["a name with an anchor", "consent:\n  defaultLegalBasis:\n    &k web-page: Public\n    social-media: *k\n", "consent.defaultLegalBasis.web-page", "consent:\n  defaultLegalBasis:\n    social-media: web-page\n"],
+    ["defaults that are an alias", "base: &d { web-page: Public, x: y }\nconsent:\n  defaultLegalBasis: *d\n", "consent.defaultLegalBasis.web-page", "base: &d { web-page: Public, x: y }\nconsent:\n  defaultLegalBasis: { x: y }\n"],
+  ])("a field is emptied beside every other line as it was: %s", (_, before, path, after) => {
+    expect(removeIn(around(before), path)).toBe(around(after));
+  });
+
+  it("emptied where there is nothing to empty, the file stays letter for letter as it is", () => {
+    for (const text of ["", "# None yet\n", "consent:   # soon\n", "consent:  [a,b]\n", "consent:   text\n", "consent: {defaultLegalBasis:   }\n", "base: &c {a:   1}\nconsent:  *c\n"]) expect(removeIn(text, "consent.defaultLegalBasis.web-page")).toBe(text);
+  });
+
+  it("a section that holds something else is not written over", () => {
+    for (const yaml of ["consent: text\n", "consent: [a]\n"]) {
+      expect(() => setIn(yaml, "consent.requireStatus", true)).toThrow();
+      expect(() => writeFilesBasis(yaml, "Public task")).toThrow();
+      expect(writeFilesBasis(yaml, null)).toBe(yaml);
+    }
+  });
+
+  it.each([
+    ["an empty section", "consent:\n", "consent:\n  defaultLegalBasis:\n    manual-upload: Public task\n"],
+    ["a section that is an alias", "base: &c { defaultLegalBasis: { manual-upload: Old } }\nconsent: *c\n", "base: &c { defaultLegalBasis: { manual-upload: Old } }\nconsent: { defaultLegalBasis: { manual-upload: Public task } }\n"],
+  ])("the default for files a person adds is written into %s", (_, before, after) => {
+    expect(writeFilesBasis(around(before), "Public task")).toBe(around(after));
+  });
+
+  it("the default for files a person adds is taken out of a section that is an alias", () => {
+    expect(writeFilesBasis("base: &c { manual-upload: Old, x: y }\nconsent: { defaultLegalBasis: *c }\n", null)).toBe("base: &c { manual-upload: Old, x: y }\nconsent: { defaultLegalBasis: { x: y } }\n");
+  });
+
+  const e = { control: "audit.enabled", value: false, reason: "Approved", by: "Ana", at: "2026-11-01T00:00:00Z" };
+  const written = "  - control: audit.enabled\n    value: false\n    reason: Approved\n    by: Ana\n    at: 2026-11-01T00:00:00Z\n";
+  const one = "  # The first one\n  - control: encryption.atRest # agreed\n    value: off\n    reason: Because\n    by: &a Bo\n    at: 2026-10-01T00:00:00Z\n";
+  it.each([
+    ["no list", "", `exceptions:\n${written}`],
+    ["an empty list", "exceptions:\n", `exceptions:\n${written}`],
+    ["an empty list written out", "exceptions: []\n", `exceptions:\n${written}`],
+    ["a list with comments and an anchor", `exceptions:\n${one}dmp:\n  repository: *a\n`, `exceptions:\n${one}${written}dmp:\n  repository: *a\n`],
+  ])("an exception is added after those there are, which stay as they were: %s", (_, before, after) => {
+    expect(addException(before, e)).toBe(after);
+  });
+
+  it("no exception is written over something else", () => {
+    for (const yaml of ["exceptions: text\n", "exceptions: { a: 1 }\n"]) expect(() => addException(yaml, e)).toThrow();
   });
 });

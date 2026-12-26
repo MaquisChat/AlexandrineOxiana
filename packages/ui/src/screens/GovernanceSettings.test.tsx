@@ -2360,3 +2360,95 @@ describe("Processing location: the unencrypted copies of the helper's jobs (deci
     expect(proc.getAllByRole("textbox").filter((f) => f.hasAttribute("aria-describedby"))).toEqual([]);
   });
 });
+
+describe("a rules file with an empty or unusual line: the screen stays (FR-1170)", () => {
+  const raw = () => screen.getByRole("textbox", { name: "governance.yaml" }) as HTMLTextAreaElement;
+  const field = (name: RegExp | string) => screen.getByRole("textbox", { name }) as HTMLInputElement;
+  const box = (name: RegExp | string) => screen.getByRole("checkbox", { name }) as HTMLInputElement;
+  const leave = (input: HTMLInputElement, value: string) => {
+    fireEvent.change(input, { target: { value } });
+    fireEvent.blur(input);
+  };
+  const record = () => {
+    fireEvent.change(screen.getByRole("textbox", { name: "Reason" }), { target: { value: "Approved" } });
+    fireEvent.change(screen.getByRole("textbox", { name: /Approved by/ }), { target: { value: "Ana" } });
+    fireEvent.click(screen.getByRole("button", { name: "Record reason" }));
+  };
+  async function open(yaml: string) {
+    const cap = serve({ yaml });
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await loaded();
+    fireEvent.click(screen.getByRole("button", { name: "View governance.yaml" }));
+    return cap;
+  }
+  const stands = () => expect(screen.getByRole("heading", { name: "Governance" })).toBeTruthy();
+
+  const SECTIONS = ["residency", "processing", "identifiability", "consent", "retention", "audit", "encryption", "sharing", "protocol", "dmp"];
+  const LISTS = ["profiles", "captureMethods", "acquireMethods", "exceptions", "vendors", "residency.allowed", "processing.ocr", "processing.metadata_lookup", "protocol.platforms", "dmp.formats", "consent.defaultLegalBasis"];
+  const line = (path: string, v: string) => (path.includes(".") ? `${path.split(".")[0]}:\n  ${path.split(".")[1]}:${v}\n` : `${path}:${v}\n`);
+
+  it.each([...SECTIONS, ...LISTS].flatMap((path) => ["", " text", " 5", " [a, null]", " { a: 1 }"].map((v) => [line(path, v)])))("it is shown for %j, saved so or typed so, with every control there", async (yaml) => {
+    await open(yaml);
+    stands();
+    expect(raw().value).toBe(yaml);
+    fireEvent.change(raw(), { target: { value: "audit: { enabled: true }\n" } });
+    await waitFor(() => expect(box(/append-only/).checked).toBe(true));
+    fireEvent.change(raw(), { target: { value: `# typed\n${yaml}` } });
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 320)));
+    stands();
+    expect(raw().value).toBe(`# typed\n${yaml}`);
+  });
+
+  it("an empty section shows the defaults, loosening one asks for a reason, and the section is filled in", async () => {
+    await open("# Ours\nconsent:\naudit: { enabled: true } # always\n");
+    const status = box("Every source records its consent status");
+    expect(status.checked).toBe(true);
+    fireEvent.click(status);
+    record();
+    expect(raw().value).toBe("# Ours\nconsent:\n  requireStatus: false\naudit: { enabled: true } # always\n");
+    expect(status.checked).toBe(false);
+  });
+
+  it.each([
+    ["Protocol number", "protocol:\n  number: &n A1\ndmp:\n  repository: *n\n", "protocol:\n  number: null\ndmp:\n  repository: A1\n"],
+    ["Repository", "protocol:\n  number: &n A1\ndmp:\n  repository: *n\n", "protocol:\n  number: &n A1\ndmp:\n  repository: null\n"],
+    [/Default legal basis for records made from typed references/, "consent:\n  defaultLegalBasis:\n    reference-lookup: &b Public\n    web-page: *b\n", "consent:\n  defaultLegalBasis:\n    web-page: Public\n"],
+  ])("%s is emptied where another line of the file points to its text, or it to theirs", async (name, before, after) => {
+    await open(before);
+    leave(field(name), "");
+    stands();
+    expect([field(name).value, raw().value]).toEqual(["", after]);
+  });
+
+  it("an edit that the file has no place for changes nothing, says so and shows the rules as they are", async () => {
+    const yaml = "protocol: text\nconsent: [a]\n";
+    await open(yaml);
+    fireEvent.change(field("Protocol number"), { target: { value: "A1" } });
+    stands();
+    expect(screen.getByText("The rules could not be saved.")).toBeTruthy();
+    expect([field("Protocol number").value, raw().value]).toEqual(["", yaml]);
+    fireEvent.click(box("Every source records its consent status"));
+    expect(screen.queryByText("The rules could not be saved.")).toBeTruthy();
+    expect([screen.queryAllByRole("dialog").length, raw().value]).toEqual([0, yaml]);
+  });
+
+  it.each([
+    ["an empty list", "processing:\n  metadata_lookup: # soon\nvendors: # none yet\n", "processing:\n  metadata_lookup:\n    - elicit\n    # soon\nvendors:\n  - id: elicit\n  # none yet\n"],
+    ["an empty section", "processing:\n", "processing:\n  metadata_lookup:\n    - crossref\n    - openalex\n    - openlibrary\n    - loc\n    - elicit\nvendors:\n  - id: elicit\n"],
+    ["a list that is an alias", "processing:\n  ocr: &l [ local ]\n  metadata_lookup: *l\n", "processing:\n  ocr: &l [ local ]\n  metadata_lookup: [ local, elicit ]\nvendors:\n  - id: elicit\n"],
+    ["a list that another line repeats", "processing:\n  metadata_lookup: &l [ local ]\n  ocr: *l\n", "processing:\n  metadata_lookup: &l [ local, elicit ]\n  ocr: [ local ]\nvendors:\n  - id: elicit\n"],
+  ])("Elicit is ticked in %s: only its own lines change", async (_, before, after) => {
+    await open(before);
+    fireEvent.click(box(/^Elicit/));
+    record();
+    stands();
+    expect(raw().value).toBe(after);
+  });
+
+  it("Elicit is unticked where another line points to its entry", async () => {
+    await open("processing:\n  metadata_lookup: [ crossref, &e elicit ]\nvendors:\n  - id: *e\n");
+    fireEvent.click(box(/^Elicit/));
+    stands();
+    expect(raw().value).toBe("processing:\n  metadata_lookup: [ crossref ]\nvendors:\n  - id: elicit\n");
+  });
+});

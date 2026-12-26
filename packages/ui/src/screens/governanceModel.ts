@@ -4,7 +4,7 @@
  * authority and reports violations on save), which direction is "looser" for each control, and
  * edits to the YAML text that keep its comments.
  */
-import { isAlias, isMap, isNode, isScalar, parseDocument, visit, type Document, type Node, type Scalar } from "yaml";
+import { isAlias, isCollection, isMap, isNode, isPair, isScalar, isSeq, parseDocument, visit, type Alias, type Document, type Node, type Scalar } from "yaml";
 import { captureBasis } from "@ao/core/blank";
 import { effectivePolicy } from "@ao/core/governance/merge";
 import { ACQUIRE_METHODS, CAPTURE_METHODS, DEFAULT_GOVERNANCE, PartialGovernanceSchema } from "@ao/core/governance/schema";
@@ -76,6 +76,7 @@ export const FILES_BASIS_HINT = `${FILES_BASIS_EXAMPLE} Setting or changing it l
 export const PASTED_PAGE_NEED = "Pasted addresses need a legal basis for web pages, because this project holds identifiable data. Set one above; the social-media basis is not used for them.";
 
 export function pageBasisBorrowed(cfg: Config): boolean {
+  cfg = shaped(cfg);
   const bases = cfg.consent.defaultLegalBasis;
   return Array.isArray(cfg.captureMethods) && cfg.captureMethods.includes("browser_capture") && !!captureBasis(bases?.[WEB_LEGAL_CATEGORY]) && !captureBasis(bases?.[PAGE_LEGAL_CATEGORY]);
 }
@@ -217,9 +218,35 @@ export function readConfig(text: string): Config {
   return cfg;
 }
 
+/**
+ * FR-1170: the rules as the screen can show them. An empty or unusual line (`consent:` with nothing under it, a text where
+ * a list belongs) is for the service to refuse and for the person to correct here, so it must not stop the screen: a
+ * section that is none counts as not written, a list that is none as empty, a legal basis that is no text as not there.
+ */
+function shaped(cfg: Config): Config {
+  const out: Record<string, unknown> = { ...cfg };
+  for (const [name, preset] of Object.entries(DEFAULTS)) {
+    if (Array.isArray(preset)) {
+      if (!Array.isArray(out[name])) out[name] = [];
+    } else {
+      const section: Record<string, unknown> = { ...(isObj(out[name]) ? (out[name] as Record<string, unknown>) : (preset as Record<string, unknown>)) };
+      for (const [key, value] of Object.entries(preset as Record<string, unknown>)) if (Array.isArray(value) && !Array.isArray(section[key])) section[key] = [];
+      out[name] = section;
+    }
+  }
+  const consent = out["consent"] as Record<string, unknown>;
+  const bases = consent["defaultLegalBasis"];
+  if (isObj(bases)) consent["defaultLegalBasis"] = Object.fromEntries(Object.entries(bases).filter(([, basis]) => typeof basis === "string"));
+  else delete consent["defaultLegalBasis"];
+  return out as unknown as Config;
+}
+
+/** `readConfig`, as the screen can show it (`shaped`). */
+export const readRules = (text: string): Config => shaped(readConfig(text));
+
 /** Profiles (selected) that require something of `control`. */
 export function requiredBy(cfg: Config, control: string): Array<{ profile: Profile; req: Requirement }> {
-  return cfg.profiles.flatMap((profile) => (PROFILE_REQUIREMENTS[profile] ?? []).filter((r) => r.control === control).map((req) => ({ profile, req })));
+  return cfg.profiles.flatMap((profile) => (Object.hasOwn(PROFILE_REQUIREMENTS, profile) ? PROFILE_REQUIREMENTS[profile] : []).filter((r) => r.control === control).map((req) => ({ profile, req })));
 }
 
 const rank = (order: readonly string[], v: unknown) => order.indexOf(v as string); // lower index = stricter
@@ -287,7 +314,140 @@ export function profileOnEntries(cfg: Config, profile: Profile): Array<[string, 
 
 /** An exception already approving exactly this value. */
 export function hasException(cfg: Config, control: string, value: unknown): boolean {
-  return cfg.exceptions.some((e) => e.control === control && JSON.stringify(e.value) === JSON.stringify(value));
+  return shaped(cfg).exceptions.some((e) => isObj(e) && e.control === control && JSON.stringify(e.value) === JSON.stringify(value));
+}
+
+/**
+ * The parser gives comment lines below an empty line ("consent:") to that line, also when they stand further out and so
+ * belong to what follows. They go back there: written out, the file would show them inside the empty section.
+ */
+function placeComments(doc: Document, text: string): void {
+  const column = (node: unknown) => (isNode(node) && node.range ? node.range[0] - (text.lastIndexOf("\n", node.range[0] - 1) + 1) : Infinity);
+  visit(doc, {
+    Pair(_, pair, path) {
+      const empty = pair.value;
+      if (!isScalar(empty) || empty.value !== null || !empty.comment || !empty.range) return;
+      const lines = text.slice(empty.range[1], empty.range[2]).split(/\r?\n/);
+      const from = lines.findIndex((line, i) => i > 0 && /^\s*#/.test(line) && line.indexOf("#") <= column(pair.key));
+      if (from < 0) return;
+      const at = lines[from]!.indexOf("#");
+      const way = [...path, pair];
+      const nextIn = (k: number) => (way[k] as { items: unknown[] }).items[(way[k] as { items: unknown[] }).items.indexOf(way[k + 1]) + 1];
+      // The innermost list or mapping that goes on below the lines, or that they stand in.
+      const i = way.map((part, k) => isCollection(part) && !part.flow && (nextIn(k) !== undefined || column(isMap(part) ? part.items[0]?.key : part) <= at)).lastIndexOf(true);
+      const around = way[i];
+      if (!isCollection(around)) return;
+      const words = (some: string[]) => some.flatMap((line) => /#(.*)$/.exec(line)?.[1] ?? []).join("\n");
+      const moved = words(lines.slice(from));
+      const next = nextIn(i);
+      const node = isPair(next) ? next.key : next;
+      empty.comment = words(lines.slice(0, from)) || null;
+      if (isNode(node) && node.range) {
+        const blank = (part: string) => /\n[ \t]*\r?\n/.test(part);
+        const after = text.slice(empty.range[2] - (lines.at(-1)!.trim() ? 0 : 1), node.range[0]);
+        const gap = blank(`\n${after.replace(/^\r?\n/, "")}`.split("#")[0]!);
+        node.commentBefore = [moved + (gap ? "\n" : ""), ...(node.commentBefore ? [node.commentBefore] : [])].join("\n");
+        node.spaceBefore = from > 1 && !lines[from - 1]!.trim();
+      } else around.comment = [moved, ...(around.comment ? [around.comment] : [])].join("\n");
+    },
+  });
+}
+
+/** The YAML text as a document to edit, its top level a mapping. */
+export function opened(text: string): Document {
+  if (new TextEncoder().encode(text).length > GOVERNANCE_MAX_BYTES) throw new Error("governance.yaml is larger than 64 KB");
+  const doc = parseDocument(text, { uniqueKeys: true }) as Document;
+  if (doc.errors.length) throw new Error(doc.errors[0]!.message.split("\n")[0]);
+  doc.toJS({ maxAliasCount: MAX_ALIASES }); // throws on alias expansion beyond the limit
+  if (!isMap(doc.contents)) doc.contents = doc.createNode({}) as never;
+  placeComments(doc, text);
+  return doc;
+}
+
+/** `node`, with the comments of what it takes the place of. */
+const instead = <T extends Node>(was: unknown, node: T): T => (isNode(was) ? Object.assign(node, { commentBefore: was.commentBefore, comment: was.comment }) : node);
+
+/** What `alias` points to, written out in its place. */
+function writtenOut(alias: Alias, value: Node): Node {
+  const copy = value.clone() as Node;
+  visit(copy, { Value: (_key, part) => void delete part.anchor });
+  return instead(alias, copy);
+}
+
+/**
+ * Before `parts` are replaced or taken out, and `holders` (the sections around them) changed: every line that points to one
+ * of them (a YAML alias) gets it written out as it is now. Without its anchor the file could not be written, and a section
+ * that another line repeats would change there too.
+ */
+function releaseAliases(doc: Document, parts: unknown[], holders: Node[] = []): void {
+  const going = new Set<unknown>();
+  for (const node of parts) {
+    if (!isNode(node)) continue;
+    visit(node, {
+      Node(_, part, path) {
+        going.add(part);
+        const value = isAlias(part) ? part.resolve(doc) : undefined;
+        if (value && path.includes(value)) going.delete(value); // it holds itself, so it has no end to write out
+      },
+    });
+  }
+  const shared = new Set<unknown>(holders);
+  for (const holder of holders) visit(holder, { Alias: (_, alias) => void (alias.resolve(doc) === holder && shared.delete(holder)) }); // the same
+  visit(doc, {
+    Alias(_, alias, path) {
+      const value = going.has(alias) ? undefined : alias.resolve(doc);
+      if (!value || !(going.has(value) || (shared.has(value) && !path.includes(value)))) return undefined;
+      return writtenOut(alias, value); // visited next, so an alias inside it is written out too
+    },
+  });
+}
+
+/**
+ * FR-1170: makes the line `path` one that can be changed without touching any other, and returns what stands there. A
+ * section on the way that is an alias gets its own copy; `releaseAliases` keeps the lines that point here. To `set` or
+ * `add`, an empty section on the way ("consent:") becomes a mapping, and one that holds a text or a list is an error: it
+ * is not written over. To `add` or `look`, a list or mapping standing there is itself kept.
+ */
+export function ownLine(doc: Document, path: string[], to: "set" | "add" | "look" | "remove"): unknown {
+  const holders: Node[] = [];
+  let at: unknown = doc.contents;
+  let key: unknown;
+  for (const name of path) {
+    if (!isMap(at)) break;
+    holders.push(at);
+    const pair = at.items.find((item) => isScalar(item.key) && item.key.value === name);
+    const value = pair && isAlias(pair.value) ? pair.value.resolve(doc) : undefined;
+    if (pair && value) pair.value = writtenOut(pair.value as Alias, value);
+    key = pair?.key;
+    at = pair?.value ?? undefined;
+    if (!pair) break;
+  }
+  const whole = holders.length === path.length;
+  const writes = to === "set" || to === "add";
+  if (!whole) {
+    if (!writes) return undefined;
+    if (at !== undefined && !(isScalar(at) && at.value === null)) throw new Error(`${path.slice(0, holders.length).join(".")} is not a mapping`);
+  }
+  if (whole && isCollection(at) && (to === "add" || to === "look")) releaseAliases(doc, [], [...holders, at]);
+  else releaseAliases(doc, to === "remove" ? [key, at] : [at], holders);
+  if (!whole && isNode(at)) doc.setIn(path.slice(0, holders.length), instead(at, doc.createNode({}) as Node));
+  return whole ? at : undefined;
+}
+
+/** Sets `path` to `value`, with the comments of its line; in a list, the entries that stay keep theirs. */
+export function setLine(doc: Document, path: string[], value: unknown): void {
+  const was = ownLine(doc, path, "set");
+  if (!Array.isArray(value) || !isSeq(was)) return doc.setIn(path, instead(was, doc.createNode(value) as Node));
+  const rest = [...was.items];
+  was.items = value.map((entry) => {
+    const i = rest.findIndex((n) => {
+      const node = isAlias(n) ? n.resolve(doc) : n;
+      return isScalar(node) && node.value === entry;
+    });
+    if (i < 0) return doc.createNode(entry);
+    const [kept] = rest.splice(i, 1);
+    return isAlias(kept) ? instead(kept, doc.createNode(entry) as Node) : kept;
+  });
 }
 
 /**
@@ -295,12 +455,8 @@ export function hasException(cfg: Config, control: string, value: unknown): bool
  * elsewhere. The size limit is checked before parsing; the alias limit when the document is read.
  */
 export function setManyIn(text: string, entries: Array<[string, unknown]>): string {
-  if (new TextEncoder().encode(text).length > GOVERNANCE_MAX_BYTES) throw new Error("governance.yaml is larger than 64 KB");
-  const doc = parseDocument(text, { uniqueKeys: true }) as Document;
-  if (doc.errors.length) throw new Error(doc.errors[0]!.message.split("\n")[0]);
-  doc.toJS({ maxAliasCount: MAX_ALIASES }); // throws on alias expansion beyond the limit
-  if (!isMap(doc.contents)) doc.contents = doc.createNode({}) as never;
-  for (const [path, value] of entries) doc.setIn(path.split("."), doc.createNode(value));
+  const doc = opened(text);
+  for (const [path, value] of entries) setLine(doc, path.split("."), value);
   return String(doc);
 }
 
@@ -322,6 +478,7 @@ function pastedBasisRequired(cfg: Config): boolean {
  * engine's capture rule), in plain sentences; empty when nothing else is needed. `today` is YYYY-MM-DD.
  */
 export function captureNeeds(cfg: Config, today: string): string[] {
+  cfg = shaped(cfg);
   const out: string[] = [];
   const bases = cfg.consent.defaultLegalBasis;
   const missingPageBasis = cfg.identifiability.containsIdentifiable && !captureBasis(bases?.[PAGE_LEGAL_CATEGORY]);
@@ -333,7 +490,7 @@ export function captureNeeds(cfg: Config, today: string): string[] {
   }
   if (cfg.protocol.requireBeforeCapture && !cfg.protocol.number) out.push("A protocol number in the protocol record below: these rules refuse every capture until there is one.");
   if (cfg.protocol.platforms.length > 0) out.push("A link from one of the platforms the protocol approves (Platforms, in the protocol record below): links from other platforms are refused.");
-  const day = (d: string | null) => (d ? d.slice(0, 10) : null);
+  const day = (d: unknown) => (typeof d === "string" && d ? d.slice(0, 10) : null);
   const from = day(cfg.protocol.approvedFrom);
   const until = day(cfg.protocol.expires);
   if (from && today < from) out.push(`The protocol's approval to start, on ${from}: captures are refused until then.`);
@@ -341,11 +498,12 @@ export function captureNeeds(cfg: Config, today: string): string[] {
   return out;
 }
 
-/** Removes `path` from the YAML text (nothing when it is not there), keeping comments and layout elsewhere. */
+/** Removes `path` from the YAML text (letter for letter the same when it is not there), keeping comments and layout elsewhere. */
 export function removeIn(text: string, path: string): string {
-  const doc = parseDocument(text, { uniqueKeys: true }) as Document;
-  if (doc.errors.length) throw new Error(doc.errors[0]!.message.split("\n")[0]);
-  if (doc.hasIn(path.split("."))) doc.deleteIn(path.split("."));
+  const doc = opened(text);
+  ownLine(doc, path.split("."), "remove");
+  if (!doc.hasIn(path.split("."))) return text;
+  doc.deleteIn(path.split("."));
   return String(doc);
 }
 
@@ -362,39 +520,14 @@ export function setIn(text: string, path: string, value: unknown): string {
  * value replaced or taken out here (a YAML alias) gets it written out: without its anchor the file could not be written.
  */
 export function writeFilesBasis(text: string, basis: string | null): string {
-  if (new TextEncoder().encode(text).length > GOVERNANCE_MAX_BYTES) throw new Error("governance.yaml is larger than 64 KB");
-  const doc = parseDocument(text, { uniqueKeys: true }) as Document;
-  if (doc.errors.length) throw new Error(doc.errors[0]!.message.split("\n")[0]);
-  doc.toJS({ maxAliasCount: MAX_ALIASES }); // throws on alias expansion beyond the limit
-  if (!isMap(doc.contents)) doc.contents = doc.createNode({}) as never;
+  const doc = opened(text);
   const path = FILES_BASIS_PATH.split(".");
   const section = path.slice(0, -1);
-  const bases = doc.getIn(section, true);
+  const bases = ownLine(doc, section, basis === null ? "look" : "add");
   const line = (name: string) => (isMap(bases) ? bases.items.find(({ key }) => isScalar(key) && key.value === name) : undefined);
   const now = line(FILES_LEGAL_CATEGORY);
   const old = line(OLD_FILES_LEGAL_CATEGORY);
-  /** `node`, with the comments of what it takes the place of. */
-  const instead = (was: unknown, node: Node) => (isNode(was) ? Object.assign(node, { commentBefore: was.commentBefore, comment: was.comment }) : node);
-  const going = new Set<unknown>();
-  for (const node of [basis === null ? now?.key : null, now?.value, old?.key, old?.value, isScalar(bases) ? bases : null]) {
-    if (!isNode(node)) continue;
-    visit(node, {
-      Node(_, part, path) {
-        going.add(part);
-        const value = isAlias(part) ? part.resolve(doc) : undefined;
-        if (value && path.includes(value)) going.delete(value); // it holds itself, so it has no end to write out
-      },
-    });
-  }
-  visit(doc, {
-    Alias(_, alias) {
-      const value = going.has(alias) ? undefined : alias.resolve(doc);
-      if (!value || !going.has(value)) return undefined;
-      const copy = value.clone() as Node;
-      visit(copy, { Value: (_key, part) => void delete part.anchor });
-      return instead(alias, copy); // visited next, so an alias inside it is written out too
-    },
-  });
+  releaseAliases(doc, [basis === null ? now?.key : null, now?.value, old?.key, old?.value, isScalar(bases) ? bases : null]);
   if (basis === null) {
     if (!now && !old) return text;
     for (const name of [FILES_LEGAL_CATEGORY, OLD_FILES_LEGAL_CATEGORY]) doc.deleteIn([...section, name]);
@@ -402,8 +535,8 @@ export function writeFilesBasis(text: string, basis: string | null): string {
   }
   if (now && old) doc.deleteIn([...section, OLD_FILES_LEGAL_CATEGORY]);
   else if (old) (old.key as Scalar).value = FILES_LEGAL_CATEGORY;
-  else if (isScalar(bases) && bases.value === null) doc.setIn(section, instead(bases, doc.createNode({}))); // "defaultLegalBasis:" not filled in
-  doc.setIn(path, instead((now ?? old)?.value, doc.createNode(basis)));
+  else if (isScalar(bases) && bases.value === null) doc.setIn(section, instead(bases, doc.createNode({}) as Node)); // "defaultLegalBasis:" not filled in
+  doc.setIn(path, instead((now ?? old)?.value, doc.createNode(basis) as Node));
   return String(doc);
 }
 
@@ -414,6 +547,7 @@ export function editPictureComments(text: string, enabled: boolean): string | nu
     const doc = parseDocument(text, { uniqueKeys: true });
     if (doc.errors.length || (doc.contents && !isMap(doc.contents))) return null;
     doc.toJS({ maxAliasCount: MAX_ALIASES });
+    placeComments(doc, text);
     const consent = doc.get("consent", true);
     if (!isMap(consent) && (consent !== undefined || doc.has("consent"))) return null;
     // Anchored maps may be shared. Alias and merge keys can hide the permission from direct lookup.
@@ -444,10 +578,13 @@ export function editPictureComments(text: string, enabled: boolean): string | nu
 
 /** Appends an exception (spec 6.2: a recorded justification for loosening a profile requirement). */
 export function addException(text: string, e: Config["exceptions"][number]): string {
-  const list = readConfig(text).exceptions;
-  const doc = parseDocument(text, { uniqueKeys: true }) as Document;
-  if (!isMap(doc.contents)) doc.contents = doc.createNode({}) as never;
-  doc.setIn(["exceptions"], doc.createNode([...list, e]));
+  const doc = opened(text);
+  const list = ownLine(doc, ["exceptions"], "add");
+  if (isSeq(list)) {
+    if (!list.items.length) list.flow = false; // "exceptions: []"
+    list.add(doc.createNode(e));
+  } else if (list === undefined || (isScalar(list) && list.value === null)) doc.setIn(["exceptions"], instead(list, doc.createNode([e]) as Node));
+  else throw new Error("exceptions is not a list");
   return String(doc);
 }
 
