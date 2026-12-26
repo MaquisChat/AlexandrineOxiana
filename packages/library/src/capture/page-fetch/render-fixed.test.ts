@@ -174,6 +174,11 @@ describe.skipIf(noBrowser)("what a page fixes to the window", () => {
       <div class="box">quokka</div><p style="float:right;width:380px;margin:0">wombat</p><main style="clear:both;padding-top:400px">${lines(40)}</main>`)).pdf);
     const at = (word: string) => side[0]!.items.find((item) => item.text.includes(word))!.left;
     expect(at("quokka")).toBeCloseTo(at("wombat"), -1);
+    // One with much text at the right is no narrow column over the text below it.
+    const much = await pdfPages((await see(`<style>body{margin:0}.box{position:absolute;left:600px;right:0;top:0}@media(max-width:900px){.box{position:fixed;top:auto;bottom:0;left:0}}</style>
+      <div class="box">${"tern ".repeat(60)}boxend</div><main style="padding-top:150px">${lines(40)}</main>`)).pdf);
+    const down = (word: string) => much[0]!.items.find((item) => item.text.includes(word))!.top;
+    expect(down("boxend")).toBeLessThan(down("line-1 "));
   });
 
   it("gives a list that a wide page moves, and a narrow screen fixes elsewhere, the place it has in the picture", async () => {
