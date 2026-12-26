@@ -4791,7 +4791,7 @@ describe("FR-1142: a split loses no finished backup that was not listed yet, and
   const removals = async (root: string, folder: string) => (await auditOf(root, folder)).filter((e) => e.action === "backup.prune");
   const later = () => void (now = new Date(now.getTime() + 3_600_000));
   /** Two listed backups of A, one of B, and a third of A that stopped at `point`. */
-  async function cutBackup(f: Fixture, point: "after-zip" | "before-commit" | "after-commit" | "before-manifest") {
+  async function cutBackup(f: Fixture, point: "after-zip" | "before-commit" | "at-commit" | "after-commit" | "before-manifest") {
     for (const id of [f.a.id, f.b.id, f.a.id]) {
       later();
       await backupProject(f.repo, id, { locationEnv: env });
@@ -4976,9 +4976,44 @@ describe("FR-1142: a split loses no finished backup that was not listed yet, and
     expect(await filesOf(f.lib.root)).toEqual([]);
   });
 
+  it("(a) the end of the log is cut off and still there at the split: the finished backup goes along and stays, whole", async () => {
+    const f = await fixture();
+    await cutBackup(f, "before-manifest");
+    const finished = await filesOf(f.lib.root);
+    const log = join(f.lib.root, ...f.a.folder.split("/"), "audit", "0001.jsonl");
+    const whole = await readFile(log, "utf8");
+    expect(whole.trimEnd().split("\n").at(-1)).toContain('"action":"backup.create"');
+    await writeFile(log, whole.slice(0, -20));
+    const dest = join(tmp, "Dest");
+    await split(f, dest);
+    for (let i = 0; i < 2; i++) {
+      await (await openAgain(f.lib.root)).lib.close();
+      await (await openAgain(dest)).lib.close();
+    }
+    expect(await filesOf(f.lib.root)).toEqual(finished);
+    expect(await filesOf(dest)).toEqual(finished);
+  });
+
+  it("(a) another project's backup under the name of one that cannot be told does not go along, and 'Delete the old copy' leaves it", async () => {
+    const f = await fixture();
+    await cutBackup(f, "before-manifest");
+    const m = JSON.parse(await readFile(join(dirOf(f.lib.root), "backups-manifest.json"), "utf8")) as { backups: { file: string; projectId: string }[] };
+    const [name] = (await filesOf(f.lib.root)).filter((n) => !m.backups.some((b) => b.file === n));
+    await rm(join(dirOf(f.lib.root), name!));
+    await rename(join(dirOf(f.lib.root), m.backups.find((b) => b.projectId === f.b.id)!.file), join(dirOf(f.lib.root), name!));
+    const digest = await sha(join(dirOf(f.lib.root), name!));
+    await damageLog(f, '"action":"backup.create"');
+    const dest = join(tmp, "Dest");
+    const res = await split(f, dest);
+    expect(await filesOf(dest)).not.toContain(name);
+    const moved = await openAgain(dest);
+    await deleteOldCopy(f.lib.root, res.confirmToken, { destRepo: moved.repo });
+    expect(await sha(join(dirOf(f.lib.root), name!))).toBe(digest);
+  });
+
   it.each(["another file has its name", "nothing has its name"] as const)("(a) one that cannot be told, with its temporary name alone (%s), goes along too, and 'Delete the old copy' removes it", async (what) => {
     const f = await fixture();
-    await cutBackup(f, "before-commit");
+    await cutBackup(f, "at-commit");
     const temp = (await filesOf(f.lib.root)).find((n) => n.includes(".tmp-"))!;
     const name = temp.replace(/\.tmp-.*$/u, "");
     const digest = await sha(join(dirOf(f.lib.root), temp));
