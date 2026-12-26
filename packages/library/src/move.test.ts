@@ -4958,6 +4958,32 @@ describe("FR-1142: a split loses no finished backup that was not listed yet, and
     expect(await readFile(join(dirOf(f.lib.root), name!), "utf8")).toBe("another file");
   });
 
+  it.each(["another file has its name", "nothing has its name"] as const)("(a) one that cannot be told, with its temporary name alone (%s), goes along too, and 'Delete the old copy' removes it", async (what) => {
+    const f = await fixture();
+    await cutBackup(f, "before-commit");
+    const temp = (await filesOf(f.lib.root)).find((n) => n.includes(".tmp-"))!;
+    const name = temp.replace(/\.tmp-.*$/u, "");
+    const digest = await sha(join(dirOf(f.lib.root), temp));
+    await rm(join(dirOf(f.lib.root), name));
+    const taken = what === "another file has its name";
+    if (taken) await writeFile(join(dirOf(f.lib.root), name), "another file");
+    await damageLog(f, '"action"');
+    const dest = join(tmp, "Dest");
+    const res = await split(f, dest);
+    // The split's opening of the old library leaves it there, whole, by the name it went along with.
+    await (await openAgain(f.lib.root)).lib.close();
+    expect(await sha(join(dirOf(f.lib.root), temp))).toBe(digest);
+    const moved = await openAgain(dest);
+    expect(await filesOf(dest)).toHaveLength(3);
+    expect(await sha(join(dirOf(dest), name))).toBe(digest);
+    expect(await pendingOf(dest)).toEqual([["create", f.a.id]]);
+    const gone = await deleteOldCopy(f.lib.root, res.confirmToken, { destRepo: moved.repo });
+    expect([gone.kept, gone.leftovers]).toEqual([[], []]);
+    await openAgain(f.lib.root);
+    expect(await filesOf(f.lib.root)).toEqual(taken ? [name] : []);
+    if (taken) expect(await readFile(join(dirOf(f.lib.root), name), "utf8")).toBe("another file");
+  });
+
   it("(b) a file the waiting entry names and that is still at the old place, of no known project, is not said to be removed", async () => {
     const f = await fixture();
     await removalNotRecorded(f, f.a.id);
@@ -4966,10 +4992,13 @@ describe("FR-1142: a split loses no finished backup that was not listed yet, and
     const st = await stateOf(f.lib.root);
     const op = Object.values(st.pending)[0]!;
     const removed = [...op.files!];
-    op.files!.push(still);
+    const kept = (await filesOf(f.lib.root))[0]!;
+    op.files!.push(still, kept);
     await writeFile(join(dirOf(f.lib.root), "backups-state.json"), JSON.stringify(st));
     const dest = join(tmp, "Dest");
     await split(f, dest);
+    // One that goes along stays in the record: the new place looks for itself whether it is there.
+    expect(Object.values((await stateOf(dest)).pending).map((p) => p.files)).toEqual([[...removed, kept]]);
     await openAgain(dest);
     expect((await removals(dest, f.a.folder)).map((e) => (e.details as { files: string[] }).files)).toEqual([removed]);
   });

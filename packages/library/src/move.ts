@@ -623,8 +623,9 @@ const readJsonMaybe = (p: string): Promise<unknown> =>
 /**
  * The backup-named files in the library's Backups folder at `root` (read only), each with the project it belongs to: its
  * manifest entry's, or, where the manifest does not list it, the state's `owners`, or the record of a backup not settled
- * yet whose own file it is, unless it is certainly unfinished (FR-1142) (undefined where none tells). A manifest or state
- * that cannot be read or parsed is as one that is absent (`manifest`/`state` undefined).
+ * yet whose own file it is, unless it is certainly unfinished (FR-1142) (undefined where none tells). Where such a backup
+ * has no file of its own under its name (another file has it, or it was never given), `names` has its temporary file. A
+ * manifest or state that cannot be read or parsed is as one that is absent (`manifest`/`state` undefined).
  */
 async function backupOwnersAt(root: string): Promise<{ dir: string; names: string[]; ownerOf: (n: string) => string | undefined; manifest: unknown; listed?: Record<string, unknown>[]; state: unknown }> {
   const { isBackupFileName, finishedByLog, isOurs, pendingOf, BACKUPS_MANIFEST, BACKUPS_STATE } = await import("./export/backup.js");
@@ -636,8 +637,12 @@ async function backupOwnersAt(root: string): Promise<{ dir: string; names: strin
   const owners = isRecord(state) && isRecord(state.owners) ? state.owners : {};
   const unsettled = new Map<string, string>();
   for (const [id, op] of Object.entries(isRecord(state) ? pendingOf(state.pending) : {})) {
-    if (op.kind !== "create" || !op.file || !(await isOurs(join(dir, op.file), op.tmp ? join(dir, op.tmp) : undefined, op.entry?.sha256).catch(() => false))) continue;
-    if ((await finishedByLog(root, id, op).catch(() => undefined)) !== false) unsettled.set(op.file, op.projectId);
+    if (op.kind !== "create" || !op.file) continue;
+    const own = await isOurs(join(dir, op.file), op.tmp ? join(dir, op.tmp) : undefined, op.entry?.sha256).catch(() => false);
+    const at = own ? op.file : op.tmp && (await isFile(join(dir, op.tmp))) ? op.tmp : undefined;
+    if (!at || (await finishedByLog(root, id, op).catch(() => undefined)) === false) continue;
+    unsettled.set(at, op.projectId);
+    if (!own) names.push(at);
   }
   const ownerOf = (n: string) => {
     const entry = listed?.find((e) => e.file === n);
@@ -1852,9 +1857,10 @@ export async function deleteOldCopy(
   try {
     const hashes = await readVerifiedHashes(rec);
     // With a split, only the moved projects' folders may be touched (allow-list), and their backups the move verified
-    // (FR-682: a backup's name in Backups/, listed in the move's own record of what it verified).
+    // (FR-682: a backup's name in Backups/, listed in the move's own record of what it verified; FR-1142: or its
+    // temporary name, of one not settled yet).
     const { isBackupFileName, recordMovedAwayBackups } = await import("./export/backup.js");
-    const movedBackup = (rel: string) => rel.startsWith("Backups/") && isBackupFileName(rel.slice("Backups/".length)) && rel in hashes.files;
+    const movedBackup = (rel: string) => rel.startsWith("Backups/") && isBackupFileName(rel.slice("Backups/".length).replace(TEMP_FILE, "")) && rel in hashes.files;
     const inScope = (rel: string) => !rec.split || rec.movedFolders.some((f) => rel === f || rel.startsWith(`${f}/`)) || movedBackup(rel);
     // FR-799: before any moved backup is removed, the library that stayed is left a record of their names, for its next
     // writable opening to forget them through its own writers. Without the record (R799 1: it cannot be written), they are
