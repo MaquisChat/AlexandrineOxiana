@@ -5,7 +5,7 @@
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import { Tag, diffToChanges, newId, type Collection } from "@ao/core";
-import { writeFileAtomic } from "../fs/atomic.js";
+import { beforePlace, writeFileAtomic } from "../fs/atomic.js";
 import { appendChanges } from "./changelog-store.js";
 import { InvalidInputError, NotFoundError, RecoveryPendingError } from "./errors.js";
 import { readMaybe } from "./io.js";
@@ -333,13 +333,15 @@ async function writeWorkspaceTags(core: RepoCore, tags: Tag[], before: Tag | nul
   // Deletions in progress stay marked, for tags still there.
   const deleting = (await readTagsFile(core)).deleting.filter((d) => tags.some((t) => t.id === d));
   const body: TagsJson = { formatVersion: 1, tags, ...(deleting.length ? { deleting } : {}) };
-  await writeFileAtomic(path, JSON.stringify(body, null, 2));
+  const ask = { [beforePlace]: () => core.holdLock() };
+  await writeFileAtomic(path, JSON.stringify(body, null, 2), ask);
   try {
     const at = core.clock().toISOString();
     const changes = diffToChanges(before, after, { at, author: core.actor, device: core.device, projectId: "workspace", entity: { type: "tag", id } });
-    await appendChanges(join(core.root, "changes"), changes, undefined, CHANGE_LOG_MODE);
+    await appendChanges(join(core.root, "changes"), changes, undefined, CHANGE_LOG_MODE, () => core.holdLock(), () => core.keepsLock());
   } catch (err) {
-    if (old) await writeFileAtomic(path, old);
+    if (!(await core.keepsLock())) throw err;
+    if (old) await writeFileAtomic(path, old, ask);
     else await fsp.rm(path, { force: true });
     throw err;
   }
@@ -419,7 +421,7 @@ async function deleteWorkspaceTagNow(core: RepoCore, id: string): Promise<void> 
     if (!tags.some((t) => t.id === id)) throw new NotFoundError("Tag", id);
     if (!deleting.includes(id)) {
       const body: TagsJson = { formatVersion: 1, tags, deleting: [...deleting, id] };
-      await writeFileAtomic(tagsPath(core), JSON.stringify(body, null, 2));
+      await writeFileAtomic(tagsPath(core), JSON.stringify(body, null, 2), { [beforePlace]: () => core.holdLock() });
     }
     return projects;
   });

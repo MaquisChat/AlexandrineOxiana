@@ -192,6 +192,8 @@ let askedSingle: string[];
 /** Every F8 request path as sent (before any hold). */
 let sentF8: string[] = [];
 
+/** FR-1151: how long the computer slept, by the clock that only goes forward. */
+let slept = 0;
 const mkDeps = (): Deps => ({
   clock: () => new Date(NOW),
   deviceId: "dev-A",
@@ -202,6 +204,7 @@ const mkDeps = (): Deps => ({
   settleMs: 0,
   setInterval: () => ({}),
   clearInterval: () => {},
+  monotonic: () => performance.now() + slept,
 });
 const repoFor = (l: Library = lib): Promise<Repo> =>
   // The repository's clock (the lookups' clock too: OpenAlex's pause) follows the fake timers.
@@ -304,6 +307,7 @@ function mockServices(): void {
 }
 
 beforeEach(async () => {
+  slept = 0;
   tmp = await mkdtemp(join(tmpdir(), "ao-find-runner-"));
   ring = new KeyRing();
   lib = await createLibrary(join(tmp, "Lib"), "Lib", mkDeps());
@@ -1952,6 +1956,51 @@ describe("R237 (d): when nothing can be written for a project, the runner says s
     const r2 = runner({ repo: ro });
     r2.resume(q.id);
     expect(r2.stoppedFor(q.id)).toEqual({ code: "read-only" });
+  });
+
+  it("no answer from the drive about the library's lock (FR-1151): stopped as read-only, and it goes on by itself once the lock is good", async () => {
+    know(LINE, cr(ZORBLATT));
+    const p = await project();
+    const release = gated.hold(parseReference(LINE)!.text);
+    const r = runner();
+    const { added } = await r.add(p.id, [LINE]);
+    await until(() => gated.sent.length > 0, "the search to be sent");
+    // The next turn is refused without a reason: nobody took the library.
+    const refusal = vi.spyOn(coreOf(), "serial").mockRejectedValueOnce(new ReadOnlyLibraryError());
+    release();
+    await until(() => r.stoppedFor(p.id) !== null, "the runner to say so");
+    expect(r.stoppedFor(p.id)).toEqual({ code: "read-only" });
+    refusal.mockRestore();
+    timers.advance(5_000);
+    await settled(p, added[0]!.id);
+    expect((await entryOf(p, added[0]!.id))!.state).toBe("record-complete");
+    expect(r.stoppedFor(p.id)).toBeNull();
+  });
+
+  it("the lock is still in doubt when it is asked for again (FR-1151): asked once more, until it is good", async () => {
+    know(LINE, cr(ZORBLATT));
+    const p = await project();
+    const release = gated.hold(parseReference(LINE)!.text);
+    const r = runner();
+    const { added } = await r.add(p.id, [LINE]);
+    await until(() => gated.sent.length > 0, "the search to be sent");
+    // Asleep for 61 seconds; then the lock file cannot be read (a folder stands there).
+    const lock = join(lib.root, ".lock");
+    const was = await readFile(lock, "utf8");
+    slept = 61_000;
+    await rm(lock);
+    await mkdir(lock);
+    release();
+    await until(() => r.stoppedFor(p.id) !== null, "the runner to say so");
+    timers.advance(5_000);
+    await new Promise((f) => setTimeout(f, 300)); // this question ends without an answer
+    expect([r.stoppedFor(p.id), lib.mode]).toEqual([{ code: "read-only" }, "read-write"]);
+    await rm(lock, { recursive: true });
+    await writeFile(lock, was);
+    timers.advance(5_000);
+    await settled(p, added[0]!.id);
+    expect((await entryOf(p, added[0]!.id))!.state).toBe("record-complete");
+    expect(r.stoppedFor(p.id)).toBeNull();
   });
 });
 

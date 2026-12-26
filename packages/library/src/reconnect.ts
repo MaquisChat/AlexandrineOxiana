@@ -27,6 +27,7 @@ import {
   markOnline,
   openLibrary,
   readLibraryMeta,
+  holdsLibrary,
   type Library,
   type OpenOptions,
 } from "./library.js";
@@ -1200,7 +1201,7 @@ export async function relinkMissing(lib: Library, searchDir: string, repo: Repo,
       const planned = [...(copied.get(f.projectId) ?? []), a.id];
       intent.details = { files: planned.length, assetIds: planned };
       await writeProjectAttention(repo, f.projectId, intent);
-      const placed = await copyBack(lib.root, src.abs, target, mode, verify, sourceReadTurn(repo, f.projectId));
+      const placed = await copyBack(lib.root, src.abs, target, mode, verify, sourceReadTurn(repo, f.projectId), lib);
       if (placed === "restored-meanwhile") {
         restoredMeanwhile++;
         continue;
@@ -1359,6 +1360,7 @@ async function copyBack(
   mode: number | undefined,
   verify: (staged: string) => Promise<boolean>,
   inTurn: <T>(fn: (stop: AbortSignal | undefined) => Promise<T>) => Promise<T>,
+  lib: Library,
 ): Promise<"ok" | "ok-mode-not-set" | "verify-failed" | "target-exists" | "restored-meanwhile"> {
   relinkSeams.awaitingTurn?.(target);
   return inTurn(async (stop) => {
@@ -1375,6 +1377,7 @@ async function copyBack(
       if (sourceFolderOutstanding(src)) throw new SourceFolderNotAnsweringError();
       await copyFileAtomic(src, staged, { ...(mode === undefined ? {} : { mode }), ...(stop ? { stop } : {}) });
       if (!(await verify(staged))) return "verify-failed";
+      if (!(await holdsLibrary(lib))) throw new ReadOnlyLibraryError(lib.readOnlyReason); // FR-1151: a long copy may be slept through
       try {
         if (relinkSeams.noHardLinks) throw Object.assign(new Error("hard links not supported (simulated)"), { code: "EPERM" });
         await fsp.link(staged, target);

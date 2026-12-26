@@ -1,6 +1,6 @@
 import { open, readFile, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
-import { tempPathFor, writeFileAtomic } from "./fs/atomic.js";
+import { beforePlace, checkWrite, tempPathFor, writeFileAtomic } from "./fs/atomic.js";
 import type { Deps } from "./deps.js";
 
 export interface LockInfo {
@@ -14,7 +14,31 @@ export interface LockInfo {
 export const HEARTBEAT_MS = 30_000;
 export const STALE_MS = 120_000;
 const DEFAULT_SETTLE_MS = 1500;
+/**
+ * FR-1151: how long the lock counts as ours after a check that began then: two heartbeats, half of what makes a lock
+ * stale. Older than that (the computer slept, the process stood still, the drive did not answer), the lock file is read
+ * again before anything is written.
+ */
+export const LOCK_SURE_MS = 2 * HEARTBEAT_MS;
+const LOCK_ANSWER_MS = 30_000;
+/** How often a check after a gap asks again (a second apart) before it gives up. */
+const RECHECKS = 20;
 
+type Found = LockInfo | null | "corrupt";
+/** What was judged is not what is there now (`found`), or this check may not write any more. Nothing was written. */
+class Doubt extends Error {
+  constructor(readonly found?: Found) {
+    super("the lock file is in doubt");
+  }
+}
+/**
+ * FR-1151: read once more when the new lock lies ready beside the old one: what was judged (`seen`) must still be there, or
+ * another opener or holder wrote in between.
+ */
+const stillThere = async (root: string, seen: Found): Promise<void> => {
+  const now = await readLock(root);
+  if (JSON.stringify(now) !== JSON.stringify(seen)) throw new Doubt(now);
+};
 const lockPath = (root: string) => join(root, ".lock");
 
 function isLockInfo(v: unknown): v is LockInfo {
@@ -164,8 +188,13 @@ export async function acquireLock(
     last = mine;
     if (!stillMine()) return { acquired: false, holder: mine };
     try {
-      await writeFileAtomic(lockPath(root), JSON.stringify(mine));
+      await writeFileAtomic(lockPath(root), JSON.stringify(mine), { [beforePlace]: () => stillThere(root, existing) });
     } catch (err) {
+      if (err instanceof Doubt) {
+        // Judged anew; the second time, the one who is there now is named.
+        if (err.found && err.found !== "corrupt" && !isOurs(err.found, deps)) last = err.found;
+        continue;
+      }
       if (NOT_WRITABLE_CODES.has((err as NodeJS.ErrnoException).code ?? "")) {
         throw new LockNotWritableError(root, err);
       }
@@ -183,9 +212,22 @@ export async function acquireLock(
   return { acquired: false, holder: last! };
 }
 
+/** FR-1151: the time by the wall clock and by the one that only goes forward: one may stand still in sleep, the other may be set. */
+export interface LockStamp {
+  wall: number;
+  mono: number;
+}
+export const lockStamp = (deps: Deps): LockStamp => ({ wall: deps.clock().getTime(), mono: (deps.monotonic ?? (() => performance.now()))() });
+
 export interface Heartbeat {
   /** Stops the timer now; resolves once any in-flight tick has finished. */
   stop(): Promise<void>;
+  /** FR-1151: the last good check of the lock is recent by the wall clock and by the monotonic one. Reads nothing. */
+  sure(): boolean;
+  /** FR-1151: resolves once the lock is surely ours again, or lost (`onLost` was called), or the heartbeat is stopped. */
+  confirm(): Promise<void>;
+  /** In the middle of a change, without an answer: the change is left to a later opening, so the handle is given up. */
+  giveUp(): void;
 }
 
 /**
@@ -194,11 +236,13 @@ export interface Heartbeat {
  * than the stale window (holder = null); the heartbeat then stops itself.
  * Across cloud-sync delay this detection is best-effort: another device's
  * lock may arrive late, so a brief window of two writers is possible.
+ * `takenAt` (FR-1151): a time before the lock was taken, so that a sleep while it was taken shows too.
  */
 export function startHeartbeat(
   root: string,
   deps: Deps,
   onLost?: (holder: LockInfo | null) => void,
+  takenAt: LockStamp = lockStamp(deps),
 ): Heartbeat {
   const set =
     deps.setInterval ??
@@ -210,7 +254,19 @@ export function startHeartbeat(
   const clear = deps.clearInterval ?? ((h: unknown) => clearInterval(h as NodeJS.Timeout));
   let inflight: Promise<void> | undefined;
   let stopped = false;
-  let lastOk = deps.clock().getTime();
+  const stamp = () => lockStamp(deps);
+  /** By both clocks. A wall clock that went back is no proof. */
+  const within = (s: LockStamp, ms: number) => {
+    const n = stamp();
+    return n.wall >= s.wall && n.wall - s.wall <= ms && n.mono - s.mono <= ms;
+  };
+  let lastOk = takenAt;
+  const sure = () => within(lastOk, LOCK_SURE_MS);
+  /** Two minutes since the last good check, by either clock. A wall clock that went back does not make it so: then the other one tells. */
+  const overdue = () => {
+    const n = stamp();
+    return n.wall - lastOk.wall > STALE_MS || n.mono - lastOk.mono > STALE_MS;
+  };
   let handle: unknown;
   const stopTimer = () => {
     if (stopped) return;
@@ -218,37 +274,135 @@ export function startHeartbeat(
     clear(handle);
   };
   const lose = (holder: LockInfo | null) => {
+    if (stopped) return;
     stopTimer();
     onLost?.(holder);
   };
+  const limit = () => performance.now() + (deps.lockAnswerMs ?? LOCK_ANSWER_MS);
+  /** `p`, or undefined when the drive has not answered by `until` (the call itself cannot be taken back). */
+  const answer = async <T>(p: Promise<T>, until: number): Promise<T | undefined> => {
+    let t: NodeJS.Timeout | undefined;
+    const late = new Promise<undefined>((r) => (t = setTimeout(() => r(undefined), Math.max(0, until - performance.now()))));
+    return Promise.race([p, late]).finally(() => clearTimeout(t));
+  };
+  /** The last call to the drive, while it has not ended. */
+  let underWay: Promise<void> | undefined;
+  /**
+   * `answer` of a call to the drive, begun only when the one before has ended: each call that hangs holds one of the
+   * process's few file threads, so on a silent drive only one is ever under way.
+   */
+  const ask = async <T>(call: () => Promise<T>, until: number): Promise<T | undefined> => {
+    if (underWay && !(await answer(underWay.then(() => true), until))) return undefined;
+    const p = call();
+    const ended: Promise<void> = p.then(() => {}, () => {}).then(() => {
+      if (underWay === ended) underWay = undefined;
+    });
+    underWay = ended;
+    return answer(p, until);
+  };
+  /**
+   * Writes our lock over `seen`, judged ours at `at`, unless something else is there by now, this check was given up, the
+   * heartbeat ended, or the computer slept since: another computer's lock is not written over. False: no answer in time.
+   */
+  const renew = async (seen: Found, next: LockInfo, at: LockStamp, until: number): Promise<boolean> => {
+    let givenUp = false;
+    const fresh = () => {
+      if (stopped || givenUp || !within(at, LOCK_SURE_MS)) throw new Doubt();
+    };
+    const write = () => writeFileAtomic(lockPath(root), JSON.stringify(next), { [checkWrite]: fresh, [beforePlace]: () => stillThere(root, seen) });
+    const done = await ask(() => write().then(() => true), until);
+    givenUp = !done;
+    return done === true;
+  };
+  /** The lock is another's: lost. True when it was. */
+  const foreign = (l: Found | undefined): boolean => {
+    if (!l || l === "corrupt" || isOurs(l, deps)) return false;
+    lose(l);
+    return true;
+  };
+  /**
+   * FR-1151: the check after a gap. Another computer may have taken the library over, and may have left it again: a
+   * lock that is gone is lost too, unless the whole folder is not there (a drive still coming back). A lock still ours
+   * is renewed as `acquireLock` takes one: written, waited for, read again, since another opener may be taking it now.
+   * What fails is tried again. A drive that does not answer in time leaves the lock in doubt (not `sure`, not lost): the
+   * next step or heartbeat asks again. Failures count as loss once the last good check is two minutes old, as ever.
+   */
+  const recheck = async (): Promise<void> => {
+    const settle = deps.settleMs ?? DEFAULT_SETTLE_MS;
+    const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const until = limit();
+    for (let n = 0; n < RECHECKS && !stopped; n++) {
+      const at = stamp();
+      const l = await ask(() => readLock(root), until);
+      if (stopped || l === undefined || foreign(l)) return;
+      if (l === null) {
+        const folder = await ask(() => stat(join(root, "library.json")).then(() => true, () => false), until);
+        if (stopped || folder === undefined) return;
+        if (folder) {
+          // Looked at once more: the drive may have come back between the two looks.
+          const again = await ask(() => readLock(root), until);
+          if (stopped || again === undefined || foreign(again)) return;
+          if (again === null) return lose(null);
+        }
+      } else if (l !== "corrupt") {
+        const done = await renew(l, { ...l, heartbeatAt: new Date(at.wall).toISOString() }, at, until).catch(() => undefined);
+        if (stopped || done === false) return;
+        if (done) {
+          if (settle > 0) await pause(settle);
+          const after = await ask(() => readLock(root), until);
+          if (stopped || after === undefined || foreign(after)) return;
+          if (after !== null && after !== "corrupt" && within(at, LOCK_SURE_MS)) {
+            lastOk = at;
+            return;
+          }
+        }
+      }
+      if (performance.now() >= until) break;
+      await pause(settle > 0 ? 1_000 : 0);
+    }
+    if (!stopped && overdue()) lose(null);
+  };
   const tick = async () => {
+    if (!sure()) return recheck();
+    const at = stamp();
+    const until = limit();
     try {
-      const l = await readLock(root);
-      if (stopped) return;
-      if (l !== null && l !== "corrupt" && !isOurs(l, deps)) return lose(l);
+      const l = await ask(() => readLock(root), until);
+      if (stopped || foreign(l)) return;
+      if (l === undefined) throw new Doubt();
       const base = l === null || l === "corrupt" ? undefined : l;
       const nowIso = deps.clock().toISOString();
       const next: LockInfo = base
         ? { ...base, heartbeatAt: nowIso }
         : { deviceId: deps.deviceId, hostname: deps.hostname, pid: deps.pid, openedAt: nowIso, heartbeatAt: nowIso };
-      await writeFileAtomic(lockPath(root), JSON.stringify(next));
-      lastOk = deps.clock().getTime();
-    } catch {
-      if (!stopped && deps.clock().getTime() - lastOk > STALE_MS) lose(null);
+      if (!(await renew(l, next, at, until))) throw new Doubt();
+      lastOk = at;
+    } catch (err) {
+      if (stopped || (err instanceof Doubt && foreign(err.found))) return;
     }
+    if (!stopped && !sure()) await recheck();
   };
   // The callback returns the tick promise so tests can await it.
-  handle = set((() => {
+  const run = (): Promise<void> | undefined => {
     if (stopped || inflight) return;
     inflight = tick().finally(() => {
       inflight = undefined;
     });
     return inflight;
-  }) as () => void, HEARTBEAT_MS);
+  };
+  handle = set(run as () => void, HEARTBEAT_MS);
   return {
     async stop() {
       stopTimer();
       await inflight;
+    },
+    sure,
+    async confirm() {
+      // One check, with one limit, whether it joins a heartbeat that runs or begins its own.
+      if (!stopped && !sure()) await answer(Promise.resolve(inflight ?? run()), limit());
+    },
+    giveUp() {
+      lose(null);
     },
   };
 }

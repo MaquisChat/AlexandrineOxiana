@@ -4,12 +4,13 @@ import { lstat, mkdir, readFile, readdir, realpath } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { newId } from "@ao/core";
 import type { Deps } from "./deps.js";
-import { writeFileAtomic } from "./fs/atomic.js";
+import { beforePlace, writeFileAtomic } from "./fs/atomic.js";
 import { CloseInsideChangeError } from "./repo/errors.js";
 import {
   LockNotWritableError,
   NOT_WRITABLE_CODES,
   acquireLock,
+  lockStamp,
   peekLock,
   readLock,
   releaseLock,
@@ -418,6 +419,7 @@ export async function openLibraryInternal(
     await note(root, meta, deps);
     return readOnly("locked-by-other-device", undefined, peeked);
   }
+  let takenAt = lockStamp(deps); // FR-1151: from before the lock is read, not from when the answer is here
   let got: Awaited<ReturnType<typeof acquireLock>>;
   try {
     got = await acquireLock(root, deps, () => mine() && wanted());
@@ -445,8 +447,11 @@ export async function openLibraryInternal(
   claim.held = true;
   const state: HandleState = { mode: "read-write" };
   let hb: ReturnType<typeof startHeartbeat> | undefined;
+  let made: Library | undefined;
   /** Lock lost: demote this handle to read-only and tell the caller. */
   const lockLost = (holder: LockInfo | null) => {
+    const c = made && controls.get(made);
+    if (c) c.lost = true;
     state.mode = "read-only";
     state.reason = "locked-by-other-device";
     state.lockedBy = holderName(holder).lockedBy;
@@ -454,7 +459,7 @@ export async function openLibraryInternal(
     opts.onLockLost?.(holder);
   };
   try {
-    hb = startHeartbeat(root, deps, lockLost);
+    const beat = (hb = startHeartbeat(root, deps, lockLost, takenAt));
     // Re-read: library.json may have changed while we waited for the lock.
     const fresh = await readMeta(root);
     const hint = hintFor(root, deps);
@@ -462,7 +467,16 @@ export async function openLibraryInternal(
     if (history[history.length - 1]?.hint !== hint) {
       history.push({ at: deps.clock().toISOString(), hint });
       fresh.locationHistory = history.slice(-MAX_HISTORY);
-      await writeFileAtomic(metaPath(root), JSON.stringify(fresh, null, 2));
+      // FR-1151: asleep since the reading, another computer may have changed the file (a split gives it another id): then
+      // this line of the history is left out, and the handle says itself that the library is another's.
+      class NotHeld extends Error {}
+      const held = async () => {
+        await beat.confirm();
+        if (state.mode !== "read-write" || !beat.sure()) throw new NotHeld();
+      };
+      await writeFileAtomic(metaPath(root), JSON.stringify(fresh, null, 2), { [beforePlace]: held }).catch((err: unknown) => {
+        if (!(err instanceof NotHeld)) throw err;
+      });
     }
     await note(root, fresh, deps);
   } catch (err) {
@@ -477,7 +491,14 @@ export async function openLibraryInternal(
     await hb?.stop();
     await release();
   });
+  made = lib;
   const ctl = controls.get(lib)!;
+  ctl.lost = state.reason === "locked-by-other-device";
+  // Of the last heartbeat, ended or not: work under way as the folder went (offline) is not sure of the lock for longer.
+  let last = hb;
+  ctl.sure = () => last?.sure() ?? true;
+  ctl.confirm = async () => hb?.confirm();
+  ctl.giveUp = () => hb?.giveUp();
   ctl.stopLock = async () => {
     // Offline: the heartbeat could neither refresh nor read the lock; stop it rather than let it
     // report a lost lock after the stale window. The lock file (if still there) is left as is.
@@ -494,6 +515,7 @@ export async function openLibraryInternal(
     }
     let again: Awaited<ReturnType<typeof acquireLock>>;
     try {
+      takenAt = lockStamp(deps);
       again = await acquireLock(root, deps, mine);
     } catch (err) {
       // A drive that is still coming back may refuse writes for a moment: stay offline (the
@@ -515,7 +537,8 @@ export async function openLibraryInternal(
       lockLost(again.acquired ? null : again.holder);
       return;
     }
-    hb = startHeartbeat(root, deps, lockLost);
+    hb = last = startHeartbeat(root, deps, lockLost, takenAt);
+    ctl.lost = false;
     state.mode = "read-write";
     state.reason = undefined;
     state.lockedBy = undefined;
@@ -547,6 +570,12 @@ interface HandleState {
 interface HandleControl {
   state: HandleState;
   closed: boolean;
+  /** FR-1151: the lock was lost: another computer may have the library. Nothing begun here is finished or undone. */
+  lost?: boolean;
+  /** FR-1151, read-write handles only: see `Heartbeat`. */
+  sure?: () => boolean;
+  confirm?: () => Promise<void>;
+  giveUp?: () => void;
   /**
    * FR-749 (R546 1): what `close()` waits for before the lock is released — the change already in its store turn of
    * each repository opened on this handle (registered with `onClose`), and its opening while that still runs
@@ -707,6 +736,34 @@ export function closingSignalAt(root: string): AbortSignal | undefined {
  */
 export function outsideClosingScope<T>(fn: () => T): T {
   return closingScope.exit(fn);
+}
+
+/**
+ * FR-1151, package-internal: whether the handle's lock is surely ours without asking (its last good check is recent). A
+ * handle without a lock has nothing to ask.
+ */
+export function lockSure(lib: Library): boolean {
+  return controls.get(lib)?.sure?.() ?? true;
+}
+/** FR-1151: asks the lock file when the last good check is too old (`lockSure`). Afterwards the handle says what is so. */
+export async function confirmLock(lib: Library): Promise<void> {
+  if (!lockSure(lib)) await controls.get(lib)?.confirm?.();
+}
+/**
+ * FR-1151, package-internal: the lock is surely the handle's now, asked after a gap. False once it is lost or gives no
+ * answer. For work outside a repository's queue; inside it, `RepoCore.holdLock`.
+ */
+export async function holdsLibrary(lib: Library): Promise<boolean> {
+  await confirmLock(lib);
+  return lib.mode === "read-write" && !lockLost(lib) && lockSure(lib);
+}
+/** FR-1151, package-internal: a change or an opening was left unfinished for want of an answer: the handle turns read-only. */
+export function giveUpLock(lib: Library): void {
+  controls.get(lib)?.giveUp?.();
+}
+/** FR-1151, package-internal: the handle had the lock and lost it. */
+export function lockLost(lib: Library): boolean {
+  return controls.get(lib)?.lost === true;
 }
 
 /** Package-internal: true once `close()` was called on the handle. */

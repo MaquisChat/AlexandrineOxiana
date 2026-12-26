@@ -48,7 +48,7 @@ const CHANGE_LOG = /^\d{4}-\d{2}\.jsonl$/;
 export async function scanIncompleteLines(
   root: string,
   folder: string,
-  trim: boolean | (() => boolean),
+  trim: boolean | (() => Promise<boolean>),
   tried?: (line: IncompleteLine) => Promise<string | undefined>,
 ): Promise<IncompleteLine[]> {
   const base = folder ? join(root, ...folder.split("/")) : root;
@@ -89,7 +89,7 @@ export async function scanIncompleteLines(
     };
     if (stay !== undefined) {
       line.error = stay;
-    } else if (typeof trim === "function" ? trim() : trim) {
+    } else if (typeof trim === "function" ? await trim() : trim) {
       try {
         await truncateDurable(abs, found.keep);
         line.trimmed = true;

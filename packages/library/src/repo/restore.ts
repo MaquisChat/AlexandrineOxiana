@@ -913,6 +913,7 @@ export async function adoptRestoredProject(
       const inherited = await s.beforeLive?.({ projectId: newProjectId, folder: newRel, events: events as AuditEvent[] });
       undoInherited = inherited?.undo;
       if (restoreSeams.failBeforeRename) throw new Error("simulated failure before the rename");
+      await core.holdLock(); // FR-1151
       await renameWithRetry(staging, final);
       live = true;
       if (restoreSeams.crashAfterRename) throw new Error("simulated crash after the rename");

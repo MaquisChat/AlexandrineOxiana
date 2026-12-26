@@ -99,7 +99,7 @@ import { defaultLocationEnv, type LocationEnv } from "../location.js";
 import { candidates, locate } from "../move.js";
 import { AuditStore, auditSegments } from "../repo/audit-store.js";
 import { LibraryClosedError, PolicyDeniedError, ProjectLockedError, ReadOnlyLibraryError } from "../repo/errors.js";
-import { isClosed, movedAwayKey, onClose, projectIdIn as folderProjectId, type Library, type LibraryJson } from "../library.js";
+import { holdsLibrary, isClosed, movedAwayKey, onClose, projectIdIn as folderProjectId, type Library, type LibraryJson } from "../library.js";
 import { GOVERNANCE_NEEDS_ENCRYPTION_REASON, backupClosedSentence } from "@ao/shared";
 import { SimulatedCrash } from "../repo/seams.js";
 import { foldName, namesIn, readMaybe } from "../repo/io.js";
@@ -1117,7 +1117,9 @@ async function strayIs(repo: Repo, n: string): Promise<BackupEntry | "torn" | "c
 async function sweepTemps(repo: Repo): Promise<void> {
   const dir = backupsDir(repo);
   for (const n of await strayTemps(repo)) {
-    if ((await strayIs(repo, n)) === "torn") await discardTemp(dir, n).catch(() => {});
+    if ((await strayIs(repo, n)) !== "torn") continue;
+    if (!(await holdsLibrary(repoLibrary(repo)))) return;
+    await discardTemp(dir, n).catch(() => {});
   }
 }
 
@@ -1151,6 +1153,7 @@ async function adoptStrays(repo: Repo): Promise<void> {
     const file = (await otherName(dir, n)) ?? (typeof told?.file === "string" && isBackupFileName(told.file) ? told.file : entry.file);
     const id = typeof told?.backupId === "string" ? told.backupId : newId();
     const there = await fsp.readdir(dir);
+    if (!(await holdsLibrary(repoLibrary(repo)))) return;
     await withState(repo, (s) => {
       if (Object.values(s.pending).some((op) => op.kind === "create" && op.tmp === n)) return;
       const own = s.pending[id];
@@ -1502,7 +1505,7 @@ async function discardArchive(dir: string, op: { tmp?: string; file?: string; en
  * operation.
  */
 async function settlePending(repo: Repo): Promise<void> {
-  if (repoLibrary(repo).mode !== "read-write") return;
+  if (!(await holdsLibrary(repoLibrary(repo)))) return;
   // R560 M1: not in a closed library (the interrupted record and its files are left for the next opening), unless the
   // close already waits for the caller; otherwise counted in the close's wait while it settles.
   await whileOpenOrWaited(repoLibrary(repo), () => settlePendingNow(repo));
@@ -1524,6 +1527,7 @@ async function settleAll(repo: Repo): Promise<void> {
   const state = await readState(backupsDir(repo));
   for (const [id, op] of Object.entries(state.pending)) {
     if (activeOps.has(id)) continue;
+    if (!(await holdsLibrary(repoLibrary(repo)))) return;
     try {
       if (op.kind === "create") await settleCreate(repo, id, op);
       else await settlePrune(repo, id, op);
@@ -1552,12 +1556,17 @@ async function settleCreate(repo: Repo, id: string, op: Extract<PendingOp, { kin
   const dir = backupsDir(repo);
   const known = projectExists(repo, op.projectId);
   const folder = known ? repo.getProject(op.projectId).folder : undefined;
+  /** FR-1151: before anything of the archive is moved or removed. The looks before may have been slept through: then the rest is another's to settle. */
+  const stillHeld = async () => {
+    if (!(await holdsLibrary(repoLibrary(repo)))) throw new ReadOnlyLibraryError(repoLibrary(repo).readOnlyReason);
+  };
   const backups = await withManifest(repo, async (m) => m.backups);
   const proofNow = () => proofOf(repoLibrary(repo).root, id, op, backups, folder);
   const tmp = op.tmp ? join(dir, op.tmp) : undefined;
   let proof = await proofNow();
   if (known && proof.finished !== true && !op.entry && tmp && (await isThere(tmp)) && (await strayIs(repo, op.tmp!)) === "torn") {
     // An archive is whole before it gets a backup's name: this one was never finished, whatever log is here.
+    await stillHeld();
     await shredOwn(tmp);
     proof = await proofNow();
     if (!(op.file && (await isThere(join(dir, op.file))))) proof.finished ??= false;
@@ -1587,6 +1596,7 @@ async function settleCreate(repo: Repo, id: string, op: Extract<PendingOp, { kin
     for (const name of new Set([listed?.file, op.file, file, other])) if (name !== undefined && whole === undefined && (await holds(name))) whole = name;
   }
   if (whole !== undefined && left) {
+    await stillHeld();
     await discardTemp(dir, op.tmp!);
     left = false;
   }
@@ -1594,6 +1604,7 @@ async function settleCreate(repo: Repo, id: string, op: Extract<PendingOp, { kin
     // Not the listed archive. One that was cut off is no backup, and would stop every destruction (unresolvedBackupsOf); one of
     // its full length is damaged, may be all that is left, and stays.
     if (!known || (await fsp.stat(tmp!)).size >= listed.bytes || (await strayIs(repo, op.tmp!)) !== "torn") throw new Error("the listed backup's archive is not there as listed: what is there stays");
+    await stillHeld();
     await discardTemp(dir, op.tmp!);
     left = false;
   }
@@ -1619,12 +1630,14 @@ async function settleCreate(repo: Repo, id: string, op: Extract<PendingOp, { kin
   }
   if (known && finished !== false && whole === undefined) {
     if (left ? removed || (await holdsDestroyed(repo, op.projectId, op.entry ?? listed, tmp!)) : removed && !(file !== undefined && (await isThere(join(dir, file))))) {
+      await stillHeld();
       if (left) await discardTemp(dir, op.tmp!);
       await drop();
       return "dropped";
     }
   }
   if (known && finished === true && file && sha256) {
+    await stillHeld();
     const name = whole ?? (left ? await giveName(repo, id, file, tmp!) : file);
     const final = join(dir, name);
     if (!(await isThere(final))) {
@@ -1667,6 +1680,7 @@ async function settleCreate(repo: Repo, id: string, op: Extract<PendingOp, { kin
     if (left && final) {
       if (known) {
         const twice = (await isThere(final)) && !(await isOurs(final, tmp, undefined)) && (await sha256Of(final)) === (await sha256Of(tmp!));
+        await stillHeld();
         if (twice) await discardTemp(dir, op.tmp!); // the same bytes stand under its name already
         else await giveName(repo, id, file!, tmp!);
       }
@@ -1675,6 +1689,7 @@ async function settleCreate(repo: Repo, id: string, op: Extract<PendingOp, { kin
     const there = (final !== undefined && (await isThere(final))) || (tmp !== undefined && (await isThere(tmp)));
     if (known || there) throw new Error("the backup may be finished: it stays");
   }
+  await stillHeld();
   await discardArchive(dir, op);
   // Nothing to say where a backup of the project was made since, and is there.
   const since = await Promise.all(backups.filter((b) => b.projectId === op.projectId && b.createdAt >= op.at).map((b) => isThere(join(dir, b.file))));
@@ -1795,6 +1810,7 @@ async function backupRun(repo: Repo, projectId: string, opts: BackupOptions, hol
   };
   step();
   const dir = backupsDir(repo);
+  if (lib.mode === "read-write" && !(await holdsLibrary(lib))) throw new ReadOnlyLibraryError(lib.readOnlyReason);
   await makeBackupsDir(dir);
   await settlePending(repo);
   await sweepTemps(repo);
@@ -2076,6 +2092,10 @@ async function pruneLocked(repo: Repo, projectId: string, keep: number, missing?
   await settlePending(repo);
   const absent = missing ?? (await absentNow(repo, projectId));
   if (!absent) return [];
+  const stillHeld = async () => {
+    if (!(await holdsLibrary(lib))) throw new ReadOnlyLibraryError(lib.readOnlyReason); // FR-1151
+  };
+  await stillHeld();
   const pruneId = newId();
   activeOps.add(pruneId);
   try {
@@ -2099,6 +2119,7 @@ async function pruneLocked(repo: Repo, projectId: string, keep: number, missing?
       });
       try {
         for (const f of doomed) {
+          await stillHeld();
           await fsp.rm(join(dir, f), { force: true });
           out.push(f);
         }

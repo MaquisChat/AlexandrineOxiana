@@ -59,6 +59,7 @@ import { serialStore } from "../import/project-queue.js";
 import { lookupContextFor, providerAllowed, type LookupContext } from "../lookup/context.js";
 import { retryAfterMs, type HttpClient } from "../lookup/http.js";
 import { InvalidInputError, NotFoundError, PolicyDeniedError, ProjectLockedError, ReadOnlyLibraryError, RecoveryPendingError } from "../repo/errors.js";
+import { holdsLibrary } from "../library.js";
 import {
   appendFindEntriesIn,
   createSourceRefusing,
@@ -143,6 +144,8 @@ export const FIND_LOOKUP_TIMEOUT_MS = 240_000;
 export const FIND_STOP_SETTLE_MS = 5_000;
 /** While the index cannot be trusted, the runner asks again after this long (one timer, no busy loop). */
 export const FIND_INDEX_WAIT_MS = 2_000;
+/** After a refusal for want of the drive's answer about the library's lock, the runner asks for the lock again after this long (FR-1151). */
+export const FIND_LOCK_WAIT_MS = 5_000;
 /**
  * At resume, a source made for a waiting entry has an id (UUIDv7, time-ordered) no older than the entry itself: only
  * the source records whose id time is at or after the oldest waiting entry's `createdAt`, less this margin for clock
@@ -1192,6 +1195,23 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
   }
 
   /**
+   * FR-1151: a refusal without a reason: the drive gave no answer about the library's lock, and nobody took it. The project
+   * goes on by itself once the lock is good again; a library that turns read-only meanwhile stays as it is.
+   */
+  function resumeWhenHeld(pid: string): void {
+    const mine = blocked.get(pid);
+    timers.setTimeout(() => {
+      const waits = () => !closed && !readOnly() && blocked.get(pid) === mine;
+      if (!waits()) return;
+      void holdsLibrary(repoLibrary(repo)).then((held) => {
+        if (!waits()) return;
+        if (held) void resume(pid).catch(() => {});
+        else resumeWhenHeld(pid);
+      });
+    }, FIND_LOCK_WAIT_MS);
+  }
+
+  /**
    * `p`, unless the run is stopped first (Abandoned) or `ms` passes first (TimedOut). What `p` does later is not
    * acted on. Nothing of the race is left behind: its timer is cleared.
    */
@@ -1658,6 +1678,7 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
     }
     if (err instanceof ReadOnlyLibraryError) {
       block(pid, "read-only");
+      if (err.reason === undefined && !readOnly()) resumeWhenHeld(pid);
       return true;
     }
     if (err instanceof PolicyDeniedError && (await projectPolicy(repo, pid).catch(() => null)) === null) {

@@ -24,11 +24,11 @@ import { MOVE_FOLDER_STALE_COPY_TEXT, MOVE_FOLDER_UNFINISHED_TEXT } from "@ao/sh
 import { scrubPaths } from "./app-settings.js";
 import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
-import { copyFileAtomic, writeFileAtomic } from "./fs/atomic.js";
+import { beforePlace, copyFileAtomic, writeFileAtomic } from "./fs/atomic.js";
 import { checkpointTruncate, INDEX_FILE, type IndexHandle } from "./index/db.js";
-import { FINDER_FILES, MOVED_MARKER, MOVE_JOURNAL, entriesBesidesFinderFiles, isClosed, movedAwayKey, openLibraryInternal, projectIdIn, projectMovedAway, type Library, type LibraryJson } from "./library.js";
+import { FINDER_FILES, MOVED_MARKER, MOVE_JOURNAL, entriesBesidesFinderFiles, holdsLibrary, isClosed, lockLost, lockSure, movedAwayKey, openLibraryInternal, projectIdIn, projectMovedAway, type Library, type LibraryJson } from "./library.js";
 import { classifyLocation, type Location, type LocationEnv } from "./location.js";
-import { acquireLock, peekLock, readLock, releaseLock } from "./lock.js";
+import { acquireLock, lockStamp, peekLock, readLock, releaseLock, startHeartbeat } from "./lock.js";
 import {
   OldCopiesUnreadableError,
   addPendingOldCopy,
@@ -1203,8 +1203,8 @@ interface SwitchContext {
   tz?: string;
   actor?: string;
   destRepo?: Repo;
-  /** finishMoveAt holds the old copy's lock already (taken before the destination was opened). */
-  oldLockHeld?: boolean;
+  /** The old copy's lock, which finishMoveAt holds already (taken before the destination was opened). */
+  oldLock?: OldCopyLock | undefined;
   /** Called once the old copy is marked (finishMoveAt releases its lock then). */
   afterMarkOld?: () => Promise<void>;
 }
@@ -1308,30 +1308,20 @@ export async function finishMoveAt(destRoot: string, deps: Deps, opts: { tz?: st
       (await notMatching(rec.oldRoot, verified, (rel) => (rel === "library.json" || rel === INDEX_FILE || SPLIT_MADE.has(rel) ? "present" : "same"))).length === 0;
     throw new MoveFinishRefusedError("files-differ", `${differ.length} file(s) at the new place no longer match the move's check`, { count: differ.length, oldRoot: rec.oldRoot, oldWhole });
   }
-  // A split marked part-way: the moved projects not yet marked could have been opened and changed in the old library.
-  if (markAgain && rec.split) {
-    const unmarked: string[] = [];
-    for (const f of sw.movedFolders) if (!(await markNames(join(rec.oldRoot, ...f.split("/"), MOVED_MARKER), j.libraryId))) unmarked.push(f);
-    const theirs = Object.fromEntries(Object.entries(verified).filter(([rel]) => unmarked.some((f) => rel.startsWith(`${f}/`))));
-    if ((await notMatching(rec.oldRoot, theirs, () => "same")).length > 0) {
-      throw new MoveFinishRefusedError("source-changed", "Projects not yet marked as moved were changed in the library they came from", { oldRoot: rec.oldRoot });
-    }
-  }
-
-  // The old copy's lock first, when it is to be marked again: refused before anything is written anywhere; released as
-  // soon as it is marked.
-  let oldLocked = false;
+  // The old copy's lock first, when it is to be marked again: refused before anything else is written anywhere; released
+  // as soon as it is marked.
+  let oldLock = markAgain ? await takeOldCopyLock(rec.oldRoot, deps) : undefined;
   const releaseOld = async () => {
-    if (!oldLocked) return;
-    oldLocked = false;
-    await releaseLock(rec.oldRoot, deps);
+    const held = oldLock;
+    oldLock = undefined;
+    await held?.release();
   };
-  if (markAgain) {
-    await takeOldCopyLock(rec.oldRoot, deps);
-    oldLocked = true;
-  }
   let lib: Library | undefined;
   try {
+    // Only now that the lock is ours: whoever works there while the files are compared would be missed (FR-1151).
+    if (oldLock && (await changedSinceCopied(rec, j)).length > 0) {
+      throw new MoveFinishRefusedError("source-changed", "Projects not yet marked as moved were changed in the library they came from", { oldRoot: rec.oldRoot });
+    }
     lib = await openLibraryInternal(dest, deps, {}, { ignoreMoveJournal: true });
     if (lib.readOnlyReason === "locked-by-other-device") throw new MoveNotAllowedError("in-use", "The library's new place is open elsewhere");
     if (lib.readOnlyReason === "newer-format") throw new MoveNotAllowedError("newer-format", "The library at the new place was saved by a newer version of the app");
@@ -1339,11 +1329,23 @@ export async function finishMoveAt(destRoot: string, deps: Deps, opts: { tz?: st
       throw new MoveNotAllowedError("read-only", `The library's new place could not be opened for writing (${lib.readOnlyReason ?? "another library"})`);
     }
     const repo = await openRepoForMove(lib, new KeyRing(), { clock: deps.clock, ...(opts.tz ? { tz: opts.tz } : {}), ...(opts.actor ? { actor: opts.actor } : {}) });
-    return await runSwitch(dest, j, rec, deps, { destRepo: repo, oldLockHeld: markAgain, afterMarkOld: releaseOld, ...(opts.tz ? { tz: opts.tz } : {}), ...(opts.actor ? { actor: opts.actor } : {}) });
+    return await runSwitch(dest, j, rec, deps, { destRepo: repo, oldLock, afterMarkOld: releaseOld, ...(opts.tz ? { tz: opts.tz } : {}), ...(opts.actor ? { actor: opts.actor } : {}) });
   } finally {
     await lib?.close();
     await releaseOld();
   }
+}
+
+/**
+ * A split marked part-way: the moved projects not yet marked could have been opened and changed in the old library. Their
+ * files there that are no longer what was copied; none for a move of the whole library. Asked under the old copy's lock.
+ */
+async function changedSinceCopied(rec: PendingOldCopy, j: Journal): Promise<string[]> {
+  if (!rec.split) return [];
+  const unmarked: string[] = [];
+  for (const f of j.switch!.movedFolders) if (!(await markNames(join(rec.oldRoot, ...f.split("/"), MOVED_MARKER), j.libraryId))) unmarked.push(f);
+  const verified = (await readVerifiedHashes(rec)).files;
+  return notMatching(rec.oldRoot, Object.fromEntries(Object.entries(verified).filter(([rel]) => unmarked.some((f) => rel.startsWith(`${f}/`)))), () => "same");
 }
 
 /** Files a split writes at the new place from the old place's own (splitExtras): at the old place they differ by design. */
@@ -1495,17 +1497,39 @@ export async function oldCopyMarkedFor(destRoot: string, oldRoot: string, deps: 
   return oldCopyShowsMark(rec, j, "id-or-none").catch(() => false);
 }
 
+/** The old copy's lock, held by this process to mark it, with a heartbeat of its own (FR-1151). */
+interface OldCopyLock {
+  /** Awaited directly before each write into the old copy: throws unless the lock is surely ours still (asleep since, it is asked again). */
+  held(): Promise<void>;
+  release(): Promise<void>;
+}
+
 /**
  * Takes the old copy's lock for this process, to mark it (R247 c). Refused when another computer or process holds it, and
  * when this process already holds it (a library still open here: taking it over would end that hold at its release).
  */
-async function takeOldCopyLock(oldRoot: string, deps: Deps): Promise<void> {
+async function takeOldCopyLock(oldRoot: string, deps: Deps): Promise<OldCopyLock> {
   const held = await readLock(oldRoot);
   if (held !== null && held !== "corrupt" && held.deviceId === deps.deviceId && held.pid === deps.pid) {
     throw new MoveNotAllowedError("old-copy-in-use", "The old copy of the library is still open, so the move cannot be finished now");
   }
+  const inUse = () => new MoveNotAllowedError("old-copy-in-use", "The old copy of the library is open on another computer, so the move cannot be finished now");
+  const takenAt = lockStamp(deps);
   const got = await acquireLock(oldRoot, deps);
-  if (!got.acquired) throw new MoveNotAllowedError("old-copy-in-use", "The old copy of the library is open on another computer, so the move cannot be finished now");
+  if (!got.acquired) throw inUse();
+  let lost = false;
+  const beat = startHeartbeat(oldRoot, deps, () => (lost = true), takenAt);
+  return {
+    async held() {
+      await beat.confirm();
+      if (lost) throw inUse();
+      if (!beat.sure()) throw new MoveFinishRefusedError("old-copy-unreachable", "The old copy gives no answer about its lock", { oldRoot });
+    },
+    async release() {
+      await beat.stop();
+      await releaseLock(oldRoot, deps);
+    },
+  };
 }
 
 async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: Deps, ctx: SwitchContext): Promise<MoveResult> {
@@ -1528,24 +1552,40 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
       throw new SimulatedMoveCrash(`simulated crash after ${name}`);
     }
   };
+  let oldLock = ctx.oldLock;
+  /**
+   * FR-1151: asleep since the check, another computer may have worked in the old place: what was verified is not what is
+   * there, so the old place is not marked and stays the library. Not asked of a source that never had the lock (opened anew
+   * after its mark was written: read-only, "moved"): the old copy's own lock is taken below, and is what is asked then.
+   */
+  const sourceHeld = async () => {
+    if (oldLock) return oldLock.held();
+    if (!ctx.source || resolve(ctx.source.root) !== oldRoot || isClosed(ctx.source)) return;
+    if (ctx.source.mode !== "read-write" && !lockLost(ctx.source) && lockSure(ctx.source)) return;
+    if (!(await holdsLibrary(ctx.source))) throw new MoveVerificationError(["library.json"], 1, VERIFICATION_FAILED);
+  };
   /** Writes in the old folder stay inside it; with a split, only library.json and Projects/<moved>/ may be touched. */
   const oldWrite = async (rel: string, data: string, mode?: number) => {
     if (rec.split && rel !== "library.json" && rel !== KEPT_WARNINGS_FILE && !sw.movedFolders.some((f) => rel.startsWith(`${f}/`))) throw new PathEscapeError(rel);
     const p = abs(oldRoot, rel);
     await assertContained(oldRoot, p);
-    await writeFileAtomic(p, data, mode === undefined ? {} : { mode });
+    await writeFileAtomic(p, data, { ...(mode === undefined ? {} : { mode }), [beforePlace]: sourceHeld });
   };
 
   // The old copy is marked first, so it can never be opened read-write after the switch began.
   // Written only under the old copy's lock (R247 c): the source's, when this process has it open; otherwise its own,
   // taken for this step and released after it (refused when another holds it).
   await step("mark-old", async () => {
-    if (ctx.oldLockHeld || (ctx.source && resolve(ctx.source.root) === oldRoot && ctx.source.mode === "read-write" && !isClosed(ctx.source))) return markOld();
-    await takeOldCopyLock(oldRoot, deps);
+    await sourceHeld();
+    if (oldLock || (ctx.source && resolve(ctx.source.root) === oldRoot && ctx.source.mode === "read-write" && !isClosed(ctx.source))) return markOld();
+    const own = (oldLock = await takeOldCopyLock(oldRoot, deps));
     try {
+      const changed = await changedSinceCopied(rec, j);
+      if (changed.length > 0) throw new MoveVerificationError(changed.slice(0, MAX_LISTED), changed.length, VERIFICATION_FAILED);
       await markOld();
     } finally {
-      await releaseLock(oldRoot, deps);
+      oldLock = undefined;
+      await own.release();
     }
   });
   await ctx.afterMarkOld?.();

@@ -211,7 +211,10 @@ export class AuditStore {
   /** Seals and durably appends one event. Returns an undo that removes it again. */
   async append(
     input: AuditInput,
+    /** Awaited directly before the line is written; a throw writes nothing (a marker's step, the lock: FR-1151). */
     onPlan?: (u: AppendUndo) => Promise<void>,
+    /** FR-1151: see `appendDurable`. */
+    mayUndo?: () => Promise<boolean>,
   ): Promise<{ event: AuditEvent; undo: () => Promise<void> }> {
     const event = sealEvent(stripUndefined(input), this.head);
     if (seams.failAuditAppendFor !== undefined && seams.failAuditAppendFor === input.projectId) {
@@ -236,7 +239,7 @@ export class AuditStore {
       await appendDurable(path, line.slice(0, line.length >> 1), undefined, onPlan);
       throw new SimulatedCrash("simulated crash while writing an audit line");
     }
-    const u = await appendDurable(path, `${JSON.stringify(event)}\n`, undefined, onPlan);
+    const u = await appendDurable(path, `${JSON.stringify(event)}\n`, undefined, onPlan, mayUndo);
     this.head = { seq: event.seq, hash: event.hash };
     return {
       event,

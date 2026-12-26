@@ -25,6 +25,7 @@ import { HALF_PLACE, placePhoto } from "../extract/place-testing.js";
 import { createLibrary, type Library } from "../library.js";
 import { HttpClient } from "../lookup/index.js";
 import type { Repo } from "../repo/repo.js";
+import { ReadOnlyLibraryError } from "../repo/errors.js";
 import { WatchRegisterUnwritableError } from "../repo/watch-register.js";
 import { openTestRepo } from "../repo/testing.js";
 import { ownTempPlace, type OwnTempPlace } from "../working-copies-testing.js";
@@ -5382,6 +5383,28 @@ describe("FR-845: a watched folder asks the rules again about the files they ref
     expect(more[0]).toBeGreaterThan(0);
     expect(new Set(more).size, JSON.stringify(more)).toBe(1);
     expect(repo.listSourceIds(p.id)).toHaveLength(names.length);
+  }, 40_000);
+
+  it("no answer from the drive about the library's lock as a file comes in (FR-1151): no problem of the file, which comes in a little later", async () => {
+    const p = await project();
+    const real = createAttach({ repo, http });
+    const core = (repo as unknown as { core: { serial: () => Promise<never> } }).core;
+    const outcomes: string[] = [];
+    const attach: Attach = {
+      attachFiles: async (...a) => {
+        if (outcomes.length === 0) vi.spyOn(core, "serial").mockRejectedValueOnce(new ReadOnlyLibraryError());
+        const o = await real.attachFiles(...a);
+        outcomes.push(...o.map((x) => x.outcome));
+        return o;
+      },
+    };
+    const { w, events } = start(p, { ...NO_LOOK, attach });
+    await w.ready;
+    await putPdf("a.pdf");
+    await until(() => outcomes.length === 2, 15_000, () => JSON.stringify([outcomes, w.status().counts, listed(w)]));
+    await until(() => w.status().counts.cameIn === 1, 5_000);
+    expect([outcomes[0], told(events, "a.pdf"), listed(w)]).toEqual(["failed", ["imported"], []]);
+    expect(repo.listSourceIds(p.id)).toHaveLength(1);
   }, 40_000);
 
   it("a project without identifiable information: a file refused for the protocol number comes in once the number is there, with no legal basis asked for", async () => {
