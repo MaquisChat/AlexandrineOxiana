@@ -1,0 +1,211 @@
+"""FR-1051: no speech is lost without a word, and the lines of a transcript lie where their words are.
+
+The stand-in speech model behaves like the real one where it matters here: it picks ONE language for each stretch of 30
+seconds and writes nothing for a turn in another language. The sound is made here: a turn is a tone, its pitch says the
+language. The stand-in voice filter gives the loud stretches."""
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from ao_worker import sound, transcribe
+from ao_worker.jobs import Job, JobCancelled, JobContext
+
+RATE = transcribe.SAMPLE_RATE
+PITCH = {"en": 400, "de": 800, "xx": 1600}  # xx: a sound that the voice filter takes for speech and that has no words
+
+
+def talk(seconds: float, turns: list[tuple[float, float, str]]) -> np.ndarray:
+    t = np.arange(int(seconds * RATE)) / RATE
+    wave = np.zeros(len(t))
+    for a, b, lang in turns:
+        on = (t >= a) & (t < b)
+        wave[on] = 0.5 * np.sin(2 * np.pi * PITCH[lang] * t[on])
+    return (wave * 32767).astype(np.int16)
+
+
+def turns_in(audio: np.ndarray) -> list[tuple[float, float, str]]:
+    """The turns in the sound, to a tenth of a second."""
+    step = RATE // 10
+    out: list[tuple[float, float, str]] = []
+    for i in range(len(audio) // step):
+        part = audio[i * step:(i + 1) * step]
+        if np.abs(part).max() < 0.1:
+            continue
+        pitch = np.argmax(np.abs(np.fft.rfft(part))) * 10
+        lang = min(PITCH, key=lambda k: abs(PITCH[k] - pitch))
+        if out and out[-1][2] == lang and abs(out[-1][1] - i / 10) < 0.01:
+            out[-1] = (out[-1][0], (i + 1) / 10, lang)
+        else:
+            out.append((i / 10, (i + 1) / 10, lang))
+    return out
+
+
+def loudest_language(turns) -> str:
+    spoken = [t for t in turns if t[2] != "xx"]
+    if not spoken:
+        return "en"
+    return max(("en", "de"), key=lambda k: sum(b - a for a, b, lang in spoken if lang == k))
+
+
+class Interpreter:
+    """The stand-in speech model. `calls`: what it was asked for, with the length of the sound."""
+
+    def __init__(self):
+        self.calls: list[dict] = []
+
+    def detect_language(self, audio):
+        return loudest_language(turns_in(audio)), 0.99, []
+
+    def transcribe(self, audio, language=None, multilingual=False, **how):
+        self.calls.append({"seconds": len(audio) / RATE, "language": language, "multilingual": multilingual, **how})
+        found = turns_in(audio)
+        first = language or loudest_language([t for t in found if t[0] < 30])
+
+        def lines():
+            for w in range(0, int(len(audio) / RATE) + 1, 30):
+                here = [t for t in found if w <= t[0] < w + 30]
+                chosen = loudest_language(here) if multilingual else first
+                for a, b, lang in here:
+                    if lang == chosen:
+                        yield line(a, b, f"{lang} words")
+
+        return lines(), SimpleNamespace(language=first)
+
+
+def line(start, end, text, words=None, **numbers):
+    return SimpleNamespace(**{"start": start, "end": end, "text": text, "avg_logprob": -0.2, "no_speech_prob": 0.01,
+                              "compression_ratio": 1.2, "words": words, **numbers})
+
+
+@pytest.fixture
+def write(monkeypatch, tmp_path):
+    """The lines, the result's meta and the progress of a transcription of the sound by the model."""
+
+    def run(samples, model, regions=None, on_progress=None, **params):
+        monkeypatch.setattr(sound, "read_sound", lambda _p, _c: samples)
+        monkeypatch.setattr(transcribe, "speech_regions", lambda a: regions if regions is not None else [(x, y) for x, y, _ in turns_in(a)])
+        monkeypatch.setattr(transcribe, "_load_model", lambda *_a: model)
+        src = tmp_path / "in.wav"
+        src.write_bytes(b"RIFF")
+        job = Job("j-1", "audio.transcribe", str(src), str(tmp_path / "out"), {"model": "tiny", "returnText": True, **params})
+        ctx = JobContext(job)
+        steps: list[float] = []
+        told = ctx.progress
+
+        def progress(value):
+            steps.append(value)
+            told(value)
+            if on_progress:
+                on_progress(job, value)
+
+        ctx.progress = progress  # type: ignore[method-assign]
+        result = transcribe.run(job, ctx)
+        return SimpleNamespace(lines=json.loads(result["texts"]["segments.json"]), meta=result["meta"], steps=steps)
+
+    return run
+
+
+def spans(lines) -> list[tuple[float, float, str]]:
+    return [(s["start"], s["end"], s["lang"]) for s in lines]
+
+
+# ---------- speech that got no text is read once more ----------
+
+INTERVIEW = [(0.0, 11.0, "de"), (11.5, 20.0, "en"), (20.5, 29.5, "de"), (30.0, 40.0, "de"), (40.5, 49.0, "en"), (49.5, 59.0, "de")]
+
+
+def test_the_turns_of_the_other_language_are_read_once_more_and_labelled_with_their_own(write):
+    model = Interpreter()
+    got = write(talk(60, INTERVIEW), model)
+    assert spans(got.lines) == INTERVIEW
+    assert [s["text"] for s in got.lines] == [f"{lang} words" for _, _, lang in INTERVIEW]
+    assert got.meta["detectedLanguages"] == ["de", "en"]
+    assert [round(c["seconds"], 1) for c in model.calls] == [60.0, 8.5, 8.5]
+    assert got.steps == sorted(got.steps)
+
+
+def test_a_recording_in_one_language_is_read_once(write):
+    model = Interpreter()
+    turns = [(0.0, 11.0, "en"), (12.0, 13.5, "xx"), (14.0, 29.0, "en")]  # 1.5 s without text: too short to be read again
+    got = write(talk(30, turns), model)
+    assert spans(got.lines) == [turns[0], turns[2]]
+    assert len(model.calls) == 1
+
+
+def test_a_language_that_a_person_named_is_used_for_the_second_reading_too(write):
+    model = Interpreter()
+
+    class LosesTheFirstTurn(Interpreter):
+        def transcribe(self, audio, **how):
+            lines, info = super().transcribe(audio, **how)
+            return (iter(list(lines)[1:]) if len(self.calls) == 1 else lines), info
+
+    model = LosesTheFirstTurn()
+    turns = [(0.0, 11.0, "de"), (12.0, 20.0, "de")]
+    got = write(talk(21, turns), model, language="de")
+    assert spans(got.lines) == turns
+    assert [c["language"] for c in model.calls] == ["de", "de"]
+    assert got.meta["detectedLanguages"] == ["de"]
+
+
+def test_a_stretch_that_has_no_text_the_second_time_either_is_not_read_a_third_time(write):
+    model = Interpreter()
+    turns = [(0.0, 11.0, "en"), (12.0, 20.0, "xx"), (21.0, 29.0, "en")]
+    got = write(talk(30, turns), model)
+    assert spans(got.lines) == [turns[0], turns[2]]
+    assert len(model.calls) == 2
+
+
+def test_a_long_stretch_is_read_in_pieces_of_30_seconds_at_most(write):
+    model = Interpreter()
+    turns = [(0.0, 5.0, "de"), (5.0, 75.0, "xx"), (75.0, 80.0, "de")]
+    write(talk(80, turns), model)
+    assert len(model.calls) in (4, 5)
+    assert all(c["seconds"] <= 30.01 for c in model.calls[1:])
+    assert abs(sum(c["seconds"] for c in model.calls[1:]) - 70) < 0.2
+
+
+def test_the_lines_of_the_second_reading_stay_inside_their_stretch(write):
+    class Overruns(Interpreter):
+        def transcribe(self, audio, **how):
+            lines, info = super().transcribe(audio, **how)
+            if len(self.calls) > 1:
+                word = lambda a, b, w: SimpleNamespace(start=a, end=b, word=w, probability=0.9)  # noqa: E731
+                lines = [line(-0.5, 4.0, "one two", [word(-0.5, 1.0, " one"), word(1.0, 4.0, " two")]),
+                         line(4.0, 30.0, "three", [word(4.0, 30.0, " three")]), line(29.0, 30.0, "invented")]
+            return iter(lines), info
+
+    got = write(talk(30, INTERVIEW[:3]), Overruns())
+    assert spans(got.lines) == [(0.0, 11.0, "de"), (11.5, 15.5, "en"), (15.5, 20.0, "en"), (20.5, 29.5, "de")]
+    assert [(w["start"], w["end"]) for s in got.lines[1:3] for w in s["words"]] == [(11.5, 12.5), (12.5, 15.5), (15.5, 20.0)]
+
+
+def test_the_second_reading_ends_when_its_time_is_used_up(write, monkeypatch, caplog):
+    caplog.set_level("INFO", logger="ao_worker")
+    clock = iter(range(0, 10**9, 1000))
+    monkeypatch.setattr(transcribe, "_now", lambda: next(clock))  # every look at the clock is 1000 s later
+    model = Interpreter()
+    turns = [(float(k * 10), k * 10 + 9.0, "xx" if k % 2 else "en") for k in range(40)]
+    got = write(talk(400, turns), model)
+    assert 1 < len(model.calls) < 10
+    assert [s for s in spans(got.lines)] == [t for t in turns if t[2] == "en"]
+    assert any("left unread" in r.getMessage() for r in caplog.records)
+
+
+def test_a_cancel_is_noticed_before_each_stretch_of_the_second_reading(write):
+    class Cancels(Interpreter):
+        job = None
+
+        def transcribe(self, audio, **how):
+            if len(self.calls) == 1:
+                self.job.cancel_event.set()
+            return super().transcribe(audio, **how)
+
+    model = Cancels()
+    with pytest.raises(JobCancelled):
+        write(talk(60, INTERVIEW), model, on_progress=lambda job, _v: setattr(model, "job", job))
+    assert len(model.calls) == 2
