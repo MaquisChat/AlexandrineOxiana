@@ -733,6 +733,16 @@ describe("what a book and a chapter appeared in (FR-1038)", () => {
     }
   });
 
+  it("what Crossref says an article or a chapter stands in is no series, where OpenAlex calls the work a book", async () => {
+    for (const [type, name] of [["journal-article", "Upland Studies"], ["book-chapter", BOOK]] as const) {
+      for (const sources of [["crossref", "openalex"], ["openalex", "crossref"]] as const) {
+        const m = await both(cr(type, [name]), oa("book", null), [...sources]);
+        expect([type, sources[0], m.container, m.collectionTitle]).toEqual([type, sources[0], name, undefined]);
+        await rm(join(tmp, "Lib"), { recursive: true, force: true });
+      }
+    }
+  });
+
   it("a series that no service gives a book for is kept once, as the series; a whole book stands in nothing", async () => {
     const series = { display_name: SERIES, type: "book series" };
     for (const [c, o, type, container] of [

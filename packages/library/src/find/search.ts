@@ -495,7 +495,8 @@ function bookAndSeries(m: WorkCandidate, a: WorkCandidate, b: WorkCandidate): Wo
   const [cr, oa] = only(a, "crossref") ? [a, b] : [b, a];
   if (!only(cr, "crossref") || !only(oa, "openalex") || !cr.container) return m;
   const isSeries = !!oa.collectionTitle && sameLetters(cr.container, oa.collectionTitle);
-  if (!isSeries && m.type !== "book") return m;
+  // Only where Crossref's own kind is no other: an article's journal or a chapter's book is no series of OpenAlex's "book".
+  if (!isSeries && (m.type !== "book" || (cr.type !== "book" && cr.type !== "other"))) return m;
   const { container: _c, collectionTitle: known, ...rest } = m;
   const book = m.type === "book" ? undefined : (cr.collectionTitle ?? oa.container);
   // An article's journal stays what it appeared in, whatever OpenAlex calls it.

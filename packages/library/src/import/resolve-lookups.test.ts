@@ -114,6 +114,14 @@ describe("an article's own DOI (FR-1038)", () => {
   });
 });
 
+describe("a word that only the file's name writes as one (FR-1038)", () => {
+  it("is not cut, although the title inside the file cuts it", async () => {
+    crossref.set(DOI, article({ title: ["Latin<i>x</i> Lives in Upland Towns"] }));
+    const r = await resolve(await pdf({ name: "Okafor - 2019 - Latinx Lives in Upland Towns.pdf", title: "Latin x Lives in Upland Towns", lines: ["Amara Okafor", `https://doi.org/${DOI}`] }));
+    expect(r.candidates.map((c) => c.title)).toEqual(["Latinx Lives in Upland Towns"]);
+  });
+});
+
 /** A work as OpenAlex's search of works gives it. */
 const found = (o: { title: string; by: string[]; year: number; type?: string; doi?: string }) => ({
   id: "https://openalex.org/W1",

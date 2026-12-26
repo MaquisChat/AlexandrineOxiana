@@ -489,6 +489,19 @@ describe("lookupIsbn", () => {
     agent.assertNoPendingInterceptors();
   });
 
+  it("a lookup that is stopped while its work's authors are read ends with the stop, not with a record (FR-1038)", async () => {
+    const stop = new AbortController();
+    edition(byWork);
+    openlibrary()
+      .intercept({ path: "/works/OL3000001W.json", method: "GET" })
+      .reply(() => {
+        stop.abort(new Error("stopped by the test"));
+        return { statusCode: 200, data: JSON.stringify({ authors: [] }), responseOptions: JSON_HEADERS };
+      });
+    await expect(lookupIsbn(ISBN, ctx(client(), undefined, { signal: stop.signal }))).rejects.toThrow("stopped by the test");
+    agent.assertNoPendingInterceptors();
+  });
+
   it("the work is asked for under the same rules as its edition (FR-1038)", async () => {
     edition(byWork);
     workBy();
@@ -668,6 +681,9 @@ describe("titles and names are stored as plain text (FR-1038)", () => {
     // Words that stand apart in the own title stay apart, and a blank of the service's own stays.
     expect(read("Rivers,<b>Roads</b> of the<i>Hamra</i>", "Rivers, Roads of the Hamra")).toBe("Rivers, Roads of the Hamra");
     expect(read("Race &amp;<i>Class</i>&amp;<b>Gender</b>", "Race & Class & Gender")).toBe("Race & Class & Gender");
+    // A small letter before a capital at the tag: a file's title that lost its blanks as the service's did is no witness.
+    expect(read("The Upland<i>Hamra</i>Trade", "The UplandHamraTrade")).toBe("The Upland Hamra Trade");
+    expect(read("The Upland<i>Hamra</i>Trade of Latin<i>x</i> Towns", "The UplandHamraTrade of Latinx Towns")).toBe("The Upland Hamra Trade of Latinx Towns");
     expect(read("Now Here", "Nowhere")).toBe("Now Here");
     expect(mapOpenAlex({ title: "Latin<i>x</i> Workers" }, "Latinx")?.title).toBe("Latinx Workers");
   });
@@ -675,6 +691,12 @@ describe("titles and names are stored as plain text (FR-1038)", () => {
   it("a tag inside a person's name adds no blank", () => {
     expect(mapCrossref({ title: ["Upland Roads"], author: [{ given: "Joan", family: "M<scp>c</scp>Rivers" }] }, "10.1/x")!.creators).toEqual([{ given: "Joan", family: "McRivers", role: "author" }]);
     expect(mapOpenAlex({ title: "Upland Roads", authorships: [{ author: { display_name: "Joan M<scp>c</scp>Rivers" } }] })!.creators).toEqual([{ given: "Joan", family: "McRivers", role: "author" }]);
+  });
+
+  it("a tag inside a person's name adds no blank in Open Library's names either", async () => {
+    openlibrary().intercept({ path: `/isbn/${ISBN}.json`, method: "GET" }).reply(200, JSON.stringify({ title: "Upland Roads", authors: [{ key: "/authors/OL2000006A" }] }), JSON_HEADERS);
+    openlibrary().intercept({ path: "/authors/OL2000006A.json", method: "GET" }).reply(200, JSON.stringify({ name: "Joan M<scp>c</scp>Rivers" }), JSON_HEADERS);
+    expect((await lookupIsbn(ISBN, ctx(client())))!.creators).toEqual([{ given: "Joan", family: "McRivers", role: "author" }]);
   });
 
   it("MathML goes, its signs stay", () => {

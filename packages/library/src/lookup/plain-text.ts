@@ -47,6 +47,12 @@ const MARK = "\uE000";
 /** Most parts of one word that tags have cut it into. */
 const MAX_PARTS = 8;
 
+/**
+ * Whether `a` and `b`, parted by a tag only, may be one word. Not where a small letter meets a capital: a file's own title
+ * may have lost its blanks as Crossref's did ("The ChineseHukouSystem"), so it proves nothing there.
+ */
+const mayBeOne = (a: string, b: string) => /[\p{L}\p{M}\p{N}]$/u.test(a) && /^[\p{L}\p{N}]/u.test(b) && !(/\p{Ll}\p{M}*$/u.test(a) && /^\p{Lu}/u.test(b));
+
 /** The marks as blanks, but none within a word that `known` writes as one ("Latin<i>x</i>" beside "Latinx"). */
 function withBlanks(s: string, known: ReadonlySet<string>): string {
   const whole = (parts: string[]): string => {
@@ -54,7 +60,7 @@ function withBlanks(s: string, known: ReadonlySet<string>): string {
     for (let i = 0; i < parts.length; ) {
       // Only letters and digits make one word ("Race &<i>Class</i>" is no "class").
       let n = 1;
-      while (n < MAX_PARTS && i + n < parts.length && /[\p{L}\p{M}\p{N}]$/u.test(parts[i + n - 1]!) && /^[\p{L}\p{N}]/u.test(parts[i + n]!)) n++;
+      while (n < MAX_PARTS && i + n < parts.length && mayBeOne(parts[i + n - 1]!, parts[i + n]!)) n++;
       while (n > 1 && !known.has(normalizeTitle(parts.slice(i, i + n).join("")))) n--;
       out.push(parts.slice(i, i + n).join(""));
       i += n;

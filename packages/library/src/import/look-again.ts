@@ -413,10 +413,12 @@ async function run(repo: Repo, http: HttpClient, projectId: string, entryId: str
   // 4. Ask, one lookup after another and each of its services one after another in its chain's order (the first that
   // finds it ends the lookup, as the chain does), only the left-out services (LookupCancelledError: the closing cut it,
   // nothing written).
+  // FR-1038: the answers are read by the item's own title, as at the import (never sent).
+  const ownTitle = sf.source.title.variants.map((v) => v.value).join(" ");
   const answered = new Map<Plan, Answered>();
   const found: LookupResult[] = [];
   for (const p of toAsk) {
-    const a = await askByService(p, ctx, sendAllowed);
+    const a = await askByService(p, { ...ctx, ownTitle }, sendAllowed);
     answered.set(p, a);
     if (a.kind === "found") found.push(...a.results);
   }

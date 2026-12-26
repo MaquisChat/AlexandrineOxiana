@@ -276,6 +276,22 @@ describe("lookUpAgain: what is found is appended; the record does not change (R5
     expect(JSON.stringify(await repo.getSource(p.id, e!.sourceId!))).not.toContain(FIXTURE_DOI);
   });
 
+  it("a word that the item's own title writes as one is not cut where the service's title holds a tag in it (FR-1038)", async () => {
+    const p = await project();
+    const http = client();
+    answers["api.crossref.org"] = () => WAIT_60;
+    answers["api.openalex.org"] = () => NO_RESULTS;
+    const [e] = await attached(p, http, [buildPdf({ title: "Latinx Lives", lines: ["Latinx Lives", "https://doi.org/10.5555/ao.again.lives"] })]);
+    expect(e!.leftOut!.map((l) => l.identifier)).toEqual(["doi:10.5555/ao.again.lives"]);
+    now += 16 * MIN;
+    sent = [];
+    answers["api.crossref.org"] = () => ({ statusCode: 200, data: JSON.stringify({ message: { DOI: "10.5555/ao.again.lives", type: "journal-article", title: ["Latin<i>x</i> Lives"] } }) });
+    expect(await lookUpAgain(repo, http, p.id, e!.id, { by: "researcher", now: new Date(now) })).toMatchObject({ done: true, found: 1 });
+    expect(((await entry(p, e!.id)).candidates as Array<{ title: string }>).map((c) => c.title)).toEqual(["Latinx Lives"]);
+    expect(sent).toHaveLength(1);
+    expect(decodeURIComponent(sent[0]!)).not.toContain("Latinx"); // the item's title is only read with, never sent
+  });
+
   it("nothing found: outcome \"nothing\", the entry's sentence says so, no candidate added", async () => {
     const p = await project();
     const http = client();
