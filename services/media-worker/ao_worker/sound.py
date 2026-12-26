@@ -12,6 +12,7 @@ from __future__ import annotations
 import io
 import logging
 import time
+from itertools import islice, takewhile
 from typing import Callable
 
 log = logging.getLogger("ao_worker.sound")
@@ -23,9 +24,15 @@ SLACK_SEC = 0.25
 MAX_SILENCE_SEC = 2 * 3600
 # A stretch of wrong time stamps is known by the right ones that come after it; looked for in so many changes.
 LOOK_AHEAD = 50
-# The reading ends when nothing but damage has come for so long, or when the file cannot be read on after so many tries.
+# A change of the time stamps that is turned back within so many seconds was a wrong one, whatever the right one is.
+SOON_SEC = 5
+# The reading ends when nothing but damage has come for so long, or after so many errors at one place of the file. (The
+# library takes 32 KB at a time, and there can be an error for each small piece in them.)
 MAX_DAMAGE_SEC = 300
-MAX_READ_ERRORS = 100
+MAX_READ_ERRORS = 3000
+# Forms without time stamps of their own. The library counts the time from the pieces, at the rate of the first one, which
+# is wrong after a join; here only the length of the damaged pieces is counted.
+WITHOUT_STAMPS = ("aac", "ac3", "dts", "eac3", "loas", "mp3")
 # A mix below this level (root mean square of full scale; -54 dB) is nearly silent. A channel is taken in its place when it
 # is so many times louder: then the channels cancelled each other.
 NEARLY_SILENT = 0.002
@@ -38,41 +45,79 @@ class NoSound(Exception):
 
 class _File:
     """The open file, as the media library reads it. The library gets no path to open and no protocol to open one with, so
-    a play list or a script in a recording's clothes reads no other file and makes no request (FR-877)."""
+    a play list or a script in a recording's clothes reads no other file and makes no request (FR-877). `begin`: the
+    library sees the file from this byte on. `next`: where a joined file begins that has to be opened on its own."""
 
-    def __init__(self, file, check_cancelled: Callable[[], None]):
+    def __init__(self, file, check_cancelled: Callable[[], None], begin: int = 0):
         self.name = file.name  # the library looks at the ending of the name when it guesses the form
-        self.seek, self.tell = file.seek, file.tell
-        self._read, self._check = file.read, check_cancelled
+        self._file, self._check, self._begin = file, check_cancelled, begin
+        self.next: int | None = None
+        file.seek(begin)
+
+    def seek(self, to: int, whence: int = 0) -> int:
+        return self._file.seek(to + self._begin if whence == 0 else to, whence) - self._begin
+
+    def tell(self) -> int:
+        return self._file.tell() - self._begin
 
     def read(self, size: int) -> bytes:
         self._check()
-        return self._read(size)
+        return self._file.read(size)
+
+    def find_next_ogg(self, after: int) -> bool:
+        """Whether a joined Ogg file begins behind this byte; `next` is then its place. Its first page has the version 0,
+        the mark of a beginning and the time 0."""
+        back, size = self.tell(), 1 << 20
+        at = after + 1
+        while True:
+            self.seek(at)
+            data = self.read(size)
+            i = data.find(b"OggS\0")
+            while 0 <= i <= len(data) - 14:
+                if data[i + 5] & 2 and data[i + 6:i + 14] == bytes(8):
+                    self.next = self._begin + at + i
+                    return True
+                i = data.find(b"OggS\0", i + 1)
+            if len(data) < size:
+                self.seek(back)
+                return False
+            at += size - 13  # a page's head can lie across two pieces
 
 
-def _packets(container, stream, count: dict):
-    """The packets of the sound up to the end of the file; a place that cannot be read is passed over."""
+def _packets(container, stream, source: _File, count: dict):
+    """The packets of the sound up to the end of the file; a place that cannot be read is passed over. The library cannot
+    go on with a joined Ogg file whose sound has another form: the reading ends at its beginning, `source.next`."""
     import av
 
-    errors = 0
+    errors = place = read_to = 0
+    joined = container.format.name == "ogg"  # whether a joined file can still come
     while True:
         try:
             for packet in container.demux(stream):
                 if packet.size:  # an empty one tells the decoder that the file has ended
                     errors = 0
+                    place = place if packet.pos is None else packet.pos
                     yield packet
             return
-        except av.error.FFmpegError:
+        except (av.error.FFmpegError, IndexError) as e:  # IndexError: PyAV, when damage looked like a new stream
             count["unreadable"] += 1
-            errors += 1
+            if joined and isinstance(e, av.error.PatchWelcomeError):
+                if source.find_next_ogg(place):
+                    return
+                joined = False
+            errors = errors + 1 if source.tell() <= read_to else 1
+            read_to = max(read_to, source.tell())
             if errors >= MAX_READ_ERRORS:
                 return
 
 
-def _silences(changes: list[tuple[int, float]], stated: float | None) -> list[tuple[int, int]]:
+def _silences(changes: list[tuple[int, float]], stated: float | None, read: int) -> list[tuple[int, int]]:
     """(sample, number of samples) of the silences to put in. `changes`: from this sample on, the time stamps are so many
-    seconds ahead of the samples read. A clock that goes back (joined files) is read on from where it was; so is one that
-    jumps further than the file's stated length or than MAX_SILENCE_SEC, and a stretch after which the clock is right again."""
+    seconds ahead of the samples read; `read`: the number of samples. A clock that goes back (joined files) is read on from
+    where it was; so is one after whose jump the sound would not fit in the file's stated length or in MAX_SILENCE_SEC. A
+    change is passed over when the clock is right again after it, or when it is turned back within SOON_SEC."""
+    # A file that holds more sound than it states (joined files state the length of the first) limits only the jump's place.
+    fits = stated is not None and read / SAMPLE_RATE <= stated + 1
     out: list[tuple[int, int]] = []
     ahead = 0.0  # the silence put in so far
     correction = 0.0  # what the file's clock is wrong by
@@ -83,7 +128,12 @@ def _silences(changes: list[tuple[int, float]], stated: float | None) -> list[tu
             continue
         if any(abs(later + correction - ahead) <= SLACK_SEC for _, later in changes[i + 1:i + 1 + LOOK_AHEAD]):
             continue
-        if jump < 0 or offset > MAX_SILENCE_SEC or (stated is not None and at / SAMPLE_RATE + offset > stated + 1):
+        until = at + SOON_SEC * SAMPLE_RATE
+        soon = [x + correction for _, x in takewhile(lambda c: c[0] <= until, islice(changes, i + 1, None))]  # noqa: B023
+        if any(x < offset - SLACK_SEC if jump > 0 else x > ahead for x in soon):
+            continue
+        too_long = stated is not None and (read if fits else at) / SAMPLE_RATE + offset > stated + 1
+        if jump < 0 or offset > MAX_SILENCE_SEC or too_long:
             correction -= jump
             continue
         out.append((at, round(jump * SAMPLE_RATE)))
@@ -137,61 +187,88 @@ def _read(path: str, check_cancelled: Callable[[], None], apart: bool = False):
         for f in frames:
             raw.write(f.to_ndarray().tobytes())
 
-    with open(path, "rb") as file, av.open(_File(file, check_cancelled), mode="r", metadata_errors="ignore",
-                                           container_options={"protocol_whitelist": "none"}) as container:
-        if not container.streams.audio or container.streams.audio[0].codec_context is None:
-            raise NoSound()
-        stream = container.streams.audio[0]
-        channels = stream.codec_context.channels
-        layout = stream.codec_context.layout.name if apart else "mono"
-        begin = None if container.start_time is None else container.start_time / av.time_base
-        stated = None if container.duration is None else container.duration / av.time_base
-        to_mono = resampler()
+    with open(path, "rb") as file:
+        source: _File | None = _File(file, check_cancelled)
+        layout = None  # that of the first part
+        stated: float | None = 0.0
         clock = 0.0  # the end of the sound read so far, by its number of samples
         ahead = 0.0  # what the time stamps are ahead of it
-
-        def take(frames) -> None:
-            nonlocal begin, to_mono, clock, ahead
-            for frame in frames:
-                if frame.pts is not None:
-                    stamp = float(frame.pts * stream.time_base)
-                    begin = stamp if begin is None else begin
-                    if abs(stamp - begin - clock - ahead) > SLACK_SEC:
-                        ahead = stamp - begin - clock
-                        changes.append((round(clock * SAMPLE_RATE), ahead))
-                clock += frame.samples / frame.sample_rate
-                frame.pts = None
-                try:
-                    put(to_mono.resample(frame))
-                except ValueError:  # joined files: the form of the sound has changed
-                    put(to_mono.resample(None))
-                    to_mono = resampler()
-                    put(to_mono.resample(frame))
-
-        last_sound = time.monotonic()
-        for packet in _packets(container, stream, count):
-            check_cancelled()
+        while source is not None:  # one turn for each part that the library has to open on its own
             try:
-                frames = packet.decode()
+                container = av.open(source, mode="r", metadata_errors="ignore", container_options={"protocol_whitelist": "none"})
             except av.error.FFmpegError:
-                count["damaged"] += 1
-                if time.monotonic() - last_sound > MAX_DAMAGE_SEC:
-                    break
+                if layout is None:
+                    raise
+                count["unreadable"] += 1
+                source = _File(file, check_cancelled, source.next) if source.find_next_ogg(0) else None
                 continue
-            if frames:
+            with container:
+                if not container.streams.audio or container.streams.audio[0].codec_context is None:
+                    if layout is None:
+                        raise NoSound()
+                    break
+                stream = container.streams.audio[0]
+                if layout is None:
+                    channels = stream.codec_context.channels
+                    layout = stream.codec_context.layout.name if apart else "mono"
+                joined_at = clock + ahead
+                begin = None if container.start_time is None else container.start_time / av.time_base
+                stated = None if container.duration is None or stated is None else joined_at + container.duration / av.time_base
+                has_stamps = container.format.name not in WITHOUT_STAMPS
+                damaged_sec = 0.0
+                to_mono = resampler()
+
+                def take(frames) -> None:
+                    nonlocal begin, to_mono, clock, ahead
+                    for frame in frames:
+                        pts, frame.pts = frame.pts, None
+                        try:
+                            try:
+                                put(to_mono.resample(frame))
+                            except ValueError:  # joined files: the form of the sound has changed
+                                put(to_mono.resample(None))
+                                to_mono = resampler()
+                                put(to_mono.resample(frame))
+                        except (av.error.FFmpegError, ValueError):  # damage that decodes to an impossible form
+                            count["damaged"] += 1
+                            to_mono = resampler()
+                            continue
+                        now = damaged_sec
+                        if has_stamps and pts is not None:
+                            stamp = float(pts * stream.time_base)
+                            begin = stamp if begin is None else begin
+                            now = joined_at + stamp - begin - clock
+                        if (pts is not None or not has_stamps) and abs(now - ahead) > SLACK_SEC:
+                            ahead = now
+                            changes.append((round(clock * SAMPLE_RATE), ahead))
+                        clock += frame.samples / frame.sample_rate
+
                 last_sound = time.monotonic()
-                take(frames)
-        try:
-            take(stream.codec_context.decode(None))
-        except av.error.FFmpegError:
-            count["damaged"] += 1
-        put(to_mono.resample(None))
+                for packet in _packets(container, stream, source, count):
+                    check_cancelled()
+                    try:
+                        frames = packet.decode()
+                    except av.error.FFmpegError:
+                        count["damaged"] += 1
+                        damaged_sec += float((packet.duration or 0) * packet.time_base)
+                        if time.monotonic() - last_sound > MAX_DAMAGE_SEC:
+                            break
+                        continue
+                    if frames:
+                        last_sound = time.monotonic()
+                        take(frames)
+                try:
+                    take(stream.codec_context.decode(None))
+                except av.error.FFmpegError:
+                    count["damaged"] += 1
+                put(to_mono.resample(None))
+            source = None if source.next is None else _File(file, check_cancelled, source.next)
 
     check_cancelled()
     samples = np.frombuffer(raw.getbuffer(), dtype=np.int16).reshape(-1, channels if apart else 1)
     if not len(samples):
         raise NoSound()
-    silences = _silences(changes, stated)
+    silences = _silences(changes, stated, len(samples))
     if silences:
         whole = np.zeros((len(samples) + sum(n for _, n in silences), samples.shape[1]), dtype=np.int16)
         begins = [0, *(min(at, len(samples)) for at, _ in silences), len(samples)]

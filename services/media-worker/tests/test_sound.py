@@ -208,6 +208,58 @@ def test_a_damaged_second_is_passed_over_and_the_rest_keeps_its_times(tmp_path, 
     assert tones_in(audio) == [t for t in tones(20) if t[0] != 9.0]
 
 
+def test_a_place_that_the_library_cannot_read_does_not_end_the_reading(tmp_path, hear):
+    """70 kB of zeros, more than the media library looks through for the next page of an Ogg file: it gives an error."""
+    path = make(tmp_path / "talk.opus", "libopus", 48000, fmt="ogg", seconds=40, options={"b": "200000"})
+    data = bytearray(path.read_bytes())
+    begin = len(data) // 3
+    data[begin:begin + 70_000] = bytes(70_000)
+    path.write_bytes(data)
+    audio = hear(path)
+    assert abs(len(audio) / RATE - 40) < 0.1
+    assert tones_in(audio) == [t for t in tones(40) if not 12 < t[0] < 22]
+
+
+def test_damage_that_looks_like_a_new_stream_does_not_lose_the_recording(tmp_path, hear):
+    """One damaged byte makes a piece of sound in an FLV file a piece of a picture that the file did not announce. PyAV
+    does not know that stream and raises IndexError when it reaches the end of the file."""
+    path = make(tmp_path / "talk.flv", "aac", 44100, seconds=20)
+    data = bytearray(path.read_bytes())
+    at, places = 13, []
+    while at < len(data):
+        if data[at] == 8:  # a tag with sound
+            places.append(at)
+        at += 11 + int.from_bytes(data[at + 1:at + 4], "big") + 4
+    data[places[len(places) // 2]] = 9
+    path.write_bytes(data)
+    audio = hear(path)
+    assert abs(len(audio) / RATE - 20) < 0.1
+    assert tones_in(audio) == tones(20)
+
+
+def test_a_frame_that_cannot_be_converted_is_passed_over(tmp_path, hear, monkeypatch):
+    """A damaged packet can decode to sound of an impossible form, which no converter takes."""
+    real = av.AudioResampler
+    seen: list = []
+
+    class Refuses:
+        def __init__(self, **how):
+            self.real = real(**how)
+
+        def resample(self, frame):
+            if frame is not None and all(frame is not f for f in seen):
+                seen.append(frame)
+            if len(seen) > 100 and frame is seen[100]:
+                raise av.error.ArgumentError(22, "Invalid argument")
+            return self.real.resample(frame)
+
+    monkeypatch.setattr(av, "AudioResampler", Refuses)
+    audio = hear(make(tmp_path / "talk.mkv", "aac", 48000, seconds=20))
+    assert len(seen) > 800
+    assert abs(len(audio) / RATE - 20) < 0.1
+    assert tones_in(audio) == tones(20)
+
+
 def test_one_damaged_packet_of_an_mp3_does_not_end_the_reading(tmp_path, hear):
     # An MP3 has no time stamps of its own (they are counted from the packets), so the one or two packets are missing.
     path = make(tmp_path / "talk.mp3", "libmp3lame", 44100, layout="stereo", seconds=20)
@@ -255,6 +307,11 @@ def test_many_small_gaps_do_not_add_up(tmp_path, hear):
         assert abs(found - begins) <= 0.3
 
 
+def test_a_gap_of_less_than_half_a_second_keeps_the_times_after_it(tmp_path, hear):
+    audio = hear(make(tmp_path / "gap.mkv", "libopus", 48000, seconds=20, left_out=(5.8, 6.2)))
+    assert tones_in(audio) == tones(20)
+
+
 # ---------- files joined end to end ----------
 
 
@@ -263,6 +320,11 @@ def test_many_small_gaps_do_not_add_up(tmp_path, hear):
     ("different.mp3", dict(codec="libmp3lame", rate=22050), dict(codec="libmp3lame", rate=44100, layout="stereo")),
     ("mono-then-stereo.aac", dict(codec="aac", rate=44100, fmt="adts"), dict(codec="aac", rate=44100, layout="stereo", fmt="adts")),
     ("chain.opus", dict(codec="libopus", rate=48000, fmt="ogg"), dict(codec="libopus", rate=48000, fmt="ogg")),  # its clock starts again
+    ("mono-then-stereo.opus", dict(codec="libopus", rate=48000, fmt="ogg"), dict(codec="libopus", rate=48000, layout="stereo", fmt="ogg")),
+    ("stereo-then-mono.opus", dict(codec="libopus", rate=48000, layout="stereo", fmt="ogg"), dict(codec="libopus", rate=48000, fmt="ogg")),
+    ("44-then-48.ogg", dict(codec="vorbis", rate=44100, layout="stereo", options={"strict": "-2"}),
+     dict(codec="vorbis", rate=48000, layout="stereo", options={"strict": "-2"})),
+    ("44-then-48.aac", dict(codec="aac", rate=44100, fmt="adts"), dict(codec="aac", rate=48000, fmt="adts")),
 ])
 def test_joined_files_are_read_to_the_end(tmp_path, hear, name, first, second):
     a = make(tmp_path / f"1-{name}", seconds=10, **first)
@@ -271,6 +333,15 @@ def test_joined_files_are_read_to_the_end(tmp_path, hear, name, first, second):
     joined.write_bytes(a.read_bytes() + b.read_bytes())
     found = tones_in(hear(joined))
     assert [(round(s), pitch) for s, pitch in found] == tones(10) + [(s + 10, pitch) for s, pitch in tones(12)]
+    assert all(abs(s - round(s)) <= 0.2 for s, _ in found)
+
+
+def test_joined_ogg_files_of_different_forms_give_the_samples_of_each(tmp_path, hear):
+    mono = make(tmp_path / "mono.opus", "libopus", 48000, fmt="ogg", seconds=10)
+    stereo = make(tmp_path / "stereo.opus", "libopus", 48000, fmt="ogg", seconds=12, layout="stereo")
+    joined = tmp_path / "joined.opus"
+    joined.write_bytes(mono.read_bytes() + stereo.read_bytes() + mono.read_bytes())
+    assert np.array_equal(hear(joined), np.concatenate([hear(mono), hear(stereo), hear(mono)]))
 
 
 # ---------- wrong time stamps ----------
@@ -299,6 +370,26 @@ def test_a_jump_of_many_hours_is_not_believed_even_when_the_file_states_them(tmp
     audio = hear(path)
     assert abs(len(audio) / RATE - 20) < 0.1
     assert tones_in(audio) == tones(20)
+
+
+def test_a_jump_that_leaves_no_room_for_the_sound_after_it_is_not_believed(tmp_path, hear):
+    path = make(tmp_path / "jump.mkv", "aac", 48000, seconds=20, jump=(10.0, 9.0))
+    patched(path, b"\x44\x89\x88", 0, np.array(20000.0, dtype=">f8").tobytes())
+    audio = hear(path)
+    assert abs(len(audio) / RATE - 20) < 0.1
+    assert tones_in(audio) == tones(20)
+
+
+@pytest.mark.parametrize("changes,silence", [
+    ([(10, -3.0), (11, 5.0)], [(11, 5)]),  # seen in a Matroska file with a tenth of its bytes gone
+    ([(10, 20.0), (11, 5.0)], [(11, 5)]),
+    ([(10, 20.0), (11, 30.0), (12, 5.0)], [(12, 5)]),
+    ([(10, 5.0), (30, -30.0)], [(10, 5)]),  # a gap, and later a joined file
+    ([(10, -10.0), (30, -5.0)], [(30, 5)]),  # a joined file, and later a gap in it
+])
+def test_a_short_run_of_wrong_stamps_beside_a_gap_moves_nothing_after_it(changes, silence):
+    found = sound._silences([(at * RATE, ahead) for at, ahead in changes], 60.0, 50 * RATE)
+    assert found == [(at * RATE, n * RATE) for at, n in silence]
 
 
 @pytest.mark.parametrize("wrong", [60_000, 1_000], ids=["ahead", "back"])
@@ -416,9 +507,20 @@ def test_a_cancel_is_noticed_during_the_reading(tmp_path):
     assert len(calls) == 20
 
 
+def test_a_cancel_during_the_reading_ends_the_job_as_cancelled(tmp_path, monkeypatch):
+    job = job_for(make(tmp_path / "talk.wav", "pcm_s16le", 16000))
+
+    def cancelled(_path, _check):
+        raise JobCancelled()
+
+    monkeypatch.setattr(sound, "read_sound", cancelled)
+    with pytest.raises(JobCancelled):
+        transcribe.run(job, JobContext(job))
+
+
 def test_a_file_that_is_nothing_but_damage_for_too_long_is_given_up_with_what_was_read(tmp_path, monkeypatch):
     path = make(tmp_path / "talk.m4a", "aac", 44100, fmt="mp4", seconds=20)
-    damage(path, 5, 21, "zeros")
+    damage(path, 5, 15, "zeros")
     monkeypatch.setattr(sound, "MAX_DAMAGE_SEC", -1)
     assert 4.5 < len(sound.read_sound(str(path), lambda: None)) / RATE < 5.5
 
@@ -426,7 +528,7 @@ def test_a_file_that_is_nothing_but_damage_for_too_long_is_given_up_with_what_wa
 def test_many_wrong_jumps_never_add_up_to_more_than_the_limit(monkeypatch):
     monkeypatch.setattr(sound, "MAX_SILENCE_SEC", 100)
     changes = [(k * RATE, 60.0 * k) for k in range(1, 200)]
-    assert sum(n for _, n in sound._silences(changes, None)) <= 100 * RATE
+    assert sum(n for _, n in sound._silences(changes, None, 200 * RATE)) <= 100 * RATE
 
 
 # ---------- the length that the file states ----------
@@ -457,6 +559,12 @@ def test_channels_with_opposite_sign_are_not_read_as_silence(tmp_path, hear, nam
     audio = hear(make(tmp_path / name, layout="stereo", **how))
     assert tones_in(audio) == tones(12)
     assert abs(np.abs(audio).max() - 0.5) < 0.05  # the louder channel, as loud as it is
+
+
+@pytest.mark.parametrize("right", [-0.98, -1.02])
+def test_the_louder_channel_is_taken(tmp_path, hear, right):
+    audio = hear(make(tmp_path / "both.wav", "pcm_s16le", 16000, layout="stereo", right=right))
+    assert abs(np.abs(audio).max() - 0.5 * max(1.0, -right)) < 0.002
 
 
 def test_only_a_silent_mix_is_read_a_second_time(tmp_path, monkeypatch):
