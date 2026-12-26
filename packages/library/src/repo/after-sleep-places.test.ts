@@ -451,7 +451,8 @@ describe("a split stopped after its first mark, finished at its new place, aslee
       told.push(e.detail);
       return e.code ?? e.kind;
     });
-    return { told, dest, stays, open, marked: () => marked(open), id: () => (JSON.parse(text("library.json")) as { libraryId: string }).libraryId, finish };
+    const again = (lib: Awaited<ReturnType<typeof openLib>>) => executeMove(lib, dest, { env, deps: deps("A", over), excludeProjectIds: [stays.id] } as never).then(() => "finished", (e: Error) => e.name);
+    return { told, dest, stays, open, again, marked: () => marked(open), id: () => (JSON.parse(text("library.json")) as { libraryId: string }).libraryId, finish };
   }
   /** The finishing by A, held directly before it writes the mark of `open`. */
   async function finishing(over = {}) {
@@ -483,17 +484,18 @@ describe("a split stopped after its first mark, finished at its new place, aslee
     expect([await o, marked(), holder()]).toEqual(["finished", true, "none"]);
   });
   /** The finishing by A, asleep at the reading of the old place's lock before (`taken`: after) its own is written there. */
-  async function asleepAtLock(taken: boolean) {
+  async function asleepAtLock(taken: boolean, asked = false) {
     const s = await stopped();
+    const lib = asked ? await openLib("A") : undefined;
     let written = false;
     w.before = (e) => {
       if (e.name === "rename" && e.path === lockFile()) written = true;
     };
     const h = holdAt((e) => written === taken && e.name === "readFile" && e.path === lockFile(), taken ? "after" : "before");
-    const o = s.finish();
+    const o = lib ? s.again(lib) : s.finish();
     await reached(h, o);
     await sleep10();
-    return { ...s, h, o };
+    return { ...s, h, o, lib };
   }
   it("asleep before the old place's lock is taken, another computer saves and closes: no mark", async () => {
     const { open, marked, h, o, finish } = await asleepAtLock(false);
@@ -520,7 +522,23 @@ describe("a split stopped after its first mark, finished at its new place, aslee
     await B.lib.close();
     const lib = await openLib("A");
     expect(await executeMove(lib, dest, { env, deps: deps("A"), excludeProjectIds: [stays.id] } as never).catch((e: Error) => e.name)).toBe("MoveVerificationError");
-    expect([marked(), id()]).toEqual([false, was]);
+    expect([marked(), id(), holder()]).toEqual([false, was, "none"]);
+    await lib.close();
+  });
+  it("the same move asked again from the old place, asleep before that lock is taken, while another computer saves and closes: no mark", async () => {
+    const { h, o, open, marked, lib } = await asleepAtLock(false, true);
+    const B = await computer("B");
+    expect(await said(note(B.repo, open, "B's work"))).toBe("saved");
+    await B.lib.close();
+    h.go();
+    expect([await o, marked(), holder()]).toEqual(["MoveVerificationError", false, "none"]);
+    await lib!.close();
+  });
+  it("the same move asked again from the old place, where nobody worked, ends and gives the lock back", async () => {
+    let on = 0;
+    const { again, marked } = await stopped({ setInterval: () => (on++, {}), clearInterval: () => void on-- });
+    const lib = await openLib("A");
+    expect([await again(lib), marked(), holder(), on]).toEqual(["finished", true, "none", 0]);
     await lib.close();
   });
   it("the heartbeat on the old place ends with its lock", async () => {
