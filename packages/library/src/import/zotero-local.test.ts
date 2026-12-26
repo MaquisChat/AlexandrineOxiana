@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { MockAgent } from "undici";
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { Annotation, AuditEvent, Project, SourceFile } from "@ao/core";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { newId, type Annotation, type AuditEvent, type Project, type SourceFile } from "@ao/core";
 import { buildCameraTiff, buildPdf } from "../../../../tests/fixtures/generate.mjs";
 import { NOTE_HTML, buildZoteroFixture } from "../../tests/fixtures/zotero/build-fixture.mjs";
 import { recordFields } from "./zotero-common.js";
@@ -1690,6 +1690,309 @@ processing:
         await ops.writeSource(cur, { ...cur, source: { ...cur.source, publisher: "X" } });
       }, { op: "test.write" });
       expect(JSON.parse(await readFile(file, "utf8"))).toHaveLength(3);
+    });
+  });
+
+  describe("FR-1005: an import and its undo while a source's highlights cannot be read (their file is away)", () => {
+    /** The first import, then a new title and a new note in Zotero for item 1, which has three highlights and notes here. */
+    const setup = async (encrypted = false, more = true) => {
+      const p = await project(encrypted);
+      const bulk = bulkImport();
+      const run = async () => {
+        const h = await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve());
+        return { id: h.batchId, counts: (await h.done).counts };
+      };
+      await run();
+      const folder = join(lib.root, byZoteroKey(await sources(p), "AAAA1111").source.folder);
+      const [file, aside] = [join(folder, `annotations.json${encrypted ? ".enc" : ""}`), join(tmp, "not-arrived-yet.json")];
+      if (more) zoteroEdit((db) => {
+        setTitle(db, 1, "Renamed in Zotero");
+        db.prepare("UPDATE items SET version = 9, clientDateModified = '2024-06-02 08:00:00' WHERE itemID = 1").run();
+        db.prepare("INSERT INTO items (itemID, itemTypeID, libraryID, key, version, dateAdded, dateModified, clientDateModified) VALUES (21, 3, 1, 'NOTE0002', 1, '2024-06-02 08:00:00', '2024-06-02 08:00:00', '2024-06-02 08:00:00')").run();
+        db.prepare("INSERT INTO itemNotes (itemID, parentItemID, note, title) VALUES (21, 1, '<p>second thoughts</p>', 'second')").run();
+      });
+      const a = async () => byZoteroKey(await sources(p), "AAAA1111");
+      return { p, bulk, run, a, file, record: () => readFile(join(folder, "source.json"), "utf8"), away: () => rename(file, aside), back: () => rename(aside, file) };
+    };
+    const keys = (sf: SourceFile) => sf.annotations.map((x) => x.externalKey).sort();
+    const OLDER = ["zotero:ANNO0001", "zotero:ANNO0002", "zotero:NOTE0001"];
+
+    it("the item that brings a new note fails and changes nothing; once the file is back, the next import adds it to the older ones", async () => {
+      const { run, a, record, away, back } = await setup();
+      const before = await record();
+      await away();
+      expect((await run()).counts).toMatchObject({ failed: 1, updated: 0 });
+      expect(await record()).toBe(before);
+      await back();
+      expect((await run()).counts).toMatchObject({ failed: 0, updated: 1 });
+      expect(titleOf(await a())).toBe("Renamed in Zotero");
+      expect(keys(await a())).toEqual([...OLDER, "zotero:NOTE0002"]);
+    });
+
+    it("an undo is refused and changes nothing, so it can be asked for again; once the file is back it takes back the title and the new note", async () => {
+      const { p, bulk, run, a, record, away, back } = await setup();
+      const { id } = await run();
+      expect(keys(await a())).toEqual([...OLDER, "zotero:NOTE0002"]);
+      await away();
+      const before = await record();
+      await expect(bulk.undoBatch(p.id, id)).rejects.toMatchObject({ name: "AnnotationsUnreadableError" });
+      expect(await record()).toBe(before);
+      await back();
+      expect(await bulk.undoBatch(p.id, id)).toMatchObject({ revertedMerges: 1, kept: [] });
+      expect(titleOf(await a())).not.toBe("Renamed in Zotero");
+      expect(keys(await a())).toEqual(OLDER);
+    });
+
+    it("an import that updated two sources, the highlights of the one updated first away: the undo is refused and neither is changed", async () => {
+      const { p, bulk, run, a, record, away } = await setup();
+      zoteroEdit((db) => {
+        setTitle(db, 5, "Also renamed in Zotero");
+        db.prepare("UPDATE items SET version = 9, clientDateModified = '2024-06-02 08:00:00' WHERE itemID = 5").run();
+      });
+      const { id, counts } = await run();
+      expect(counts).toMatchObject({ updated: 2 });
+      expect(keys(await a())).toEqual([...OLDER, "zotero:NOTE0002"]);
+      const other = join(lib.root, byZoteroKey(await sources(p), "EEEE5555").source.folder, "source.json");
+      const before = [await record(), await readFile(other, "utf8")];
+      await away();
+      await expect(bulk.undoBatch(p.id, id)).rejects.toMatchObject({ name: "AnnotationsUnreadableError" });
+      expect([await record(), await readFile(other, "utf8")]).toEqual(before);
+    });
+
+    it("the file goes away after the undo's first look: the undo is still refused, and the source is not changed", async () => {
+      const { p, bulk, run, a, record, away, back } = await setup();
+      const { id } = await run();
+      const sid = (await a()).source.id;
+      const before = await record();
+      const read = repo.getSource.bind(repo);
+      let n = 0;
+      const spy = vi.spyOn(repo, "getSource").mockImplementation(async (projectId, sourceId) => {
+        const sf = await read(projectId, sourceId);
+        if (sourceId === sid && ++n === 2) await away(); // read before anything is taken back, and before its own change
+        return sf;
+      });
+      try {
+        await expect(bulk.undoBatch(p.id, id)).rejects.toMatchObject({ name: "AnnotationsUnreadableError" });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await record()).toBe(before);
+      await back();
+      expect(await bulk.undoBatch(p.id, id)).toMatchObject({ revertedMerges: 1, kept: [] });
+      expect(keys(await a())).toEqual(OLDER);
+    });
+
+    it("the older highlights' file is damaged: the item that brings a new note is imported and the file kept; an undo takes that note back; the good copy is joined", async () => {
+      const { p, bulk, run, a, file } = await setup();
+      const good = await readFile(file);
+      await writeFile(file, "[{ not json");
+      const first = await run();
+      expect(first.counts).toMatchObject({ failed: 0, updated: 1 });
+      const dir = join(file, "..");
+      const [aside] = (await readdir(dir)).filter((n) => n.startsWith("annotations.unreadable-"));
+      expect(await readFile(join(dir, aside!), "utf8")).toBe("[{ not json");
+      expect(keys(await a())).toEqual([...OLDER, "zotero:NOTE0002"]);
+      expect(await bulk.undoBatch(p.id, first.id)).toMatchObject({ revertedMerges: 1, kept: [] });
+      expect(keys(await a())).toEqual([]);
+      expect((await run()).counts).toMatchObject({ failed: 0, updated: 1 });
+      await writeFile(file, good);
+      expect(keys(await a())).toEqual([...OLDER, "zotero:NOTE0002"]);
+      await repo.updateSource(p.id, (await a()).source.id, { publisher: "Someone" });
+      expect(keys(await a())).toEqual([...OLDER, "zotero:NOTE0002"]);
+      expect((JSON.parse(await readFile(file, "utf8")) as unknown[])).toHaveLength(4);
+    });
+
+    describe.each([["a plain project", false], ["an encrypted project", true]] as const)("%s: the damaged file's good copy is joined to what a newer import brought meanwhile", (_kind, encrypted) => {
+      it.each([["a change", true], ["no change", false]] as const)("%s before that import's undo: the older highlights stay under their own ids, only the new note goes", async (_what, write) => {
+        const { p, bulk, run, a, file } = await setup(encrypted);
+        const was = (await a()).annotations;
+        const good = await readFile(file);
+        await writeFile(file, "[{ not json");
+        const { id } = await run();
+        await writeFile(file, good);
+        expect(keys(await a())).toEqual([...OLDER, "zotero:NOTE0002"]);
+        if (write) await repo.updateSource(p.id, (await a()).source.id, { publisher: "Someone" });
+        expect(await bulk.undoBatch(p.id, id)).toMatchObject({ revertedMerges: 1, kept: [] });
+        const now = await a();
+        expect(titleOf(now)).not.toBe("Renamed in Zotero");
+        expect(now.annotations.map((x) => [x.id, x.externalKey, x.body, x.quote])).toEqual(was.map((x) => [x.id, x.externalKey, x.body, x.quote]));
+      });
+
+      it.each([["a change", true], ["no change", false]] as const)("%s before the undo of an import that brought a newer comment only: the highlight stays, and the undo does not say it took anything back", async (_what, write) => {
+        const { p, bulk, run, a, file } = await setup(encrypted, false);
+        const was = (await a()).annotations;
+        const good = await readFile(file);
+        await writeFile(file, "[{ not json");
+        zoteroEdit((db) => {
+          db.prepare("UPDATE itemAnnotations SET comment = 'changed in Zotero' WHERE itemID = (SELECT itemID FROM items WHERE key = 'ANNO0001')").run();
+          db.prepare("UPDATE items SET version = 9, clientDateModified = '2024-06-02 08:00:00' WHERE itemID = 1").run();
+        });
+        const { id, counts } = await run();
+        expect(counts).toMatchObject({ failed: 0, updated: 1 });
+        await writeFile(file, good);
+        if (write) await repo.updateSource(p.id, (await a()).source.id, { publisher: "Someone" });
+        const undone = await bulk.undoBatch(p.id, id);
+        expect(undone).toMatchObject({ revertedMerges: 0, reverted: { merged: 0, updated: 0 } });
+        const now = await a();
+        expect(now.annotations.map((x) => x.id)).toEqual(was.map((x) => x.id));
+        expect(now.annotations.find((x) => x.externalKey === "zotero:ANNO0001")!.body).toBe("changed in Zotero");
+      });
+
+      it.each([["a change", true], ["no change", false]] as const)("%s between the join and a person's note taken off again: the undo of the newer import leaves the older highlight", async (_what, write) => {
+        const { p, bulk, run, a, file } = await setup(encrypted);
+        const was = (await a()).annotations.map((x) => x.id);
+        const sid = (await a()).source.id;
+        const of = async () => (await a()).annotations.find((x) => x.externalKey === "zotero:ANNO0001")!;
+        const before = (await of()).body ?? "";
+        const good = await readFile(file);
+        await writeFile(file, "[{ not json");
+        const { id } = await run();
+        await repo.updateAnnotation(p.id, sid, (await of()).id, { body: "for a moment" });
+        await writeFile(file, good);
+        if (write) await repo.updateSource(p.id, sid, { publisher: "Someone" });
+        expect((await of()).body).toBe("for a moment");
+        await repo.updateAnnotation(p.id, sid, (await of()).id, { body: before });
+        await bulk.undoBatch(p.id, id);
+        expect((await a()).annotations.map((x) => x.id)).toEqual(was);
+      });
+
+      it.each([["is no longer in Zotero's folder", "gone"], ["was saved again with other bytes", "other"]] as const)("the PDF %s at the newer import: the older highlights keep their place in the first one, also after the undo, and still follow Zotero", async (_what, how) => {
+        const { p, bulk, run, a, file } = await setup(encrypted);
+        const before = await a();
+        const places = (sf: SourceFile, asset?: string) => sf.annotations.filter((x) => x.externalKey?.includes("ANNO")).map((x) => [x.externalKey, x.anchors.filter((y) => !asset || y.assetId === asset).map((y) => y.assetId)]);
+        const first = before.annotations.find((x) => x.anchors.length)!.anchors[0]!.assetId;
+        const was = places(before);
+        const pdf = join(dataDir, "storage", "ATTPDF01", "okafor.pdf");
+        const bytes = await readFile(pdf);
+        const good = await readFile(file);
+        await writeFile(file, "[{ not json");
+        if (how === "gone") await rm(pdf);
+        else await writeFile(pdf, Buffer.concat([bytes, Buffer.from("\n% saved again\n")]));
+        const { id } = await run();
+        await writeFile(file, good);
+        expect(places(await a(), first)).toEqual(was);
+        await repo.updateSource(p.id, before.source.id, { publisher: "Someone" });
+        expect(places(await a(), first)).toEqual(was);
+        await bulk.undoBatch(p.id, id);
+        expect(places(await a())).toEqual(was);
+        await writeFile(pdf, bytes);
+        zoteroEdit((db) => {
+          db.prepare("UPDATE itemAnnotations SET comment = 'later words' WHERE itemID = (SELECT itemID FROM items WHERE key = 'ANNO0001')").run();
+          db.prepare("UPDATE items SET version = 99, clientDateModified = '2024-06-03 08:00:00' WHERE itemID = 1").run();
+        });
+        expect((await run()).counts).toMatchObject({ failed: 0 });
+        expect((await a()).annotations.find((x) => x.externalKey === "zotero:ANNO0001")!.body).toBe("later words");
+        expect(places(await a(), first)).toEqual(was);
+      });
+
+      it("a person's note in the good copy stays though its bare twin was deleted meanwhile; a twin nobody had changed stays deleted", async () => {
+        const { p, run, a, file } = await setup(encrypted);
+        const of = async (key: string) => (await a()).annotations.find((x) => x.externalKey === key);
+        const sid = (await a()).source.id;
+        await repo.updateAnnotation(p.id, sid, (await of("zotero:ANNO0001"))!.id, { body: "MY LONG NOTE" });
+        const good = await readFile(file);
+        await writeFile(file, "[{ not json");
+        await run();
+        for (const key of ["zotero:ANNO0001", "zotero:ANNO0002"]) await repo.deleteAnnotation(p.id, sid, (await of(key))!.id);
+        await writeFile(file, good);
+        const want = async () => {
+          expect(keys(await a())).toEqual(["zotero:ANNO0001", "zotero:NOTE0001", "zotero:NOTE0002"]);
+          expect((await of("zotero:ANNO0001"))!.body).toBe("MY LONG NOTE");
+        };
+        await want();
+        await repo.updateSource(p.id, sid, { publisher: "Someone" });
+        await want();
+        expect((await run()).counts).toMatchObject({ failed: 0 });
+        await want();
+      });
+
+      it.each([["one", 1], ["every one", 4]] as const)("%s of those an import brought into the new list deleted by hand: its undo is not refused", async (_what, n) => {
+        const { p, bulk, run, a, file } = await setup(encrypted);
+        await writeFile(file, "[{ not json");
+        const { id } = await run();
+        const sf = await a();
+        expect(sf.annotations).toHaveLength(4);
+        for (const x of sf.annotations.slice(0, n)) await repo.deleteAnnotation(p.id, sf.source.id, x.id);
+        expect(await bulk.undoBatch(p.id, id)).toMatchObject({ revertedMerges: 1, kept: [] });
+        expect(keys(await a())).toEqual([]);
+        expect(titleOf(await a())).not.toBe("Renamed in Zotero");
+      });
+
+      it("one of those an import brought was deleted by hand before the file was damaged, another is only in the damaged file: its undo is refused", async () => {
+        const { p, bulk, run, a, file } = await setup(encrypted);
+        zoteroEdit((db) => {
+          db.prepare("INSERT INTO items (itemID, itemTypeID, libraryID, key, version, dateAdded, dateModified, clientDateModified) VALUES (22, 3, 1, 'NOTE0003', 1, '2024-06-02 08:00:00', '2024-06-02 08:00:00', '2024-06-02 08:00:00')").run();
+          db.prepare("INSERT INTO itemNotes (itemID, parentItemID, note, title) VALUES (22, 1, '<p>third thoughts</p>', 'third')").run();
+        });
+        const { id } = await run();
+        const sf = await a();
+        await repo.deleteAnnotation(p.id, sf.source.id, sf.annotations.find((x) => x.externalKey === "zotero:NOTE0002")!.id);
+        await writeFile(file, "[{ not json");
+        await repo.updateSource(p.id, sf.source.id, { publisher: "Someone" });
+        await expect(bulk.undoBatch(p.id, id)).rejects.toMatchObject({ name: "AnnotationsUnreadableError" });
+      });
+    });
+
+    it.each([["the missing order only, same ids", true, false], ["the missing order only, other ids", false, false], ["a changed comment, same ids", true, true], ["a changed comment, other ids", false, true]] as const)(
+      "a record from before beside a newer file with a person's note: after an import that brings %s the note is still there", async (_what, same, comment) => {
+        const { a, file, run, record } = await setup();
+        const rec = JSON.parse(await record()) as SourceFile;
+        const held = JSON.parse(await readFile(file, "utf8")) as SourceFile["annotations"];
+        const inside = held.map((x) => ({ ...x, anchors: x.anchors.map((y) => { const { sortIndex: _s, ...rest } = y as typeof y & { sortIndex?: string }; return rest; }) }));
+        const { annotationCount: _c, annotationsSha256: _h, ...rest } = rec;
+        await writeFile(join(file, "..", "source.json"), JSON.stringify({ ...rest, annotations: inside }));
+        const NOTE = "my own note, other computer";
+        await writeFile(file, JSON.stringify(inside.map((x) => ({
+          ...x, ...(same ? {} : { id: newId() }),
+          ...(x.externalKey === "zotero:ANNO0001" ? { body: NOTE, modifiedAt: "2026-11-12T10:00:00.000Z", modifiedBy: "someone" } : {}),
+        }))));
+        if (comment) zoteroEdit((db) => {
+          db.prepare("UPDATE itemAnnotations SET comment = 'changed in Zotero' WHERE itemID = (SELECT itemID FROM items WHERE key = 'ANNO0001')").run();
+        });
+        expect((await run()).counts).toMatchObject({ failed: 0, updated: 1 });
+        const now = await a();
+        expect(now.annotations.filter((x) => x.externalKey === "zotero:ANNO0001").map((x) => x.body)).toEqual([NOTE]);
+        expect(keys(now)).toEqual([...OLDER, "zotero:NOTE0002"]);
+      });
+
+    it("a copy merged into a source of the same import, whose highlights' file is gone: the undo removes the whole import", async () => {
+      const p = await project();
+      const bulk = bulkImport();
+      zoteroEdit((db) => {
+        const cols = (db.prepare("PRAGMA table_info(items)").all() as Array<{ name: string }>).map((c) => c.name);
+        const row = db.prepare("SELECT * FROM items WHERE itemID = 1").get() as Record<string, unknown>;
+        db.prepare(`INSERT INTO items (${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`).run(...cols.map((c) => (c === "itemID" ? 40 : c === "key" ? "COPY0001" : row[c])));
+        db.prepare("INSERT INTO itemData (itemID, fieldID, valueID) SELECT 40, fieldID, valueID FROM itemData WHERE itemID = 1").run();
+        db.prepare("INSERT INTO items (itemID, itemTypeID, libraryID, key, version, dateAdded, dateModified, clientDateModified) VALUES (41, 3, 1, 'NOTE0009', 1, '2024-06-02 08:00:00', '2024-06-02 08:00:00', '2024-06-02 08:00:00')").run();
+        db.prepare("INSERT INTO itemNotes (itemID, parentItemID, note, title) VALUES (41, 40, '<p>note on the copy</p>', 'second')").run();
+      });
+      const h = await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve());
+      expect((await h.done).counts).toMatchObject({ merged: 1 });
+      const target = (await sources(p)).find((x) => x.annotations.some((y) => y.externalKey === "zotero:NOTE0009"))!;
+      await rm(join(lib.root, target.source.folder, "annotations.json"));
+      await bulk.undoBatch(p.id, h.batchId);
+      expect(await sources(p)).toEqual([]);
+    });
+
+    it("an undo that can read them removes what it added, down to the last one: the count and the file go", async () => {
+      const p = await project();
+      const bulk = bulkImport();
+      await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done;
+      zoteroEdit((db) => {
+        db.prepare("INSERT INTO items (itemID, itemTypeID, libraryID, key, version, dateAdded, dateModified, clientDateModified) VALUES (21, 3, 1, 'NOTE0002', 1, '2024-06-02 08:00:00', '2024-06-02 08:00:00', '2024-06-02 08:00:00')").run();
+        db.prepare("INSERT INTO itemNotes (itemID, parentItemID, note, title) VALUES (21, 5, '<p>second thoughts</p>', 'second')").run();
+      });
+      const h = await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve());
+      await h.done;
+      const e = byZoteroKey(await sources(p), "EEEE5555");
+      expect(keys(e)).toEqual(["zotero:NOTE0002"]);
+      const folder = join(lib.root, e.source.folder);
+      expect(await readdir(folder)).toContain("annotations.json");
+      await bulk.undoBatch(p.id, h.batchId);
+      expect(await readdir(folder)).not.toContain("annotations.json");
+      const stored = JSON.parse(await readFile(join(folder, "source.json"), "utf8"));
+      expect(stored).not.toHaveProperty("annotationCount");
+      expect(stored).not.toHaveProperty("annotationsSha256");
     });
   });
 

@@ -3,7 +3,7 @@
  * library's governed operations (R3). The desktop app's token only; plain-language errors with no
  * path; nothing typed ever reaches the log or the audit.
  */
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
@@ -330,6 +330,24 @@ describe("annotation routes (Task R4)", () => {
     const list = (await call({ url: f.base })).json as AnnotationListResponse;
     expect(list.annotations).toHaveLength(1);
     expect(list.annotations[0]!.colorName).toBe("yellow");
+  });
+
+  it("FR-1005: while the source's highlights cannot be read (their file is away) a new one is refused with the sentence for a damaged record, and none is lost", async () => {
+    const f = await fixture();
+    const first = (await call({ method: "POST", url: f.base, body: make(f.assetId, { quote: "the older one" }) })).json as AnnotationRecord;
+    const folder = join(tmp, "Lib", (await svc.state.session!.repo.getSource(f.pid, f.sid)).source.folder);
+    const [file, aside, record] = [join(folder, "annotations.json"), join(tmp, "not-arrived-yet.json"), await readFile(join(folder, "source.json"), "utf8")];
+    await rename(file, aside);
+    const r = await call({ method: "POST", url: f.base, body: make(f.assetId, { quote: "the new one" }) });
+    expect(r.status, r.body).toBe(409);
+    expect(r.json).toEqual({ error: { code: "CONFLICT", message: "A library record is damaged; see the library's integrity warnings." } });
+    // One that was there before and cannot be read now is not found, as before.
+    expect((await call({ method: "PATCH", url: `${f.base}/${first.id}`, body: { colorName: "blue" } })).status).toBe(404);
+    expect(await readFile(join(folder, "source.json"), "utf8")).toBe(record);
+    await rename(aside, file);
+    expect((await call({ method: "POST", url: f.base, body: make(f.assetId, { quote: "the new one" }) })).status).toBe(201);
+    const list = (await call({ url: f.base })).json as AnnotationListResponse;
+    expect(list.annotations.map((a) => a.quote).sort()).toEqual(["the new one", "the older one"]);
   });
 
   it("the count cap answers 409 with the sentence", async () => {

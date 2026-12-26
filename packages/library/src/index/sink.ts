@@ -260,8 +260,9 @@ export function createIndexSink(
       return counted(async () => {
         const i = await info(sf.source.projectIds[0] ?? "");
         // A source passed without its annotations loaded (source.json lists only their count): they
-        // are read from the folder, as written by the change that just committed.
-        const full = ctx ? await withAnnotations(join(ctx.root, sf.source.folder), sf, i.k) : sf;
+        // are read from the folder, as written by the change that just committed. So are those beside a set-aside file where
+        // none are counted (FR-1005).
+        const full = ctx && (!sf.annotations.length || !sf.annotationCount) ? await withAnnotations(join(ctx.root, sf.source.folder), sf, i.k) : sf;
         // A destruction supplies its own R863 replacement, but still needs the live comments rechecked.
         // A running change retains its key to finish saving (R386 b). That grant
         // does not extend to additional private reads for search.

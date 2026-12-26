@@ -161,6 +161,17 @@ export class TornFileError extends Error {
 }
 
 /**
+ * FR-1005: highlights or notes to add to a source whose earlier ones cannot be read now (its record counts them; their
+ * file is missing). Written without them, the new list would take their place: nothing was written.
+ */
+export class AnnotationsUnreadableError extends Error {
+  override name = "AnnotationsUnreadableError";
+  constructor() {
+    super("A library record is damaged; see the library's integrity warnings.");
+  }
+}
+
+/**
  * The project's key file changed between reading it and writing (another new recovery code was issued
  * at the same time): nothing was written by this request (services answer 409 CONFLICT).
  */

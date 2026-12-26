@@ -738,6 +738,8 @@ export async function adoptRestoredProject(
       const copiedUnread: LinesCopiedUnread = { findQueue: 0, watchRegister: 0 };
       for (const f of files) {
         if (f.startsWith("audit/") || f.startsWith("retention/") || f === "project.json" || f === "backup.json" || sourceFiles.includes(f) || /^Sources\/[^/]+\/annotations\.json(\.enc)?$/u.test(f)) continue;
+        // A damaged highlights file that was set aside comes back byte for byte: nobody can read it (FR-1005).
+        if (/^Sources\/[^/]+\/annotations\.unreadable-[^/]*$/u.test(f)) continue;
         const abs = join(staging, f);
         if (f === "schedules.json" || f === "schedules.json.enc") {
           // The project's scheduled checks: the copy would check the same profiles as the original, so they come back

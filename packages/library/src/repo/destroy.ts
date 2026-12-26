@@ -194,7 +194,7 @@ export async function destroyAssets(
           if (ocr.length) sf.pendingOcr = ocr;
           else delete sf.pendingOcr;
         }
-        await writeSourceFile(core, tx, sf);
+        const written = await writeSourceFile(core, tx, sf);
         for (const a of cur.assets) {
           const after = assets.find((x) => x.id === a.id)!;
           if (after !== a) tx.record("asset", a.id, a, after);
@@ -202,7 +202,7 @@ export async function destroyAssets(
         // R863 3: the re-index carries an explicit text — what can be read of the source's LIVE text files once the change
         // has committed (the destroyed ones are never read), else the empty text. Never "keep what the index holds":
         // destroyed words cannot ride along on another file that cannot be read now (the next re-index brings that back).
-        tx.index(async (sink) => sink.indexSource(sf, textAtDestruction(await readExtractedText(core.root, sf, keyOf(core, st)))));
+        tx.index(async (sink) => sink.indexSource(written, textAtDestruction(await readExtractedText(core.root, sf, keyOf(core, st)))));
       }
       // R868 1: once the sources are re-indexed, the index's log is emptied into its file, so the destroyed text is in
       // no byte of library.sqlite, -wal or -shm when the destruction returns (a busy log: made at the close or next open).

@@ -8,7 +8,8 @@
  *
  * The desktop app's token only (the extension's gets 403). Refusals a handler itself makes: 409
  * READ_ONLY (library open read-only), 423 PROJECT_LOCKED, 403 POLICY_DENIED (with its reason), 409
- * CONFLICT (10,000 annotations already), 413 PAYLOAD_TOO_LARGE (16 MB of text, or a body over 1 MB),
+ * CONFLICT (10,000 annotations already; or a new one while the source's earlier ones cannot be read,
+ * FR-1005), 413 PAYLOAD_TOO_LARGE (16 MB of text, or a body over 1 MB),
  * 400 VALIDATION (a bad shape, naming the field; a quote, note or page label with control characters
  * other than a line break or a tab), 404 NOT_FOUND (project, source, file or annotation).
  */

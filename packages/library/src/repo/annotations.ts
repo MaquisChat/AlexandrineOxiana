@@ -142,8 +142,8 @@ export async function listAnnotations(core: RepoCore, projectId: string, sourceI
 
 /** Writes the source with its new annotations inside the change, and has the index follow. */
 async function writeAnnotations(core: RepoCore, tx: Tx, sf: SourceFile): Promise<void> {
-  await writeSourceFile(core, tx, sf);
-  tx.index((sink) => sink.indexSource(sf));
+  const written = await writeSourceFile(core, tx, sf);
+  tx.index((sink) => sink.indexSource(written));
 }
 
 export async function createAnnotation(core: RepoCore, projectId: string, sourceId: string, draftIn: AnnotationDraft): Promise<Annotation> {

@@ -16,6 +16,7 @@ import {
   PendingWriteChoiceError,
   PendingWriteIncompleteError,
   AnchorsUnreadableError,
+  AnnotationsUnreadableError,
   AuditChainInvalidError,
   BackupNotRecordedError,
   DecryptionError,
@@ -192,7 +193,7 @@ export function toApiError(err: unknown): ApiError {
   if (err instanceof PathEscapeError) return new ApiError(400, "VALIDATION", "That path is not allowed.");
   if (err instanceof RestoreError) return new ApiError(400, "VALIDATION", err.message);
   if (err instanceof AuditChainInvalidError) return new ApiError(409, "CONFLICT", "The audit log does not verify, so this cannot be done.");
-  if (err instanceof AnchorsUnreadableError || err instanceof TornFileError) return new ApiError(409, "CONFLICT", "A library record is damaged; see the library's integrity warnings.");
+  if (err instanceof AnchorsUnreadableError || err instanceof TornFileError || err instanceof AnnotationsUnreadableError) return new ApiError(409, "CONFLICT", "A library record is damaged; see the library's integrity warnings.");
   if (err instanceof UnsafeFileError) return new ApiError(400, "VALIDATION", "This file could not be opened safely.");
   if (err instanceof LinkedContentChangedError) return new ApiError(409, "CONFLICT", "A linked file changed on disk.");
   // FR-846 B: only a destroyed file's line can be hidden; the screen offers it on no other line, so a request for a file

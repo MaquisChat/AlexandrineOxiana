@@ -22,16 +22,17 @@
  * user's files outside the library are never touched.
  */
 import { appendLibraryEvent, clearZoteroWebVersion, hasSource, holdsUnknownSource, importChange, mendFindQueue, projectCollectionsAndTags, projectReviewEntries, repoLibrary, type Repo } from "../../repo/repo.js";
-import { NotFoundError } from "../../repo/errors.js";
-import { encName } from "@ao/core";
-import { decryptBytes, readMaybe } from "../../repo/io.js";
+import { AnnotationsUnreadableError, NotFoundError } from "../../repo/errors.js";
+import { encName, type Change, type SourceFile } from "@ao/core";
+import { decryptBytes, openLine, readMaybe } from "../../repo/io.js";
 import { projectDataKey } from "../../repo/repo.js";
+import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { zoteroKeysOf } from "../../repo/tombstones.js";
 import type { ImportOps } from "../../repo/import-ops.js";
 import { reviewCauseOf } from "../../repo/review.js";
 import { BOOKKEEPING, PRIVATE_MODE, activeBatches, findBatch, readJournal, undoneBatchIds, unsavedStops, writeBatchRecord } from "./batch.js";
-import { getAt, revertMerge } from "./merge.js";
+import { getAt, revertMerge, type MergeRecord } from "./merge.js";
 import { asEvidence } from "./update.js";
 import { isDeepStrictEqual } from "node:util";
 import { BatchRefusedError } from "./run.js";
@@ -122,6 +123,39 @@ export async function undoBatch(repo: Repo, projectId: string, batchId: string):
   }
 }
 
+/** Which of these annotations the project's change log says were deleted (a line that cannot be read says nothing). */
+async function deletedHere(repo: Repo, projectId: string, ids: string[]): Promise<Set<string>> {
+  const dir = join(repoLibrary(repo).root, repo.getProject(projectId).folder, "changes");
+  const k = projectDataKey(repo, projectId);
+  const deleted = new Set<string>();
+  for (const e of await readdir(dir, { withFileTypes: true })) {
+    if (!e.isFile() || !e.name.endsWith(".jsonl")) continue;
+    for (const line of (await readFile(join(dir, e.name), "utf8")).split("\n")) {
+      try {
+        const c = JSON.parse(k ? openLine(k.key, projectId, line) : line) as Partial<Change>;
+        if (c.entity?.type === "annotation" && c.op === "delete" && ids.includes(c.entity.id)) deleted.add(c.entity.id);
+      } catch {
+        // empty, torn or unreadable
+      }
+    }
+  }
+  return deleted;
+}
+
+/**
+ * FR-1005: highlights or notes this merge added or changed cannot be taken back while the source's cannot be read (counted,
+ * without their hash, see SourceFile). The undo is refused, so that it can be asked for again: left out, they would stay for good.
+ * Those in a list begun anew meanwhile can be taken back, and one deleted here is not among the unread.
+ */
+async function refuseUnread(repo: Repo, projectId: string, m: MergeRecord, sf: SourceFile): Promise<void> {
+  if (sf.annotationCount === undefined || sf.annotationsSha256) return;
+  const here = new Set(sf.annotations.map((a) => a.id));
+  const away = [...(m.addedAnnotationIds ?? []), ...(m.updatedAnnotations ?? []).map((u) => u.after.id)].filter((id) => !here.has(id));
+  if (!away.length) return;
+  const deleted = await deletedHere(repo, projectId, away);
+  if (away.some((id) => !deleted.has(id))) throw new AnnotationsUnreadableError();
+}
+
 async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise<UndoResult> {
   const rec = await findBatch(repo, projectId, batchId);
   if (!rec) throw new NotFoundError("Import batch", batchId);
@@ -129,6 +163,17 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
   const projectRel = repo.getProject(projectId).folder;
   const journal = await readJournal(repo, projectId, rec.dir);
   const kept: UndoKept[] = [];
+  // What the batch created (see 2): deleted whole, with all its highlights, so their file need not be read (FR-1005).
+  const created = new Set<string>(rec.createdSourceIds);
+  for (const e of journal) if (e.sourceId && CREATED.has(e.outcome) && !e.mergedInto) created.add(e.sourceId);
+  const goes = (sf: SourceFile): boolean => created.has(sf.source.id) || sf.source.provenance.importBatchId === batchId;
+
+  // Before anything is taken back.
+  for (const e of journal) {
+    if (!e.mergedInto || !(e.merge?.addedAnnotationIds?.length || e.merge?.updatedAnnotations?.length) || !hasSource(repo, projectId, e.mergedInto)) continue;
+    const sf = await repo.getSource(projectId, e.mergedInto);
+    if (!goes(sf)) await refuseUnread(repo, projectId, e.merge, sf);
+  }
 
   // 1. Merges, newest first, exactly what each one added. Z5 (R224 b): a "gone from Zotero" mark whose own batch is
   //    undone is never put back; which batches are undone is read from their records (never their journals).
@@ -147,6 +192,7 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
       { action: "store", store: { identifiable: p.identifiable, hasLocation: false, ...(p.legal.basis ? { legalBasis: p.legal.basis } : {}) } },
       async (ops) => {
         const now = await ops.readSource(e.mergedInto!);
+        if (!goes(now)) await refuseUnread(repo, projectId, e.merge!, now);
         const r = revertMerge(now, e.merge!, ops.tx.at, ops.tx.actor, (id) => undone.has(id));
         for (const a of r.removed) await ops.trashAssetFile(a);
         for (const path of r.kept) kept.push({ kind: "field", id: path, sourceId: e.mergedInto!, reason: "changed after the import; kept" });
@@ -191,8 +237,7 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
   }
 
   // 2. Sources the batch created: by provenance, the record and the journal (R45).
-  const ids = new Set<string>(rec.createdSourceIds);
-  for (const e of journal) if (e.sourceId && CREATED.has(e.outcome) && !e.mergedInto) ids.add(e.sourceId);
+  const ids = new Set<string>(created);
   for (const id of repo.listSourceIds(projectId)) {
     if (ids.has(id)) continue;
     try {

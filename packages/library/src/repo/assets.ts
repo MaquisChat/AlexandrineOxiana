@@ -282,7 +282,7 @@ async function deriveAssets(
           if (checked) sf.verification[field] = checked;
         }
       }
-      await writeSourceFile(core, tx, sf);
+      const written = await writeSourceFile(core, tx, sf);
       if (fresh?.length) {
         queued = await queueUnlistedConflicts(core, tx, sf);
         resolved = await resolveSettledCaptureEntries(core, tx, sf, "recheck");
@@ -292,7 +292,7 @@ async function deriveAssets(
       if (page) await checkPageOriginal(core, page);
       signal?.throwIfAborted();
       for (const asset of made) tx.record("asset", asset.id, null, asset);
-      tx.index((sink) => sink.indexSource(sf));
+      tx.index((sink) => sink.indexSource(written));
       return made;
     },
     // One file: the entry as it always was; several: the entry names each (FR-393).
@@ -519,8 +519,8 @@ export async function addOriginalInTx(core: RepoCore, tx: Tx, sourceId: string, 
   const sf: SourceFile = { ...cur, source: { ...cur.source, modifiedAt: tx.at, modifiedBy: tx.actor }, assets: [...cur.assets, asset] };
   const more = pendingProxies?.(asset) ?? [];
   if (more.length) withPending(sf, [...(cur.pendingProxies ?? []), ...more]);
-  await writeSourceFile(core, tx, sf);
+  const written = await writeSourceFile(core, tx, sf);
   tx.record("asset", asset.id, null, asset);
-  tx.index((sink) => sink.indexSource(sf));
+  tx.index((sink) => sink.indexSource(written));
   return asset;
 }

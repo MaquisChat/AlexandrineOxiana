@@ -27,8 +27,9 @@ import {
   type FieldVerification,
   type PendingProxy,
 } from "@ao/core";
-import { GovernanceViolationError, ImmutableProvenanceError, NotFoundError } from "./errors.js";
+import { AnnotationsUnreadableError, GovernanceViolationError, ImmutableProvenanceError, NotFoundError } from "./errors.js";
 import { hashSource } from "../fs/atomic.js";
+import { SET_ASIDE, joinAnnotations, setAsideFiles } from "./joined-annotations.js";
 import { decryptBytes, deepEqual, foldName, kindFor, mimeFor, namesIn, readMaybe } from "./io.js";
 import { runMutation, type RefuseHook, type InternalMutateOptions, type MutateRequest, type Tx } from "./mutate.js";
 import { legalBasisFor, pastedPageBasis, type LegalChoice } from "../capture/legal-basis.js";
@@ -142,12 +143,12 @@ export function sourceFolderOf(st: ProjectState, id: string): string {
  * Provenance never changes after creation (R76), by any route: every write of a source file comes
  * through writeSourceFile, which compares the provenance with the one stored (as it is now, within
  * this change too) and refuses a difference with ImmutableProvenanceError. A new source has none
- * stored yet.
+ * stored yet. Returns the source.json it compared with, as stored.
  */
-async function assertProvenanceUnchanged(core: RepoCore, tx: Tx, sf: SourceFile): Promise<void> {
+async function assertProvenanceUnchanged(core: RepoCore, tx: Tx, sf: SourceFile): Promise<SourceFile | undefined> {
   const folder = sf.source.folder;
   const raw = await readMaybe(core.abs(tx.encrypted ? `${folder}/source.json.enc` : `${folder}/source.json`));
-  if (!raw) return;
+  if (!raw) return undefined;
   let text: string;
   if (tx.encrypted) {
     const { key, keyId } = tx.key();
@@ -156,6 +157,7 @@ async function assertProvenanceUnchanged(core: RepoCore, tx: Tx, sf: SourceFile)
   const stored = SourceFile.parse(JSON.parse(text));
   if (stored.source.id !== sf.source.id) throw new TypeError("source folder belongs to another source");
   if (!deepEqual(stored.source.provenance, sf.source.provenance)) throw new ImmutableProvenanceError();
+  return stored;
 }
 
 /** The annotations file of a source folder (R74 I4). */
@@ -165,14 +167,16 @@ const annotationsRel = (folder: string, encrypted: boolean) => `${folder}/${encr
 type AnnotationProblem = { file: string; kind: "annotations-unreadable" | "annotations-hash-mismatch"; detail: string };
 
 export async function readSourceFile(core: RepoCore, st: ProjectState, id: string): Promise<SourceFile> {
-  const read = await readSourcePair(core, st, id);
+  let read = await readSourcePair(core, st, id);
   // A source whose change did not finish and could not be undone (its folder named by a pending marker) is read as
   // it is, with the true thing said, never as changed outside the app; nothing there to confirm (R473 I1).
   if (unfinishedHere(core, st, sourceFolderOf(st, id))) return read.sf;
   if (!read.problem) return read.sf;
-  // Inside a turn no write is in progress: the problem is recorded as found.
+  // Inside a turn no write is in progress: the problem is recorded as found. A change goes on from what is read here,
+  // so annotations that could not be read are asked for once more first (FR-1005).
   if (core.holdsTurn()) {
-    recordProblem(core, st, read.problem);
+    if (read.problem.kind === "annotations-unreadable") read = await readSourcePair(core, st, id);
+    if (read.problem) recordProblem(core, st, read.problem);
     return read.sf;
   }
   // A read outside the write queue can fall between the two files a write updates (the annotations
@@ -282,20 +286,35 @@ async function readSourcePair(core: RepoCore, st: ProjectState, id: string): Pro
   // Annotations in their own file; a source.json from before keeps them inline (moved on its next
   // write). A missing or damaged file never makes the source unreadable (R77): no annotations,
   // and an integrity warning; a file whose hash differs from the recorded one is read, with a warning.
+  // FR-1005: the count stays in the source given, and the hash only when the annotations were read (see SourceFile).
+  // Those the record holds beside the count (a list begun anew) are given too, joined with the file's once it is there.
+  // A set-aside file says the same where the record has lost its count (earlier versions dropped it), or where every one
+  // of the list begun anew was deleted again.
   let problem: AnnotationProblem | undefined;
-  if (!sf.annotations.length && sf.annotationCount) {
+  const inside = sf.annotations;
+  const deleted = sf.deletedAnnotationKeys ?? [];
+  const counted = !!sf.annotationCount;
+  const aside = (!counted || (!inside.length && deleted.length > 0)) && (await setAsideFiles(core.abs(folder))).length > 0;
+  if (counted || aside) {
     const rel = annotationsRel(folder, encrypted);
-    let anns: string | null = null;
+    let missing = false;
     try {
-      anns = await read(rel);
+      const anns = await read(rel);
+      missing = anns === null;
       if (anns === null) throw new Error("missing");
-      sf.annotations = Annotation.array().parse(JSON.parse(anns));
-      if (sf.annotationsSha256 && createHash("sha256").update(anns).digest("hex") !== sf.annotationsSha256) {
+      const held = Annotation.array().parse(JSON.parse(anns));
+      sf.annotations = inside.length || aside ? joinAnnotations(held, inside, inside, deleted, true) : held;
+      if (!counted) sf.annotationCount = held.length;
+      const sha = createHash("sha256").update(anns).digest("hex");
+      if (sf.annotationsSha256 && sha !== sf.annotationsSha256) {
         problem = { file: rel, kind: "annotations-hash-mismatch", detail: "The annotations file of a source was changed outside the app; it was read as it is." };
       }
+      sf.annotationsSha256 ??= sha;
     } catch {
-      sf.annotations = [];
-      problem = { file: rel, kind: "annotations-unreadable", detail: "The annotations file of a source is missing or damaged; the source is shown without annotations." };
+      sf.annotations = inside;
+      delete sf.annotationsSha256;
+      if (!counted) sf.annotationCount = 0; // some, nobody knows how many (see SourceFile)
+      if (counted || !missing) problem = { file: rel, kind: "annotations-unreadable", detail: "The annotations file of a source is missing or damaged; the source is shown without annotations." };
     }
   }
   return problem ? { sf, problem } : { sf };
@@ -307,8 +326,8 @@ function annotationWarning(core: RepoCore, st: ProjectState, file: string, kind:
   core.integrityWarnings.push({ projectId: st.project.id, kind, detail, file });
 }
 
-/** The annotations file as it is on disk now: missing, unreadable (cannot be decrypted or parsed), or its hash. */
-async function annotationsOnDisk(core: RepoCore, tx: Tx, rel: string): Promise<{ status: "missing" | "unreadable" } | { status: "ok"; sha: string }> {
+/** The annotations file as it is on disk now: missing, unreadable (cannot be decrypted or parsed), or its hash and what it holds. */
+async function annotationsOnDisk(core: RepoCore, tx: Tx, rel: string): Promise<{ status: "missing" | "unreadable" } | { status: "ok"; sha: string; held: Annotation[] }> {
   const raw = await readMaybe(core.abs(rel));
   if (!raw) return { status: "missing" };
   try {
@@ -317,10 +336,21 @@ async function annotationsOnDisk(core: RepoCore, tx: Tx, rel: string): Promise<{
       const { key, keyId } = tx.key();
       text = (await decryptBytes((k) => (k === keyId ? key : undefined), raw)).toString("utf8");
     } else text = raw.toString("utf8");
-    Annotation.array().parse(JSON.parse(text));
-    return { status: "ok", sha: createHash("sha256").update(text).digest("hex") };
+    const held = Annotation.array().parse(JSON.parse(text));
+    return { status: "ok", sha: createHash("sha256").update(text).digest("hex"), held };
   } catch {
     return { status: "unreadable" };
+  }
+}
+
+/** A readable annotations file is there again: those set aside stay kept, under a name that says they are earlier ones (FR-1005). */
+async function noteEarlier(core: RepoCore, tx: Tx, folder: string, names: string[]): Promise<void> {
+  for (const n of names) {
+    const to = (i: number) => `${folder}/${n.replace(SET_ASIDE, `annotations.unreadable-$1.earlier${i > 1 ? `-${i}` : ""}.json$2`)}`;
+    let i = 1;
+    while (await tx.exists(to(i))) i++; // a synced folder can bring the first name back
+    await tx.copyFile(core.abs(`${folder}/${n}`), to(i), { mode: 0o600 });
+    await tx.trash(`${folder}/${n}`);
   }
 }
 
@@ -363,16 +393,49 @@ export function pauseBetweenSourceFilesForTests(fn: ((folder: string) => Promise
  * annotations go to annotations.json(.enc) — only when they changed since they were read (their
  * hash), so an edit of the source's fields never rewrites thousands of annotations (R74 I4);
  * source.json keeps their count and hash.
+ *
+ * FR-1005: only a caller that read the stored annotations (it hands their hash back, see SourceFile) removes or
+ * replaces them. From any other, those the record counts stay counted and their file stays, there or not; what it adds
+ * is put with what the file holds, or refused while that cannot be read (AnnotationsUnreadableError; nothing is
+ * written). A record from before, with its annotations inside, was read with them: what the caller removed goes. Returns the source as written, as a read would give it.
+ *
+ * A DAMAGED file is set aside under its own name, and then a new list may be begun. It stands in the record itself,
+ * beside the count and hash of the older ones: a good copy of the file that arrives later takes no place of it, and the
+ * two are joined (joinAnnotations) by the next read and the next write. A file that is only MISSING begins none. Which of
+ * the two it is, the set-aside file says: once a readable file is there again, the next write gives it the name of an
+ * earlier one (noteEarlier), so a file that goes missing after that is missing.
  */
-export async function writeSourceFile(core: RepoCore, tx: Tx, sf: SourceFile): Promise<void> {
+export async function writeSourceFile(core: RepoCore, tx: Tx, sf: SourceFile): Promise<SourceFile> {
   const full = SourceFile.parse(sf);
   const folder = full.source.folder;
-  await assertProvenanceUnchanged(core, tx, full);
+  const stored = await assertProvenanceUnchanged(core, tx, full);
   const annRel = annotationsRel(folder, tx.encrypted);
   const { annotationCount: _c, annotationsSha256: _s, ...rest } = full;
   let meta: { annotationCount?: number; annotationsSha256?: string } = {};
   // Compared with the file as it is on disk now, never with a hash the caller brought (R77).
   let disk = await annotationsOnDisk(core, tx, annRel);
+  const inside = stored?.annotations ?? []; // a record from before, or a list begun anew: the caller did read these
+  const counted = stored?.annotationCount ?? 0;
+  const older = counted ? { annotationCount: counted, ...(stored?.annotationsSha256 ? { annotationsSha256: stored.annotationsSha256 } : {}) } : {};
+  const aside = disk.status !== "missing" || full.annotations.length || inside.length ? await setAsideFiles(core.abs(folder)) : [];
+  const read = (counted > 0 || aside.length > 0) && full.annotationsSha256 !== undefined;
+  // Begun while the file was set aside: beside the count of the older ones, or beside the set-aside file (whether or not
+  // any is left in it, and where none were counted).
+  const anew = aside.length > 0 || (inside.length > 0 && counted > 0);
+  let annotations = full.annotations;
+  let join = anew && disk.status === "ok";
+  let begins = false;
+  if (!read && (annotations.length || inside.length || join)) {
+    if (disk.status === "ok") {
+      const held = disk.held;
+      // Counted, but not seen by the caller: a new one under a key the file holds was made in ignorance of it.
+      if (counted && !anew && annotations.some((a) => a.externalKey !== undefined && held.some((h) => h.externalKey === a.externalKey && h.id !== a.id))) throw new AnnotationsUnreadableError();
+      annotations = joinAnnotations(held, annotations, inside, counted && !anew ? [] : (full.deletedAnnotationKeys ?? []), anew);
+      join = true;
+    } else if (anew || disk.status === "unreadable" || aside.length) begins = true;
+    else if (counted) throw new AnnotationsUnreadableError();
+  }
+  if (disk.status === "ok") await noteEarlier(core, tx, folder, aside);
   if (disk.status === "unreadable") {
     // A damaged file is set aside, not overwritten or deleted: it may still be recoverable.
     const stamp = tx.at.replace(/[:.]/gu, "-");
@@ -380,18 +443,22 @@ export async function writeSourceFile(core: RepoCore, tx: Tx, sf: SourceFile): P
     await tx.trash(annRel);
     disk = { status: "missing" };
   }
-  if (full.annotations.length) {
-    const annJson = JSON.stringify(full.annotations);
+  if (begins) {
+    meta = older;
+  } else if (annotations.length) {
+    const annJson = JSON.stringify(annotations);
     const sha = createHash("sha256").update(annJson).digest("hex");
     if (disk.status !== "ok" || disk.sha !== sha) {
       await tx.writeFile(annRel, annJson, tx.encrypted ? { encrypt: true } : { mode: fileMode(core, tx.state, full.source.provenance.identifiable) });
     }
-    meta = { annotationCount: full.annotations.length, annotationsSha256: sha };
-  } else if (disk.status === "ok") {
-    await tx.trash(annRel);
+    meta = { annotationCount: annotations.length, annotationsSha256: sha };
+  } else if (read || inside.length || join) {
+    if (disk.status === "ok") await tx.trash(annRel);
+  } else if (counted) {
+    meta = older;
   }
   if (betweenSourceFiles && process.env.NODE_ENV === "test") await betweenSourceFiles(folder);
-  const parsed: SourceFile = { ...rest, annotations: [], ...meta };
+  const parsed: SourceFile = { ...rest, annotations: begins ? annotations : [], ...meta };
   const json = JSON.stringify(parsed, null, 2);
   if (core.encrypted(tx.state)) {
     await tx.writeFile(`${folder}/source.json.enc`, json, { encrypt: true });
@@ -403,6 +470,11 @@ export async function writeSourceFile(core: RepoCore, tx: Tx, sf: SourceFile): P
   } else {
     await tx.writeFile(`${folder}/source.json`, json, { mode: fileMode(core, tx.state, parsed.source.provenance.identifiable) });
   }
+  const written: SourceFile = { ...parsed, annotations };
+  if (begins || !annotations.length) delete written.annotationsSha256; // counted, not read
+  // Some of them may be new to the index, also when the caller's change itself touches nothing it holds (FR-1005).
+  if (join) tx.index((sink) => sink.indexSource(written));
+  return written;
 }
 
 /** The folder's date: the issued date, else the bare UTC day of the capture (FR-807, decision 37 c: no word in a folder name). */
@@ -862,7 +934,7 @@ export async function updateSource(
       // The stored report is rewritten only by what recomputes it (a confirm, a recheck, a capture's new
       // evidence: `extra.verification`); an ordinary edit never touches it (fix round 2, I3).
       if (extra.verification) sf = { ...sf, verification: extra.verification(sf) };
-      await writeSourceFile(core, tx, sf);
+      const written = await writeSourceFile(core, tx, sf);
       tx.record("source", id, cur.source, source);
       confirmed = (extra.confirmed ?? []).map((field) => ({ field, choice: deepEqual(atPointer(cur.source, field), atPointer(source, field)) ? "kept" : "changed" }));
       // New links to a participant whose consent was withdrawn: queued for review (R117 I1, R119).
@@ -878,7 +950,7 @@ export async function updateSource(
         by === "edit"
           ? await resolveCaptureEntriesAfterEdit(core, tx, cur as unknown as Parameters<typeof resolveCaptureEntriesAfterEdit>[2], sf as unknown as Parameters<typeof resolveCaptureEntriesAfterEdit>[3])
           : await resolveSettledCaptureEntries(core, tx, sf, by);
-      tx.index((sink) => sink.indexSource(sf));
+      tx.index((sink) => sink.indexSource(written));
       return sf;
     },
     {
@@ -916,9 +988,9 @@ export async function editSource(core: RepoCore, tx: Tx, id: string, edit: (s: S
   const cur = await readSourceFile(core, tx.state, id);
   const source = Source.parse({ ...edit(structuredClone(cur.source)), modifiedAt: tx.at, modifiedBy: tx.actor });
   const sf: SourceFile = { ...cur, source };
-  await writeSourceFile(core, tx, sf);
+  const written = await writeSourceFile(core, tx, sf);
   tx.record("source", id, cur.source, source);
-  tx.index((sink) => sink.indexSource(sf));
+  tx.index((sink) => sink.indexSource(written));
   return sf;
 }
 
@@ -1015,10 +1087,10 @@ export async function relinkLinkedAsset(
         source: { ...cur.source, modifiedAt: tx.at, modifiedBy: tx.actor },
         assets: cur.assets.map((a) => (a.id === assetId ? after : a)),
       };
-      await writeSourceFile(core, tx, sf);
+      const written = await writeSourceFile(core, tx, sf);
       tx.entity("asset", assetId);
       tx.record("asset", assetId, before, after);
-      tx.index((sink) => sink.indexSource(sf));
+      tx.index((sink) => sink.indexSource(written));
       return sf;
     },
     { op: "asset.relink", entity: { type: "asset", id: assetId } },

@@ -1,8 +1,10 @@
 /** Reading sources (and their extracted text) from the library's files for indexing. */
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { Annotation, SourceFile } from "@ao/core";
 import { readCommentText } from "../capture/comment-original.js";
 import { decryptBytes, readMaybe, readSourceRecord } from "../repo/io.js";
+import { joinAnnotations, setAsideFiles } from "../repo/joined-annotations.js";
 
 export type ProjectKey = { key: Uint8Array; keyId: string };
 
@@ -28,17 +30,25 @@ export async function readSource(dir: string, k: ProjectKey | null | undefined, 
 /**
  * `sf` with the annotations kept in its folder's annotations.json(.enc) when source.json lists
  * only their count. Read as the repository reads them (R77): a missing, damaged or undecryptable
- * file gives no annotations (the repository raises the warning when the source is opened).
+ * file gives no annotations (the repository raises the warning when the source is opened), and says
+ * so as the repository does, by the missing hash (see SourceFile, FR-1005). Those the record holds beside the count (a
+ * list begun anew) are given either way, joined with the file's when it can be read. A set-aside file stands for a lost count, as there.
  */
 export async function withAnnotations(dir: string, sf: SourceFile, k: ProjectKey | null | undefined): Promise<SourceFile> {
-  if (sf.annotations.length || !sf.annotationCount) return sf;
+  const { annotationsSha256: _read, ...rest } = sf;
+  const deleted = sf.deletedAnnotationKeys ?? [];
+  const aside = (!sf.annotationCount || (!sf.annotations.length && deleted.length > 0)) && (await setAsideFiles(dir)).length > 0;
+  if (!sf.annotationCount && !aside) return sf;
+  const unread = { ...rest, annotationCount: sf.annotationCount ?? 0 };
   try {
     let raw = await readMaybe(join(dir, k ? "annotations.json.enc" : "annotations.json"));
-    if (!raw) return sf;
+    if (!raw) return unread;
     if (k) raw = await decryptBytes((id) => (id === k.keyId ? k.key : undefined), raw);
-    return { ...sf, annotations: Annotation.array().parse(JSON.parse(raw.toString("utf8"))) };
+    const held = Annotation.array().parse(JSON.parse(raw.toString("utf8")));
+    const annotations = sf.annotations.length || aside ? joinAnnotations(held, sf.annotations, sf.annotations, deleted, true) : held;
+    return { ...sf, annotations, annotationCount: sf.annotationCount || held.length, annotationsSha256: sf.annotationsSha256 ?? createHash("sha256").update(raw).digest("hex") };
   } catch {
-    return sf;
+    return unread;
   }
 }
 

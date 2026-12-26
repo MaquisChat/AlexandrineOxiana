@@ -629,7 +629,7 @@ function putChunks(
   const drop = db.prepare(`DELETE FROM ${fts} WHERE rowid = ?`);
   const record = db.prepare(`INSERT OR REPLACE INTO ${chunkTable} (source_id, seq, fts_rowid, sha256) VALUES (?, ?, ?, ?)`);
   chunks.forEach((text, seq) => {
-    const sha = createHash("sha256").update(projectId).update("\u0000").update(text).digest("hex");
+    const sha = chunkHash(projectId, text);
     const prev = old[seq];
     if (prev && prev.sha256 === sha) return;
     if (prev) drop.run(prev.fts_rowid);
@@ -679,11 +679,28 @@ export function duplicateHashes({ source, assets }: Pick<SourceFile, "source" | 
   ];
 }
 
+/** In `annotations_partial`, beside its 1 ("only part is searchable"): the source's annotations could not be read when it was indexed (FR-1005). */
+export const ANNOTATIONS_UNREAD = 2;
+/** Beside it: the words the index holds are those of a list begun anew meanwhile, not of the ones that could not be read. */
+const ANNOTATIONS_ANEW = 4;
+
+const chunkHash = (projectId: string, text: string) => createHash("sha256").update(projectId).update("\u0000").update(text).digest("hex");
+
+/** Whether the words the index holds of a plain source's annotations are those of `sf` (FR-1005). */
+export function holdsAnnotationsOf(db: IndexDb, sf: SourceFile): boolean {
+  const held = db.prepare(`SELECT sha256 FROM ${MAIN.annChunks} WHERE source_id = ? ORDER BY seq`).all(sf.source.id) as Array<{ sha256: string }>;
+  const { chunks } = annotationChunks(sf.annotations);
+  return held.length === chunks.length && chunks.every((text, i) => held[i]!.sha256 === chunkHash(sf.source.projectIds[0] ?? "", text));
+}
+
 /**
  * Indexes (or re-indexes) one source. `extractedText` undefined keeps any text indexed earlier.
  * The text of its annotations comes from `sf.annotations` (callers that read source.json from
  * disk load annotations.json too, see load.ts); like the rest of the content it goes to TEMP only
- * when the source is protected (R30).
+ * when the source is protected (R30). Annotations that are counted but could not be read now (no
+ * hash, see SourceFile) are not gone: the words the index holds of them stay, and the source is marked
+ * (ANNOTATIONS_UNREAD), to be made again once they can be read and hold other words (`isIndexStale`; FR-1005). The words
+ * of a list begun anew meanwhile take their place until then.
  */
 export function indexSource(db: IndexDb, sf: SourceFile, extractedText?: string, opts: IndexSourceOptions = {}): void {
   const s = sf.source;
@@ -727,8 +744,14 @@ export function indexSource(db: IndexDb, sf: SourceFile, extractedText?: string,
       // inherit an unlocked project's content, even if the project changes.
       deleteSourceFrom(db, TEMP, s.id);
     }
+    const unread = sf.annotationCount !== undefined && !sf.annotationsSha256;
+    const anew = unread && sf.annotations.length > 0;
+    const held = unread ? (db.prepare(`SELECT annotations_partial AS partial FROM ${S.sources} WHERE id = ?`).get(s.id) as { partial: number } | undefined) : undefined;
     putSource(db, S, detail, fts, extractedText);
-    putChunks(db, S, s.id, projectId, "annotation", annotationChunks(sf.annotations));
+    const keep = unread && !!sf.annotationCount && !anew && !((held?.partial ?? 0) & ANNOTATIONS_ANEW);
+    if (keep) db.prepare(`UPDATE ${S.sources} SET annotations_partial = ? WHERE id = ?`).run(held?.partial ?? 0, s.id);
+    else putChunks(db, S, s.id, projectId, "annotation", annotationChunks(sf.annotations));
+    if (unread) db.prepare(`UPDATE ${S.sources} SET annotations_partial = annotations_partial | ? WHERE id = ?`).run(ANNOTATIONS_UNREAD | (anew ? ANNOTATIONS_ANEW : 0), s.id);
     putChunks(db, S, s.id, projectId, "comment", commentChunks(opts.commentText ?? ""));
     db.prepare(`DELETE FROM ${S.assets} WHERE source_id = ?`).run(s.id);
     for (const a of sf.assets) {
@@ -889,7 +912,7 @@ export function toRow(r: RawRow): SourceRow {
     needsReview: r.needs_review === 1,
     locked: r.locked === 1,
     ...(r.comments_partial === 1 ? { commentsPartial: true as const } : {}),
-    ...(r.annotations_partial === 1 ? { annotationsPartial: true as const } : {}),
+    ...(r.annotations_partial & 1 ? { annotationsPartial: true as const } : {}),
   };
 }
 

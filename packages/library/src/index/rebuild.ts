@@ -9,10 +9,11 @@ import type { Library } from "../library.js";
 import { ReadOnlyLibraryError, isLockedRefusal } from "../repo/errors.js";
 import { maySourceFolder, readMaybe } from "../repo/io.js";
 import { REVIEW_FILE, parseReviewFile, reviewRow, type ReviewItemRow } from "../repo/review.js";
+import { setAsideFiles } from "../repo/joined-annotations.js";
 import { projectsAsOpened, type Manifest, type ProjectsAsOpened } from "../repo/state.js";
 import { computeStamps, listProjectEntries, newestChangeId, projectKey, type Stamps } from "./changes.js";
 import {
-  INDEX_FILE, IndexHandle, deleteMeta, getMeta, indexLockedSource, indexProject, indexProjectEntities, indexSource, openIndexAt, setMeta, upsertReviewItem,
+  ANNOTATIONS_UNREAD, INDEX_FILE, IndexHandle, deleteMeta, getMeta, holdsAnnotationsOf, indexLockedSource, indexProject, indexProjectEntities, indexSource, openIndexAt, setMeta, upsertReviewItem,
   type IndexDb,
 } from "./db.js";
 import { readIndexTexts, readSource } from "./load.js";
@@ -726,14 +727,36 @@ async function populate(
  * library's. Per project, readable change logs (unencrypted, or key in the ring — sealed lines are
  * opened) are compared by newest change id and count of lines (FR-916); locked projects by
  * manifest mtime. Always true while a migration's "rebuild needed" mark is set (R161 a): only a
- * completed rebuild clears it.
+ * completed rebuild clears it. True too when annotations that could not be read when their source was
+ * indexed can be read now and hold other words than the index (FR-1005): a file that comes back alone changes no change log.
  */
 export async function isIndexStale(root: string, db: IndexDb, keyRing: KeyRing): Promise<boolean> {
   if (getMeta(db, NEEDS_REBUILD) !== undefined) return true;
   const recorded = getMeta(db, "projectStamps");
   if (recorded === undefined) return true;
   const current = await computeStamps(root, keyRing);
-  return !sameStamps(JSON.parse(recorded) as Stamps, current);
+  return !sameStamps(JSON.parse(recorded) as Stamps, current) || (await unreadAnnotationsAreBack(root, db));
+}
+
+/** In meta: the sources with a set-aside annotations file are marked in this index (FR-1005). */
+const SET_ASIDE_MARKED = "setAsideAnnotationsMarked";
+
+/** Whether annotations the index marks as not read can be read now, with words it does not hold (plain projects: an encrypted one's are read at every unlock). */
+async function unreadAnnotationsAreBack(root: string, db: IndexDb): Promise<boolean> {
+  if (getMeta(db, SET_ASIDE_MARKED) === undefined) {
+    // An index an earlier version made marks none: once, every source with a set-aside annotations file is marked.
+    const mark = db.prepare("UPDATE main.sources SET annotations_partial = annotations_partial | ? WHERE id = ?");
+    for (const { id, folder } of db.prepare("SELECT id, folder FROM main.sources").all() as Array<{ id: string; folder: string }>) {
+      if ((await setAsideFiles(join(root, folder))).length) mark.run(ANNOTATIONS_UNREAD, id);
+    }
+    setMeta(db, SET_ASIDE_MARKED, "1");
+  }
+  const rows = db.prepare("SELECT id, folder FROM main.sources WHERE annotations_partial & ?").all(ANNOTATIONS_UNREAD) as Array<{ id: string; folder: string }>;
+  for (const { id, folder } of rows) {
+    const sf = await readSource(join(root, folder), null).catch(() => null);
+    if (sf?.source.id === id && sf.annotations.length && !holdsAnnotationsOf(db, sf)) return true;
+  }
+  return false;
 }
 
 function sameStamps(a: Stamps, b: Stamps): boolean {
