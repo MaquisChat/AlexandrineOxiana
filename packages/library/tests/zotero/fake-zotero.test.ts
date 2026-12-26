@@ -96,6 +96,21 @@ describe("FakeZotero: versions and since", () => {
     expect((await get("/users/42/items?limit=0")).status).toBe(400);
   });
 
+  it("FR-1021: an item carries its date as the server read it (meta.parsedDate); an attachment, a note and an unread date carry none", async () => {
+    const parsed = async (key: string) => ((await get(`/users/42/items/${key}`)).json() as { meta: Record<string, unknown> }).meta.parsedDate;
+    const typed = (itemType: string, data: Record<string, unknown>, o?: { parsedDate: unknown }) => z.addItem(U, { itemType, title: "T", ...data }, o);
+    expect(await parsed(typed("book", { date: "2021-06" }))).toBe("2021-06");
+    expect(await parsed(typed("case", { dateDecided: "1954-05-17" }))).toBe("1954-05-17");
+    expect(await parsed(typed("book", { date: "" }))).toBeUndefined();
+    expect(await parsed(typed("note", { date: "2021" }))).toBeUndefined();
+    const other = typed("book", { date: "15/06/2021" }, { parsedDate: "2021-06-15" });
+    expect(await parsed(other)).toBe("2021-06-15");
+    z.editItem(U, other, { title: "Another title" });
+    expect(await parsed(other)).toBe("2021-06-15");
+    z.editItem(U, other, { date: "sometime" });
+    expect(await parsed(other)).toBeUndefined();
+  });
+
   it("FR-1020: a list request with a start above the server's limit is a 400 with its sentence, on every list; the key list needs none", async () => {
     expect(z.maxStart).toBe(50_000);
     expect((await get("/users/42/items?start=50000")).status).toBe(200);

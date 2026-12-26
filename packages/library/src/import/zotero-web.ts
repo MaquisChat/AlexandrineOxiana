@@ -53,7 +53,8 @@
  * Retry-After that was waited out changes nothing; the longest wait asked for (at most a day) is
  * reported in `backoffUntil` for the scheduler.
  *
- * Items: the same mapping as the local import (zotero-common.ts): item types, creators, collections
+ * Items: the same mapping as the local import (zotero-common.ts): item types, creators, the date as Zotero read what
+ * was typed (`meta.parsedDate`, FR-1021; else the typed text), collections
  * (folderPath), tags (+ colours from /settings/tagColors), child notes (note-html.ts → Markdown),
  * stored attachments (downloaded), linked files (linked in place, R67/R24 as for the local import)
  * and reader annotations (`itemType: annotation`, anchored in their attachment). Standalone notes,
@@ -360,6 +361,8 @@ interface WebItem {
   key: string;
   version: number;
   data: Record<string, unknown>;
+  /** The item's date as Zotero's server read the typed text (`meta.parsedDate`: a year, a month or a day), when it sent one (FR-1021). */
+  parsedDate?: string;
 }
 
 type Headers = Record<string, string | string[] | undefined>;
@@ -727,7 +730,16 @@ const isItem = (x: unknown): x is WebItem => {
   const o = x as Record<string, unknown>;
   return typeof o.key === "string" && KEY.test(o.key) && !!o.data && typeof o.data === "object" && !Array.isArray(o.data);
 };
-const asItem = (x: WebItem): WebItem => ({ key: x.key, version: Number.isInteger(x.version) ? x.version : Number(x.data.version) || 0, data: x.data });
+const PARSED_DATE = /^(?!0000)\d{4}(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?)?$/u;
+const asItem = (x: WebItem & { meta?: unknown }): WebItem => {
+  const date = (x.meta as { parsedDate?: unknown } | null | undefined)?.parsedDate;
+  return {
+    key: x.key,
+    version: Number.isInteger(x.version) ? x.version : Number(x.data.version) || 0,
+    data: x.data,
+    ...(typeof date === "string" && PARSED_DATE.test(date) ? { parsedDate: date } : {}),
+  };
+};
 
 /** Item listings ask for the bin too (an item in Zotero's bin carries `data.deleted`). */
 const WITH_BIN = { includeTrashed: 1 } as const;
@@ -1303,6 +1315,8 @@ async function* scanWeb(
       }
 
       const fieldMap = fieldsOf(d);
+      // FR-1021: "15/06/2021" is the day Zotero read in it, as in the local import, not only its year.
+      if (it.parsedDate) fieldMap.set("date", it.parsedDate);
       const creators = isAtt
         ? []
         : (Array.isArray(d.creators) ? d.creators.slice(0, 1000) : []).flatMap((c: unknown) => {

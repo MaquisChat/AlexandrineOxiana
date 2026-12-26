@@ -75,6 +75,9 @@ const MAX_LIMIT = 100; // [basics] limit: 1-100
 /** [server] The types of attachment that may have children (their annotations), compared exactly. */
 const CHILD_TYPES: readonly unknown[] = ["application/pdf", "application/epub+zip", "text/html"];
 
+/** [server] Zotero's fields for an item's date (the base field "date" and the item types' own names for it). */
+const DATE_FIELDS = ["date", "dateDecided", "dateEnacted", "issueDate"] as const;
+
 /** The fields of an item's `data` that tests commonly set; any other field passes through. */
 export interface ZoteroItemData {
   itemType: string;
@@ -123,6 +126,8 @@ interface Item {
   version: number;
   data: Record<string, unknown>;
   file?: StoredFile;
+  /** What the test says the server made of the typed date (addItem). */
+  parsedDate?: unknown;
 }
 interface Collection {
   key: string;
@@ -388,6 +393,8 @@ export class FakeZotero {
         /** A redirect base for this file alone, as for `redirectBase`. */
         redirect?: string;
       };
+      /** `meta.parsedDate`, for a date typed in another form than YYYY, YYYY-MM or YYYY-MM-DD (see parsedDate). */
+      parsedDate?: unknown;
     } = {},
   ): string {
     const lib = this.lib(ref);
@@ -408,7 +415,7 @@ export class FakeZotero {
     };
     data.dateAdded ??= stamp(v);
     data.dateModified = stamp(v);
-    const stored: Item = { key, version: v, data };
+    const stored: Item = { key, version: v, data, ...("parsedDate" in opts ? { parsedDate: opts.parsedDate } : {}) };
     if (opts.file) {
       const storage = opts.file.storage ?? "zotero";
       stored.file = {
@@ -438,6 +445,7 @@ export class FakeZotero {
       if (x === undefined) delete it.data[k];
       else it.data[k] = x;
     }
+    if (DATE_FIELDS.some((f) => f in patch)) delete it.parsedDate; // said of the date before
     this.touch(it, v);
   }
 
@@ -989,14 +997,28 @@ export class FakeZotero {
   private itemJson(lib: Library, it: Item, counts?: Map<string, number>): unknown {
     // UNCONFIRMED: notes this key cannot see are not counted.
     const children = counts ? (counts.get(it.key) ?? 0) : [...lib.items.values()].filter((x) => x.data.parentItem === it.key && !this.hidden(lib, x)).length;
+    const parsedDate = this.parsedDate(it);
     return {
       key: it.key,
       version: it.version,
       library: { type: lib.type, id: lib.id, ...(lib.name ? { name: lib.name } : {}) },
       links: {},
-      meta: it.data.parentItem === undefined && children ? { numChildren: children } : {},
+      meta: { ...(it.data.parentItem === undefined && children ? { numChildren: children } : {}), ...(parsedDate !== undefined ? { parsedDate } : {}) },
       data: { ...it.data },
     };
+  }
+
+  /**
+   * [server] `meta.parsedDate` (Item::toResponseJSON): the date as the server read the typed text, as YYYY, YYYY-MM or
+   * YYYY-MM-DD, for every item that is no attachment, note or annotation, when it found a year. The stand-in cannot read
+   * dates: one typed in such a form is sent as it is; for any other text the test says what the server makes of it
+   * (addItem `parsedDate`), and without that none is sent.
+   */
+  private parsedDate(it: Item): unknown {
+    if (["attachment", "note", "annotation"].includes(String(it.data.itemType))) return undefined;
+    if ("parsedDate" in it) return it.parsedDate;
+    const typed = DATE_FIELDS.map((f) => it.data[f]).find((v) => typeof v === "string" && v !== "");
+    return typeof typed === "string" && /^\d{4}(-\d{2}(-\d{2})?)?$/u.test(typed) ? typed : undefined;
   }
 
   private collJson(lib: Library, c: Collection): unknown {

@@ -19,6 +19,8 @@ import { SECRET_STORE_UNAVAILABLE, getSecret, setSecret } from "../secrets.js";
 import { useMemorySecrets, useNoSecretStore } from "../secrets-testing.js";
 import { BatchRefusedError, createBulkImport, isDiskFull, type ScanContext, type ScanItem } from "./bulk/index.js";
 import { LOCATION_REASON } from "./common.js";
+import { referenceMetadata } from "./refman.js";
+import { recordFields } from "./zotero-common.js";
 import {
   ZOTERO_STORAGE_HOSTS,
   ZOTERO_WEB_FILE_NOTES,
@@ -1268,6 +1270,31 @@ describe("unattended scans against the stand-in (Z2)", () => {
       expect(asked("/users/42/collections")).toEqual(["from 0", "keys", "50 by key", "10 by key"]);
       expect(asked(`/users/42/items/${book}/children`)).toEqual(["from 0", "keys", "20 by key"]);
     });
+  });
+
+  it("FR-1021: a date is taken as Zotero's server read it, so that it is the date the local folder gives; without one, the typed text is read as before", async () => {
+    const rows: Array<{ typed: string; parsed?: unknown; date: string | undefined }> = [
+      // What the server's own program makes of these texts (it was run on them for FR-1021).
+      { typed: "15/06/2021", parsed: "2021-06-15", date: "2021-06-15" },
+      { typed: "06/15/2021", parsed: "2021-06-15", date: "2021-06-15" },
+      { typed: "15.06.2021", parsed: "2021-06-15", date: "2021-06-15" },
+      { typed: "2021 June 15", parsed: "2021-06-15", date: "2021-06-15" },
+      { typed: "2019 Mar 4", parsed: "2019-03-04", date: "2019-03-04" },
+      { typed: "5th May 2020", parsed: "2020-05-05", date: "2020-05-05" },
+      { typed: "c. 1350", parsed: "1350", date: "1350" },
+      { typed: "June 2021", parsed: "2021-06", date: "2021-06" },
+      // None sent, or something that is no such date.
+      { typed: "1 May 2009", date: "2009-05-01" },
+      ...[false, null, 20090502, "", "2 May 2009", "2009-13", "2009-00-02", "2009-05-32", "0000-05-02", "2009-05-02T00:00:00Z", " 2009-05-02"].map((parsed) => ({ typed: "1 May 2009", parsed, date: "2009-05-01" })),
+      { typed: "sometime", date: undefined },
+    ];
+    const keys = rows.map((r) => z.addItem(U, art(`Typed ${r.typed}`, { date: r.typed }), "parsed" in r ? { parsedDate: r.parsed } : {}));
+    const { items } = await scanFake();
+    const got = rows.map((r, i) => ({ ...r, date: items.find((x) => x.key === `zotero:${keys[i]}`)!.referenceMetadata!.issued }));
+    expect(got).toEqual(rows);
+    // The local folder keeps the date as Zotero's program read it before the typed text: the same dates.
+    const local = (typed: string, parsed: string) => recordFields("journalArticle", new Map([["date", `${`${parsed}-00-00`.slice(0, 10)} ${typed}`]]), [], []).fields;
+    for (const r of rows.slice(0, 8)) expect([r.typed, referenceMetadata(local(r.typed, r.parsed as string)).issued]).toEqual([r.typed, r.date]);
   });
 
   it("a page cut in the middle of its body is read again (M7)", async () => {
