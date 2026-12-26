@@ -7,8 +7,9 @@
  *   (as the worker's own records are not): what they lead to, each stored video, is governed and audited.
  * - The run's counters (`total`, `done`, `failed`) are worked out from its items whenever an item changes, so a
  *   record written twice is counted once.
- * - An item without a readable date (`undated`, FR-1006) that a Resume finds outside the run's dates is taken out of the
- *   run: its record becomes `cancelled`, and no list or counter holds it any more.
+ * - An item without a readable date (`undated`, FR-1006) that a Resume finds outside the run's dates, or for which the
+ *   person's maximum has no room (`free`), is taken out of the run: its record becomes `cancelled`, and no list or
+ *   counter holds it any more.
  * - The run's record status follows its state: `running` while downloading or waiting, `done` when finished
  *   with no failure, `cancelled` with error DISCARDED once discarded, `queued` otherwise. Compaction keeps a
  *   run's items while the run is neither done nor discarded, and a run that is neither discarded nor finished with
@@ -135,13 +136,14 @@ export async function createRun(repo: Repo, projectId: string, runId: string, da
 
 /**
  * Writes the run's list of videos: an item not listed yet is added after the others (queued); an item already
- * listed (by post id) keeps its record as it is. The counters follow.
+ * listed (by post id) keeps its record as it is. The counters follow. `free`: what the person's maximum left free.
  */
 export async function setRunItems(
   repo: Repo,
   projectId: string,
   runId: string,
   items: Array<Pick<CaptureItemData, "postId" | "url" | "title" | "durationSec" | "undated">>,
+  free?: number,
 ): Promise<RunView> {
   const p = writable(repo, projectId);
   const records = await updateJobRecords(p.root, p.folder, projectId, p.key, (raw) => {
@@ -164,7 +166,7 @@ export async function setRunItems(
       };
       added.push({ v: 1, id: `${runId}/${index}`, projectId, kind: ITEM_KIND, status: "queued", createdAt: at, updatedAt: at, item });
     }
-    return [...added, recount(run, merged(records, runId, added), at)];
+    return [...added, recount(free === undefined ? run : { ...run, run: { ...run.run, free } }, merged(records, runId, added), at)];
   });
   return view(records, runId);
 }

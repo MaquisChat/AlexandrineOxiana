@@ -14,7 +14,7 @@ import { createLibrary, type Library } from "../library.js";
 import { PolicyDeniedError, type Repo } from "../repo/index.js";
 import { openTestRepo } from "../repo/testing.js";
 import { WorkerClient, WorkerJobError, WorkerUnavailableError } from "../worker-client.js";
-import { createDownloadRuns, type RunControl } from "./download-run.js";
+import { DOWNLOAD_GAP_MS, createDownloadRuns, type RunControl } from "./download-run.js";
 import { CaptureCancelledError, plainReason } from "./errors.js";
 import { createLinkCapture, type LinkCapture } from "./link-capture.js";
 import type { ProfileCaptureOptions, RunHooks } from "./profile-capture.js";
@@ -96,9 +96,18 @@ const estimate = async (url: string, opts: Partial<ProfileCaptureOptions>) => {
 };
 const saved = async () => (await Promise.all(repo.listSourceIds(project).map((s) => repo.getSource(project, s)))).map((sf) => sf.source.identifiers.platformPostId).filter((x) => x !== undefined).sort();
 const ids = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => id(from + i));
-const downloadRuns = () => createDownloadRuns({ repo, worker: new WorkerClient({ repo, worker, index: { db: handle.db }, pollMs: 5 }), index: handle, sleep: async () => {}, freeBytes: async () => 1e13 });
+const downloadRuns = () => createDownloadRuns({ repo, worker: new WorkerClient({ repo, worker, index: { db: handle.db }, pollMs: 5 }), index: handle, sleep: async (ms) => void waits.push(ms), freeBytes: async () => 1e13 });
 const never = new AbortController().signal;
-const control = (asked?: "pause"): RunControl => ({ requested: () => asked, requestedSignal: never, cancelled: () => false, signal: never, halt: () => false, haltSignal: never, onChange: () => {} });
+/** A run's control; `asked` is a Pause that comes when the posts are in the run, after the questions about their dates. */
+const control = (asked?: "pause"): RunControl => {
+  let listed = false;
+  return { requested: () => (listed ? asked : undefined), requestedSignal: never, cancelled: () => false, signal: never, halt: () => false, haltSignal: never, onChange: (r) => void (listed = r.total > 0) };
+};
+/** A run's control with a Pause that comes while question `at` is answered. */
+const pauseAt = (at: number): RunControl => ({ ...control(), requested: () => (questions().length >= at ? "pause" : undefined) });
+/** Short n of a playlist, `bad` ones without a readable date. */
+const undated = (n: number, bad: number[], error = "removed") => playlist(shorts(n, (i) => (bad.includes(i) ? { error } : {})));
+const problems = async () => (await downloadRuns().problems(project, "run-1")).problems.map((p) => idOf(p.url));
 const SHORTS = { contentTypes: ["shorts" as const] };
 
 describe("which posts are asked for their own date", { timeout: 60_000 }, () => {
@@ -278,15 +287,14 @@ describe("a question without an answer", { timeout: 60_000 }, () => {
   });
 
   it.each(["after it was told as failed", "after a Pause before it was told"])("Resume downloads, %s: a post without a readable date is asked again; outside the dates it is not saved and leaves the run, inside it is saved", async (when) => {
-    let asked: "pause" | undefined = when.includes("Pause") ? "pause" : undefined;
-    const ctl: RunControl = { requested: () => asked, requestedSignal: never, cancelled: () => false, signal: never, halt: () => false, haltSignal: never, onChange: () => {} };
+    const paused = when.includes("Pause");
+    const ctl = control();
     const client = new WorkerClient({ repo, worker, index: { db: handle.db }, pollMs: 5 });
     const runs = createDownloadRuns({ repo, worker: client, index: handle, sleep: async () => {}, freeBytes: async () => 1e13 });
     const silent = (some: number[]) => site(channel(shorts(30, (n) => (some.includes(n) ? { error: "Unable to extract something" } : {}))));
     await silent([3, 6]);
-    const first = await runs.start(project, "run-1", CHANNEL, { ...SHORTS, since: dayAgo(5), transcribe: false }, ctl);
-    expect(first).toMatchObject(asked ? { state: "paused", total: 7, done: 0 } : { state: "finished", total: 7, done: 5, failed: 2 });
-    asked = undefined;
+    const first = await runs.start(project, "run-1", CHANNEL, { ...SHORTS, since: dayAgo(5), transcribe: false }, control(paused ? "pause" : undefined));
+    expect(first).toMatchObject(paused ? { state: "paused", total: 7, done: 0 } : { state: "finished", total: 7, done: 5, failed: 2 });
     // Still no date, though a download would work: told as failed again, not saved on a guess.
     const submit = client.submit.bind(client);
     client.submit = async (p, job) => {
@@ -315,12 +323,118 @@ describe("a question without an answer", { timeout: 60_000 }, () => {
     expect(await saved()).toEqual(ids(0, 24).filter((_, n) => n % 2 === 0));
   });
 
-  it("Resume downloads under a maximum: no post whose date can be read now leaves the run because of the maximum", async () => {
-    await site(playlist(shorts(30, (n) => (n < 6 ? { error: "removed" } : {}))));
-    const opts = { since: dayAgo(100), maxItems: 3, transcribe: false };
-    expect(await downloadRuns().start(project, "run-1", PLAYLIST, opts, control())).toMatchObject({ state: "finished", total: 9, done: 3, failed: 6 });
-    await site(playlist(shorts(30)));
-    expect(await downloadRuns().resume(project, "run-1", "researcher", control())).toMatchObject({ state: "finished", total: 9 });
+  it("Resume downloads under a maximum that is reached: the posts whose date could not be read leave the run, none is asked or saved", async () => {
+    await site(undated(30, [0, 1, 2, 3, 4, 5]));
+    expect(await downloadRuns().start(project, "run-1", PLAYLIST, { since: dayAgo(100), maxItems: 3, transcribe: false }, control())).toMatchObject({ state: "finished", total: 9, done: 3, failed: 6 });
+    await site(undated(30, []));
+    const before = questions().length;
+    expect(await downloadRuns().resume(project, "run-1", "researcher", control())).toMatchObject({ state: "finished", total: 3, done: 3, failed: 0, notCompleted: 0 });
+    expect(questions().length).toBe(before);
+    expect(await saved()).toEqual(ids(6, 9));
+    expect(await problems()).toEqual([]);
+  });
+
+  it("Resume downloads under a maximum: the posts whose date can be read now fill what it leaves free, in the order of the list; the others leave the run", async () => {
+    await site(undated(8, [1, 3, 5, 6]));
+    expect(await downloadRuns().start(project, "run-1", PLAYLIST, { since: dayAgo(100), maxItems: 6, transcribe: false }, control())).toMatchObject({ state: "finished", total: 8, done: 4, failed: 4 });
+    await site(undated(8, []));
+    await open(); // the run itself knows how many the maximum leaves free
+    const before = questions().length;
+    expect(await downloadRuns().resume(project, "run-1", "researcher", control())).toMatchObject({ state: "finished", total: 6, done: 6, failed: 0 });
+    expect(questions().slice(before)).toEqual([id(1), id(3)]);
+    expect(await saved()).toEqual([id(0), id(1), id(2), id(3), id(4), id(7)]);
+    expect(downloads().filter((d) => d === id(5) || d === id(6))).toEqual([]);
+  });
+
+  it("Resume downloads under a maximum: a post still without a date stands beside it, and those an earlier Resume saved count", async () => {
+    await site(undated(6, [0, 1, 2]));
+    expect(await downloadRuns().start(project, "run-1", PLAYLIST, { since: dayAgo(100), maxItems: 4, transcribe: false }, control())).toMatchObject({ state: "finished", total: 6, done: 3, failed: 3 });
+    await site(undated(6, [0]));
+    expect(await downloadRuns().resume(project, "run-1", "researcher", control())).toMatchObject({ state: "finished", total: 5, done: 4, failed: 1 });
+    expect(await problems()).toEqual([id(0)]);
+    await site(undated(6, []));
+    expect(await downloadRuns().resume(project, "run-1", "researcher", control())).toMatchObject({ state: "finished", total: 4, done: 4, failed: 0 });
+    expect(await saved()).toEqual([id(1), id(3), id(4), id(5)]);
+  });
+
+  it("Resume downloads under a maximum: the posts that the project had before the run count too", async () => {
+    await site(undated(8, []));
+    expect(await run(PLAYLIST, { since: dayAgo(100), maxItems: 2 })).toMatchObject({ status: "completed", created: 2 });
+    await site(undated(8, [2, 3]));
+    await open();
+    expect(await downloadRuns().start(project, "run-1", PLAYLIST, { since: dayAgo(100), maxItems: 3, transcribe: false }, control())).toMatchObject({ state: "finished", total: 3, done: 1, failed: 2 });
+    await site(undated(8, []));
+    expect(await downloadRuns().resume(project, "run-1", "researcher", control())).toMatchObject({ state: "finished", total: 1, done: 1, failed: 0 });
+    expect(await saved()).toEqual([id(0), id(1), id(4)]);
+  });
+
+  it("Resume downloads under a maximum: a post that the list no longer shows keeps its place in the order", async () => {
+    await site(undated(5, [0, 1, 2]));
+    expect(await downloadRuns().start(project, "run-1", PLAYLIST, { since: dayAgo(100), maxItems: 4, transcribe: false }, control())).toMatchObject({ state: "finished", total: 5, done: 2, failed: 3 });
+    await site([playlist(shorts(5).filter((x) => x.id !== id(0) && x.id !== id(2))), channel(shorts(5))]);
+    expect(await downloadRuns().resume(project, "run-1", "researcher", control())).toMatchObject({ state: "finished", total: 4, done: 4, failed: 0 });
+    expect(await saved()).toEqual([id(0), id(1), id(3), id(4)]);
+  });
+
+  it("Resume downloads under a maximum: many posts still without a date all stay, told as failed", async () => {
+    await site(undated(30, Array.from({ length: 25 }, (_, i) => i + 5)));
+    expect(await downloadRuns().start(project, "run-1", PLAYLIST, { since: dayAgo(100), maxItems: 25, transcribe: false }, control())).toMatchObject({ state: "finished", total: 30, done: 5, failed: 25 });
+    expect(await downloadRuns().resume(project, "run-1", "researcher", control())).toMatchObject({ state: "finished", total: 30, done: 5, failed: 25 });
+  });
+
+  it("Resume downloads under Posts until: a post that proves to be newer is not saved and leaves the run, an older one is saved", async () => {
+    await site(undated(12, [2, 8]));
+    expect(await downloadRuns().start(project, "run-1", PLAYLIST, { until: dayAgo(5), transcribe: false }, control())).toMatchObject({ state: "finished", total: 8, done: 6, failed: 2 });
+    await site(undated(12, []));
+    expect(await downloadRuns().resume(project, "run-1", "researcher", control())).toMatchObject({ state: "finished", total: 7, done: 7, failed: 0 });
+    expect(downloads()).not.toContain(id(2));
+    expect(await saved()).toEqual(ids(5, 12));
+  });
+
+  it.each([
+    ["429", "limited", { state: "paused-rate-limited" }],
+    ["a lost connection", "network", { state: "failed", reason: plainReason("NETWORK_LOST_GAVE_UP") }],
+  ])("%s at a question of a Resume: it waits and then ends with that reason, nothing is told of any post, and the next Resume finishes", async (_name, error, end) => {
+    await site(undated(12, [4, 9]));
+    expect(await downloadRuns().start(project, "run-1", PLAYLIST, { since: dayAgo(100), transcribe: false }, control())).toMatchObject({ state: "finished", total: 12, done: 10, failed: 2 });
+    await site(undated(12, [4, 9], error));
+    waits.length = 0;
+    const before = questions().length;
+    expect(await downloadRuns().resume(project, "run-1", "researcher", control())).toMatchObject({ ...end, total: 12, done: 10, failed: 2 });
+    expect(waits.reduce((a, b) => a + b, 0)).toBe(12 * 3600 * 1000);
+    expect(new Set(questions().slice(before))).toEqual(new Set([id(4)]));
+    expect(await problems()).toEqual([id(4), id(9)]);
+    await site(undated(12, []));
+    expect(await downloadRuns().resume(project, "run-1", "researcher", control())).toMatchObject({ state: "finished", total: 12, done: 12, failed: 0 });
+    expect(await saved()).toEqual(ids(0, 12));
+  });
+
+  it("a Pause while dates are asked takes effect before the next question; Resume downloads asks only the others and finishes", async () => {
+    await site(undated(14, []));
+    expect(await downloadRuns().start(project, "run-1", PLAYLIST, { since: dayAgo(100), transcribe: false }, pauseAt(3))).toMatchObject({ state: "paused", total: 0, done: 0, reason: plainReason("RUN_PAUSED") });
+    expect(questions()).toEqual(ids(0, 3));
+    expect(repo.listSourceIds(project)).toEqual([]);
+    expect(await downloadRuns().resume(project, "run-1", "researcher", control())).toMatchObject({ state: "finished", total: 14, done: 14, failed: 0 });
+    expect(questions()).toEqual(ids(0, 14));
+    expect(await saved()).toEqual(ids(0, 14));
+  });
+
+  it("a Pause while a Resume asks dates takes effect before the next question too; the run stays as it was, and the next Resume goes on", async () => {
+    await site(undated(8, [1, 3, 5, 7]));
+    expect(await downloadRuns().start(project, "run-1", PLAYLIST, { since: dayAgo(100), transcribe: false }, control())).toMatchObject({ state: "finished", total: 8, done: 4, failed: 4 });
+    await site(undated(8, []));
+    const before = questions().length;
+    expect(await downloadRuns().resume(project, "run-1", "researcher", pauseAt(before + 2))).toMatchObject({ state: "paused", total: 8, done: 4, failed: 4 });
+    expect(questions().slice(before)).toEqual([id(1), id(3)]);
+    expect(await downloadRuns().resume(project, "run-1", "researcher", control())).toMatchObject({ state: "finished", total: 8, done: 8, failed: 0 });
+    expect(questions().slice(before)).toEqual([id(1), id(3), id(5), id(7)]);
+  });
+
+  it("no wait between two downloads follows a post that is only told as failed for want of a date", async () => {
+    await site(undated(7, [1, 2, 4]));
+    expect(await downloadRuns().start(project, "run-1", PLAYLIST, { since: dayAgo(100), transcribe: false }, control())).toMatchObject({ state: "finished", total: 7, done: 4, failed: 3 });
+    // After videos 0, 3 and 5, each time before the next post; none after 1, 2 and 4.
+    expect(waits).toEqual([DOWNLOAD_GAP_MS, DOWNLOAD_GAP_MS, DOWNLOAD_GAP_MS]);
   });
 
   it("Resume downloads: a post without a readable date that the list no longer shows is asked by its own address; outside the dates it is not saved and leaves the run", async () => {

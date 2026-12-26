@@ -124,6 +124,8 @@ export interface ProfileCaptureOptions extends CaptureOptions {
    * now. One that is outside is left out (`onListed` is told); one that still gives no date is told as failed again.
    */
   undatedIds?: string[];
+  /** How many of `undatedIds` the person's maximum still has room for: they fill it in their order, those beyond are left out too. */
+  undatedRoom?: number;
   /**
    * The run continues an earlier one: only the audited decision changes — `capture.profile.resume`
    * (the researcher's press of Resume downloads) or `capture.profile.continue` (it continued by itself).
@@ -151,13 +153,16 @@ export interface RunHooks {
   /**
    * The posts the run will take, with their lengths, before any download: those not yet in the
    * project, or with `onlyIds` those of its ids that are listed (known ones too). `unread`: the post's own date could not be
-   * read. `outside`: those of `undatedIds` that lie outside the date limits.
+   * read. `outside`: those of `undatedIds` that lie outside the date limits or beyond the maximum. `free`: how many posts
+   * the maximum left free beside those taken (not with `onlyIds`).
    */
-  onListed?(fresh: ListedEntry[], meta: { title: string; outside?: string[] }): Promise<void>;
+  onListed?(fresh: ListedEntry[], meta: { title: string; outside?: string[]; free?: number }): Promise<void>;
+  /** Looked at before each question about a post's date: true ends the run as paused, nothing more is asked. */
+  pauseAsked?(): boolean;
   /** Asked before each fresh post (a duplicate too); may throw CaptureCancelledError. */
   beforeItem?(e: ProfileEntry): Promise<"go" | "pause" | "stop" | "pause-disk">;
   /** Told each final outcome, never a post put back. */
-  afterItem?(e: ProfileEntry, out: CaptureOutcome): Promise<void>;
+  afterItem?(e: ListedEntry, out: CaptureOutcome): Promise<void>;
   /** Does one wait of the growing schedule; "pause" or "stop" ends the run, the post in hand not reported. */
   wait?(ms: number, why: RunWaitWhy): Promise<"go" | "pause" | "stop">;
 }
@@ -433,7 +438,8 @@ async function placeOf(list: ListedEntry[], limit: number, now: number, dates: P
  * (an estimate only counts them: `each` is false). Where nothing can be asked (the picture tool, a Resume's posts) a post without
  * a date counts as inside, as before. A post that was asked and gave no date is marked `unread`, unless the search showed
  * that its place lies outside: the run tells it as failed with the question's reason and downloads nothing on a guess. What
- * its neighbours are says nothing in a list without an order. Such posts stand beside the maximum, they do not use it up.
+ * its neighbours are says nothing in a list without an order. Such posts stand beside the maximum, they do not use it up;
+ * their number is bounded, but not for a Resume's posts: those the bound would drop would leave the run without a word.
  */
 export async function limitEntries(listed: ListedEntry[], opts: ProfileCaptureOptions, dates: PostDates, ordered: boolean, each: boolean, now = Date.now() / 1000) {
   const sinceTs = opts.since ? Date.parse(`${opts.since}T00:00:00Z`) / 1000 : undefined;
@@ -456,10 +462,11 @@ export async function limitEntries(listed: ListedEntry[], opts: ProfileCaptureOp
   const entries: ListedEntry[] = [];
   let taken = 0;
   let unread = 0;
-  const enough = () => taken >= most || (opts.maxItems !== undefined && unread >= Math.max(UNREAD_BESIDE, most)); // no question beyond
-  for (const listing of new Set(listed.map((e) => e.listing))) {
+  const enough = () => taken >= most || (opts.maxItems !== undefined && !opts.onlyIds && unread >= Math.max(UNREAD_BESIDE, most)); // no question beyond
+  // Without an order the posts are judged as they stand (a Resume's, too, that no list shows any more).
+  const lists = ordered ? [...new Set(listed.map((e) => e.listing))].map((l) => listed.filter((e) => e.listing === l)) : [listed];
+  for (const list of lists) {
     if (enough()) break;
-    const list = listed.filter((e) => e.listing === listing);
     // Which posts can be inside at all: between the places of the two limits. Each of them is then judged by its own date.
     let among = list;
     let searched = false;
@@ -844,11 +851,12 @@ export function createProfileCapture(core: CaptureCore) {
       opts,
       async () => {
         check();
+        if (hooks?.pauseAsked?.()) throw new DateQuestionRefused("RUN_PAUSED");
         if (!(await core.stillAllowed(projectId, platform))) throw new DateQuestionRefused("POLICY_CHANGED");
       },
       listSignal,
     );
-    /** A Resume's posts whose date no run could read (`undatedIds`), as judged now; one that is missing here lies outside. */
+    /** A Resume's posts whose date no run could read (`undatedIds`), as judged now; one that is missing here lies outside, or beyond the maximum. */
     const { asked: _asked, ...unasked } = dates;
     let undated = new Map<string, ListedEntry>();
     let outside: string[] = [];
@@ -866,7 +874,9 @@ export function createProfileCapture(core: CaptureCore) {
           limited = await limitEntries(read.listed, opts, opts.onlyIds ? unasked : dates, orderedListing(c), true);
           if (opts.onlyIds && opts.undatedIds?.length) {
             const { listed: all, profile: p } = read;
-            const { maxItems: _most, ...limits } = opts;
+            // The maximum cuts these alone, at what the posts with a known date left free.
+            const { maxItems: _most, undatedRoom: room, ...rest } = opts;
+            const limits = { ...rest, ...(room !== undefined ? { maxItems: room } : {}) };
             const again = opts.undatedIds
               .map((id): ListedEntry => all.find((e) => e.id === id) ?? { id, url: postUrl(platform, id, c.handle ?? p.handle) ?? "", raw: {}, listing: NOT_LISTED })
               .filter((e) => e.url);
@@ -902,6 +912,11 @@ export function createProfileCapture(core: CaptureCore) {
         check();
         if (a === "give-up") gaveUp(why);
         else endAs(a);
+        return audited(projectId, platform, report);
+      }
+      // The run's own Pause between two questions: the answers stay in memory, a Resume asks only the others.
+      if (r.error === "RUN_PAUSED") {
+        endAs("pause");
         return audited(projectId, platform, report);
       }
       // The rules changed while dates were asked: nothing more is asked, nothing stored.
@@ -1124,9 +1139,9 @@ export function createProfileCapture(core: CaptureCore) {
     /** `onlyIds` a whole listing no longer has: each is told as failed (removed), after the listed ones (R674 A, R678). */
     let unlisted: ListedEntry[] = [];
     if (opts.onlyIds) {
-      // Only these, in the order given, among everything the listing has: not cut by the run's dates
-      // or maximum (the ids were chosen by an earlier listing under the same options; a post whose
-      // date the platform changed is still taken, R677). A post already stored is not left out: it
+      // Only these, in the order given, among everything the listing has: but for those without a readable
+      // date (`outside`, above) not cut by the run's dates or maximum (the ids were chosen by an earlier
+      // listing under the same options; a post whose date the platform changed is still taken, R677). A post already stored is not left out: it
       // takes the duplicate path below and is reported as a duplicate, so a Resume reports every id
       // it was given (R674 A).
       const pool = new Map(listed.map((e) => [e.id, e] as const));
@@ -1148,7 +1163,8 @@ export function createProfileCapture(core: CaptureCore) {
     }
     const freshIds = new Set(fresh.map((e) => e.id));
     check();
-    await hooks?.onListed?.(fresh, { title: profile.displayName ?? handle ?? label, ...(outside.length ? { outside } : {}) });
+    const free = opts.onlyIds || opts.maxItems === undefined ? undefined : Math.max(0, opts.maxItems - entries.filter((e) => !e.unread).length);
+    await hooks?.onListed?.(fresh, { title: profile.displayName ?? handle ?? label, ...(outside.length ? { outside } : {}), ...(free !== undefined ? { free } : {}) });
     let done = 0;
     let stopped = false;
     /** The last post ended with a lost connection (a second one in a row waits instead, with hooks). */

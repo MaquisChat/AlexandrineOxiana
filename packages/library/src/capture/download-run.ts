@@ -63,7 +63,7 @@ import type { ProfileCaptureOptions, ProfileCaptureReport, ProfileEntry, RunHook
 /** The wait between two downloads (plan's decision), on top of the downloader's own sleeps. */
 export const DOWNLOAD_GAP_MS = 10_000;
 
-export interface RunOptions extends Omit<ProfileCaptureOptions, "transcribe" | "transcribeModel" | "quality" | "onlyIds" | "undatedIds" | "resume"> {
+export interface RunOptions extends Omit<ProfileCaptureOptions, "transcribe" | "transcribeModel" | "quality" | "onlyIds" | "undatedIds" | "undatedRoom" | "resume"> {
   quality?: DownloadQuality;
   /** Each new video goes on the project's transcription list (the capture itself never transcribes). */
   transcribe: boolean;
@@ -262,6 +262,8 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
     let onlyIds: string[] | undefined;
     /** Those of them whose date no run could read yet: asked for it again before anything is downloaded (FR-1006). */
     let undatedIds: string[] = [];
+    /** How many of these the person's maximum still has room for: what the list left free, less those saved since. */
+    let undatedRoom: number | undefined;
     /** The video in hand when the last segment was cut: stored by this run if it now comes as a duplicate (I2). */
     const wasRunning = new Set<string>();
     if (!readList) {
@@ -269,6 +271,7 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
       const toDo = items.filter((i) => i.status !== "done");
       onlyIds = toDo.map((i) => i.item.postId);
       undatedIds = toDo.filter((i) => i.item.undated).map((i) => i.item.postId);
+      if (run.free !== undefined) undatedRoom = Math.max(0, run.free - items.filter((i) => i.item.undated && i.status === "done").length);
       for (const i of items) if (i.status === "running") wasRunning.add(i.item.postId);
     }
 
@@ -285,7 +288,7 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
     const bytesPerSecond = BYTES_PER_SECOND[quality].high;
     let title = run.title;
     let first = true;
-    /** The last video needed no download (a duplicate): no gap after it. */
+    /** The last video needed no download (a duplicate, or told as failed for want of a date): no gap after it. */
     let lastNoDownload = false;
     /** The video asked "go" and not yet told: put back when the segment ends without it. */
     let inHand: string | undefined;
@@ -300,10 +303,10 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
       onListed: async (fresh, meta) => {
         if (readList) {
           await write(() =>
-            setRunItems(repo, projectId, runId, fresh.map((e) => ({ postId: e.id, url: e.url, ...(itemTitle(e) ? { title: itemTitle(e)! } : {}), ...(e.durationSec !== undefined ? { durationSec: e.durationSec } : {}), ...(e.unread ? { undated: true as const } : {}) }))),
+            setRunItems(repo, projectId, runId, fresh.map((e) => ({ postId: e.id, url: e.url, ...(itemTitle(e) ? { title: itemTitle(e)! } : {}), ...(e.durationSec !== undefined ? { durationSec: e.durationSec } : {}), ...(e.unread ? { undated: true as const } : {}) })), meta.free),
           );
         }
-        // Their own dates, read now, lie outside the run's: they were never this run's to take.
+        // Their own dates, read now, lie outside the run's, or the maximum has no room for them: not this run's to take.
         for (const id of meta.outside ?? []) {
           await write(() => recordRunItem(repo, projectId, runId, id, { status: "cancelled" }));
           told.add(id);
@@ -315,6 +318,7 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
         }
         await write(() => setRunState(repo, projectId, runId, "downloading"));
       },
+      pauseAsked: () => ctl.requested() === "pause",
       beforeItem: async (e) => {
         if (ctl.halt()) throw new CaptureCancelledError();
         const asked = ctl.requested();
@@ -338,7 +342,7 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
       afterItem: async (e, out) => {
         inHand = undefined;
         told.add(e.id);
-        lastNoDownload = out.status === "duplicate";
+        lastNoDownload = out.status === "duplicate" || e.unread !== undefined;
         if (out.status === "failed") {
           const free = watchDisk ? await readFree(root) : null;
           if (free !== null && free < DISK_FLOOR_BYTES) {
@@ -397,8 +401,9 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
       await write(() => recordRunItem(repo, projectId, runId, back, { status: "queued" }));
     };
     // A Stop asked while the list is read ends the listing at once, as a cut does at the worker (the same cancel), and
-    // the run ends stopped with nothing stored (Ruling R837 (4)). A Pause there is left as it was; the videos are not
-    // given it (a Stop during a video lets it finish, as before).
+    // the run ends stopped with nothing stored (Ruling R837 (4)). A Pause leaves the list request as it was and takes effect
+    // before the next question about a date (`pauseAsked`, FR-1006). The videos are not given the Stop (one during a video
+    // lets it finish, as before).
     const listStop = new AbortController();
     const stopSource = ctl.stopSignal ?? ctl.requestedSignal;
     const onStop = () => {
@@ -411,7 +416,7 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
       report = await capture.captureProfile(
         projectId,
         run.url,
-        { ...profileOptions(opts), ...(onlyIds ? { onlyIds, undatedIds } : {}), ...(resume ? { resume } : {}) },
+        { ...profileOptions(opts), ...(onlyIds ? { onlyIds, undatedIds, ...(undatedRoom !== undefined ? { undatedRoom } : {}) } : {}), ...(resume ? { resume } : {}) },
         (done, total, out) => ctl.onItem?.(done, total, out),
         { cancelled: () => ctl.cancelled(), signal: ctl.signal, hooks, listStop: listStop.signal },
       );

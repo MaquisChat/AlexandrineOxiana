@@ -126,6 +126,8 @@ export interface CaptureRunData {
   total: number;
   done: number;
   failed: number;
+  /** How many posts the person's maximum left free beside those chosen with a known date (FR-1006): a Resume fills no more with `undated` ones. */
+  free?: number;
   wait?: { ms: number; why: "rate-limited" | "connection" };
   tool?: string;
   errorCode?: string;
