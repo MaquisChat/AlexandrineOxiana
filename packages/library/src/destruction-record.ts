@@ -182,7 +182,10 @@ export function auditedDestructions(events: Iterable<AuditEvent | null>): { list
       else delete a.reportedProblem;
     } else if (e.action === "backup.create" && typeof d.file === "string") {
       const f = backupRel(d.file);
-      for (const x of list) if (listedIn(x, f) && !settledIn(x, f)) x.reused.add(f);
+      // FR-1142: an interrupted backup recorded under the name it was given (`recovered`) may have been named by a destruction
+      // before that: then the listed file is this one, not an earlier one of the name.
+      const same = (x: Audited) => d.recovered === true && (!x.made.has(f) || x.made.get(f) === d.sha256);
+      for (const x of list) if (listedIn(x, f) && !settledIn(x, f) && !same(x)) x.reused.add(f);
       if (typeof d.sha256 === "string") made.set(f, d.sha256);
       else made.delete(f);
     }

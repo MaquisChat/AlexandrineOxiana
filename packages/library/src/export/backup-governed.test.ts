@@ -12,6 +12,7 @@ import { GOVERNANCE_NEEDS_ENCRYPTION_REASON } from "@ao/shared";
 import type { LocationEnv } from "../location.js";
 import { LibraryClosedError, PolicyDeniedError } from "../repo/errors.js";
 import { projectWarnings } from "../repo/repo.js";
+import { auditedDestructions } from "../destruction-record.js";
 import { openLibrary } from "../library.js";
 import { SimulatedCrash, openTestRepo, seams } from "../repo/testing.js";
 import {
@@ -24,6 +25,7 @@ import {
   backupProject,
   backupSeams,
   listBackups,
+  mayBeBackupOf,
   pruneBackups,
   restoreBackup,
   unresolvedBackupsOf,
@@ -547,8 +549,13 @@ describe("FR-1142: a backup is removed as unfinished only when that is certain",
     await rm(path);
     await writeFile(path, "another file");
     let said: string | undefined;
+    const reads = vi.spyOn(fs, "createReadStream");
+    syncBuiltinESMExports();
     for (let i = 0; i < 2; i++) {
+      reads.mockClear();
       const again = await kit.reopen();
+      // Looked at whole once; again only when the file has changed.
+      expect(reads.mock.calls.some(([x]) => String(x) === path)).toBe(i === 0);
       expect(await readFile(path, "utf8")).toBe("another file");
       expect(await listBackups(again, f.p.id)).toEqual([]);
       expect(await pending()).toEqual(["create"]);
@@ -557,9 +564,72 @@ describe("FR-1142: a backup is removed as unfinished only when that is certain",
       expect((said ??= failure!.at)).toBe(failure!.at);
       kit.clock.now = new Date(kit.clock.now.getTime() + 60_000);
     }
+    reads.mockRestore();
+    syncBuiltinESMExports();
     await rm(path);
     expect((await backupFailure(await kit.reopen(), f.p.id))?.at).toBe(said);
     expect(await pending()).toEqual([]);
+  });
+
+  it.each(["the log and the list tell of it", "only the log tells of it", "only the list tells of it"] as const)("a record from before the commit is put back over a finished backup (a synced folder's older copy; %s): it stays, listed", async (which) => {
+    const p = await makeProject(kit, OPEN_GOV, false, "Sure");
+    const state = join(backupsDir(), BACKUPS_STATE);
+    let older = "";
+    backupSeams.beforeCommit = async () => void (older = await readFile(state, "utf8"));
+    const r = await backupProject(kit.repo, p.id);
+    expect(older).toContain('"commits": false');
+    await writeFile(state, older);
+    const log = join(kit.lib.root, ...p.folder.split("/"), "audit", "0001.jsonl");
+    if (which === "only the log tells of it") await rm(join(backupsDir(), BACKUPS_MANIFEST));
+    if (which === "only the list tells of it") await writeFile(log, (await readFile(log, "utf8")).replace(/^.*"action":"backup\.create".*$/mu, "{ damaged"));
+    for (let i = 0; i < 2; i++) {
+      const again = await kit.reopen();
+      expect((await listBackups(again, p.id)).map((b) => b.sha256)).toEqual([r.sha256]);
+      expect((await stat(r.path)).size).toBe(r.bytes);
+      expect(await pending()).toEqual([]);
+      expect(await backupFailure(again, p.id)).toBeUndefined();
+    }
+  });
+
+  it("finished, under another name, and that name cannot be written to the log: it is not listed yet, and is at the next opening", async () => {
+    const f = await finished();
+    // Its temporary name alone is left, and another file has its own name.
+    const path = join(backupsDir(), f.files[0]!);
+    const state = JSON.parse(await readFile(join(backupsDir(), BACKUPS_STATE), "utf8")) as { pending: Record<string, { tmp: string }> };
+    await fsp.rename(path, join(backupsDir(), Object.values(state.pending)[0]!.tmp));
+    await writeFile(path, "another file");
+    seams.failAuditAppendFor = f.p.id;
+    const first = await kit.reopen();
+    expect(await listBackups(first, f.p.id)).toEqual([]);
+    expect(await pending()).toEqual(["create"]);
+    seams.failAuditAppendFor = undefined;
+    const next = f.files[0]!.replace(/\.zip$/u, " (2).zip");
+    expect((await listBackups(await kit.reopen(), f.p.id)).map((b) => b.file)).toEqual([next]);
+    expect((await events(f.p, "backup.create")).map((e) => (e.details as { file: string }).file)).toEqual([f.files[0], next]);
+  });
+
+  it("a sealed file is told from another project's by its key", async () => {
+    const a = await makeProject(kit, PSEUDO_GOV, true, "Sealed A");
+    const b = await makeProject(kit, PSEUDO_GOV, true, "Sealed B");
+    const [ra, rb] = [await backupProject(kit.repo, a.id), await backupProject(kit.repo, b.id)];
+    const [entry] = await listBackups(kit.repo, a.id);
+    expect(await mayBeBackupOf(ra.path, entry!)).toBe(true);
+    expect(await mayBeBackupOf(rb.path, entry!)).toBe(false);
+    await writeFile(rb.path, "torn");
+    expect(await mayBeBackupOf(rb.path, entry!)).toBe(true); // cannot be read: it may be
+  });
+
+  it.each([true, false])("a destruction named it under the name it was given, before that name was in the log (made before under that name: %s): it is still to be removed only if it is that archive", async (earlier) => {
+    const p = await makeProject(kit, OPEN_GOV, false, "Sure");
+    const [base] = await events(p);
+    const file = "Sure - backup - modified 2026-11-10 0930 (2).zip";
+    const ev = (action: string, details: object) => ({ ...base!, action, details }) as AuditEvent;
+    const { list } = auditedDestructions([
+      ...(earlier ? [ev("backup.create", { file, sha256: "earlier" })] : []),
+      ev("delete", { op: "retention.destroy", certificate: "destruction-2026-11-10 0930.json", certificateSha256: "c", backupsToRemove: [`Backups/${file}`], backupsUnreadable: [] }),
+      ev("backup.create", { file, sha256: "this", recovered: true }),
+    ]);
+    expect([...list[0]!.reused]).toEqual(earlier ? [`Backups/${file}`] : []);
   });
 
   it("the cut-off line of another file of the project says nothing of its audit log: an unfinished backup is cleared", async () => {

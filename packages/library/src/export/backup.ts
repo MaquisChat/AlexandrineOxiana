@@ -452,11 +452,11 @@ async function loadManifest(repo: Repo): Promise<BackupManifest> {
  * and the manifest entry once the zip is complete. `prune`: the files about to be removed;
  * `commits` (FR-1142): false with the entry, true from just before the `backup.create` event is written, so a missing event
  * proves that the backup was never made only while it is false; absent in a record of an earlier build. `changed`: the
- * backup was made, and the file under its name is not the archive that was recorded; that was said once.
+ * backup was made, and the file under its name, of this size and time, is not the archive that was recorded; that was said once.
  * `auditFailed` once writing their `backup.prune` event failed (the warning `backup-audit-pending`).
  */
 type PendingOp =
-  | { kind: "create"; projectId: string; at: string; tmp?: string; file?: string; entry?: BackupEntry; commits?: boolean; changed?: true }
+  | { kind: "create"; projectId: string; at: string; tmp?: string; file?: string; entry?: BackupEntry; commits?: boolean; changed?: string }
   | { kind: "prune"; projectId: string; at: string; files: string[]; keep: number; auditFailed?: boolean };
 
 interface BackupState {
@@ -1062,13 +1062,13 @@ async function hasEvent(repo: Repo, projectId: string, action: string, key: stri
  * Package-internal (also move, FR-1142): whether the backup `id` was finished: yes when its project's audit log in the
  * library at `root` holds its `backup.create` event. `folder` is the project's; without it (the project is not listed here)
  * every folder in Projects/ that holds the project is looked at: a split leaves the moved one, with its log as it was then,
- * until the old copy is deleted. Certainly not when its own record (`op`) says so: the archive was never complete (no
+ * until the old copy is deleted. The log goes first: the record may be an older copy of itself (a synced folder's). Without
+ * the event, certainly not when its own record (`op`) says so: the archive was never complete (no
  * entry), or the commit never began (`commits` false). A log without the event never proves it: it may have lost its end,
  * or not be readable. Undefined then: it cannot be told, and nothing of the backup may be removed. A log that cannot be
  * opened throws.
  */
 export async function finishedByLog(root: string, id: string, op: { projectId: string; entry?: BackupEntry; commits?: boolean }, folder?: string): Promise<boolean | undefined> {
-  if (!op.entry || op.commits === false) return false;
   const dirs: string[] = [];
   if (folder !== undefined) dirs.push(join(root, ...folder.split("/")));
   else {
@@ -1077,7 +1077,7 @@ export async function finishedByLog(root: string, id: string, op: { projectId: s
     }
   }
   for (const dir of dirs) if ((await madeEvents(dir, id)).length) return true;
-  return undefined;
+  return !op.entry || op.commits === false ? false : undefined;
 }
 
 /** The details of the backup's `backup.create` events in the audit log of the project folder `dir`: one, and one more for each later name (FR-1142). */
@@ -1252,6 +1252,19 @@ async function settleCreate(repo: Repo, id: string, op: Extract<PendingOp, { kin
       if (known) s.failures[op.projectId] = { at, reason };
       delete s.pending[id];
     });
+  const listed = op.file !== undefined && (await withManifest(repo, async (m) => m.backups.some((b) => b.file === op.file && b.projectId === op.projectId && (!op.entry || b.sha256 === op.entry.sha256))));
+  if (listed && finished !== undefined) {
+    // Listed, so finished and settled before, whatever this record says (an older copy of it, FR-1142): only its other name goes.
+    const tmp = op.tmp ? join(dir, op.tmp) : undefined;
+    if (tmp && (await isThere(tmp)) && (await isOurs(join(dir, op.file!), tmp, undefined))) await fsp.rm(tmp, { force: true });
+    if (!tmp || !(await isThere(tmp))) {
+      await withState(repo, (s) => {
+        s.owners[op.file!] = op.projectId;
+        delete s.pending[id];
+      });
+      return "committed";
+    }
+  }
   if (committed && op.file && op.entry) {
     const tmp = op.tmp ? join(dir, op.tmp) : undefined;
     const file = tmp && (await exists(tmp)) ? await giveName(repo, id, op.file, tmp) : op.file;
@@ -1262,13 +1275,15 @@ async function settleCreate(repo: Repo, id: string, op: Extract<PendingOp, { kin
       else await fail(BACKUP_MISSING);
       return "dropped";
     }
-    if ((await sha256Of(final)) !== entry.sha256) {
+    const st = await fsp.stat(final);
+    const seen = `${st.size}:${st.mtimeMs}`;
+    if (op.changed === seen || (await sha256Of(final)) !== entry.sha256) {
       // Never listed as a backup (it would not restore), and never removed: it may be another file.
-      if (!op.changed) {
+      if (op.changed !== seen) {
         await withState(repo, (s) => {
-          s.failures[op.projectId] = { at, reason: BACKUP_MISSING };
+          if (!op.changed) s.failures[op.projectId] = { at, reason: BACKUP_MISSING };
           const p = s.pending[id];
-          if (p?.kind === "create") p.changed = true;
+          if (p?.kind === "create") p.changed = seen;
         });
       }
       throw new Error("the file under the backup's name is not the recorded archive: it stays");
