@@ -213,6 +213,8 @@ export interface RecordFields extends Biblio {
   type?: SourceType;
   title?: string;
   creators?: Creator[];
+  /** The creators as imports before FR-1022 read them, where that differs (ScanItem.referenceMetadata). */
+  formerCreators?: Creator[];
   issued?: string;
   container?: string;
   publisher?: string;
@@ -226,7 +228,7 @@ export interface RecordFields extends Biblio {
 }
 
 /** RecordFields → the engine's reference metadata (only what is present). */
-export function referenceMetadata(f: RecordFields): Partial<SourceDraft> {
+export function referenceMetadata(f: RecordFields): NonNullable<ScanItem["referenceMetadata"]> {
   const ids: NonNullable<SourceDraft["identifiers"]> = {};
   if (f.doi) ids.doi = f.doi;
   if (f.isbn?.length) ids.isbn = f.isbn;
@@ -238,6 +240,7 @@ export function referenceMetadata(f: RecordFields): Partial<SourceDraft> {
     ...(f.type ? { type: f.type } : {}),
     ...(f.title ? { title: mt(f.title) } : {}),
     ...(f.creators?.length ? { creators: f.creators } : {}),
+    ...(f.formerCreators ? { formerCreators: f.formerCreators } : {}),
     ...(issued ? { issued } : {}),
     ...(f.container ? { container: mt(f.container) } : {}),
     ...(f.publisher ? { publisher: f.publisher } : {}),

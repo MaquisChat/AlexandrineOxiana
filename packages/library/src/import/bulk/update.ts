@@ -15,7 +15,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { Annotation, BIBLIO_FIELDS, ZOTERO_CONFLICT_CHECK, newId, primary, type Asset, type FieldEvidence, type FieldVerification, type MultiText, type SourceDraft, type SourceFile } from "@ao/core";
 import { annotationHash, getAt, unedited, type FilledField } from "./merge.js";
-import type { ScanAnnotation } from "./scan.js";
+import type { ScanAnnotation, ScanItem } from "./scan.js";
 
 /** The fields an update may change, as JSON pointers (the ones resolution records evidence for, and the URL). */
 export const UPDATABLE = [
@@ -116,7 +116,7 @@ export function conflictVerification(cur: SourceFile, c: { path: string; value: 
  * chose); the source cleared it while it has a value here (edited or not) → `cleared` (`opts.keepCleared`, R236 a: kept here, noted once,
  * counted; never emptied).
  */
-export function planUpdate(cur: SourceFile, ref: Partial<SourceDraft>, source: FieldEvidence["source"], at: string, opts: { conflicts?: boolean; keepCleared?: boolean } = {}): UpdatePlan {
+export function planUpdate(cur: SourceFile, ref: NonNullable<ScanItem["referenceMetadata"]>, source: FieldEvidence["source"], at: string, opts: { conflicts?: boolean; keepCleared?: boolean } = {}): UpdatePlan {
   const next = referenceValues(ref);
   const plan: UpdatePlan = { filled: [], evidence: [], kept: [], conflicts: [], cleared: [] };
   const s = cur.source;
@@ -137,6 +137,8 @@ export function planUpdate(cur: SourceFile, ref: Partial<SourceDraft>, source: F
     const prev = opts.keepCleared ? lastValue : seen;
     const nv = next.get(path);
     if (recorded && isDeepStrictEqual(nv, seen)) continue; // unchanged at the source (a clearing noticed once)
+    // FR-1022: nor is it changed there when only this app reads the same people otherwise now.
+    if (recorded && path === "/creators" && ref.formerCreators && isDeepStrictEqual(ref.formerCreators, seen)) continue;
     const now = asEvidence(path, getAt(s, path));
     // R236 a (Zotero Web): the source no longer has a value that this field has here: the value here stays, edited or
     // not; the clearing is recorded as the source's evidence (an empty value), so it is noticed once, and counted.

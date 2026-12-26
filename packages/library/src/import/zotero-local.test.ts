@@ -8,7 +8,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Annotation, AuditEvent, Project, SourceFile } from "@ao/core";
 import { buildCameraTiff, buildPdf } from "../../../../tests/fixtures/generate.mjs";
 import { NOTE_HTML, buildZoteroFixture } from "../../tests/fixtures/zotero/build-fixture.mjs";
-import { recordFields } from "./zotero-common.js";
+import { recordFields, zoteroCreator } from "./zotero-common.js";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { shutdownExtractors } from "../extract/index.js";
@@ -593,6 +593,31 @@ describe("FR-1022: what Zotero holds and the app has a place for", () => {
     expect(meta(items, "BILL2222").issued).toBe("2011-03-02"); // "date", as before
     expect(recordFields("patent", new Map([["issueDate", "2005"], ["date", "2004"]]), [], []).fields.issued).toBe("2004"); // "date" counts first
   });
+
+  it("the first role of an item type is its author, whatever Zotero calls it", async () => {
+    await withMore();
+    const items = await collect(zoteroLocalAdapter(dataDir));
+    expect(meta(items, "VIDEO222").creators).toEqual([
+      { family: "Nwosu", given: "Ada", role: "author" }, // "creator"
+      { family: "Obi", given: "Femi", role: "contributor" },
+    ]);
+    expect(meta(items, "RADIO222").creators).toEqual([{ literal: "Radio Lagos", role: "author" }]); // "creator"
+    expect(meta(items, "HEARING2").creators).toEqual([{ literal: "Committee on Urban Affairs", role: "author" }]); // "contributor", the only role a hearing has
+    expect(meta(items, "CASE2222").creators).toEqual([{ family: "Ade", given: "Tayo", role: "contributor" }]); // "counsel", which the app does not know
+    // Every first role in Zotero's schema (version 48), each with a type it is the first of. An interviewee keeps the
+    // role of that name, which a citation gives as the author.
+    const firsts = {
+      artist: "artwork", performer: "audioRecording", sponsor: "bill", author: "journalArticle", programmer: "computerProgram", director: "film",
+      contributor: "hearing", interviewee: "interview", cartographer: "map", inventor: "patent", podcaster: "podcast", presenter: "presentation", creator: "videoRecording",
+    };
+    for (const [role, type] of Object.entries(firsts)) {
+      const { fields } = recordFields(type, new Map(), [zoteroCreator("Ada", "Nwosu", false, role)!], []);
+      expect(fields.creators, role).toEqual([{ family: "Nwosu", given: "Ada", role: role === "interviewee" ? "interviewee" : "author" }]);
+      // What an import before FR-1022 made of these people goes with them, where that was something else (planUpdate).
+      if (role === "creator" || role === "contributor") expect(fields.formerCreators, role).toEqual([{ family: "Nwosu", given: "Ada", role: "contributor" }]);
+      else expect(fields, role).not.toHaveProperty("formerCreators");
+    }
+  });
 });
 
 describe("Zotero RDF wording (R71)", () => {
@@ -1071,6 +1096,39 @@ processing:
     expect(report.keptFields).toEqual([{ item: "zotero:AAAA1111", fields: ["highlight on page 1 (changed here, kept)"] }]);
     expect(report.annotationsDeletedHere).toBe(1);
     expect(await readFile(join(lib.root, p.folder, "imports", "batch-0002", "report.md"), "utf8")).toMatch(/- Annotations deleted here — not re-imported: 1/u);
+  });
+
+  /** An item changed in Zotero: `fn` makes the change; its version and times say so. */
+  const zoteroChange = (itemId: number, version: number, fn: (db: Database.Database) => void) =>
+    zoteroEdit((db) => {
+      fn(db);
+      db.prepare("UPDATE items SET version = ?, clientDateModified = ? WHERE itemID = ?").run(version, `2024-06-0${version} 08:00:00`, itemId);
+    });
+
+  it("FR-1022: people an earlier import read as contributors stay as they are until they change in Zotero", async () => {
+    await withMore();
+    const p = await project();
+    const bulk = bulkImport();
+    await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done;
+    const first = byZoteroKey(await sources(p), "VIDEO222");
+    // As an import before FR-1022 stored them, on the source and in Zotero's evidence.
+    const former = first.source.creators.map((c) => ({ ...c, role: "contributor" as const }));
+    await changeAnnotations(p, first.source.id, (sf) => ({
+      ...sf,
+      source: { ...sf.source, creators: former },
+      fieldEvidence: sf.fieldEvidence.map((e) => (e.field === "/creators" ? { ...e, value: former } : e)),
+    }));
+    zoteroChange(106, 2, (db) => setTitle(db, 106, "Lagos at Dawn, restored"));
+    const h = await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve());
+    expect((await h.done).counts).toMatchObject({ created: 0, updated: 1 });
+    const second = byZoteroKey(await sources(p), "VIDEO222");
+    expect(titleOf(second)).toBe("Lagos at Dawn, restored");
+    expect(second.source.creators).toEqual(former);
+    expect((await bulk.batchReport(p.id, h.batchId)).keptFields).toEqual([]);
+    // One of them taken off in Zotero: the list comes in, as it is read now.
+    zoteroChange(106, 3, (db) => db.prepare("DELETE FROM itemCreators WHERE itemID = 106 AND orderIndex = 1").run());
+    await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done;
+    expect(byZoteroKey(await sources(p), "VIDEO222").source.creators).toEqual([{ family: "Nwosu", given: "Ada", role: "author" }]);
   });
 
   const DELETED_NOTE = /^1 item you deleted here was not re-imported/u;

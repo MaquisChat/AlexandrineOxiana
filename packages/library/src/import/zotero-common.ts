@@ -29,10 +29,10 @@ export const ITEM_TYPES: Readonly<Record<string, SourceType>> = {
   bill: "other", hearing: "other", patent: "other", attachment: "other",
 };
 
-/** Zotero creator type → role (each type's primary creator is the author; the rest contributors). */
+/** Zotero creator type → role (each type's primary creator is the author; the rest contributors; a hearing's: recordFields). */
 export const CREATOR_ROLES: Readonly<Record<string, Creator["role"]>> = {
   author: "author", director: "author", podcaster: "author", presenter: "author", artist: "author", programmer: "author",
-  performer: "author", inventor: "author", sponsor: "author", cartographer: "author",
+  performer: "author", inventor: "author", sponsor: "author", cartographer: "author", creator: "author",
   editor: "editor", seriesEditor: "editor", translator: "translator", interviewer: "interviewer", interviewee: "interviewee",
 };
 
@@ -189,7 +189,7 @@ export function zoteroAnnotation(row: ZoteroAnnotationRow, file: string | undefi
 }
 
 /** The item's fields as RecordFields (+ the Extra text). */
-export function recordFields(type: string, f: Map<string, string>, creators: Creator[], tags: string[]): { fields: RecordFields; extra: string } {
+export function recordFields(type: string, f: Map<string, string>, creators: ZoteroCreator[], tags: string[]): { fields: RecordFields; extra: string } {
   const first = (names: string[]) => {
     for (const n of names) {
       const v = text(f.get(n));
@@ -201,7 +201,13 @@ export function recordFields(type: string, f: Map<string, string>, creators: Cre
   const out: RecordFields = { type: ownValue(ITEM_TYPES, type) ?? "other" };
   const title = first(TITLE_FIELDS);
   if (title) out.title = title;
-  if (creators.length) out.creators = creators;
+  if (creators.length) {
+    // FR-1022: "contributor" is the one role a hearing has, and so its first: there it is the author.
+    const role = (c: Creator) => (type === "hearing" && c.role === "contributor" ? "author" : c.role);
+    out.creators = creators.map(({ formerRole: _f, ...c }) => ({ ...c, role: role(c) }));
+    const former = creators.map(({ formerRole, ...c }) => ({ ...c, role: formerRole ?? c.role }));
+    if (former.some((c, i) => c.role !== out.creators![i]!.role)) out.formerCreators = former;
+  }
   const date = zoteroDate(first(DATE_FIELDS));
   if (date) out.issued = date;
   const container = first(CONTAINER_FIELDS);
@@ -250,14 +256,17 @@ export function recordFields(type: string, f: Map<string, string>, creators: Cre
 }
 
 
+/** A creator with the role that imports before FR-1022 read, where that was another one (recordFields takes it off). */
+export type ZoteroCreator = Creator & { formerRole?: Creator["role"] };
+
 /** A Zotero creator → Creator (role from CREATOR_ROLES): a single-field name is a literal; a name without a first name is a family name. */
-export function zoteroCreator(first: unknown, last: unknown, singleField: boolean, type: unknown): Creator | undefined {
-  const role = ownValue(CREATOR_ROLES, String(type)) ?? "contributor";
+export function zoteroCreator(first: unknown, last: unknown, singleField: boolean, type: unknown): ZoteroCreator | undefined {
+  const role = { role: ownValue(CREATOR_ROLES, String(type)) ?? "contributor", ...(type === "creator" ? { formerRole: "contributor" as const } : {}) };
   const l = text(typeof last === "string" ? last : "");
   const f = text(typeof first === "string" ? first : "");
   if (singleField || !f) {
     if (!l) return undefined;
-    return singleField ? { literal: l, role } : { family: l, role };
+    return singleField ? { literal: l, ...role } : { family: l, ...role };
   }
-  return l ? { family: l, given: f, role } : { literal: f, role };
+  return l ? { family: l, given: f, ...role } : { literal: f, ...role };
 }

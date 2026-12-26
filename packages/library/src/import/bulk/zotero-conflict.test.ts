@@ -19,7 +19,7 @@ import { IndexHandle } from "../../index/db.js";
 import { createIndexSink } from "../../index/sink.js";
 import { createLibrary, openLibrary, type Library } from "../../library.js";
 import { HttpClient } from "../../lookup/index.js";
-import { projectCollectionsAndTags, projectReviewEntries, type Repo } from "../../repo/repo.js";
+import { importChange, projectCollectionsAndTags, projectReviewEntries, type Repo } from "../../repo/repo.js";
 import { openTestRepo } from "../../repo/testing.js";
 import { useMemorySecrets } from "../../secrets-testing.js";
 import { setSecret } from "../../secrets.js";
@@ -305,6 +305,36 @@ describe("a field changed in Zotero and here (Z6)", () => {
       z.editItem(U, key, { volume: "6" });
       await run(p);
       expect((await repo.getSource(p.id, id)).source.volume).toBe("6");
+    });
+
+    it("FR-1022: a role an earlier import read otherwise is no change in Zotero: nothing is asked about people changed here", async () => {
+      const p = await project();
+      const { key, id } = await imported(p, { itemType: "videoRecording", creators: [{ creatorType: "creator", firstName: "Ada", lastName: "Nwosu" }] });
+      // As an import before FR-1022 stored it: the creator as a contributor, on the source and in Zotero's evidence.
+      const former = [{ family: "Nwosu", given: "Ada", role: "contributor" as const }];
+      await importChange(
+        repo,
+        p.id,
+        { action: "store", store: { identifiable: false, hasLocation: false } },
+        async (ops) => {
+          const cur = await ops.readSource(id);
+          await ops.writeSource(cur, {
+            ...cur,
+            source: { ...cur.source, creators: former },
+            fieldEvidence: cur.fieldEvidence.map((e) => (e.field === "/creators" ? { ...e, value: former } : e)),
+          });
+        },
+        { op: "test.former-reading" },
+      );
+      const here = [{ family: "Nwosu", given: "Ada O.", role: "author" as const }];
+      await repo.updateSource(p.id, id, { creators: here });
+      z.editItem(U, key, { title: "Informal markets in Lagos, revised" });
+      const { r } = await run(p);
+      expect(r.counts).toMatchObject({ conflicts: 0, updated: 1, failed: 0 });
+      const sf = await repo.getSource(p.id, id);
+      expect(titleOf(sf)).toBe("Informal markets in Lagos, revised");
+      expect(sf.source.creators).toEqual(here);
+      expect(await pending(p, id)).toEqual([]);
     });
 
     it("a field the researcher cleared here that Zotero changed is kept empty and reported, not asked (an empty value cannot be confirmed)", async () => {

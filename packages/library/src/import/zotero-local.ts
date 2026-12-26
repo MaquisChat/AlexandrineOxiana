@@ -46,13 +46,12 @@ import { createHash } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import type Database from "better-sqlite3";
-import type { Creator } from "@ao/core";
 import type { ImportSourceAdapter, ScanAnnotation, ScanContext, ScanFile, ScanItem } from "./bulk/scan.js";
 import { MAX_NOTE_CHARS, noteToMarkdown } from "./note-html.js";
 import { checkFiles, referenceMetadata, text } from "./refman.js";
 import { scanRead } from "./bulk/scan-read.js";
 import { SourceFolderNotAnsweringError } from "../fs/source-stop.js";
-import { extraCitationKey, recordFields, zoteroAnnotation, zoteroCreator, zoteroTimestamp, type ZoteroAnnotationRow } from "./zotero-common.js";
+import { extraCitationKey, recordFields, zoteroAnnotation, zoteroCreator, zoteroTimestamp, type ZoteroAnnotationRow, type ZoteroCreator } from "./zotero-common.js";
 
 export { ITEM_TYPES, zoteroAnnotation, zoteroTimestamp, type ZoteroAnnotationRow } from "./zotero-common.js";
 import { isDiskFull, spaceMargin } from "./bulk/space.js";
@@ -392,8 +391,8 @@ function itemQueries(db: Database.Database) {
       }
       return m;
     },
-    creators: (id: number): Creator[] => {
-      const out: Creator[] = [];
+    creators: (id: number): ZoteroCreator[] => {
+      const out: ZoteroCreator[] = [];
       for (const r of creators.all(id) as Array<{ first: unknown; last: unknown; mode: unknown; type: unknown }>) {
         const c = zoteroCreator(r.first, r.last, r.mode === 1, r.type);
         if (c) out.push(c);
