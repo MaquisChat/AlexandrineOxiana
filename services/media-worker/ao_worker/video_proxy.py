@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 from .download import redact
@@ -33,8 +34,9 @@ PERMITTED_TAGS = (
 )
 LOCATION_TAGS = ("location", "com.apple.quicktime.location.iso6709")
 
-# What ffprobe says when the computer failed it, not the file.
-MAY_PASS = ("Input/output error", "Cannot allocate memory", "Too many open files")
+# What ffprobe says when the computer failed it, not the file; the first also of some damaged files on a sound disk.
+READ_ERROR = "Input/output error"
+MAY_PASS = (READ_ERROR, "Cannot allocate memory", "Too many open files")
 
 
 def _program(name: str) -> str:
@@ -46,12 +48,32 @@ def _program(name: str) -> str:
     return found
 
 
-def probe(path: Path) -> dict:
-    r = subprocess.run(
+def _can_be_read(path: Path, check: Callable[[], None]) -> bool:
+    """Whether the disk gives out the whole file."""
+    try:
+        with open(path, "rb") as f:
+            while f.read(1 << 22):
+                check()
+        return True
+    except OSError:
+        return False
+
+
+def _ffprobe(path: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
         [_program("ffprobe"), "-v", "error", "-protocol_whitelist", "file", "-print_format", "json", "-show_format", "-show_streams", str(path)],
         capture_output=True, text=True, errors="replace", env=child_env(),
     )
-    if r.returncode < 0 or r.returncode != 0 and any(s in r.stderr for s in MAY_PASS):
+
+
+def probe(path: Path, check: Callable[[], None] = lambda: None) -> dict:
+    r = _ffprobe(path)
+    damaged = False
+    if r.returncode > 0 and READ_ERROR in r.stderr and _can_be_read(path, check):
+        # The disk is sound: the error has passed, or ffprobe says it of the file, and says it again.
+        r = _ffprobe(path)
+        damaged = r.returncode > 0 and READ_ERROR in r.stderr
+    if r.returncode < 0 or r.returncode != 0 and not damaged and any(s in r.stderr for s in MAY_PASS):
         # Stopped, or the computer failed it, not the file (FR-1059: the library tries again, but not after UNSUPPORTED_INPUT).
         raise JobError("FFMPEG_FAILED", "ffmpeg could not convert the video")
     if r.returncode != 0:
@@ -86,7 +108,7 @@ def run(job: Job, ctx: JobContext) -> dict:
     if not src.is_file():
         raise JobError("INPUT_NOT_FOUND", "the input file does not exist")
     _program("ffmpeg")
-    info = probe(src)
+    info = probe(src, ctx.check_cancelled)
     streams = info.get("streams", [])
     if not any(s.get("codec_type") == "video" for s in streams):
         raise JobError("UNSUPPORTED_INPUT", "the input has no video stream")
