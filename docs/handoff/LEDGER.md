@@ -6466,4 +6466,16 @@ Written 02:19 UTC, from the coordinator's notes since R1173.
 9. **FR-1151** (a computer that wakes from sleep) is being planned, with two readers, before anything is built.
 10. **Listed:** FR-1158 to FR-1167. **For the owner:** G8 to G11. 63 questions wait. G7's three sentences, a backup branch for unfinished work and the question about earlier splits are still unanswered.
 
-Next ruling R1175. Next list number FR-1168.
+## R1175 — The repairs against the real tools and services are built and joined (26 December 2026 UTC)
+
+Written 13:35 UTC, from the coordinator's notes since R1174.
+
+1. **Every finished branch is joined and pushed:** `wip/r1166-join` at `52d6f0a5`. New since R1174: FR-1142, FR-1132, FR-1005, FR-1011, FR-1066, FR-839, FR-845 (field), FR-825 (folder and notice), FR-946, FR-1006 with FR-1007 (both parts), and the repairs against the real tools: Zotero (FR-1018 to FR-1023), Calibre (FR-1024), the download tools (FR-1025 to FR-1036), Find and the lookups (FR-1038 to FR-1040), recordings, pictures and scans (FR-1051 to FR-1061).
+2. **Tests:** each join was tested where it touches. The last whole run of this line on GitHub that passed was for an earlier state (run 51886348414). The full verification alone on this machine and GitHub's run of `52d6f0a5` are under way as this is written; their results are not in this entry.
+3. **Parts no second reader saw,** because two repair rounds were used up and the coordinator took them back: the last parts of FR-1142, FR-1039, FR-1040 and FR-1059, and the decisions in the merges of the download tools. All are tested, with planted faults.
+4. **Download tools, at the join:** a list or its details are kept when they came, but not from a full disk; a picture post is not kept in part after a slow-down or a lost connection; an ffmpeg that cannot start is a missing tool in every case.
+5. **R75 is changed by R1169** for Zotero's fields and dates.
+6. **FR-1151** (a computer that wakes from sleep) is planned, checked by two readers and ruled. It is built next, on the joined line.
+7. **Listed:** FR-1168 to FR-1180. **For the owner:** G12. 64 questions wait. Still unanswered: G7's three sentences, a backup branch for unfinished work, and whether only some projects were ever moved out of a library that matters.
+
+Next ruling R1176. Next list number FR-1181.

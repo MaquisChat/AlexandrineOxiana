@@ -1,6 +1,6 @@
 # PLAN — finishing Phase 1
 
-**R1174 (26 December 2026 UTC).** The split repairs FR-1111/1112, FR-1138 and FR-1152, the stuck moves (FR-1113) and the openings (FR-1131/1137) are done and joined on `wip/r1166-join`. Next, in this order: FR-1142, FR-1132, the other tracks as their reviews end, FR-1151 after its plan, then one full verification alone. 63 questions wait. [R1174](handoff/LEDGER.md#r1174--openings-second-splits-and-the-place-of-old-copies-are-repaired-and-joined-rulings-of-the-night-26-december-2026-utc)
+**R1175 (26 December 2026 UTC).** All finished branches are joined and pushed on `wip/r1166-join`, among them the repairs against the real tools and services. Next, in this order: the full verification alone and GitHub's run, FR-1151, the free repairs FR-1170, FR-1171 (1) and FR-1169 (1), FR-840, the central guards against late files. 64 questions wait. [R1175](handoff/LEDGER.md#r1175--the-repairs-against-the-real-tools-and-services-are-built-and-joined-26-december-2026-utc)
 
 **R1172 (25 December 2026 UTC).** The work was resumed at 16:42 UTC after a usage stop. The records were compared with every known difference from the real tools; FR-1111 to FR-1129 are new, and one wrong question in the owner's list is corrected. 56 questions wait. The follow-ups of FR-986 and FR-977 are planned and checked. FR-1006 is split: the whole list first, the limits by date later. [R1172](handoff/LEDGER.md#r1172--the-records-checked-against-the-real-tools-one-wrong-question-corrected-two-follow-up-plans-accepted-25-december-2026-utc)
 

@@ -1724,6 +1724,8 @@ Found 25 December 2026 UTC by a reader; the coordinator read it in the code. **L
 
 **26 December 2026, 01:54 UTC, for the second repair.** Ruling (1) above is not an owner question: it is built now. The undo of an import does not refuse because of a source that this same import created and that the undo removes whole. An ordinary edit of an older record gives the search the joined highlights. A changed note on an imported highlight is never dropped without a word: the edited version is stored (rule (4)). Tests for the rules named as missed.
 
+**26 December 2026 UTC (R1175).** `wip/fr1005-kept-highlights`. Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. 
+
 ### FR-1006 — With the real downloader a whole channel, a playlist or a TikTok profile is listed as empty
 
 Found 25 December 2026 UTC while FR-840 was planned; the coordinator ran it. **So "Capture profile" cannot work for YouTube and TikTok in any build so far.** The app asks yt-dlp for a list and reads the posts from `entries` in the list's information file (`packages/library/src/capture/profile-snapshot.ts:108-160`). The real yt-dlp (2026.11.23) takes `entries` out of every information file it writes (`YoutubeDL.py:3751-3756`). For a made-up channel of three videos the file says 3 and holds none. The run ends "Finished." with 0 new posts, and nothing says that the list came back empty by mistake. The tests' stand-in writes the posts into the file, so every test passed. Instagram is not affected, because its lists come from gallery-dl. No live site was asked. The repair is being planned, with a test that runs the real yt-dlp against made-up answers.
@@ -1741,6 +1743,8 @@ Found 25 December 2026 UTC while FR-840 was planned; the coordinator ran it. **S
 **Ruling of the coordinator, 26 December 2026, 08:40 UTC.** (dates, fourth) (1) At a Resume, posts that refuse their date question for reasons of their own never end the run: each is told as failed, and the rest go on. Only a cause that concerns the whole platform or connection (too many requests, no connection, a missing or broken tool) stops it. (2) A Resume keeps the person's maximum for the posts whose date could not be read before: they fill what the maximum leaves free, in the order of the list; those beyond it are taken off as the ones outside the dates are. The earlier ruling that a Resume is not cut stays for the posts chosen with a known date. (3) No ten-second wait after a post that is only told as failed for want of a date. (4) An estimate asks at most 60 questions, the repeated one included.
 
 **Ruling of the coordinator, 26 December 2026, 09:23 UTC.** (dates, fifth) A Pause takes effect between two questions about dates, as a Stop does; the answers so far stay in memory. A Resume goes on from there.
+
+**26 December 2026 UTC (R1175).** `wip/fr1006-real-lists` and `wip/fr1006-date-limits` (part 1b). Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. Both parts are in the joined line. The bar on a build with the first part alone is thereby met there.
 
 ### FR-1007 — An Instagram reel's comments are stored although nobody asked for them
 
@@ -1767,6 +1771,8 @@ Found 25 December 2026 UTC, by reading (`packages/library/src/import/bulk/review
 **26 December 2026 UTC (R1174).** What a merge still loses is FR-1160; that the search holds one text of each kind is FR-1159. Whether the merged source is marked as identifiable when only one of the two was: question G8.
 
 **26 December 2026, 04:28 UTC, for the second repair.** (a) A text counts as doubled only when it was also made from the same file: accepted. (b) The commit that lets the search find every text of a source with several files stays in this change; one text that cannot be read just then must not take the words of the others out of the index. (c) An undo that is cut short and run again must not count a merge twice or release a deletion record twice. (d) An edit a person made of a carried transcript stays also when the recording it was made from was destroyed, and so does what was made from a transcript that stays. (e) Two undos of one project at the same moment: one after the other if a queue for it exists, else nothing lost is enough. (f) A test for every fault the second look planted and nobody noticed, and one undo in an encrypted project.
+
+**26 December 2026 UTC (R1175).** `wip/fr1011-merge-keeps-texts`, with FR-1159. Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. A text counts as already there only when it was also made from the same file. What stays is FR-1160 and FR-1169.
 
 ### FR-1012 — A restore leaves out a file that equals any file destroyed earlier
 
@@ -1798,6 +1804,8 @@ Found 25 December 2026 UTC by comparing the tests' stand-in with Zotero's own se
 
 **25 December 2026 UTC (R1172).** A note that stands alone and holds a picture stops the sync in the same way; it goes with this repair (FR-1045 names it too).
 
+**26 December 2026 UTC (R1175).** `wip/fr1018-zotero-online`. Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. What stays is listed from FR-1170 on.
+
 ### FR-1019 — Zotero online: the attached files are refused when Zotero's storage answers under its regional name
 
 Found 25 December 2026 UTC in Amazon's documentation. The app allows one host name for the files (`zotero-web.ts:122-128`); the storage is very likely to send it to the same place under a name with its region. Only a real sync can show it (open since R79 and R206 (3)). Being repaired.
@@ -1822,6 +1830,8 @@ Found 25 December 2026 UTC with a file made by the real Zotero 10. The dates of 
 
 **Ruling of the coordinator, 26 December 2026, 08:40 UTC.** (for `wip/fr1022-zotero-fields`) (1) A number of the form digits-hyphen-digits is printed as it is written, never as a range: repaired in this change in the one place where the citation data is made, for old report numbers too, with a test that prints a citation. (2) Line breaks added, and a role corrected from contributor to creator, in Zotero after an import by this version cannot be told from the old reading: accepted, its own entry in the list; no sign of the version is kept. (3) A comment edited here is not called changed in Zotero when Zotero's is still the one last imported: that comparison comes first. (4) `archiveID` of a preprint and `identifier` of a dataset stay unread here: an entry in the list.
 
+**26 December 2026 UTC (R1175).** `wip/fr1022-zotero-fields`. Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. What stays is listed from FR-1170 on.
+
 ### FR-1023 — Zotero: three things stay out, one comes in unmarked, and nothing says so
 
 Found 25 December 2026 UTC. (1) Tags on highlights, which many people use as codes. (2) The items of group libraries when the import reads the file on this computer. (3) The second half of a highlight that runs over two pages, and the place of a highlight on a kept web page (only when the file on this computer is read; online these pages do not come in, and the app says so). (4) When the app reads the Zotero file on this computer, highlights that another program wrote into the PDF come in as if they had been made in Zotero (corrected by R1172; the entry said that they stay out). They need words, a place in the app or a design. Not repaired.
@@ -1836,11 +1846,15 @@ Found 25 December 2026 UTC with a library made by the real Calibre. East of Gree
 
 **Ruling of the coordinator, 26 December 2026, 11:45 UTC (after the second look).** Keeping the original's checksum in the import's own journal, as the repairer built it, is accepted in place of Calibre's number. Accepted as a limit: where one Calibre library lists the same book twice, the converted one first, one import brings in both.
 
+**26 December 2026 UTC (R1175).** `wip/fr1024-calibre`. Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. What stays is listed from FR-1170 on.
+
 ### FR-1025 — A YouTube video with automatic captions cannot be saved
 
 Found 25 December 2026 UTC by running the real yt-dlp offline with made-up answers; the coordinator read the command. **Severe.** The app asks for the captions in all languages, automatic ones too (`services/media-worker/ao_worker/download.py:410`). That includes every machine translation: 157 files for one automatic caption track, and 469 when the author gave two tracks of their own. YouTube refuses such requests; yt-dlp's own open reports say so. The first refusal ends the job before the video is fetched. The person reads "The platform is limiting requests right now. Wait a while, then try again.", nothing is saved, and the next try ends the same way. A whole channel stops at its first such video. No live site was asked, and the owner's check O1 (one real YouTube video) is still open. The stand-in wrote one caption, after the video. Being repaired on `wip/fr1025-video-tool`, with FR-1026 to FR-1028, FR-1030 and FR-1031.
 
 **Ruling of the coordinator, 26 December 2026, 06:10 UTC.** (a) A post with several parts keeps every part that can be saved, as before: `--abort-on-error` is not sent for it, also when its first part is a picture or fails. Whether ffmpeg starts is found out in another way, or that case is left as it was. (b) The captions are asked for with the same sign-in that the person chose for the post, no other.
+
+**26 December 2026 UTC (R1175).** `wip/fr1025-video-tool`. Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. What stays is listed from FR-1170 on.
 
 ### FR-1026 — One link can bring a whole list as one source
 
@@ -1862,6 +1876,8 @@ Found 25 December 2026 UTC, both tools run offline. A lost connection and a slow
 
 **Ruling of the coordinator, 26 December 2026, 08:20 UTC.** (1) "signed-in-session" is accepted where the browser holds cookies of the site and the person is signed out there: the tools give no sign of it, and it is the more careful of the two records. (2) No real yt-dlp program is at hand offline; the curl lines are taken from the source of the tool and of curl_cffi, and the shared cases say so. (3) The two further TikTok refusals ("User account could not be found", "Requested profile not available") are added, since they lead to existing sentences only. (4) A waiting line counts as the cause only when no other cause stands directly before the failure.
 
+**26 December 2026 UTC (R1175).** `wip/fr1029-tool-words`. Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. The captions of a video are now asked for with the browser sign-in that the person chose. After a slow-down or a lost connection a picture post is asked for again as a whole.
+
 ### FR-1030 — Four untrue records of captured videos
 
 Found 25 December 2026 UTC, run offline. (1) The author of an Instagram reel is stored with the account number as the handle, marked "verified". (2) A reel link whose post holds two videos gets the number of a part, and the same link is stored twice. (3) A video that came much smaller than asked for is recorded with the size that was asked for; a link that is pasted stores no asked size at all, and the true size stands only in the details file. (4) For a film that must be paid the trailer is stored as if it were the film. Being repaired.
@@ -1881,6 +1897,8 @@ Found 25 December 2026 UTC by running the real gallery-dl 1.32.19 offline. **Pri
 **Ruling of the coordinator, 26 December 2026, 07:55 UTC.** (1) The older builds' `~/.cache/gallery-dl/cache.sqlite3` is not read and not deleted: it may belong to the person's own use of the tool; it goes on the owner's list. (2) What lay past a cut list is taken by a new capture, not by Resume: accepted, its own entry in the list. (3) The existing sentences stay as they are; "videos" for Instagram goes on the owner's list. (4) A highlight saved singly by an older build may be saved a second time: accepted. (5) This branch is joined together with the video tool's (`wip/fr1025-video-tool`).
 
 **Ruling of the coordinator, 26 December 2026, 09:23 UTC.** (for `wip/fr1033-picture-tool`) (1) A missing highlight is never marked as gone: nobody has shown in which order Instagram lists highlights. (2) Each list is judged by its own end, also at a Resume; an empty list says nothing about its own posts and does not weaken the other lists. (3) A pinned post, or an id whose place in the list is not known, is never told as removed. (4) `audience` is not stored: it says something about the signed-in person. (5) The five missed plants get tests.
+
+**26 December 2026 UTC (R1175).** `wip/fr1033-picture-tool`. Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. What stays is listed from FR-1170 on.
 
 ### FR-1034 — The place of a post goes out in shared copies although the project's rules remove places
 
@@ -1912,6 +1930,8 @@ Found 25 December 2026 UTC by comparing the stand-ins with the services' documen
 
 **Ruling of the coordinator, 26 December 2026, 09:23 UTC.** (third) (1) An edition taken without authors because Open Library asked to wait is accepted; its own entry says that nothing is noted for later. (2) In a Library of Congress record that names only an editor, an organisation without a role is left out: accepted. (3) A container becomes a series only when the answer that gave the container is itself of kind book: the kind of that service, not the merged one. (4) The title with blanks from the service wins over a glued word in the item's own title when only blanks differ. (5) "Look up again" passes the item's own title too. (6) The ISBN of a related work is not the book's, older or not: repaired in this change.
 
+**26 December 2026 UTC (R1175).** `wip/fr1038-lookup-records`. Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. What stays is listed from FR-1170 on.
+
 ### FR-1039 — Find and the lookups misread the services' limits
 
 Found 25 December 2026 UTC, mostly run. (1) OpenAlex's short "wait one second" is taken for "today's free allowance is used up", so OpenAlex stays off for the day. (2) Once the day is really used up, a Bulk Import waits three minutes for each file and looks hung. (3) The allowance no longer comes back at midnight UTC. (4) Crossref now allows one search a second. (5) "Your plan has no access" is shown as "Elicit did not accept the key." (6) An author's list with very long author lines is too large to read. (7) NOT and OR in a title in capitals are read as commands. (8) The old address of the Library of Congress can hold up each book for 45 seconds. Being repaired on `wip/fr1039-lookup-limits` (R1169); the sentences of (3) and part of (5) need words.
@@ -1919,6 +1939,8 @@ Found 25 December 2026 UTC, mostly run. (1) OpenAlex's short "wait one second" i
 **Ruling of the coordinator, 26 December 2026, 11:37 UTC (first reader of the limits).** (1) A pass of a watched folder is one run: that the Library of Congress is silent is remembered for all files of the pass. (2) The one rule of the service for "may this be asked now" knows OpenAlex's pause too, so that "Look up again" is not offered while it would send nothing, and the existing button shows the true end of the pause. If the screen writes only an hour and the pause ends on another day, the time stands as the screen writes it today, and the missing day goes to the owner's list as a question of wording. (3) A `Retry-After` of zero, below zero or with a fraction counts as not readable, so the reset is looked at. The faults that were missed get tests.
 
 **Ruling of the coordinator, 26 December 2026, 11:53 UTC (after the first repair).** The code has no "pass" of a watched folder, so point (1) above is made exact: for a watched folder, a service that was silent is not asked again for ten minutes, whichever file is next. It is remembered in memory only. The real end of OpenAlex's pause on the existing button is right as built.
+
+**26 December 2026 UTC (R1175).** `wip/fr1039-lookup-limits`. Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. What stays is listed from FR-1170 on.
 
 ### FR-1040 — Find misses works and free copies that are there
 
@@ -1929,6 +1951,8 @@ Found 25 December 2026 UTC, mostly run. (1) A DOI or an ISBN typed into Find alw
 **Ruling of the coordinator, 26 December 2026, 11:57 UTC (after the first repair).** (1) "Judt, Postwar" cannot be told from "Weber, Max", so neither gets a second question; this takes the place of the second half of point (1) above. (2) A book of the directory whose title has no subtitle and whose alternative title is something else stays not offered: a missed copy costs less than a wrong book. (3) Pages behind a library's proxy: point (2) above holds, they are never read as the resolver, whatever their address carries. This is to be built.
 
 **Ruling of the coordinator, 26 December 2026, 12:21 UTC (after the second repair).** A work that only the second question found, for a line that could be a person's name, is offered and never sure, and a person of that name goes first: as built. The same holds for two capitalised family names ("Garcia Marquez, Gabriel Jose"), since a choice by hand costs less than a wrong book. The redirector of OpenAthens is recognised before the resolver's form, as it was.
+
+**26 December 2026 UTC (R1175).** `wip/fr1040-find-ways`. Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. What stays is listed from FR-1170 on.
 
 ### FR-1041 — Library links: the name of the library is lost for one library in six
 
@@ -1984,6 +2008,8 @@ Found 25 December 2026 UTC, run with the real speech library. **Severe.** It is 
 
 **Ruling of the coordinator, 26 December 2026, 08:15 UTC.** Joined Ogg files whose parts have different codecs are refused visibly, as before this change; they are not read on. False silence is the worse fault: where it cannot be told whether damaged packets were sound (a cover picture inside a joined MP3), no silence is put in for them. The search over the time stamps grows in step with the length of the file only, and looks for a cancel.
 
+**26 December 2026 UTC (R1175).** `wip/fr1051-whole-recording`. Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. It is the **likely** cause of the Build 30 report that a transcription ended early. That is not proven.
+
 ### FR-1052 — In a recording with two languages whole passages are missing
 
 Found 25 December 2026 UTC, run with the app's own default model. The speech library picks one language for each stretch of about 30 seconds and leaves out what is spoken in another. In a talk of short English and German turns half of the speech got no text, and nothing said so. Being repaired with FR-1051: speech without text is read once more, piece by piece.
@@ -2009,6 +2035,8 @@ Found 25 December 2026 UTC with real camera files: 21 of 23 failed. The helper r
 **Ruling of the coordinator, 26 December 2026, 11:32 UTC (questions after the first repair).** The limits stand as ruled at 10:53 UTC: no picture alone may need more than 3 GB, so WebP gets a lower limit; and 16-bit grey pictures are brightened only where the file states its highest value. The rule of one very large picture at a time, which the repairer built, may stay if a job that waits for its turn can be cancelled and holds nothing. The RuntimeError of the HEIC and AVIF readers, a camera's name stored as a number, and an impossible month or day are repaired as ruled, although they are older than the change.
 
 **Ruling of the coordinator, 26 December 2026, 11:57 UTC (after the second look).** Point (1) of the first ruling holds for WebP too: one picture needs no more than about 3 GB. WebP needs 4.5 GB at its present limit, so its limit goes down until the measured figure fits. The rule that very large pictures are read one at a time stays, and the three parts that give it its effect get tests, as do the other conditions of the second look that no test noticed.
+
+**26 December 2026 UTC (R1175).** `wip/fr1055-real-pictures`. Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. What stays is listed from FR-1170 on.
 
 ### FR-1056 — A photo with an empty place block gets no viewing copy
 
@@ -2037,6 +2065,8 @@ Found 25 December 2026 UTC, run. Whether a PDF needs text recognition is decided
 **Ruling of the coordinator, 26 December 2026, 12:21 UTC (after the first repair).** (1) A signed scan, or a stamped one with a form, that also has a typed line may not end as "done" with an empty text. Preferred is what loses nothing: the recognised pages come from a temporary copy without the signature field, the stored original stays as it is, and the copy is deleted like every other working copy. If that cannot be done safely with the tools that are packaged, the job ends with an existing reason. (2) The stored text holds the pages that were read, as before FR-1059: right as built.
 
 **Ruling of the coordinator, 26 December 2026, 12:26 UTC (after the second look).** Yes: a recognition whose text is empty, although a page that it passed over holds a large picture, is not called done. The passed-over pages are then read in the way that reads them whatever text they hold, in a temporary copy, and only their words are taken over; if that fails too, the job fails with an existing reason, so that it can be asked for again. Letters are counted in the worker as the library counts them, or, where the worker cannot decode a font, the page counts as one that may need reading: reading a page too much costs a second, an empty text for good costs the text.
+
+**26 December 2026 UTC (R1175).** `wip/fr1059-real-scans` `7632a75d`. Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. The last part is by the coordinator and was not seen by a second reader: fewer than four unseen letters under a scan no longer count as an earlier recognition. In the last reader's 28 test files the library and the worker now agree wherever the library asks for a reading. The cost: such a page is read once more. The proposal to refuse an empty result over a large picture (the ruling of today at FR-1059) is not needed for these cases and is not built.
 
 ### FR-1060 — Digitally signed scans are refused, and failures that cannot pass are tried three times
 
@@ -2067,6 +2097,8 @@ Found 25 December 2026 UTC by reading, by several readers; nothing was run. A pr
 Found with FR-1065. The sources of an encrypted project, the names and codes, the library's tags, the scheduled checks, deleted Zotero items, watched folders, captured profiles, typed reasons, the review queue. FR-1005 and FR-820 (3) are of this kind. Faults 3, 6, 7, 10 and 12.
 
 **26 December 2026 UTC (R1174).** `wip/fr1066-late-quick`, second repair done. Ruled: an opening adds nothing to a review list while the project's log names an entry or a decision that the list lacks. The cost: if such a line is lost for good, late sources of that project are not put up by themselves. A list that is missing whole and held only entries of single captures is left for the central guards.
+
+**26 December 2026 UTC (R1175).** `wip/fr1066-late-quick`. Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. The central guards against late files are the next part.
 
 ### FR-1067 — Synced folders: what has not arrived counts as removed, for good
 
@@ -2394,6 +2426,8 @@ Found 25 December 2026 UTC. By the planner of FR-1111; run through the library a
 
 **26 December 2026 UTC (R1174).** Built on `wip/fr1132-older-copies` in two commits, reviewed twice and repaired; a second look is running. Limits: the warning of a copy restored in another library stays; one old folder can be named twice under two dates; the later look costs up to about 1.4 seconds in each pass for 200 destructions (accepted).
 
+**26 December 2026 UTC (R1175).** `wip/fr1132-older-copies`. Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. The later look counts only a backup whose entry lists a destroyed file.
+
 ### FR-1133 — After a split another computer still writes its own false "found altered"
 
 Found 25 December 2026 UTC. The repair of FR-1111 carries over the records of the computer that makes the split. Another computer that had also worked in the library has records of its own and writes the false entry there. Not repaired.
@@ -2441,6 +2475,8 @@ Found 25 December 2026 UTC. By the same planner; run. The certificate says that 
 Found 25 December 2026 UTC. By the planner of FR-1113. When the entry for removed backups could not be written and still waits, a split loses it in both libraries (`packages/library/src/move.ts:681`). Worse, found by the second reader and run: a finished backup whose listing was cut short is deleted by the split's own opening of the old library, because the project is gone there and the backup counts as unfinished (`packages/library/src/export/backup.ts`). Of three backups two were left, and nothing was said. The project's own data is safe. It needs a backup that failed between its entry and its listing, with no opening since. **It touches data.** Next in line after FR-1138. Not repaired.
 
 **26 December 2026 UTC (R1174).** Built on `wip/fr1142-split-backups`; both reviews and a second look sent it back, the last look is running. Rulings: a backup of which nobody can tell whether it was finished stays, goes along in a split, and is named by a destruction (never "none"); one that certainly was not finished is cleared as before; a finished backup is never deleted because its listing could not be written. Limits: an archive that can get no name at all; a log cut short while the library is open is noticed at the next opening.
+
+**26 December 2026 UTC (R1175).** `wip/fr1142-split-backups` `d222458b`. Built, reviewed, tested again by the coordinator, pushed, and merged into `wip/r1166-join`. Six readers in all; the last two findings were built by the coordinator. What stays is FR-1168.
 
 ### FR-1143 — A Finder file in the new place can stop the finishing of a cut move
 
@@ -2520,6 +2556,8 @@ Found 25 and 26 December 2026 UTC. What is left of FR-1137. A cut-off line is re
 
 Found 25 and 26 December 2026 UTC. By the reviewers of FR-1011; older. `packages/library/src/index/load.ts:83-88`. If a source holds two recordings, each with a transcript, only one transcript can be found. After a merge the target's own text can disappear from the search. To be built with FR-1011 if it stays small, else by itself.
 
+**26 December 2026 UTC (R1175).** Repaired with FR-1011: every text of a source with several files is found.
+
 ### FR-1160 — What a merge of two sources still loses
 
 Found 25 and 26 December 2026 UTC. By the builder and the reviewers of FR-1011; older. The collections of the merged source, its case attributes and the details of its capture do not go along. Its comments are hidden, and one without a time of capture can stop the target's own from being shown (`comment-original.ts:169`). A consent whose signed form it was points to a file that is gone. A transcription that is running ends without a result. Not repaired.
@@ -2531,6 +2569,8 @@ Found 25 and 26 December 2026 UTC. By the second reader of FR-1006; older. `pack
 ### FR-1162 — Another file under the name of a finished backup is overwritten, and the real archive is lost
 
 Found 25 and 26 December 2026 UTC. By the repairer of FR-1142, by reading; older. `packages/library/src/export/backup.ts`, `settleCreate`, the branch for a backup that is certainly finished. The way out exists there for undecided ones: a free name. **It touches data.** Not repaired.
+
+**26 December 2026 UTC (R1175).** Repaired with FR-1142 in the same branch: a file that is not the archive stays.
 
 ### FR-1163 — A destruction does not see a backup under its temporary name in an old copy
 
@@ -2551,3 +2591,55 @@ Found 25 and 26 December 2026 UTC. What is left of FR-839, task 4. `packages/lib
 ### FR-1167 — Three small gaps in tests and order
 
 Found 25 and 26 December 2026 UTC. (1) Two destructions in the same minute are listed by name, not by time (`packages/library/src/retention.ts:760`). (2) A slow first look over a page's start tags would pass the timing test of `html-strip`. (3) On GitHub, run [#661](https://github.com/MaquisChat/AlexandrineOxiana/actions) failed one of 17,904 tests: "M1: a suspend that lands after the timeout" ran out of its 60 seconds. The cause is unknown; it has not come again so far.
+
+### FR-1168 — Backups: what FR-1142 leaves
+
+Found 26 December 2026 UTC. (1) On a disk without hard links, when the backup's record, the log and the list are all older than the file, a finished backup can be removed. (2) A slow check of one file holds back the others of that `Backups` folder. (3) A full-length but damaged temporary archive stops a destruction until the file it names is removed by hand. (4) A move of the whole library copies one file with two names as two files. (5) An older list that still names a removed backup lists it again when its file comes back; a finished backup that only the list forgot is not listed again by itself. (5) belongs to the central guards against late files. **It touches data.** Accepted for now.
+
+### FR-1169 — Undo of a merge: three gaps
+
+Found 26 December 2026 UTC. (1) Two undos in one project at the same moment: one can leave a part for the other, which then stays for good. Undos of one project should run one after the other. (2) An undo does nothing and says nothing when the source merged into was itself merged into another (`undo.ts:162`). (3) An undo that stopped near its end releases the deletion records a second time when it is run again. By reading. Not repaired.
+
+### FR-1170 — An empty or unusual line in the rules file makes the Governance screen disappear
+
+Found 26 December 2026 UTC. `consent:` with nothing under it (`governanceModel.ts:324`), or a YAML anchor on a field that is emptied. The first was run, on `bf87010e` too. Also: text typed in a field is dropped at a lock while no second reading is out. Free repair, no words. Not repaired.
+
+### FR-1171 — Zotero: what stays after FR-1018 to FR-1023
+
+Found 26 December 2026 UTC. (1) The second question about a refused key takes a slow-down or a lost connection for a group library that is gone, and pauses the group (`zotero-sync.ts:411`). Free repair. (2) An item imported before the repair whose PDF has arrived since stays passed over until it changes in Zotero. (3) A dataset's identifier and a preprint's archive number are not read. (4) Files that were refused earlier need one full reading.
+
+### FR-1172 — Calibre: what stays after FR-1024
+
+Found 26 December 2026 UTC. Sources imported earlier keep their wrong day. "Unknown" is recognised in English only, not in 77 other languages, and as a title it is read as a real title.
+
+### FR-1173 — Recordings: what stays after FR-1051
+
+Found 26 December 2026 UTC. (1) Speech under one overlong word is lost (seen: an "oder" of 11 seconds over an English turn). (2) A language label can be wrong within a window of 30 seconds. (3) Joined M4A and WAV files, and WebM files of three or more parts, are not read to the end; joined FLAC files of different forms come one to three seconds late; a damaged FLV file ends early.
+
+### FR-1174 — Find and the lookups: what stays after FR-1038 to FR-1041
+
+Found 26 December 2026 UTC. (1) Bulk Import can wait up to three minutes when OpenAlex asks for a long wait. (2) Skipped titles are not looked up again by themselves. (3) Two works with one title and neither DOI nor ISBN count as one suggestion in an import. (4) A resolver's address without its question is refused. (5) Crossref dates with a month 0 or 13 are passed on. (6) The answer form of the open-books service is still unconfirmed (FR-480).
+
+### FR-1175 — Captures: what stays after FR-1025 to FR-1036
+
+Found 26 December 2026 UTC. (1) `/embed/videoseries` and `/embed/live_stream` are read as one video. (2) A Resume after a cut list does not fetch what lay beyond the cut. (3) TikTok's author captions in `.json` are not read, and the parts before a failed one keep no captions. (4) A browser that is signed out but keeps other cookies is recorded as signed in. (5) An estimate with dates can take minutes, and leaving it does not stop the questions; a move or a close is not looked at between two of them. (6) A missing highlight is never marked as gone (accepted).
+
+### FR-1176 — A document with a stored recognition cannot be read again
+
+Found 26 December 2026 UTC. Also after the repair FR-1059: a scan that was stored with an empty text earlier stays so, because the queue passes over it (`enqueueMany`), and no button asks for a new reading. What a person typed into the fields of a form is not in the recognised text either. A button needs a word; reading empty ones once more by itself does not.
+
+### FR-1177 — A scheduled check that a move halted records only its last part's counts
+
+Found 26 December 2026 UTC. Older, found with FR-946: when the run then finishes by itself while the app stays open (`profile-checks.ts`, `outcomeOfEnd`). Not repaired.
+
+### FR-1178 — A sleep in the middle of closing a library
+
+Found 26 December 2026 UTC. What the plan of FR-1151 leaves: the computer sleeps exactly between two steps of a close, and another computer opens the library meanwhile. Very unlikely; it stays by ruling.
+
+### FR-1179 — Three tests that failed once on GitHub or a busy machine
+
+Found 26 December 2026 UTC. `watched-folders-routes.test.ts:1511` (400 in place of 409, run 51917108608), `helper-parent.test.ts` "reaps helpers when the service ends during output" (run 51949402605), and `page-captures-browser.test.ts:97` (counts a process that is still ending; 3 of 48 runs, old code too). They look like timing; no cause is proven.
+
+### FR-1180 — A join of two lists of highlights writes no line for a version it replaced
+
+Found 26 December 2026 UTC. Found with FR-1005. Nothing is lost from the list itself; the change log lacks the older wording. Not repaired.

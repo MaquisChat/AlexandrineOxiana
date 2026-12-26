@@ -4,7 +4,7 @@
 
 This is one list of everything that waits for your answer, from November until this morning. What you have answered already, and what became pointless because the app changed, is left out. The app is still being compared with the real tools and services it works with. The new questions from that are not ready yet; the end of part E names them.
 
-**Since this list was written:** you answered part A on 25 December (“Approve all nine”). All of it is built now, but not in a build you have. Part G, at the end, holds eleven new questions.
+**Since this list was written:** you answered part A on 25 December (“Approve all nine”). All of it is built now, but not in a build you have. Part G, at the end, holds twelve new questions.
 
 ## Read this first: until a newer build
 
@@ -1127,7 +1127,7 @@ These will come to you later, each with its own choices.
 
 ## Part G. New on 25 December
 
-G1 and G2 came up in the reviews of today's work and are not in a build you have. G3 and G4 come from the comparison with the real services. G5 to G11 are older faults and gaps that the reviews found.
+G1 and G2 came up in the reviews of today's work and are not in a build you have. G3 and G4 come from the comparison with the real services. G5 to G12 are older faults and gaps that the reviews found.
 
 ### G1. Text you are typing into the rules disappears
 
@@ -1273,6 +1273,26 @@ If the file with a source's highlights is missing for good, how do you go on?
 - **(c) Other words.** Tell me yours.
 
 Small. Since 25 December. (FR-1155)
+
+### G12. Sentences that are missing or not quite true, found by comparing the app with the real tools
+
+May I write proposals for these and show you the exact words before anything is built?
+
+*Today:* The app does the right thing in each case, but says nothing, or says something that is a little wrong:
+
+- A photo that was cut off is copied with a grey part, and the copy counts as done.
+- The browser's sign-in could not be read, so a page was captured signed out.
+- "OpenAlex's free daily allowance is used up … until tomorrow." It can come back within the hour.
+- Settings does not show that OpenAlex refused your key. Elicit's "no credit left" reads as "could not be reached".
+- "Policy could not be evaluated" also shows while the rules file cannot be read.
+- After the computer slept, the audit check can say "changed or removed outside the app" of a double number that the app made itself.
+- A profile that has no highlights or no reels ends as an incomplete list.
+- The estimate for an empty list says one sentence twice, and says "videos" for Instagram posts.
+
+- **(a) Yes, write proposals (recommended).** You read every word first.
+- **(b) Leave them as they are.**
+
+Small. Since 26 December.
 
 ---
 
