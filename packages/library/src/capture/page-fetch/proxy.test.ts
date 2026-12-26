@@ -1726,6 +1726,25 @@ describe("the record of refusals is bounded in characters (R865, point 3)", () =
 });
 
 describe("two test gaps of the second look (R865, M5)", () => {
+  it("passes on 200 KB of header lines, but not 300 KB, plain and upgrade (R1170)", async () => {
+    const lines = (kb: number) => Array.from({ length: kb }, (_, i) => `Set-Cookie: c${i}=${"x".repeat(1_004 - String(i).length)}\r\n`).join("");
+    const up = await rawUpstream((path) => (path.startsWith("/ws")
+      ? `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n${lines(Number(path.slice(3)))}\r\n`
+      : `HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n${lines(Number(path.slice(1)))}\r\n`));
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: async () => ["127.0.0.1"], testOnlyPublicLoopbackPorts: [up.port] });
+    for (const [kb, plain, upgrade] of [[200, 200, 101], [300, 502, 502]] as const) {
+      const answer = await get(p, `http://site.example:${up.port}/${kb}`);
+      expect(statusOf(answer)).toBe(plain);
+      expect(answer.match(/set-cookie: /gi)?.length ?? 0).toBe(plain === 200 ? kb : 0);
+      expect(statusOf(await ws(p, `http://site.example:${up.port}/ws${kb}`))).toBe(upgrade);
+    }
+  });
+
+  it("cuts a request with more header lines than it reads, without an answer that could pass for the site's (R1170)", async () => {
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: async () => ["93.184.216.34"], testOnlyConnect: () => new net.Socket() });
+    expect(await get(p, "http://site.example/", `Cookie: ${"x".repeat(20_000)}\r\n`)).toBe("");
+  });
+
   it("an upstream 407 WITHOUT Proxy-Authenticate gets the fixed 502, plain and upgrade", async () => {
     const answers: Record<string, string> = {
       "/407": "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",

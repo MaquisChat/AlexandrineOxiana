@@ -481,9 +481,11 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
   server.on("timeout", (s: net.Socket) => shield(() => s.destroy(), () => s.destroy())());
   server.on("connection", (s: net.Socket) => shield(() => s.destroy(), () => track(s))());
   // A request the parser cannot read: the fixed refusal, nothing recorded (its credentials are unknown).
-  server.on("clientError", (_err: Error, s: net.Socket) =>
+  // One with more header lines than Node reads (16 KB; many cookies) is a browser's own and gets no answer at all:
+  // the browser would show the refusal as the site's page (FR-1077).
+  server.on("clientError", (err: NodeJS.ErrnoException, s: net.Socket) =>
     shield(() => s.destroy(), () => {
-      if (s.writable) s.end(REASON_403);
+      if (s.writable && err.code !== "HPE_HEADER_OVERFLOW") s.end(REASON_403);
       s.destroy();
     })(),
   );

@@ -288,4 +288,13 @@ describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN || process.env.AO_TEST_PAGE_LOO
     const { run } = await visit({ "/article": html("Article", "", { "Set-Cookie": cookies }) });
     expect(await run()).toMatchObject({ title: "Article", status: 200 });
   });
+
+  it.each<[string, Answer]>([
+    ["loads once more", html("Checking", script("location.reload()"))], ["leads on", res => res.writeHead(302, { Location: "/next" }).end()],
+  ])("saves no refusal of the proxy as the site's page: 17 KB of cookies on a page that %s", async (_, first) => {
+    const cookies = Array.from({ length: 24 }, (_, i) => `c${i}=${"x".repeat(720)}`);
+    const { run } = await visit({ "/article": (res, req) => { res.setHeader("Set-Cookie", cookies); first(res, req); }, "/next": html("Next") });
+    // The browser sends the cookies back, which is more than the proxy reads of a request.
+    await expect(run()).rejects.toMatchObject({ end: "no-answer" });
+  });
 });
