@@ -20,10 +20,16 @@ def test_low_confidence():
     assert flags([seg(avg=-1.0)]) == [[]]
 
 
-def test_no_speech_needs_text():
-    assert flags([seg(nsp=0.7)]) == [["no-speech"]]
-    assert flags([seg(nsp=0.7, text="  ")]) == [[]]
-    assert flags([seg(nsp=0.6)]) == [[]]
+def test_no_speech_needs_text_and_a_voice_filter_that_hears_little_voice():
+    """SPEC 5.8: the no-speech number AND the voice filter. The speech library drops a line itself when the number is high
+    and the text unsure, so a line that comes with a high number inside heard speech is one it was sure of."""
+    heard = lambda share: [(0.0, 10.0 * share)]  # noqa: E731
+    assert flags([seg(0, 10, nsp=0.74)], heard(1.0)) == [[]]
+    assert flags([seg(0, 10, nsp=0.74)], heard(0.72)) == [[]]  # the least of the ten lines measured, all rightly written
+    assert flags([seg(0, 10, nsp=0.74)], heard(0.4)) == [["no-speech"]]
+    assert flags([seg(0, 10, nsp=0.74)], heard(0.0)) == [["no-speech", "outside-speech"]]
+    assert flags([seg(0, 10, nsp=0.74, text="  ")], heard(0.4)) == [[]]
+    assert flags([seg(0, 10, nsp=0.6)], heard(0.4)) == [[]]
 
 
 def test_repetition_by_compression_ratio():
@@ -53,7 +59,10 @@ def test_known_phrase_over_silence_is_flagged():
 
 
 def test_known_phrase_with_no_speech_prob_is_flagged():
-    assert flags([seg(text="Please subscribe.", nsp=0.8)]) == [["no-speech", "known-phrase"]]
+    phrase = seg(0.0, 10.0, "Please subscribe.", nsp=0.8)
+    assert flags([phrase], [(0.0, 4.0)]) == [["no-speech", "known-phrase"]]
+    assert flags([phrase], []) == [["no-speech", "outside-speech", "known-phrase"]]
+    assert flags([phrase], [(0.0, 10.0)]) == [[]]  # said aloud
 
 
 def test_known_phrase_inside_speech_is_not_flagged():

@@ -2,7 +2,10 @@
 
 Rules, applied per segment (flags are reported in this order):
 - low-confidence: avgLogprob < -1.0
-- no-speech: noSpeechProb > 0.6 and the text is not empty
+- no-speech: noSpeechProb > 0.6, the text is not empty, and < 50% of the segment overlaps VAD speech regions. Both signs
+  are needed: the speech library itself drops a segment with this number and an unsure text, so what comes here with it
+  is text the model was sure of. Ten such lines in real recordings were all rightly written, with voice in 72 to 100 % of
+  their time (FR-1051); half lies well under that and above the 20 % of outside-speech.
 - repetition: compressionRatio > 2.4, or the same normalized text in >= 3 consecutive segments
 - outside-speech: < 20% of the segment overlaps voice-activity (VAD) speech regions
 - known-phrase: the normalized text is a stock phrase from known_phrases.txt, only when the
@@ -21,6 +24,7 @@ NO_SPEECH_PROB = 0.6
 COMPRESSION_RATIO = 2.4
 REPEAT_RUN = 3
 MIN_SPEECH_OVERLAP = 0.2
+NO_SPEECH_MAX_OVERLAP = 0.5
 
 FLAG_ORDER = ("low-confidence", "no-speech", "repetition", "outside-speech", "known-phrase")
 
@@ -86,11 +90,12 @@ def flag_segments(segments: Sequence[dict], speech_regions: Iterable, check_canc
         flags: set[str] = set()
         if s["avgLogprob"] < LOW_LOGPROB:
             flags.add("low-confidence")
-        if s["noSpeechProb"] > NO_SPEECH_PROB and norms[idx]:
+        heard = speech_overlap(float(s["start"]), float(s["end"]), regions)
+        if s["noSpeechProb"] > NO_SPEECH_PROB and norms[idx] and heard < NO_SPEECH_MAX_OVERLAP:
             flags.add("no-speech")
         if s["compressionRatio"] > COMPRESSION_RATIO or repeated[idx]:
             flags.add("repetition")
-        if speech_overlap(float(s["start"]), float(s["end"]), regions) < MIN_SPEECH_OVERLAP:
+        if heard < MIN_SPEECH_OVERLAP:
             flags.add("outside-speech")
         if norms[idx] in phrases and flags & {"no-speech", "outside-speech"}:
             flags.add("known-phrase")
