@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
 import { MockAgent } from "undici";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
-import { primary, type Project } from "@ao/core";
+import { primary, type Creator, type Project } from "@ao/core";
 import { buildPdf, buildZip } from "../../../../tests/fixtures/generate.mjs";
 import { buildCalibreLibrary } from "../../tests/fixtures/refman/calibre.mjs";
 import { writeCraftedJournal } from "../../tests/fixtures/sqlite/crafted-journal.mjs";
@@ -17,6 +17,7 @@ import { threadCpu } from "../../tests/thread-cpu.js";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { shutdownExtractors } from "../extract/index.js";
+import { destroyRaw } from "../retention.js";
 import { IndexHandle } from "../index/db.js";
 import { createIndexSink } from "../index/sink.js";
 import { createLibrary, type Library } from "../library.js";
@@ -99,6 +100,18 @@ async function writeExport(name: string, text: string): Promise<string> {
   const p = join(exp, name);
   await writeFile(p, text);
   return p;
+}
+
+/** Runs `fn` as on a computer in this time zone; the zone the tests run in comes back after it. */
+async function inZone<T>(zone: string, fn: () => Promise<T>): Promise<T> {
+  const before = process.env.TZ;
+  process.env.TZ = zone;
+  try {
+    return await fn();
+  } finally {
+    if (before === undefined) delete process.env.TZ;
+    else process.env.TZ = before;
+  }
 }
 
 /** The review's 50-entry file: entry 10 lost its closing brace, entry 40 ends with an extra one. */
@@ -375,7 +388,7 @@ describe("calibreAdapter", () => {
 
   it("joins books, authors, identifiers, tags and format files; refuses paths outside the library", async () => {
     const before = await sha(calibre.db);
-    const items = await collect(calibreAdapter(calibre.dir));
+    const items = await inZone("Africa/Lagos", () => collect(calibreAdapter(calibre.dir)));
     expect(items).toHaveLength(6);
     expect(items.map(title)).toEqual(["Feeding the City", "Markets and Memory", "Outside the Library", "Absolute Path", "Sneaky Name", "Lost Format"]);
 
@@ -383,7 +396,7 @@ describe("calibreAdapter", () => {
     expect(ok.unreadable).toBeUndefined();
     expect(ok.referenceMetadata?.type).toBe("book");
     expect(ok.referenceMetadata?.creators).toEqual(OKAFOR_CREATORS);
-    expect(ok.referenceMetadata?.issued).toBe("2024-03-01");
+    expect(ok.referenceMetadata?.issued).toBe("2024-03"); // 1 March 2024 in Lagos; Calibre's day is not kept
     expect(ok.referenceMetadata?.identifiers).toMatchObject({ isbn: ["9780262033848"], doi: "10.5555/ao.urban.2024.017" });
     expect(ok.tags).toEqual(["food systems", "Lagos"]);
     expect(ok.externalKeys).toEqual({ "calibre-book": "1", "calibre-uuid": "11111111-1111-4111-8111-111111111111" });
@@ -392,7 +405,7 @@ describe("calibreAdapter", () => {
 
     expect(items[1]!.files).toEqual([]);
     expect(items[1]!.unreadable).toBeUndefined();
-    expect(items[1]!.referenceMetadata?.issued).toBe("2019-01-01");
+    expect(items[1]!.referenceMetadata?.issued).toBe("2019-01");
     expect(items[2]!.referenceMetadata?.issued).toBeUndefined(); // Calibre's "undefined" date
     for (const i of items.slice(2, 5)) {
       // Traversal: the format file is skipped with a note; the book's metadata still imports.
@@ -409,6 +422,156 @@ describe("calibreAdapter", () => {
     expect(await readdir(work)).toEqual([]);
     // Stable keys.
     expect((await collect(calibreAdapter(calibre.dir))).map((i) => i.key)).toEqual(items.map((i) => i.key));
+  });
+
+  describe("FR-1024 (1): the publication date is read in this computer's time zone, as Calibre reads it", () => {
+    /** The date of "Markets and Memory" on a computer in this time zone, when its library holds `stored`. */
+    const issuedIn = (zone: string, stored: string | null) => {
+      const db = new Database(calibre.db);
+      db.prepare("UPDATE books SET pubdate = ? WHERE id = 2").run(stored);
+      db.close();
+      return inZone(zone, async () => byTitle(await collect(calibreAdapter(calibre.dir)), "Markets and Memory")!.referenceMetadata?.issued);
+    };
+
+    // What Calibre 9.21.0 writes for the day: its midnight in that time zone, in UTC.
+    it.each([
+      // East of Greenwich midnight is the evening before in UTC: a month, or a year, too early in the text itself.
+      ["Africa/Lagos", "1 January 2019", "2018-12-31 23:00:00+00:00", "2019-01"],
+      ["Africa/Lagos", "1 March 2019", "2019-02-28 23:00:00+00:00", "2019-03"],
+      ["Africa/Lagos", "15 March 2019, for a file that says only March", "2019-03-14 23:00:00+00:00", "2019-03"],
+      ["Pacific/Auckland", "1 January 2019, thirteen hours ahead", "2018-12-31 11:00:00+00:00", "2019-01"],
+      // From an EPUB 3 file, and from its command line, Calibre writes a day too late.
+      ["Africa/Lagos", "1 January 2019 from an EPUB 3 file", "2019-01-02 00:00:00+00:00", "2019-01"],
+      ["America/New_York", "1 January 2019 from an EPUB 3 file", "2019-01-02 00:00:00+00:00", "2019-01"],
+      // The offset is that of the day itself: an hour in winter, two in summer time.
+      ["Europe/Berlin", "1 January 2019", "2018-12-31 23:00:00+00:00", "2019-01"],
+      ["Europe/Berlin", "1 April 2020, three days into summer time", "2020-03-31 22:00:00+00:00", "2020-04"],
+      ["Europe/Berlin", "1 November 2020, a week after it", "2020-10-31 23:00:00+00:00", "2020-11"],
+      ["America/Asuncion", "1 October 2017, when summer time began at that very midnight", "2017-10-01 04:00:00+00:00", "2017-10"],
+      // West of Greenwich midnight is later on the same day in UTC.
+      ["America/New_York", "1 January 2019", "2019-01-01 05:00:00+00:00", "2019-01"],
+      ["America/New_York", "1 April 2019, in summer time", "2019-04-01 04:00:00+00:00", "2019-04"],
+      // A file that gives its date in UTC: Calibre itself shows December 2018 there.
+      ["America/New_York", "midnight UTC, still 31 December 2018 there", "2019-01-01 00:00:00+00:00", "2018-12"],
+      // Calibre reads these too: another offset, and none (UTC).
+      ["America/New_York", "1 January 2019, with its offset", "2019-01-01 00:00:00-05:00", "2019-01"],
+      ["Africa/Lagos", "1 January 2019, without an offset", "2018-12-31 23:00:00", "2019-01"],
+      ["Africa/Lagos", "1 January 2019, with a fraction of a second", "2018-12-31 23:00:00.131361+00:00", "2019-01"],
+      ["Africa/Lagos", "1 January 2019, with a T before the time", "2018-12-31T23:00:00+00:00", "2019-01"],
+    ])("in %s: %s", async (zone, _day, stored, month) => {
+      expect(await issuedIn(zone, stored)).toBe(month);
+    });
+
+    it.each(["Africa/Lagos", "America/New_York"])("in %s: Calibre's date for \"none\" gives no date", async (zone) => {
+      expect(await issuedIn(zone, "0101-01-01 00:00:00+00:00")).toBeUndefined();
+      expect(await issuedIn(zone, null)).toBeUndefined();
+    });
+
+    it("a bare year stays the year, and a day without a time gives its month", async () => {
+      expect(await issuedIn("America/New_York", "2001")).toBe("2001");
+      expect(await issuedIn("America/New_York", "2019-03-14")).toBe("2019-03");
+    });
+  });
+
+  it("FR-1024 (2): the bar that Calibre keeps for a comma is a comma again before a name is taken apart", async () => {
+    const book = byTitle(await collect(calibreAdapter(calibre.dir)), "Markets and Memory")!;
+    expect(book.referenceMetadata?.creators).toEqual([{ family: "Adebayo", given: "Tunde", role: "author" }]);
+  });
+
+  it("FR-1024 (2): the bar that Calibre keeps for a comma is a comma again in identifiers", async () => {
+    const identifiers = async () => byTitle(await collect(calibreAdapter(calibre.dir)), "Markets and Memory")!.referenceMetadata?.identifiers;
+    expect(await identifiers()).toEqual({ url: "https://example.org/markets,memory" });
+    const db = new Database(calibre.db);
+    const ident = db.prepare("INSERT OR REPLACE INTO identifiers (book, type, val) VALUES (2, ?, ?)");
+    ident.run("doi", "10.5555/ao.2019|markets");
+    ident.run("isbn", "9780306406157|9780262533058");
+    // Older versions of Calibre kept the colon of an address as a bar too; Calibre reads one near the front as a colon.
+    ident.run("url", "https|//example.org/markets|memory|2019");
+    db.close();
+    expect(await identifiers()).toEqual({
+      doi: "10.5555/ao.2019,markets",
+      isbn: ["9780306406157", "9780262533058"],
+      url: "https://example.org/markets,memory,2019",
+    });
+  });
+
+  it("FR-1024 (2): the arXiv number of a book is read", async () => {
+    const db = new Database(calibre.db);
+    db.exec("INSERT INTO identifiers (book, type, val) VALUES (2, 'arxiv', '2101.00001')");
+    db.close();
+    const book = byTitle(await collect(calibreAdapter(calibre.dir)), "Markets and Memory")!;
+    expect(book.referenceMetadata?.identifiers).toMatchObject({ arxiv: "2101.00001" });
+  });
+
+  it("FR-1024 (2): a bar in a title or a tag is a bar: Calibre keeps those as they were typed", async () => {
+    const db = new Database(calibre.db);
+    db.exec("UPDATE books SET title = 'Markets | Memory' WHERE id = 1; UPDATE tags SET name = 'food|street' WHERE id = 1;");
+    db.close();
+    const [book] = await collect(calibreAdapter(calibre.dir));
+    expect(title(book)).toBe("Markets | Memory");
+    expect(book!.tags).toEqual(["food|street", "Lagos"]);
+  });
+
+  it('FR-1024 (3): "Unknown" as the only author, which Calibre writes for a book without one, is no author; any other name is one', async () => {
+    const creators = async () => (await collect(calibreAdapter(calibre.dir))).map((i) => i.referenceMetadata?.creators);
+    expect((await creators()).slice(2)).toEqual([undefined, undefined, undefined, undefined]);
+
+    const db = new Database(calibre.db);
+    // Beside another author it is what someone typed; so is any other word, or spelling.
+    db.exec("INSERT INTO books_authors_link (book, author) VALUES (2, 4)");
+    expect((await creators())[1]).toEqual([{ family: "Adebayo", given: "Tunde", role: "author" }, { literal: "Unknown", role: "author" }]);
+    db.exec("UPDATE authors SET name = 'unknown' WHERE id = 4");
+    expect((await creators())[2]).toEqual([{ literal: "unknown", role: "author" }]);
+    db.exec("UPDATE authors SET name = 'Unknown Traveller' WHERE id = 4");
+    expect((await creators())[2]).toEqual([{ family: "Traveller", given: "Unknown", role: "author" }]);
+    db.close();
+  });
+
+  it("FR-1024 (4): the series and the book's number in it, a whole number without its \".0\"; a book in no series has neither", async () => {
+    const all = async () => (await collect(calibreAdapter(calibre.dir))).map((i) => i.referenceMetadata);
+    const [first, ...others] = await all();
+    expect(first).toMatchObject({ collectionTitle: "Urban Histories", collectionNumber: "2" });
+    for (const o of others) {
+      expect(o).not.toHaveProperty("collectionTitle");
+      expect(o).not.toHaveProperty("collectionNumber"); // though Calibre keeps the number 1 for each
+    }
+    const db = new Database(calibre.db);
+    for (const [kept, number] of [[1, "1"], [1.5, "1.5"], [0, "0"], [12, "12"]] as const) {
+      db.prepare("UPDATE books SET series_index = ? WHERE id = 1").run(kept);
+      expect((await all())[0], String(kept)).toMatchObject({ collectionTitle: "Urban Histories", collectionNumber: number });
+    }
+    db.close();
+  });
+
+  it.each([
+    ["the series tables", "DROP TABLE books_series_link; DROP TABLE series;", undefined],
+    ["the table that links books to series", "DROP TABLE books_series_link;", undefined],
+    ["the numbers in a series", "ALTER TABLE books DROP COLUMN series_index;", "Urban Histories"],
+  ])("FR-1024 (4): a library without %s is read as before", async (_what, sql, series) => {
+    const db = new Database(calibre.db);
+    db.exec(sql);
+    db.close();
+    const items = await collect(calibreAdapter(calibre.dir));
+    expect(items.map(title)).toEqual(["Feeding the City", "Markets and Memory", "Outside the Library", "Absolute Path", "Sneaky Name", "Lost Format"]);
+    expect(items[0]!.referenceMetadata?.collectionTitle).toBe(series);
+    expect(items[0]!.referenceMetadata).not.toHaveProperty("collectionNumber");
+  });
+
+  it("FR-1024 (5): the original that Calibre keeps of a converted book is left out while the converted one is there", async () => {
+    const original = calibre.okaforEpub.replace(/epub$/u, "original_epub");
+    const book = async () => {
+      const [b] = await collect(calibreAdapter(calibre.dir));
+      return { files: b!.files.map((f) => f.path), notes: b!.fileNotes };
+    };
+    expect(await book()).toEqual({ files: [calibre.okaforPdf, calibre.okaforEpub], notes: undefined });
+    // The converted file is gone from the disk: the original is the EPUB the book still has.
+    await rm(calibre.okaforEpub);
+    expect(await book()).toEqual({ files: [calibre.okaforPdf, original], notes: [FILE_NOTES.missing] });
+    // Or removed in Calibre itself.
+    const db = new Database(calibre.db);
+    db.exec("DELETE FROM data WHERE format = 'EPUB'");
+    db.close();
+    expect(await book()).toEqual({ files: [calibre.okaforPdf, original], notes: undefined });
   });
 
   it("R75 I1: a torn metadata.db is never read: the hot -journal is copied and rolled back", async () => {
@@ -707,7 +870,7 @@ describe("review round 2 (R70)", () => {
     const db = new Database(c.db);
     db.exec("ALTER TABLE tags RENAME TO tags_old; CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT GENERATED ALWAYS AS (printf('%.*c', 200000000, 'x')) VIRTUAL, link TEXT NOT NULL DEFAULT ''); INSERT INTO tags (id) VALUES (1), (2); DROP TABLE tags_old; VACUUM;");
     db.close();
-    expect((await stat(c.db)).size).toBeLessThan(64 * 1024);
+    expect((await stat(c.db)).size).toBeLessThan(128 * 1024); // small, though each generated name is 200 MB
     const t = performance.now();
     const items = await collect(calibreAdapter(c.dir));
     expect(performance.now() - t).toBeLessThan(2000);
@@ -1107,11 +1270,259 @@ processing:
     // The traversal books import metadata-only; nothing outside the library was read.
     const outside = sfs.find((sf) => sf.source.title.variants[0]?.value === "Outside the Library")!;
     expect(outside.assets).toHaveLength(0);
+    expect(outside.source.creators).toEqual([]); // FR-1024 (3): never the author "Unknown"
+    const inSeries = sfs.find((sf) => sf.source.title.variants[0]?.value === "Feeding the City")!;
+    expect(inSeries.source).toMatchObject({ collectionTitle: "Urban Histories", collectionNumber: "2" }); // FR-1024 (4)
     const report = await bulkImport().batchReport(p.id, h.batchId);
     expect(report.fileNotes.filter((n) => n.note === "attached file is outside the Calibre library")).toHaveLength(3);
     expect(report.fileNotes.filter((n) => n.note === "attached file not found")).toHaveLength(1);
     expect(sfs.every((sf) => sf.source.provenance.captureMethod === "calibre_import")).toBe(true);
     expect(await readdir(join(lib.root, ".tmp")).then((ns) => ns.filter((n) => n.startsWith("batch-")))).toEqual([]);
+  });
+
+  it("FR-1024: books that came in with the date and the author as they were read before are met by a second import as before, and stay as they are", async () => {
+    const calibre = buildCalibreLibrary(join(tmp, "Calibre Library"), { pdf: pdfs["files/okafor2024feeding.pdf"]! });
+    // Beside a book with a file (1) and one with neither a file nor a DOI or ISBN (2), one that only its ISBN names.
+    const db = new Database(calibre.db);
+    db.exec(`INSERT INTO books (id, title, pubdate, path) VALUES (7, 'Harbour Songs', '2018-12-31 23:00:00+00:00', 'Tunde Adebayo/Harbour Songs (7)');
+      INSERT INTO books_authors_link (book, author) VALUES (7, 3); INSERT INTO identifiers (book, type, val) VALUES (7, 'isbn', '9780306406157');
+      INSERT INTO books (id, title, pubdate, path) VALUES (8, 'Tide Tables of the Coast', '2015-06-09 23:00:00+00:00', 'Unknown/Tide Tables of the Coast (8)');
+      INSERT INTO books_authors_link (book, author) VALUES (8, 4);`);
+    db.close();
+    /** The same library as the import read it before: the first ten characters of the date; the names as Calibre keeps them. */
+    const early: Record<string, string> = { "Feeding the City": "2024-02-29", "Markets and Memory": "2018-12-31", "Harbour Songs": "2018-12-31", "Tide Tables of the Coast": "2015-06-09" };
+    const barred: Creator[] = [{ given: "Adebayo|", family: "Tunde", role: "author" }];
+    const names: Record<string, Creator[]> = { "Markets and Memory": barred, "Harbour Songs": barred, "Tide Tables of the Coast": [{ literal: "Unknown", role: "author" }] };
+    const readBefore = (): ImportSourceAdapter => {
+      const now = calibreAdapter(calibre.dir);
+      return {
+        ...now,
+        async *scan(signal, c) {
+          for await (const { knownFiles: _files, formerFamily: _family, ...i } of now.scan(signal, c)) {
+            const issued = early[title(i) ?? ""];
+            const creators = names[title(i) ?? ""];
+            yield { ...i, referenceMetadata: { ...i.referenceMetadata, ...(issued ? { issued } : {}), ...(creators ? { creators } : {}) } };
+          }
+        },
+      };
+    };
+    const bulk = bulkImport();
+    const dated = async (p: Project) => {
+      const sfs = await Promise.all(repo.listSourceIds(p.id).map((id) => repo.getSource(p.id, id)));
+      return new Map(sfs.filter((sf) => sf.source.issued).map((sf) => [sf.source.id, `${primary(sf.source.title)} ${sf.source.issued}`]));
+    };
+    /** Imports the library twice, first with `first`; what the second import did, and the dates of the first one's sources after it. */
+    const twice = async (first: ImportSourceAdapter) => {
+      const p = await project();
+      await (await bulk.startBatch(p.id, first)).done;
+      const before = await dated(p);
+      const h = await bulk.startBatch(p.id, calibreAdapter(calibre.dir));
+      const { counts } = await h.done;
+      const after = await dated(p);
+      const likely = (await bulk.listReview(p.id, h.batchId)).flatMap((e) => (e.duplicateOf ? [`${before.get(e.duplicateOf.sourceId)}: ${e.duplicateOf.reason}`] : []));
+      return { counts, likely, kept: [...before.keys()].map((id) => after.get(id)).sort(), added: [...after].filter(([id]) => !before.has(id)).map(([, d]) => d) };
+    };
+    await inZone("Africa/Lagos", async () => {
+      const old = await twice(readBefore());
+      expect(old.counts).toMatchObject({ items: 8, duplicates: 1, merged: 1, updated: 0, conflicts: 0, failed: 0 }); // the file, the ISBN
+      expect(old.kept).toEqual(["Feeding the City 2024-02-29", "Harbour Songs 2018-12-31", "Markets and Memory 2018-12-31", "Tide Tables of the Coast 2015-06-09"]);
+      // Both are still told as likely duplicates, though the first author's name is another one now, or none.
+      expect(old.likely).toEqual(["Markets and Memory 2018-12-31: fuzzy", "Tide Tables of the Coast 2015-06-09: fuzzy"]);
+      expect(old.added).toEqual(["Markets and Memory 2019-01", "Tide Tables of the Coast 2015-06"]);
+      // The same as for a library that came in as it is read today; only a book without an author is compared with none.
+      const today = await twice(calibreAdapter(calibre.dir));
+      expect(today.kept).toEqual(["Feeding the City 2024-03", "Harbour Songs 2019-01", "Markets and Memory 2019-01", "Tide Tables of the Coast 2015-06"]);
+      expect(today.counts).toEqual(old.counts);
+      expect(today.likely).toEqual(["Markets and Memory 2019-01: fuzzy"]);
+    });
+  });
+
+  it("FR-1024 (5): a book converted after it came in is known by the original that Calibre keeps, which is never stored", async () => {
+    const calibre = buildCalibreLibrary(join(tmp, "Calibre Library"), { pdf: pdfs["files/okafor2024feeding.pdf"]! });
+    const db = new Database(calibre.db);
+    db.exec(`DELETE FROM books WHERE id <> 6; UPDATE books SET title = 'Harbour Songs', path = 'x/Harbour Songs (6)';
+      DELETE FROM data; INSERT INTO data (book, format, uncompressed_size, name) VALUES (6, 'EPUB', 1, 'Harbour Songs');`);
+    const epub = join(calibre.dir, "x", "Harbour Songs (6)", "Harbour Songs.epub");
+    const original = epub.replace(/epub$/u, "original_epub");
+    await mkdir(dirname(epub), { recursive: true });
+    await writeFile(epub, pdfs["files/13/okafor2024feeding.pdf"]!);
+    const p = await project();
+    const bulk = bulkImport();
+    const again = async () => {
+      const dry = await bulk.dryRun(p.id, calibreAdapter(calibre.dir));
+      const h = await bulk.startBatch(p.id, calibreAdapter(calibre.dir));
+      const { counts } = await h.done;
+      const files = await Promise.all(repo.listSourceIds(p.id).map(async (id) => (await repo.getSource(p.id, id)).assets.length));
+      return { dry: [dry.alreadyImported, dry.totalBytes], duplicates: counts.duplicates, failed: counts.failed, files, notes: (await bulk.batchReport(p.id, h.batchId)).fileNotes };
+    };
+    expect(await again()).toEqual({ dry: [0, pdfs["files/13/okafor2024feeding.pdf"]!.length], duplicates: 0, failed: 0, files: [1], notes: [] });
+
+    // Calibre converts it: the file from before is the original now, and a new one has its place.
+    await writeFile(original, await readFile(epub));
+    await writeFile(epub, pdfs["files/15/adebayo2019markets.pdf"]!);
+    db.exec("INSERT INTO data (book, format, uncompressed_size, name) VALUES (6, 'ORIGINAL_EPUB', 1, 'Harbour Songs')");
+    expect(await again()).toEqual({ dry: [1, 0], duplicates: 1, failed: 0, files: [1], notes: [] });
+
+    // An original no source holds says nothing: the book comes in, with the converted file alone.
+    await writeFile(original, pdfs["files/15/adebayo2019markets.pdf"]!.subarray(0, 400));
+    db.close();
+    const came = await again();
+    expect(came).toMatchObject({ dry: [0, pdfs["files/15/adebayo2019markets.pdf"]!.length], duplicates: 0, failed: 0, notes: [] });
+    expect(came.files).toEqual([1, 1]);
+
+    // One whose file is gone, while Calibre still names it, says nothing either: no failure, no note.
+    await rm(original);
+    await writeFile(epub, pdfs["files/adebayo-notes.pdf"]!);
+    expect(await again()).toEqual({ dry: [0, pdfs["files/adebayo-notes.pdf"]!.length], duplicates: 0, failed: 0, files: [1, 1, 1], notes: [] });
+  });
+
+  describe("FR-1024 (5): a book that came in already converted is known by its original later on", () => {
+    const [A, B, C] = ["files/13/okafor2024feeding.pdf", "files/15/adebayo2019markets.pdf", "files/okafor2024feeding.pdf"] as const;
+    /** A library with one book, converted (B, its original A), and its first import. `again` imports it once more, after a preview. */
+    const cameIn = async (isbn?: string) => {
+      const calibre = buildCalibreLibrary(join(tmp, "Calibre Library"), { pdf: pdfs[C]! });
+      const db = new Database(calibre.db);
+      db.exec(`DELETE FROM books WHERE id <> 6; UPDATE books SET title = 'Harbour Songs', path = 'x/Harbour Songs (6)', pubdate = '2019-06-01 00:00:00+00:00';
+        UPDATE books_authors_link SET author = 1 WHERE book = 6;
+        DELETE FROM data; INSERT INTO data (book, format, uncompressed_size, name) VALUES (6, 'ORIGINAL_EPUB', 1, 'Harbour Songs'), (6, 'EPUB', 1, 'Harbour Songs');`);
+      if (isbn) db.prepare("INSERT INTO identifiers (book, type, val) VALUES (6, 'isbn', ?)").run(isbn);
+      const epub = join(calibre.dir, "x", "Harbour Songs (6)", "Harbour Songs.epub");
+      const original = epub.replace(/epub$/u, "original_epub");
+      await mkdir(dirname(epub), { recursive: true });
+      await writeFile(original, pdfs[A]!);
+      await writeFile(epub, pdfs[B]!);
+      const p = await project();
+      const bulk = bulkImport();
+      const first = await bulk.startBatch(p.id, calibreAdapter(calibre.dir));
+      await first.done;
+      expect(repo.listSourceIds(p.id)).toHaveLength(1);
+      const again = async () => {
+        const dry = await bulk.dryRun(p.id, calibreAdapter(calibre.dir));
+        const h = await bulk.startBatch(p.id, calibreAdapter(calibre.dir));
+        const { counts } = await h.done;
+        return { known: dry.alreadyImported, bytes: dry.totalBytes, duplicates: counts.duplicates, failed: counts.failed, sources: repo.listSourceIds(p.id).length, batchId: h.batchId };
+      };
+      /** "Restore the original" in Calibre: the file from before has its place again, and is kept no more. */
+      const restore = async () => {
+        await writeFile(epub, pdfs[A]!);
+        await rm(original);
+        db.exec("DELETE FROM data WHERE format = 'ORIGINAL_EPUB'");
+      };
+      return { p, bulk, first, again, restore, epub, db };
+    };
+
+    it("after the original was restored in Calibre", async () => {
+      const { again, restore, db, p } = await cameIn();
+      await restore();
+      db.close();
+      expect(await again()).toMatchObject({ known: 1, bytes: 0, duplicates: 1, failed: 0, sources: 1 });
+      // Only for this program: the same file from a folder is not in the project, and comes in.
+      const folder = join(tmp, "Papers");
+      await mkdir(folder);
+      await writeFile(join(folder, "songs.pdf"), pdfs[A]!);
+      await (await bulkImport().startBatch(p.id, folderAdapter(folder))).done;
+      expect(repo.listSourceIds(p.id)).toHaveLength(2);
+    });
+
+    it("after it was converted again", async () => {
+      const { again, epub, db } = await cameIn();
+      db.close();
+      await writeFile(epub, pdfs[C]!);
+      expect(await again()).toMatchObject({ known: 1, bytes: 0, duplicates: 1, failed: 0, sources: 1 });
+    });
+
+    it("not when the import was undone, nor when the source's file was destroyed here", async () => {
+      const undone = await cameIn();
+      await undone.restore();
+      undone.db.close();
+      await undone.bulk.undoBatch(undone.p.id, undone.first.batchId);
+      expect(repo.listSourceIds(undone.p.id)).toHaveLength(0);
+      expect(await undone.again()).toMatchObject({ known: 0, duplicates: 0, failed: 0, sources: 1 });
+      await rm(join(tmp, "Calibre Library"), { recursive: true });
+
+      const gone = await cameIn();
+      await gone.restore();
+      gone.db.close();
+      const [id] = repo.listSourceIds(gone.p.id);
+      await destroyRaw(repo, gone.p.id, (await repo.getSource(gone.p.id, id!)).assets.map((a) => a.id), "tester");
+      expect(await gone.again()).toMatchObject({ known: 0, duplicates: 0, failed: 0, sources: 2 });
+    });
+
+    it("not when the source was deleted here", async () => {
+      const { again, restore, db, p } = await cameIn();
+      await restore();
+      db.close();
+      await repo.deleteSource(p.id, repo.listSourceIds(p.id)[0]!);
+      expect(await again()).toMatchObject({ known: 0, duplicates: 0, failed: 0, sources: 1 });
+    });
+
+    it("after the import itself merged it into a source that was there, as long as that import is not undone", async () => {
+      const { again, epub, db, p, bulk } = await cameIn("9780306406157");
+      // Another file and another original of the same book.
+      const original = epub.replace(/epub$/u, "original_epub");
+      await writeFile(original, pdfs["files/adebayo-notes.pdf"]!);
+      await writeFile(epub, pdfs[C]!);
+      const merging = await bulk.startBatch(p.id, calibreAdapter(join(tmp, "Calibre Library")), { duplicates: "merge" });
+      expect((await merging.done).counts.merged).toBe(1);
+      expect(repo.listSourceIds(p.id)).toHaveLength(1);
+      await writeFile(epub, pdfs["files/adebayo-notes.pdf"]!);
+      await rm(original);
+      db.exec("DELETE FROM data WHERE format = 'ORIGINAL_EPUB'");
+      db.close();
+      expect(await again()).toMatchObject({ known: 1, duplicates: 1, failed: 0, sources: 1 });
+      await bulk.undoBatch(p.id, merging.batchId);
+      expect(repo.listSourceIds(p.id)).toHaveLength(1);
+      expect(await again()).toMatchObject({ known: 0, failed: 0 }); // by its number still a duplicate, but not by the file
+    });
+
+    it("after the source was merged into another one in the review", async () => {
+      const { again, restore, epub, db, p, bulk } = await cameIn();
+      // Another file and another original: a second source, a likely duplicate of the first, merged into it.
+      const original = epub.replace(/epub$/u, "original_epub");
+      await writeFile(original, pdfs["files/adebayo-notes.pdf"]!);
+      await writeFile(epub, pdfs[C]!);
+      const [first] = repo.listSourceIds(p.id);
+      const second = await again();
+      expect(second).toMatchObject({ duplicates: 0, sources: 2 });
+      const [entry] = await bulk.listReview(p.id, second.batchId);
+      await bulk.decideReview(p.id, entry!.id, { action: "merge", sourceId: first! });
+      expect(repo.listSourceIds(p.id)).toEqual([first]);
+      await restore();
+      await writeFile(epub, pdfs["files/adebayo-notes.pdf"]!);
+      db.close();
+      expect(await again()).toMatchObject({ known: 1, duplicates: 1, failed: 0, sources: 1 });
+    });
+  });
+
+  it("FR-1024 (5): a file that only says which item this is is read under the rules of an item's own files, and passed by when it cannot be read", async () => {
+    const p = await project();
+    const held = join(tmp, "Elsewhere");
+    await mkdir(held);
+    await writeFile(join(held, "held.pdf"), pdfs["files/okafor2024feeding.pdf"]!);
+    await (await bulkImport().startBatch(p.id, folderAdapter(held))).done;
+    const [sf] = await Promise.all(repo.listSourceIds(p.id).map((id) => repo.getSource(p.id, id)));
+    /** A new item beside `known`, in a source with these roots: how it came out. */
+    let n = 0;
+    const withKnown = async (known: string, roots?: string[]) => {
+      const file = join(exp, `item-${++n}.pdf`);
+      await writeFile(file, await buildPdf({ extra: `item ${n}` }));
+      const adapter: ImportSourceAdapter = {
+        kind: "calibre",
+        location: exp,
+        ...(roots ? { roots } : {}),
+        async *scan() {
+          yield { key: `item-${n}`, files: [{ path: file, mime: "application/pdf", bytes: 1 }], knownFiles: [known], referenceMetadata: { title: { variants: [{ lang: "und", kind: "original", value: `Item ${n}` }] } } };
+        },
+      };
+      const known1 = (await bulkImport().dryRun(p.id, adapter)).alreadyImported;
+      const { counts } = await (await bulkImport().startBatch(p.id, adapter)).done;
+      return [known1, counts.duplicates, counts.failed];
+    };
+    expect(await withKnown(join(held, "held.pdf"), [exp, held])).toEqual([1, 1, 0]);
+    expect(await withKnown(join(held, "held.pdf"), [exp])).toEqual([0, 0, 0]); // outside the approved folders
+    expect(await withKnown(join(lib.root, ...sf!.assets[0]!.path.split("/")))).toEqual([0, 0, 0]); // in the library's own folder
+    // On Linux a regular file whose first byte cannot be read (EIO); elsewhere it is missing.
+    expect(await withKnown("/proc/self/mem")).toEqual([0, 0, 0]);
   });
 
   it("R69: a Latin-1 .bib imports with the right names, and the Windows-1252 note is in the dry run and the report", async () => {

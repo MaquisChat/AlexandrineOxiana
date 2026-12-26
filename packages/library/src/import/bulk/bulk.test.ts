@@ -1885,6 +1885,36 @@ describe("review round 2 (R82): stores from attach and Bulk Import share the pro
     expect(r.counts).toMatchObject({ duplicates: 1, created: 0, needsReview: 0 });
     expect(repo.listSourceIds(p.id)).toHaveLength(1);
   }, 30_000);
+
+  it("FR-1024: a batch holding a converted book while attachFiles stores its original: one source, one duplicate", async () => {
+    const p = await project();
+    const dir = join(tmp, "Race");
+    await mkdir(dir, { recursive: true });
+    const original = await buildPdf({ title: "Before the Conversion", author: "Ada Lovelace", extra: "before" });
+    const converted = await buildPdf({ title: "After the Conversion", author: "Mary Somerville", extra: "after" });
+    await writeFile(join(dir, "book.pdf"), converted);
+    await writeFile(join(dir, "original.pdf"), original);
+    await writeFile(join(dir, "dropped.pdf"), original);
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let yielded!: () => void;
+    const firstOut = new Promise<void>((r) => (yielded = r));
+    const h = await bulk.startBatch(p.id, {
+      kind: "folder",
+      location: dir,
+      async *scan() {
+        yield { key: "book.pdf", files: [{ path: join(dir, "book.pdf"), mime: "application/pdf", bytes: converted.length }], knownFiles: [join(dir, "original.pdf")] };
+        yielded(); // the book is checked and queued in the batch's group, not stored yet
+        await held;
+      },
+    });
+    await firstOut;
+    const [dropped] = await createAttach({ repo, http }).attachFiles(p.id, [join(dir, "dropped.pdf")]);
+    expect(dropped!.outcome).toMatch(/created|needs-review/u);
+    release();
+    expect((await h.done).counts).toMatchObject({ duplicates: 1, created: 0, needsReview: 0 });
+    expect(repo.listSourceIds(p.id)).toHaveLength(1);
+  }, 30_000);
 });
 
 describe("Task 72 (R190): an import decision that puts a field newly in conflict queues it; the batch's undo takes it back", () => {

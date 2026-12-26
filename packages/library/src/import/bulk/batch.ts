@@ -157,6 +157,11 @@ export interface JournalEntry {
   annotationsDeletedHere?: number;
   /** The files this line stored: copied into the library, or left as links (R136; for the report). */
   files?: { copied: number; linked: number };
+  /**
+   * FR-1024 (Calibre): the SHA-256 of the originals kept of this line's converted files (ScanItem.knownFiles), which are
+   * not stored: by them the item is known when it comes again with its original restored, or converted anew.
+   */
+  originals?: string[];
   /** Task Z5: what Zotero said of the item (`zotero-gone`, `zotero-gone-unmarked`): deleted, or in its bin. */
   gone?: "deleted" | "bin";
   /**
@@ -367,6 +372,11 @@ export function mergesOfOthers(repo: Repo, projectId: string, dir: string): (sou
 }
 
 const SHA256 = /^[0-9a-f]{64}$/u;
+
+/** FR-1024: a journal line's `originals` as they may be trusted (lower-case SHA-256s); anything else is left out. */
+export function readOriginals(raw: unknown): string[] {
+  return Array.isArray(raw) ? raw.filter((h): h is string => typeof h === "string" && SHA256.test(h)) : [];
+}
 
 /**
  * A journal line's `ext.parts` as it may be trusted (Task Z4): an own-keyed record of attachment keys, each

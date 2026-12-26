@@ -121,6 +121,16 @@ export interface ScanItem {
    * source (the same key under another name) is told from a new one. Optional: other adapters give none.
    */
   folderKeys?: string[][];
+  /**
+   * Files that only say which item this is (the original Calibre kept of a converted book, FR-1024): a source that holds
+   * one is this item's, as if the file were among `files`. They are never stored, and one that cannot be read is passed by.
+   */
+  knownFiles?: string[];
+  /**
+   * The first author's family name as an earlier version read it (Calibre, FR-1024), when it is another one now: a source
+   * that came in under it is still told as a likely duplicate. It is never stored.
+   */
+  formerFamily?: string;
   /** Colours of the item's tags, by tag name (used when the tag is created). */
   tagColors?: Record<string, string>;
   /** Annotations and notes (Zotero, R72). */

@@ -135,6 +135,7 @@ import {
   latestByKey,
   readBatchAt,
   readJournal,
+  readOriginals,
   readParts,
   readCols,
   readColKeys,
@@ -811,10 +812,18 @@ const GROUP = 32;
 const PLACEHOLDER = "pending:";
 const isPlaceholder = (id: string | undefined) => !!id && id.startsWith(PLACEHOLDER);
 
+/** A file the system does not open or read (gone, not allowed, a bad disk) gives no hash; any other failure (a stop) is the caller's. */
+const unreadable = (err: unknown): undefined => {
+  if (typeof (err as NodeJS.ErrnoException).syscall === "string") return undefined;
+  throw err;
+};
+
 /** An item's checked files (prepareFiles). */
 interface Prepared {
   inputs: SourceInputFile[];
   shas: string[];
+  /** The hashes of the item's `knownFiles`: they find its source, and are no files of it (set by importItem). */
+  knownShas: string[];
   kept: ScanItem["files"];
   /** The primary file's path as found (its name, and its sidecars, are where the item was found). */
   names: string[];
@@ -953,6 +962,8 @@ class Run {
   private annotationsDropped = new Map<string, number>();
   /** Item key → its identity and version token (journaled with its outcome). */
   private versions = new Map<string, NonNullable<ScanItem["version"]>>();
+  /** FR-1024: item key → the hashes of its converted files' originals, for its journal line (JournalEntry.originals). */
+  private originals = new Map<string, string[]>();
   private structureCache = new Map<string, { collectionIds: string[]; tagIds: string[] }>();
   private projectTags: { collections: Array<{ id: string; name: string; parentId?: string }>; tags: Array<{ id: string; name: string }> } | null = null;
   private snapshots = 0;
@@ -1242,6 +1253,7 @@ class Run {
         this.known = await knownVersions(this.repo, this.projectId, this.rec.source.kind, this.marks);
         await this.refreshDeleted();
       }
+      if (this.rec.source.kind === "calibre") await loadOriginals(this.repo, this.projectId, dedupe);
       // R392: the total is the source's own (its count, or what its scan tells), else the one this batch recorded
       // (a resume); never guessed. One that proves too small grows with `done`.
       let total: number | undefined = this.rec.total;
@@ -1734,7 +1746,8 @@ class Run {
     const ext = v ? { id: v.id, version: v.version, ...(parts ? { parts } : {}), ...(cols ? { cols } : {}), ...(colKeys ? { colKeys } : {}) } : undefined;
     if (ext) this.known.set(ext.id, { sourceId: e.sourceId!, version: ext.version, ...(parts ? { parts } : {}), ...(cols ? { cols } : {}), ...(colKeys ? { colKeys } : {}) });
     const dropped = e.outcome === "created" || e.outcome === "needs-review" ? this.annotationsDropped.get(e.key) : undefined;
-    return { ...e, ...(notes?.length ? { notes } : {}), ...(ext ? { ext } : {}), ...(dropped ? { annotationsDropped: dropped } : {}) };
+    const originals = ["created", "needs-review", "merged"].includes(e.outcome) ? this.originals.get(e.key) : undefined;
+    return { ...e, ...(notes?.length ? { notes } : {}), ...(ext ? { ext } : {}), ...(originals ? { originals } : {}), ...(dropped ? { annotationsDropped: dropped } : {}) };
   }
 
   /**
@@ -1876,7 +1889,7 @@ class Run {
   private async prepareFiles(item: ScanItem): Promise<Prepared> {
     const opts = this.rec.options;
     const fromArchive = item.key.includes("!/");
-    const out: Prepared = { inputs: [], shas: [], kept: [], names: [], mime: "", dropped: [], copiedLinks: 0, realOf: new Map(), shaOf: new Map(), plan: { located: false, proxies: [] }, copyBytes: 0 };
+    const out: Prepared = { inputs: [], shas: [], knownShas: [], kept: [], names: [], mime: "", dropped: [], copiedLinks: 0, realOf: new Map(), shaOf: new Map(), plan: { located: false, proxies: [] }, copyBytes: 0 };
     for (const f of item.files) {
       // FR-780 (R715): every read below is let go at once at a cancel or the lock; none starts in a folder whose earlier
       // read was let go and has not answered yet.
@@ -1934,6 +1947,31 @@ class Run {
     }
     if (out.copyBytes) await this.roomFor(out.copyBytes);
     return out;
+  }
+
+  /**
+   * The hashes of the files that only say which item this is (ScanItem.knownFiles), read under the same rules as its own
+   * files (prepareFiles): one that may not be read, or cannot be, is passed by without a note.
+   */
+  private async hashesOfKnown(item: ScanItem): Promise<string[]> {
+    const shas: string[] = [];
+    for (const path of item.knownFiles ?? []) {
+      Run.notAnswering(path);
+      const outside = this.outside;
+      const { real, ok } = await this.read("realpath", path, async () => (outside ? await outside.check(path) : { real: await fsp.realpath(path).catch(() => resolve(path)), ok: true }));
+      if (real !== resolve(path)) Run.notAnswering(real);
+      if (!ok || (await this.read("realpath", real, () => this.inLibrary({ path }, real)))) continue;
+      const st = await this.read("stat", real, () => fsp.stat(real).catch(() => null));
+      if (!st?.isFile()) continue;
+      const atOnce = this.atOnce;
+      const sha = this.cancelled
+        ? await this.read("hash", real, () => sha256File(real).catch(unreadable))
+        : await sha256File(real, { ...(atOnce ? { stop: atOnce } : {}) }).catch(unreadable).catch((err: unknown) => {
+            throw this.stopCondition(err);
+          });
+      if (sha) shas.push(sha);
+    }
+    return shas;
   }
 
   /**
@@ -2016,8 +2054,17 @@ class Run {
     const r = primaryFile ? await this.read("metadata", [primaryFile.path, ...(names[0] ? [resolve(names[0])] : [])], resolveIt) : await resolveIt();
     if (r.unreadable) return this.queue({ key: item.key, outcome: "failed", reason: REASONS.unreadable });
 
-    const key = candidateKey(r, shas);
+    prep.knownShas = await this.hashesOfKnown(item);
+    if (prep.knownShas.length) this.originals.set(item.key, prep.knownShas);
+    // FR-1024: a book that came in converted, its original restored since, or converted anew.
+    const converted = await dedupe.byOriginal([...shas, ...prep.knownShas]);
+    if (converted) return this.queue({ key: item.key, outcome: "duplicate", sourceId: converted, reason: REASONS.duplicateFile });
+    let key = candidateKey(r, [...shas, ...prep.knownShas]);
     let dup: DupMatch | null = findDuplicate(key, await dedupe.candidates(key));
+    if (!dup && item.formerFamily) {
+      key = { ...key, firstCreatorFamily: item.formerFamily };
+      dup = findDuplicate(key, await dedupe.candidates(key));
+    }
     if (dup && isPlaceholder(dup.sourceId)) {
       // A match with a source queued in this group: store the group, then look again.
       await this.flush();
@@ -2232,7 +2279,7 @@ class Run {
     const sha = q.prep.shas[0];
     const same = sha ? await dedupe.storedBySha(sha) : undefined;
     if (same) return this.queue({ key: q.item.key, outcome: "duplicate", sourceId: same, reason: REASONS.duplicateFile });
-    const key = candidateKey(q.r, q.prep.shas);
+    const key = candidateKey(q.r, [...q.prep.shas, ...q.prep.knownShas]);
     const dup = findDuplicate(key, (await dedupe.candidates(key)).filter((e) => !isPlaceholder(e.sourceId)));
     if (dup?.certainty !== "certain") return null;
     if (dup.reason === "same-file") return this.queue({ key: q.item.key, outcome: "duplicate", sourceId: dup.sourceId, reason: REASONS.duplicateFile });
@@ -2996,6 +3043,29 @@ export async function knownVersions(repo: Repo, projectId: string, kind: ImportB
 }
 
 /**
+ * FR-1024: tells `dedupe` the originals of the Calibre books that came in converted, from the journals of the project's
+ * Calibre batches that were not undone. An item's newest line names its source (a review can have merged it into another).
+ */
+export async function loadOriginals(repo: Repo, projectId: string, dedupe: Pick<BatchDedupe, "addOriginal">): Promise<void> {
+  for (const d of await batchDirs(repo, projectId)) {
+    let rec: BatchRecord | undefined;
+    try {
+      rec = await readBatchAt(repo, projectId, d.name);
+    } catch (err) {
+      if (isLockedRefusal(err)) throw new ProjectLockedError(projectId); // as knownVersions (FR-700)
+      continue;
+    }
+    if (!rec || rec.source.kind !== "calibre" || rec.state === "undone") continue;
+    const journal = await readJournal(repo, projectId, rec.dir);
+    const latest = latestByKey(journal);
+    for (const e of journal) {
+      const id = latest.get(e.key)?.sourceId;
+      if (id) for (const h of readOriginals(e.originals)) dedupe.addOriginal(h, id);
+    }
+  }
+}
+
+/**
  * Whether any of `versionIds` came in before, in a batch of `kind` that is not undone: `knownVersions(...).has(id)` for
  * any of them, without reading every journal (FR-726, R482 c). The journals are read newest first, and the reading
  * stops at the first line that knows one of them; the answer is the same, since a later line never takes an item out of
@@ -3426,11 +3496,21 @@ export async function dryRun(
     if (h === undefined) shas.set(real, (h = await sha256File(real)));
     return h;
   };
+  /** Whether the project holds one of the files that only say which item this is (as the run, `hashesOfKnown`). */
+  const known = async (item: ScanItem, readable: (path: string) => Promise<string | undefined>): Promise<boolean> => {
+    for (const path of item.knownFiles ?? []) {
+      const real = await readable(path);
+      const sha = real && (await fsp.stat(real).catch(() => null))?.isFile() ? await shaOf(real).catch(unreadable) : undefined;
+      if (sha && ((await dedupe.bySha(sha)) || (await dedupe.byOriginal([sha])))) return true;
+    }
+    return false;
+  };
   const ac = new AbortController();
   lockStop.addEventListener("abort", atLock, { once: true });
   try {
     // FR-831: locked while the policy was read (before the listener): the scan is never asked.
     if (lockStop.aborted) throw locked();
+    if (adapter.kind === "calibre") await loadOriginals(repo, projectId, dedupe);
     const scan = adapter.scan(AbortSignal.any([ac.signal, lockStop]), {
       workDir: async () => {
         // FR-831: after the lock the place is held; nothing makes the folder again.
@@ -3513,6 +3593,10 @@ export async function dryRun(
       // R436 b: the total counts only what the run would copy (prepareFiles, importItem): files of a kind that is
       // imported, each real file once over the scan, and nothing of an item whose first such file is already in the
       // project or is a second copy of a file earlier in the scan (the run takes it for a duplicate and copies nothing).
+      let isKnown = await known(item, async (path) => {
+        const { real, ok } = policy ? await policy.check(path) : { real: await realOrNearest(path), ok: true };
+        return ok && !(await inLibrary({ path }, real)) ? real : undefined;
+      });
       const counted: Array<{ path: string; bytes: number; link: boolean }> = [];
       for (const x of item.files) {
         const st = await fsp.stat(x.path).catch(() => null);
@@ -3525,9 +3609,10 @@ export async function dryRun(
         fileOwners.set(real, item.key);
         counted.push({ path: real, bytes: st.size, link: x.link === true && !item.key.includes("!/") });
       }
+      if (adapter.kind === "calibre" && !isKnown) isKnown = !!(await dedupe.byOriginal(await Promise.all(counted.map((c) => shaOf(c.path)))));
       if (counted.length) {
         const sha = await shaOf(counted[0]!.path);
-        if (!(await dedupe.bySha(sha)) && !copiedShas.has(sha)) {
+        if (!isKnown && !(await dedupe.bySha(sha)) && !copiedShas.has(sha)) {
           copiedShas.add(sha);
           for (const c of counted) {
             summary.totalBytes += c.bytes;
@@ -3546,7 +3631,7 @@ export async function dryRun(
         if ((await extractMetadata(f.path, stored.mime)).readFailed) summary.unreadable.push({ path: item.key, reason: REASONS.unreadable });
       }
       const sha = await shaOf(await fsp.realpath(f.path).catch(() => resolve(f.path)));
-      if (await dedupe.bySha(sha)) summary.alreadyImported++;
+      if (isKnown || (await dedupe.bySha(sha))) summary.alreadyImported++;
       else if (seenSha.has(sha)) summary.likelyDuplicates++;
       seenSha.add(sha);
     }
