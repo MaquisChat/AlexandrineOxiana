@@ -20,6 +20,8 @@ import * as copies from "./working-copies.js";
 const fsHooks = vi.hoisted(() => ({
   /** A removal (`fs/promises` rm) of a path it matches is refused (EPERM). */
   refuse: undefined as undefined | ((path: string) => boolean),
+  /** Waited for once a private folder has been made, before the caller is told its path. */
+  folderMade: undefined as undefined | (() => Promise<void>),
 }));
 vi.mock("node:fs/promises", async (orig) => {
   const real = await orig<typeof import("node:fs/promises")>();
@@ -27,7 +29,12 @@ vi.mock("node:fs/promises", async (orig) => {
     if (fsHooks.refuse?.(String(path))) throw Object.assign(new Error(`EPERM: operation not permitted, unlink '${String(path)}'`), { code: "EPERM", path: String(path) });
     return (real.rm as (...a: unknown[]) => Promise<void>)(path, ...rest);
   }) as typeof real.rm;
-  return { ...real, default: { ...real, rm }, rm };
+  const mkdtemp = (async (prefix: string, ...rest: unknown[]) => {
+    const path = await (real.mkdtemp as (...a: unknown[]) => Promise<string>)(prefix, ...rest);
+    if (prefix.includes("ao-copies-")) await fsHooks.folderMade?.();
+    return path;
+  }) as typeof real.mkdtemp;
+  return { ...real, default: { ...real, rm, mkdtemp }, rm, mkdtemp };
 });
 
 const MARK = "FR825C-readable-words-Ws5Kd1";
@@ -45,6 +52,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   fsHooks.refuse = undefined;
+  fsHooks.folderMade = undefined;
   copies.onCopiesLeft(undefined);
   copies.workingCopySeams.locationEnv = undefined;
   copies.workingCopySeams.beforeClearing = undefined;
@@ -327,6 +335,33 @@ describe("the clearing: whose folder it is", () => {
     expect(await readable()).toEqual([]);
     expect(await isEmptyFile(path)).toBe(true);
     expect((await lstat(dir)).isDirectory()).toBe(true);
+  });
+
+  it("the folder this process is just making stays, also on a system that does not say when a program was started", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    let go!: () => void;
+    const held = new Promise<void>((r) => (go = r));
+    let made!: () => void;
+    const there = new Promise<void>((r) => (made = r));
+    fsHooks.folderMade = () => (made(), held);
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      vi.resetModules(); // this process's own moment is asked once
+      const fresh = await import("./working-copies.js");
+      const making = fresh.privateFolder(library());
+      await Promise.race([there, making]);
+      const [name] = await names();
+      expect(name).toMatch(new RegExp(`^ao-copies-${process.pid}-`));
+      const clearing = fresh.clearWorkingCopies();
+      await Promise.race([clearing, new Promise((r) => setTimeout(r, 500))]); // time enough to take the folder
+      go();
+      expect(await clearing).toEqual({ removed: 0, left: 0 });
+      expect(await making).toBe(join(temp, name!));
+      expect((await lstat(join(temp, name!))).isDirectory()).toBe(true);
+    } finally {
+      go();
+      Object.defineProperty(process, "platform", platform);
+    }
   });
 
   it("nothing else is touched: a link with such a name (and what it leads to), a file with something in it, names that are only like it", async () => {
