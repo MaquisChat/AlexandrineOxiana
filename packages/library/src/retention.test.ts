@@ -502,3 +502,25 @@ describe("FR-832's test gap (design FR837R892 G3): a destruction's pending viewi
     expect(Object.keys(await kit.repo.getSource(p.id, sf.source.id))).not.toContain("pendingProxies");
   });
 });
+
+describe("FR-1142: a backup of which the log cannot tell whether it was finished", () => {
+  it.each(["before-commit", "before-manifest"] as const)("(%s) is named by a destruction as one that may hold the data, and is removed as one that does", async (point) => {
+    const p = await makeProject(kit, GOV(false), false, "Unsure");
+    const sf = await rawSource(p);
+    backupSeams.crashAt = point;
+    await expect(backupProject(kit.repo, p.id)).rejects.toBeInstanceOf(SimulatedCrash);
+    const log = abs(`${p.folder}/audit/0001.jsonl`);
+    const lines = (await readFile(log, "utf8")).trimEnd().split("\n");
+    lines[lines.length - 1] = "{ damaged"; // before-manifest: the backup's own entry; else the line it would follow
+    await writeFile(log, `${lines.join("\n")}\n`);
+    const again = await kit.reopen();
+    const left = (await readdir(abs("Backups"))).filter((n) => n.includes(" - backup - modified "));
+    expect(left).toHaveLength(1);
+    expect(left[0]).not.toContain(".tmp-");
+    kit.clock.now = new Date("2026-12-02T10:15:00.000Z");
+    const r = await destroyRaw(again, p.id, [sf.assets[0]!.id], "tester");
+    expect(r.original.backups).toMatchObject({ status: "unknown-pending", containing: [`Backups/${left[0]}`] });
+    expect(r.certificate.backups).toMatchObject({ status: "deleted", deleted: [`Backups/${left[0]}`] });
+    expect(existsSync(abs(`Backups/${left[0]}`))).toBe(false);
+  });
+});

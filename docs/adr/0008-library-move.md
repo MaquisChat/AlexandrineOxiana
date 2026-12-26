@@ -32,7 +32,7 @@ Spec 4.5 lets a researcher move the whole library to another disk, a removable o
 - **What is copied.** Everything except `.lock`, `.tmp/`, `library.sqlite-wal/-shm/-journal`, move markers, and project folders already marked MOVED.json.
   - A passed `IndexHandle` is checkpointed first. Otherwise `library.sqlite` is copied as is, since it is rebuildable.
   - Permission bits are preserved.
-  - When projects are excluded, their folders are not copied, and neither is library-level derived data that may hold their content: `library.sqlite`, `Exports/`, `Backups/` and `.cache/` stay with them.
+  - When projects are excluded, their folders are not copied, and neither is library-level derived data that may hold their content: `library.sqlite`, `Exports/` and `.cache/` stay with them. Of `Backups/`, the backups of the moved projects go along, with what the folder's list and state file hold of them (FR-682). So do the records of their backups and removals of backups that are not settled yet, and a finished backup that is not listed yet, or one of which it cannot be told whether it was finished (FR-1142): the new place's first ordinary opening settles them. Every other file in `Backups/` stays.
 - **Copy, resumably.** The move holds the source lock throughout and copies with `copyFileAtomic`.
   - `<dest>/.move-journal.json` is rewritten atomically every 50 files or 5 s, and whenever the copy stops with an error. A throwing progress callback counts as an interruption.
   - A rerun skips a journaled file only if its destination copy's SHA-256 and mode still match the source.

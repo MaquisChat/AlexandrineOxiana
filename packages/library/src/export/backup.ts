@@ -97,7 +97,7 @@ import { defaultLocationEnv, type LocationEnv } from "../location.js";
 import { candidates, locate } from "../move.js";
 import { AuditStore } from "../repo/audit-store.js";
 import { LibraryClosedError, PolicyDeniedError, ProjectLockedError, ReadOnlyLibraryError } from "../repo/errors.js";
-import { isClosed, onClose, projectIdIn as folderProjectId, type Library } from "../library.js";
+import { isClosed, movedAwayKey, onClose, projectIdIn as folderProjectId, type Library, type LibraryJson } from "../library.js";
 import { GOVERNANCE_NEEDS_ENCRYPTION_REASON, backupClosedSentence } from "@ao/shared";
 import { SimulatedCrash } from "../repo/seams.js";
 import { foldName, namesIn, readMaybe } from "../repo/io.js";
@@ -768,7 +768,8 @@ export async function sealedWithKey(abs: string, keyId: string | undefined): Pro
 
 /**
  * Package-internal (retention, R92 I2): backup files that could not be read when the manifest was
- * rebuilt and whose name is the project's — they may hold its data.
+ * rebuilt and whose name is the project's — they may hold its data. FR-1142: and its backups that are not settled because
+ * it cannot be told whether they were finished: no list names them, and they may hold its data too.
  */
 export async function unresolvedBackupsOf(repo: Repo, projectId: string): Promise<string[]> {
   await settlePending(repo);
@@ -789,6 +790,10 @@ export async function unresolvedBackupsOf(repo: Repo, projectId: string): Promis
     else if (f.endsWith(".enc")) mine = await sealedWithKey(abs, project.encryption.keyId);
     else mine = f.startsWith(`${stem} - modified `);
     if (mine) out.push(f);
+  }
+  for (const op of Object.values(state.pending)) {
+    if (op.kind !== "create" || op.projectId !== projectId || !op.file || out.includes(op.file)) continue;
+    if (await isOurs(join(dir, op.file), op.tmp ? join(dir, op.tmp) : undefined, op.entry?.sha256)) out.push(op.file);
   }
   return out;
 }
@@ -1047,10 +1052,15 @@ async function hasEvent(repo: Repo, projectId: string, action: string, key: stri
  * Package-internal (also move, FR-1142): whether the backup `id` was finished, by its project's audit log in the library at
  * `root` (its `backup.create` event). `folder` is the project's; without it (the project is not listed here) every folder in
  * Projects/ that holds the project is looked at: a split leaves the moved one, with its log as it was then, until the old
- * copy is deleted. Undefined: it cannot be told (no such folder, one that cannot be identified, a log that is empty or has
- * a line that cannot be read), and then nothing of the backup may be removed. A log that cannot be opened throws.
+ * copy is deleted. A record (`op`) without its manifest entry is of a backup whose archive was never complete: not
+ * finished, whatever the log. The event comes after the entry the log ended at when the archive was made (`auditHead`), so
+ * only a line after that one that cannot be read may be it. Undefined: it cannot be told (such a line, that entry not
+ * found, no folder of the project, or one that cannot be identified), and then nothing of the backup may be removed. A
+ * log that cannot be opened throws.
  */
-export async function finishedByLog(root: string, projectId: string, id: string, folder?: string): Promise<boolean | undefined> {
+export async function finishedByLog(root: string, id: string, op: { projectId: string; entry?: BackupEntry }, folder?: string): Promise<boolean | undefined> {
+  if (!op.entry) return false;
+  const head = op.entry.auditHead;
   const dirs: string[] = [];
   let sure = true;
   if (folder !== undefined) dirs.push(join(root, ...folder.split("/")));
@@ -1059,14 +1069,15 @@ export async function finishedByLog(root: string, projectId: string, id: string,
       if (!e.isDirectory()) continue;
       const dir = join(root, "Projects", e.name);
       const here = await folderProjectId(dir);
-      if (here === projectId) dirs.push(dir);
+      if (here === op.projectId) dirs.push(dir);
       else if (here === undefined && (await isThere(join(dir, "audit")))) sure = false; // it may be this project's
     }
   }
   for (const dir of dirs) {
     const events = await AuditStore.read(join(dir, "audit"));
     if (events.some((e) => e?.action === "backup.create" && (e.details as Record<string, unknown> | undefined)?.backupId === id)) return true;
-    if (!events.length || events.includes(null)) sure = false;
+    const from = events.findIndex((e) => !!e && !!head && e.seq === head.seq && e.hash === head.hash);
+    if (from < 0 || events.includes(null, from)) sure = false;
   }
   return sure && dirs.length ? false : undefined;
 }
@@ -1183,13 +1194,14 @@ async function settlePendingNow(repo: Repo): Promise<void> {
  * crash came first), checked against the recorded sha256 (M2) and listed. One without it is not a
  * backup: its files are removed, and the project shows `backup-failed`.
  * FR-1142: only when that is certain. Where it cannot be told, or the backup is finished and its project is not here (a
- * split took it), its archive and its record stay (this throws, so that it is looked at again); the record of a project
- * that is not here goes once nothing of the archive is left.
+ * split took it), its archive and its record stay (this throws, so that it is looked at again), the archive under the
+ * backup's name alone, where a destruction and "Delete the old copy" find it; the record of a project that is not here
+ * goes once nothing of the archive is left.
  */
 async function settleCreate(repo: Repo, id: string, op: Extract<PendingOp, { kind: "create" }>): Promise<"committed" | "dropped"> {
   const dir = backupsDir(repo);
   const known = projectExists(repo, op.projectId);
-  const finished = await finishedByLog(repoLibrary(repo).root, op.projectId, id, known ? repo.getProject(op.projectId).folder : undefined);
+  const finished = await finishedByLog(repoLibrary(repo).root, id, op, known ? repo.getProject(op.projectId).folder : undefined);
   const committed = known && finished === true;
   const at = repoClock(repo)().toISOString();
   const fail = (reason: string) =>
@@ -1228,23 +1240,35 @@ async function settleCreate(repo: Repo, id: string, op: Extract<PendingOp, { kin
   if (finished !== false) {
     const tmp = op.tmp ? join(dir, op.tmp) : undefined;
     const final = op.file ? join(dir, op.file) : undefined;
-    const placed = final !== undefined && (await isThere(final));
-    const written = tmp !== undefined && (await isThere(tmp));
-    // The second name of a finished archive goes, as when the project is here.
-    if (finished && placed && written && (await isOurs(final, tmp, undefined))) await fsp.rm(tmp, { force: true });
-    if (known || placed || written) throw new Error("the backup may be finished: it stays");
+    if (tmp && final && (await isThere(tmp))) {
+      if (!(await isThere(final))) await placeExclusive(repo, tmp, final);
+      if (await isOurs(final, tmp, undefined)) await fsp.rm(tmp, { force: true });
+    }
+    const left = (final !== undefined && (await isThere(final))) || (tmp !== undefined && (await isThere(tmp)));
+    if (known || left) throw new Error("the backup may be finished: it stays");
   }
   await discardArchive(dir, op);
   await fail(BACKUP_INTERRUPTED);
   return "dropped";
 }
 
-/** Removed files of an interrupted prune whose `backup.prune` event is missing are recorded now (`recovered`). */
+/** FR-1142: whether the split that this library is left from took the project away, by library.json (its folder here may be gone). */
+async function takenBySplit(repo: Repo, projectId: string): Promise<boolean> {
+  const meta = JSON.parse(await fsp.readFile(join(repoLibrary(repo).root, "library.json"), "utf8")) as Partial<LibraryJson>;
+  return meta.splitFrom !== undefined && meta.movedAway?.includes(movedAwayKey(meta.splitFrom, { project: projectId })) === true;
+}
+
+/**
+ * Removed files of an interrupted prune whose `backup.prune` event is missing are recorded now (`recovered`). FR-1142: of a
+ * project that is not shown, they wait until it is again (this throws), unless a split took it: its record went along.
+ */
 async function settlePrune(repo: Repo, id: string, op: Extract<PendingOp, { kind: "prune" }>): Promise<void> {
   const dir = backupsDir(repo);
   const gone: string[] = [];
   for (const f of op.files) if (f === basename(f) && !(await exists(join(dir, f)))) gone.push(f);
-  if (gone.length && projectExists(repo, op.projectId) && !(await hasEvent(repo, op.projectId, "backup.prune", "pruneId", id))) {
+  const known = projectExists(repo, op.projectId);
+  if (gone.length && !known && !(await takenBySplit(repo, op.projectId))) throw new Error("the project is not shown: the entry waits");
+  if (gone.length && known && !(await hasEvent(repo, op.projectId, "backup.prune", "pruneId", id))) {
     try {
       await appendLibraryEvent(repo, op.projectId, "backup.prune", { pruneId: id, files: gone, keep: op.keep, recovered: true });
     } catch (err) {

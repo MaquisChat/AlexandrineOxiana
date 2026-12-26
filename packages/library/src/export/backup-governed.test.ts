@@ -298,6 +298,89 @@ describe("FR-1142: a backup is removed as unfinished only when that is certain",
   });
 
   const pending = async () => Object.values((JSON.parse(await readFile(join(backupsDir(), BACKUPS_STATE), "utf8")) as { pending: Record<string, { kind: string }> }).pending).map((op) => op.kind);
+  /** A project whose backup stopped at `point`, and its log. */
+  async function cut(point: BackupCrashPoint) {
+    const p = await makeProject(kit, OPEN_GOV, false, "Sure");
+    backupSeams.crashAt = point;
+    await expect(backupProject(kit.repo, p.id)).rejects.toBeInstanceOf(SimulatedCrash);
+    const folder = join(kit.lib.root, ...p.folder.split("/"));
+    return { p, folder, log: join(folder, "audit", "0001.jsonl") };
+  }
+  /** Makes one line of a log unreadable: the first, or the last (the decision, where the backup had not been recorded as made). */
+  async function damage(log: string, which: "first" | "last") {
+    const lines = (await readFile(log, "utf8")).trimEnd().split("\n");
+    lines[which === "first" ? 0 : lines.length - 1] = "{ damaged";
+    await writeFile(log, `${lines.join("\n")}\n`);
+  }
+
+  it.each([
+    ["after-zip", "last"], // never recorded as complete, so never made: no log is needed to tell
+    ["before-commit", "first"], // the line is older than the backup, so it cannot be the entry of it
+  ] as const)("one that stopped %s is still cleared where the %s line of the log cannot be read, and the project says so", async (point, which) => {
+    const c = await cut(point);
+    await damage(c.log, which);
+    const again = await kit.reopen();
+    expect(await backupFiles()).toEqual([]);
+    expect(await pending()).toEqual([]);
+    expect(await projectWarnings(again, c.p.id)).toContain("backup-failed");
+    expect((await backupFailure(again, c.p.id))?.reason).toBe("The backup was interrupted before it was finished; nothing of it was kept.");
+  });
+
+  it("its entry cannot be written and an older line of the log cannot be read: 'it was not kept' is true each time", async () => {
+    const p = await makeProject(kit, OPEN_GOV, false, "Sure");
+    await damage(join(kit.lib.root, ...p.folder.split("/"), "audit", "0001.jsonl"), "first");
+    backupSeams.afterSnapshot = async () => {
+      seams.failAuditAppendFor = p.id;
+    };
+    for (let day = 11; day < 14; day++) {
+      kit.clock.now = new Date(`2026-11-${day}T09:30:00.000Z`);
+      await expect(backupProject(kit.repo, p.id)).rejects.toBeInstanceOf(BackupNotRecordedError);
+      seams.failAuditAppendFor = undefined;
+      expect(await backupFiles()).toEqual([]);
+    }
+  });
+
+  it("its project's audit log is empty: it stays", async () => {
+    const f = await finished();
+    await writeFile(f.log, "");
+    await kit.reopen();
+    expect(await backupFiles()).toEqual(f.files);
+  });
+
+  it("only its temporary name is left and it cannot be told: it stays, under the backup's own name", async () => {
+    const c = await cut("before-commit");
+    const named = (await backupFiles()).filter((n) => !n.includes(".tmp-"));
+    expect(named).toHaveLength(1);
+    await rm(join(backupsDir(), named[0]!));
+    await damage(c.log, "last");
+    await kit.reopen();
+    expect(await backupFiles()).toEqual(named);
+    expect(await pending()).toEqual(["create"]);
+  });
+
+  it("it cannot be told and nothing is left of it: nothing is said until the log can be read, then that it is missing", async () => {
+    const f = await finished();
+    const whole = await readFile(f.log, "utf8");
+    await writeFile(f.log, whole.replace(/^.*"action":"backup\.create".*$/mu, "{ damaged"));
+    await rm(join(backupsDir(), f.files[0]!));
+    expect(await backupFailure(await kit.reopen(), f.p.id)).toBeUndefined();
+    expect(await pending()).toEqual(["create"]);
+    await writeFile(f.log, whole);
+    expect((await backupFailure(await kit.reopen(), f.p.id))?.reason).toBe("The finished backup is missing from the Backups folder; it was not listed.");
+  });
+
+  it.each([true, false])("the folder of its project was moved away; another folder that cannot be identified: %s", async (other) => {
+    const c = await cut("before-commit");
+    await makeProject(kit, OPEN_GOV, false, "Shown");
+    if (other) {
+      const o = await makeProject(kit, OPEN_GOV, false, "Torn");
+      await writeFile(join(kit.lib.root, ...o.folder.split("/"), "project.json"), "{ torn");
+    }
+    kit.clock.now = new Date(Date.now() + 60_000);
+    await writeFile(join(c.folder, "MOVED.json"), JSON.stringify({ libraryId: kit.lib.id, movedAt: kit.clock.now.toISOString() }));
+    expect((await kit.reopen()).listProjects().map((p) => p.name)).toEqual(["Shown"]);
+    expect(await backupFiles()).toHaveLength(other ? 1 : 0);
+  });
 
   it.each(["the listing is refused", "the disk is full"] as const)("%s after its entry was written: the backup is made, stays, and is listed at the next opening", async (what) => {
     const p = await makeProject(kit, OPEN_GOV, false, "Sure");
@@ -406,5 +489,28 @@ describe("R125: pruning is audited by file name; a plain delete (R91)", () => {
     const files = ((await events(p, "backup.prune"))[0]!.details as { files: string[] }).files;
     expect(files).not.toContain("Only Mine - backup - modified 2001-01-01 0000.zip");
     expect((await stat(join(backupsDir(), BACKUPS_MANIFEST))).isFile()).toBe(true);
+  });
+});
+
+describe("FR-1142: a waiting entry about removed backups waits for its project", () => {
+  it("the project's record cannot be read at one opening: the entry is written once it can be, once", async () => {
+    const p = await makeProject(kit, OPEN_GOV, false, "Waits");
+    await makeProject(kit, OPEN_GOV, false, "Other");
+    for (const h of [10, 11]) {
+      kit.clock.now = new Date(`2026-11-10T${h}:30:00.000Z`);
+      await backupProject(kit.repo, p.id);
+    }
+    seams.failAuditAppendFor = p.id;
+    await expect(pruneBackups(kit.repo, p.id, 1)).rejects.toBeInstanceOf(PruneNotRecordedError);
+    seams.failAuditAppendFor = undefined;
+    const record = join(kit.lib.root, ...p.folder.split("/"), "project.json");
+    const whole = await readFile(record, "utf8");
+    await writeFile(record, "{ torn");
+    expect((await kit.reopen()).listProjects().map((x) => x.name)).toEqual(["Other"]);
+    await writeFile(record, whole);
+    for (let i = 0; i < 2; i++) {
+      await kit.reopen();
+      expect((await events(p, "backup.prune")).map((e) => e.details)).toMatchObject([{ recovered: true, keep: 1 }]);
+    }
   });
 });

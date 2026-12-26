@@ -637,7 +637,7 @@ async function backupOwnersAt(root: string): Promise<{ dir: string; names: strin
   const unsettled = new Map<string, string>();
   for (const [id, op] of Object.entries(isRecord(state) ? pendingOf(state.pending) : {})) {
     if (op.kind !== "create" || !op.file || !(await isOurs(join(dir, op.file), op.tmp ? join(dir, op.tmp) : undefined, op.entry?.sha256).catch(() => false))) continue;
-    if ((await finishedByLog(root, op.projectId, id).catch(() => undefined)) !== false) unsettled.set(op.file, op.projectId);
+    if ((await finishedByLog(root, id, op).catch(() => undefined)) !== false) unsettled.set(op.file, op.projectId);
   }
   const ownerOf = (n: string) => {
     const entry = listed?.find((e) => e.file === n);
