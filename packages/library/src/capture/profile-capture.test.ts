@@ -211,6 +211,7 @@ beforeEach(async () => {
   process.env.PATH = `${FAKE_TOOLS_DIR}${delimiter}${savedEnv.PATH ?? ""}`;
   delete process.env.FAKE_TOOL_MODE;
   delete process.env.FAKE_REFUSED_CAPTIONS;
+  delete process.env.FAKE_NO_SIGN_IN;
   profileFile = join(tmp, "profile.json");
   process.env.FAKE_PROFILE_FILE = profileFile;
   // Where the picture tool would keep its own file (FR-1033).
@@ -767,6 +768,21 @@ describe("captureProfile", { timeout: 120_000 }, () => {
     expect(r).toMatchObject({ status: "failed", errorCode: "LEGAL_BASIS_REQUIRED", created: 0 });
     expect(worker.submitted).toEqual([]);
     expect(repo.listSourceIds(q.id)).toEqual([]);
+  });
+
+  it("a profile and its posts are recorded as signed in only when the browser's sign-in was used (FR-1032)", async () => {
+    const prof = synthetic("instagram");
+    prof.items = prof.items.slice(0, 1);
+    await setProfile(prof);
+    for (const [none, access] of [["", "signed-in-session"], ["1", "public"]] as const) {
+      if (none) process.env.FAKE_NO_SIGN_IN = none;
+      const p = await project();
+      await repo.acknowledge(p.id, "cookies");
+      const r = await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false, cookiesFromBrowser: "firefox" });
+      expect(r).toMatchObject({ status: "completed", created: 1 });
+      const of = await Promise.all(repo.listSourceIds(p.id).map(async (id) => (await repo.getSource(p.id, id)).source.provenance.access));
+      expect(of).toEqual([access, access]);
+    }
   });
 
   it("an Instagram profile is enumerated and captured with gallery-dl", async () => {
@@ -1644,7 +1660,7 @@ describe("run hooks (whole channels, Task 3)", { timeout: 120_000 }, () => {
     expect(r.status).toBe("paused");
     expect(told.map((o) => [idOfUrl(o.url), o.status, o.errorCode])).toEqual([
       [prof.items[0]!.id, "created", undefined],
-      [prof.items[1]!.id, "failed", "PRIVATE"],
+      [prof.items[1]!.id, "failed", "LOGIN_REQUIRED"], // how TikTok answers for a private video
       [prof.items[2]!.id, "created", undefined],
     ]);
     expect(progress).toEqual(told);
@@ -1703,7 +1719,7 @@ describe("run hooks (whole channels, Task 3)", { timeout: 120_000 }, () => {
   it("a second lost connection in a row waits instead of failing the next video", async () => {
     const prof = synthetic();
     prof.items[1]!.error = "network";
-    prof.items[2]!.error = "network";
+    prof.items[2]!.error = "cut"; // lost in the middle of the file (FR-1029)
     await setProfile(prof);
     const p = await project();
     const told: CaptureOutcome[] = [];
@@ -1927,8 +1943,8 @@ describe("run hooks (whole channels, Task 3)", { timeout: 120_000 }, () => {
 
   it("the 12 hours start again after a successful video (R674 D2)", async () => {
     const prof = synthetic();
-    prof.items[1]!.error = "HTTP Error 429: Too Many Requests";
-    prof.items[3]!.error = "HTTP Error 429: Too Many Requests";
+    prof.items[1]!.error = "ratelimit";
+    prof.items[3]!.error = "ratelimit";
     await setProfile(prof);
     const p = await project();
     const asked: number[] = [];
@@ -2020,6 +2036,26 @@ describe("run hooks (whole channels, Task 3)", { timeout: 120_000 }, () => {
       const r = await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false }, undefined, { hooks });
       expect(asked).toEqual([[60_000, "connection"]]);
       expect(r).toMatchObject({ status: "completed", created: 12 });
+    });
+
+    it("an Instagram profile whose own page is slowed down or not reached waits too, then lists (FR-1029)", async () => {
+      // the picture tool ends there with a fault of its own; the cause stands before it
+      await setProfile(synthetic("instagram"));
+      for (const [mode, why] of [["pageratelimit", "rate-limited"], ["pagenetwork", "connection"]] as const) {
+        process.env.FAKE_TOOL_MODE = mode;
+        const p = await project();
+        const asked: Array<[number, string]> = [];
+        const hooks: RunHooks = {
+          wait: async (ms, w) => {
+            asked.push([ms, w]);
+            delete process.env.FAKE_TOOL_MODE;
+            return "go";
+          },
+        };
+        const r = await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false }, undefined, { hooks });
+        expect([mode, asked]).toEqual([mode, [[60_000, why]]]);
+        expect(r).toMatchObject({ status: "completed", created: 12 });
+      }
     });
 
     it("a wait at the listing answered pause or stop ends the run so, with no batch and no report file (C3)", async () => {

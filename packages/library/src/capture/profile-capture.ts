@@ -245,6 +245,8 @@ interface ListingResult {
   listing: Listing;
   docs: unknown[];
   partialCode?: string;
+  /** The browser's sign-in was asked for and not used (FR-1032). */
+  signInNotUsed?: true;
 }
 /** `unread`: under a date limit this post's own date could not be read (the code says why): it is told as failed, never saved on a guess. */
 export type ListedEntry = ProfileEntry & { listing: string; unread?: string };
@@ -1090,7 +1092,7 @@ export function createProfileCapture(core: CaptureCore) {
     profileSourceId ??= await findProfileSource(projectId, c);
     const snapshot = profileSnapshot(platform, profile, at, [root]);
     if (!profileSourceId) {
-      profileSourceId = await createProfileSource(projectId, c, profile, snapshot, { tool, toolVersion, batchId, identifiable, legalBasis, cookies, at });
+      profileSourceId = await createProfileSource(projectId, c, profile, snapshot, { tool, toolVersion, batchId, identifiable, legalBasis, cookies: cookies && !results.some((x) => x.signInNotUsed), at });
       createdSourceIds.push(profileSourceId);
       await save([batchFile("running")]);
     }
@@ -1505,7 +1507,7 @@ export function createProfileCapture(core: CaptureCore) {
           const d = await core.readJson(f, r.encrypted, projectId);
           if (d !== undefined) docs.push(d);
         }
-        results.push({ listing, docs, ...(partialCode ? { partialCode } : {}) });
+        results.push({ listing, docs, ...(partialCode ? { partialCode } : {}), ...(meta.signInNotUsed === true ? { signInNotUsed: true as const } : {}) });
       } finally {
         await done();
       }

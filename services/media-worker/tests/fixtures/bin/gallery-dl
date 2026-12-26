@@ -7,6 +7,8 @@ the platform's query numbers, and for a list also what it learned about the pers
 told not to: `-o user-cache=memory` (the person), `-o cache.file=<path>` (another file; ":memory:": none at all). Here
 the file holds JSON. With --sleep it waits before every file, also when nothing is downloaded: not slept but counted, one
 JSON line per run in FAKE_WAITS_FILE (optional). FAKE_PERSON (JSON): what the platform says about the person now.
+With FAKE_GALLERYDL_STDERR it writes the FAKE_GALLERYDL_WRITE files (comma-separated names, default none) and exactly that
+stderr, and ends with FAKE_GALLERYDL_EXIT (default 4).
 """
 import json, os, re, sys
 from pathlib import Path
@@ -19,6 +21,11 @@ if os.environ.get("FAKE_ARGV_FILE"):
     Path(os.environ["FAKE_ARGV_FILE"]).write_text(json.dumps(args))
 out = Path(args[args.index("-D") + 1])
 out.mkdir(parents=True, exist_ok=True)
+if os.environ.get("FAKE_GALLERYDL_STDERR"):
+    for name in filter(None, os.environ.get("FAKE_GALLERYDL_WRITE", "").split(",")):
+        (out / name).write_text(json.dumps({"post_id": "1"}) if name.endswith(".json") else "x")
+    print(os.environ["FAKE_GALLERYDL_STDERR"], file=sys.stderr)
+    sys.exit(int(os.environ.get("FAKE_GALLERYDL_EXIT", "4")))
 url = args[-1]
 settings = dict(b.split("=", 1) for a, b in zip(args, args[1:]) if a == "-o")
 listed = re.search(r"instagram\.com/(?!p/|reel/|stories/)([\w.]+)/", url)

@@ -9,6 +9,8 @@
 // that must be paid, for which the real tool goes to the trailer; `profile`: a short link that leads to a whole TikTok profile). The fixture is the tests/fixtures/capture/*.info.json whose "id" appears in the URL.
 // FAKE_ARGV_FILE (optional) receives the arguments as JSON (FAKE_ARGV_LOG: appended, one line per run); those of a run by
 // a details file (--load-info-json) go to `<that file>.caption`.
+// unjoined: an ffmpeg that is there but cannot start. FAKE_NO_SIGN_IN: the password store refuses the sign-in.
+// The error lines are the real program's own, word for word (yt-dlp 2026.11.23, FR-1029).
 import { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,6 +37,20 @@ const cleaned = (v) =>
   : v;
 const writeInfo = (id, info) => writeFileSync(join(out, `${id}.info.json`), JSON.stringify(args.includes("--no-clean-info-json") ? info : cleaned(info)));
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "..", "capture");
+const PASS_COOKIES = "Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies";
+const PASS_COOKIES_YOUTUBE = `${PASS_COOKIES}. Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  for tips on effectively exporting YouTube cookies`;
+const SLOW_DOWN = "HTTP Error 429: Too Many Requests (caused by <HTTPError 429: Too Many Requests>)";
+const REPORT = "please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template. Confirm you are on the latest version using  yt-dlp -U";
+/** The words for a connection that is lost at `host`: no name is found. */
+function lost(host) {
+  const words = `HTTPSConnection(host='${host}', port=443): Failed to resolve '${host}' ([Errno -3] Temporary failure in name resolution)`;
+  return `${words} (caused by TransportError("${words}"))`;
+}
+
+if (args.includes("--cookies-from-browser") && process.env.FAKE_NO_SIGN_IN) {
+  // the Mac's password store refused: it goes on without the sign-in
+  console.error("WARNING: find-generic-password failed\nWARNING: cannot decrypt v10 cookies: no key found");
+}
 
 // ---- One post in the real tool's order (yt-dlp 2026.11.23, YoutubeDL.process_info): the captions asked for, the
 // thumbnail, the details file; with --skip-download the run ends there; then the video. The first caption that is refused
@@ -101,6 +117,13 @@ function savePost(info, { noMedia = false, refused = false, noDetails = false, b
     return;
   }
   for (const pct of [25, 50, 100]) console.log(`[download] ${pct.toFixed(1).padStart(5)}% of 1.00MiB at 1.00MiB/s ETA 00:00`);
+  if (mode === "unjoined") {
+    // an ffmpeg that is there but cannot start: picture and sound stay two files, exit status 0
+    writeFileSync(join(out, `${info.id}.f136.mp4`), Buffer.from("\0\0\0\x18ftypmp42 fake silent picture " + info.id));
+    writeFileSync(join(out, `${info.id}.f140.m4a`), Buffer.from("\0\0\0\x18ftypM4A fake sound " + info.id));
+    console.error("WARNING: You have requested merging of multiple formats but ffmpeg is not installed. The formats won't be merged");
+    return;
+  }
   const ending = args.includes("-x") || info.vcodec === "none" ? "m4a" : "mp4";
   writeFileSync(join(out, `${info.id}.${ending}`), Buffer.from(`\0\0\0\x18ftypmp42 ${bytes}${info.id}${soundOf(info)}`));
 }
@@ -116,7 +139,7 @@ if (/^https:\/\/www\.tiktok\.com\/@[^/]*\/photo\//.test(url)) fail(`ERROR: Unsup
 
 if (mode === "login") {
   console.log(`[youtube] Extracting URL`);
-  console.error("ERROR: [youtube] aoTest00001: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for the authentication.");
+  console.error(`ERROR: [youtube] aoTest00001: Sign in to confirm you’re not a bot. ${PASS_COOKIES_YOUTUBE}`);
   process.exit(1);
 }
 if (mode === "notfound") {
@@ -139,8 +162,9 @@ if (mode === "notfound") {
 // `spoken` (YouTube made an automatic caption of it, with its machine translations),
 // `pictures` (TikTok: a picture post, listed as a video like every post, of which only the music comes),
 // `noDetails` (the disk is full when the details file is to be written: the thumbnail before it is there),
-// `duration` (seconds, carried on the flat entry), `dayOnly` (its details say the day and no time) and `error` (private | removed |
-// network | disk: the item's download prints the matching ERROR line and exits 1; `limited`: 429 as the real tool tells it for
+// `duration` (seconds, carried on the flat entry), `dayOnly` (its details say the day and no time) and `error` (private |
+// removed (YouTube) | network | cut | ratelimit | disk: the item's download prints the matching ERROR line and exits 1; TikTok
+// answers a private video as one that needs a sign-in; `limited`: 429 as the real tool tells it for
 // one video, in a warning, with other words in the ERROR line). With `-x` (audio only) an item
 // writes `<id>.m4a` instead of `<id>.mp4`.
 // YouTube: `<channel>/videos` and `/shorts` list their tab; a tab without a post is no tab (`tabs` names others); the bare channel lists its
@@ -190,21 +214,27 @@ function profileRun(prof) {
   const pos = id === undefined ? -1 : prof.items.findIndex((it) => it.id === id);
   if (id !== undefined && pos < 0) return; // not one of the profile's posts: the fixtures below
   if (id === undefined && (prof.playlist ? !url.includes(`list=${prof.playlist}`) : url.includes("list=") || (!url.toLowerCase().includes(`@${prof.handle}`.toLowerCase()) && !(yt && url.includes("/channel/UCfakeProfile0000000001"))))) return;
+  const host = yt ? "www.youtube.com" : "www.tiktok.com";
   if (pos >= 0) {
+    const tag = `[${yt ? "youtube" : "TikTok"}] ${id}:`;
+    const page = `Unable to download ${yt ? "API page" : "webpage"}`;
+    const lines = {
+      private: yt
+        ? `ERROR: ${tag} Private video. Sign in if you've been granted access to this video. ${PASS_COOKIES_YOUTUBE}`
+        : `ERROR: ${tag} You do not have permission to view this post. Log into an account that has access. ${PASS_COOKIES}`,
+      removed: `ERROR: ${tag} Video unavailable. This video has been removed by the uploader`,
+      network: `ERROR: ${tag} ${page}: ${lost(host)}`,
+      cut: "ERROR: \r[download] Got error: 0 bytes read, 1081120 more expected. Giving up after 3 retries", // in the middle of the file
+      ratelimit: `ERROR: ${tag} ${page}: ${SLOW_DOWN}`,
+      limited: `WARNING: ${tag} Unable to download API page: ${SLOW_DOWN}\nERROR: ${tag} Failed to extract any player response`,
+      disk: `\n\nERROR: unable to write data: [Errno 28] No space left on device`,
+    };
     if (mode === "ratelimit" && pos >= (prof.rateLimitAfter ?? 3)) {
-      console.error(`ERROR: [${yt ? "youtube" : "TikTok"}] ${id}: HTTP Error 429: Too Many Requests`);
+      console.error(lines.ratelimit);
       process.exit(1);
     }
     const it = prof.items[pos];
     if (it.error) {
-      const tag = `[${yt ? "youtube" : "TikTok"}] ${id}:`;
-      const lines = {
-        private: `ERROR: ${tag} Private video. Sign in if you've been granted access to this video`,
-        removed: `ERROR: ${tag} Video unavailable. This video has been removed by the uploader`,
-        network: `ERROR: ${tag} Unable to download webpage: <urlopen error timed out> (caused by URLError(TimeoutError('timed out')))`,
-        disk: `ERROR: unable to write data: [Errno 28] No space left on device`,
-        limited: `WARNING: ${tag} Unable to download API page: HTTP Error 429: Too Many Requests (caused by <HTTPError 429: Too Many Requests>)\nERROR: ${tag} Failed to extract any player response`,
-      };
       console.error(lines[it.error] ?? `ERROR: ${tag} ${it.error}`);
       process.exit(1);
     }
@@ -239,12 +269,15 @@ function profileRun(prof) {
     savePost(info, { noMedia: it.noMedia, noDetails: it.noDetails, bytes: "fake profile video " });
     process.exit(commentsRefused ? 1 : 0);
   }
-  if (mode === "enumratelimit") {
-    console.error(`ERROR: [${yt ? "youtube:tab" : "tiktok:user"}] ${prof.handle}: HTTP Error 429: Too Many Requests`);
-    process.exit(1);
-  }
-  if (mode === "enumnetwork") {
-    console.error(`ERROR: [${yt ? "youtube:tab" : "tiktok:user"}] ${prof.handle}: Unable to download webpage: <urlopen error timed out>`);
+  if (mode === "enumratelimit" || mode === "enumnetwork") {
+    const slowed = mode === "enumratelimit";
+    if (yt) console.error(`ERROR: [youtube:tab] ${prof.handle}: Unable to download API page: ${slowed ? SLOW_DOWN : lost(host)}`);
+    else {
+      // TikTok: the page that did not come is only a warning, and the error names what was missing in it.
+      console.error(`WARNING: [tiktok:user] ${prof.handle}: Unable to download user webpage: ${(slowed ? SLOW_DOWN : lost(host)).split(" (caused by")[0]}`);
+      if (!slowed) console.error("WARNING: [tiktok:user] This user's account is either private or has embedding disabled");
+      console.error(`ERROR: [tiktok:user] ${prof.handle}: Unable to extract secondary user ID. If you are able to get the channel_id from a video posted by this user, try using "tiktokuser:channel_id" as the input URL (replacing \`channel_id\` with its actual value)`);
+    }
     process.exit(1);
   }
   const tab = yt && !prof.playlist ? /\/(videos|shorts)\/?$/.exec(url)?.[1] : undefined;
@@ -292,7 +325,7 @@ function profileRun(prof) {
   const end = args.indexOf("--playlist-end");
   let items = end >= 0 ? all.slice(0, Number(args[end + 1])) : all;
   const cut = items.length < all.length;
-  const breaks = { enumpartial: "HTTP Error 429: Too Many Requests", enumbroken: "Unable to extract secondary user info", enumnetpart: "Unable to download API page: [Errno 104] Connection reset by peer" }[mode];
+  const breaks = { enumpartial: `Unable to download ${yt ? "API page" : "JSON metadata"}: ${SLOW_DOWN}`, enumbroken: `Failed to parse JSON (caused by JSONDecodeError("Expecting value in '': line 1 column 1 (char 0)")); ${REPORT}`, enumnetpart: "Unable to download API page: [Errno 104] Connection reset by peer" }[mode];
   if (breaks || mode === "enumshort") items = items.slice(0, prof.cutAfter ?? 7);
   // A page that failed leaves an empty place in the list; the entries before it are kept.
   const posts = breaks ? [...items, null] : items;
@@ -305,7 +338,7 @@ function profileRun(prof) {
   writeInfo(got.id, got);
   if (mode === "enumshort" && yt) console.error("WARNING: [youtube:tab] Incomplete data received. Giving up after 3 retries");
   if (breaks) {
-    console.error(`ERROR: [${yt ? "youtube:tab" : "tiktok:user"}] ${prof.handle}: ${breaks}`);
+    console.error(`ERROR: ${prof.handle}: ${breaks}`);
     process.exit(1);
   }
   process.exit(0);
@@ -358,7 +391,8 @@ if (!info && process.env.FAKE_PROFILE_FILE && (goneYt || goneTt)) {
   process.exit(1);
 }
 if (!info) {
-  console.error("ERROR: Unsupported URL: no fake fixture for this link");
+  console.error("WARNING: [generic] Falling back on generic information extractor");
+  console.error(`ERROR: Unsupported URL: ${url}`);
   process.exit(1);
 }
 // A post with several videos (`_type: playlist`): the real tool writes the post's own details file first, then each part

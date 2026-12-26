@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-// Fake gallery-dl for tests (no network). Behaviour from FAKE_TOOL_MODE: ok (default), login, partial,
-// notfound. Writes one image plus one metadata JSON (gallery-dl --write-metadata) per item of the
+// Fake gallery-dl for tests (no network). Behaviour from FAKE_TOOL_MODE: ok (default), login, partial
+// (the second picture is refused with 429; partialnetwork: its connection breaks; partialrefused: 403), notfound. Writes one image plus one metadata JSON (gallery-dl --write-metadata) per item of the
 // matching fixture (see below); FAKE_NO_CAPTION (optional): the post has no caption.
 // FAKE_ARGV_FILE (optional) receives the arguments as JSON.
+// The error lines are the real program's own, word for word (gallery-dl 1.32.19, FR-1029).
 // FAKE_FIXTURE names the post that an Instagram share link leads to (the code in the link is not the post's; the real tool asks Instagram).
 // As the real tool does (1.32.19, run offline beside this one, FR-1033):
 // - it remembers what it learned about a person, without an end, and Instagram's query numbers in its own file
@@ -89,18 +90,45 @@ process.on("exit", () => {
   if (process.env.FAKE_WAITS_FILE) appendFileSync(process.env.FAKE_WAITS_FILE, `${JSON.stringify({ url, waits, read })}\n`);
 });
 
+if (args.includes("--cookies-from-browser")) {
+  // FAKE_NO_SIGN_IN: the browser's store holds no sign-in of this site; it goes on without
+  console.error(`[cookies][info] Extracted ${process.env.FAKE_NO_SIGN_IN ? 0 : 1} cookies from Firefox`);
+}
 if (mode === "login") {
-  console.error("[instagram][error] HttpError: 'Redirect to login page' - login required");
-  console.error("ERROR: login required");
+  console.error("[instagram][error] HTTP redirect to login page (https://www.instagram.com/accounts/login/)");
   process.exit(4);
 }
 if (mode === "notfound") {
-  console.error("[instagram][error] NotFoundError: Requested post could not be found (404)");
+  console.error("[instagram][error] HttpError: '404 Not Found' for 'https://www.instagram.com/api/v1/media/3275761100390882677/info/'");
   process.exit(4);
+}
+// What TikTok refuses ends with exit status 0; only the error line says so.
+const refusals = { ttgone: "Requested post not available", ttlogin: "Login required to access this post", ttregion: "Region locked - Try downloading with a VPN/proxy connection" };
+if (refusals[mode]) {
+  console.error(`[tiktok][error] ${url.replace("/photo/", "/video/")}: ${refusals[mode]}\n[tiktok][info] No results for ${url}`);
+  process.exit(0);
+}
+/** Instagram asks it to slow down: it waits a minute four times. */
+function waitsFourTimes() {
+  for (const at of ["05:29:26", "05:30:27", "05:31:28", "05:32:29"]) console.error(`[instagram][info] Waiting for 1 minutes until ${at} (429 Too Many Requests)`);
+}
+/** Instagram asks it to slow down at `address`: it waits, then gives up. */
+function slowDown(address) {
+  waitsFourTimes();
+  console.error(`[instagram][error] HttpError: '429 Too Many Requests' for '${address}'`);
+  process.exit(4);
+}
+/** The profile's own page does not come: it ends with a fault of its own that names no cause; only --verbose names it, at the end of a trace. */
+function stumble(cause) {
+  if (args.includes("--verbose")) console.error(`[instagram][debug] \nTraceback (most recent call last):\n    raise exc\ngallery_dl.exception.HttpError: ${cause}`);
+  console.error("[instagram][error] An unexpected error occurred: UnboundLocalError - cannot access local variable 'page' where it is not associated with a value. Please run gallery-dl again with the --verbose flag, copy its output and report this issue on https://codeberg.org/mikf/gallery-dl/issues .");
+  process.exit(5);
 }
 // A synthetic Instagram profile (FAKE_PROFILE_FILE with platform "instagram"): the profile link
 // writes one metadata JSON per picture (with --no-download no images), a /p/<code>/ link those of one post and
 // a /stories/highlights/<number>/ link those of one highlight (`highlights`, see highlightFiles).
+// Modes: ratelimit, enumpartial, enumratelimit (as the stand-in yt-dlp), pageratelimit and pagenetwork (the
+// profile's own page, which it asks for first, is refused with 429 or not reached).
 if (process.env.FAKE_PROFILE_FILE) {
   const prof = JSON.parse(readFileSync(process.env.FAKE_PROFILE_FILE, "utf8"));
   if (prof.platform === "instagram") profileRun(prof);
@@ -182,15 +210,17 @@ function profileRun(prof) {
   if (code) {
     const pos = prof.items.findIndex((it) => it.id === code);
     if (pos < 0) return;
-    if (mode === "ratelimit" && pos >= (prof.rateLimitAfter ?? 3)) {
-      console.error("[instagram][error] HttpError: '429 Too Many Requests'");
-      process.exit(4);
-    }
+    if (mode === "ratelimit" && pos >= (prof.rateLimitAfter ?? 3)) slowDown("https://www.instagram.com/api/v1/media/3700000000000000000/info/");
     const it = prof.items[pos];
     for (let n = 1; n <= (it.count ?? 1); n++) put(fileOf(it, n), { ...meta(it), num: n }, args.includes("--no-download") ? undefined : `\xff\xd8\xff\xe0 fake jpeg ${it.id} ${n}`);
     process.exit(0);
   }
   if (!url.includes(`instagram.com/${prof.handle}/`)) return;
+  if (mode === "pageratelimit") {
+    waitsFourTimes();
+    stumble(`'429 Too Many Requests' for 'https://www.instagram.com/${prof.handle}/'`);
+  }
+  if (mode === "pagenetwork") stumble(" NameResolutionError: Failed to resolve 'www.instagram.com' ([Errno -3] Temporary failure in name resolution)");
   // `mediaCount`: Instagram's own number of posts, when the list ends before it without a word.
   // `listing`: posts (default) or reels (`/<handle>/reels/`); `count`: images of a carousel; `pinned`: listed first,
   // whatever its age. Highlights (`/<handle>/highlights/`) stand in the profile's own `highlights`. Each as its files.
@@ -235,8 +265,7 @@ function profileRun(prof) {
     process.exit(4);
   }
   if (mode === "enumpartial" || mode === "enumratelimit") {
-    console.error("[instagram][error] HttpError: '429 Too Many Requests'");
-    process.exit(4);
+    slowDown("https://www.instagram.com/graphql/query");
   }
   process.exit(0);
 }
@@ -283,28 +312,40 @@ for (const f of readdirSync(fixtures).filter((n) => n.endsWith(".json") && !n.en
 if (/instagram\.com\/share\/./.test(url) && process.env.FAKE_FIXTURE) post = JSON.parse(readFileSync(join(fixtures, process.env.FAKE_FIXTURE), "utf8"));
 if (post && process.env.FAKE_NO_CAPTION) post = { ...post, ...("desc" in post ? { desc: "" } : { description: "" }) };
 if (!post) {
-  console.error("[gallery-dl][error] No suitable extractor found");
+  console.error(`[gallery-dl][error] Unsupported URL '${url}'`);
   process.exit(64);
 }
 // As the real tool names them, the files do not sort in the order of the post: each part has its place in `num`, and
 // Instagram's its own tagged people. A song under a TikTok post is one more file, with the number 0.
 const key = post.post_shortcode ?? post.id;
 const total = post.count ?? 1;
-const n = mode === "partial" ? 1 : total;
 const write = (name, details, bytes) => {
   put(name, details, args.includes("--no-download") ? undefined : bytes);
   console.log(join(out, name));
 };
-for (let i = 1; i <= n; i++) {
+for (let i = 1; i <= total; i++) {
   const filename = `${key}_${(i * 7) % 10}${i}`;
+  if (mode === "diskfull" && i === 2) {
+    console.error("[instagram][error] Unable to download data:  OSError: [Errno 28] No space left on device");
+    process.exit(128);
+  }
+  if (mode === "missingmedia" && i === 2) {
+    console.error(`[instagram][warning] Missing media in post ${key}`); // no address for it: the others are saved, exit status 0
+    continue;
+  }
+  if (mode.startsWith("partial") && i === 2) {
+    // it names the cause in a warning and goes on with the next picture
+    const at = `for 'https://scontent.cdninstagram.invalid/pic${i}_n.jpg?stp=dst-jpg&oh=SIG${i}'`;
+    if (mode === "partial") console.error(`[downloader.http][warning] '429 Too Many Requests' ${at}`);
+    else if (mode === "partialrefused") console.error(`[downloader.http][warning] '403 Forbidden' ${at}`);
+    else for (let n = 1; n <= 5; n++) console.error(`[downloader.http][warning] ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (${n}/5)`);
+    console.error(`[download][error] Failed to download ${filename}.jpg`);
+    continue;
+  }
   const extra = post.post_shortcode ? { shortcode: `${key}x${i}`, ...(i > 1 ? { tagged_users: [] } : {}) } : { type: "image", title: post.desc || `TikTok photo #${post.id}` };
   write(`${filename}.jpg`, { ...post, ...extra, num: i, filename }, `\xff\xd8\xff\xe0 fake jpeg ${i}`);
 }
-if (post.music && mode !== "partial") {
+if (post.music && !mode.startsWith("partial")) {
   write(`${key}_0.mp3`, { ...post, type: "audio", title: post.desc || `TikTok audio #${post.id}`, num: 0, filename: `${key}_0`, extension: "mp3", file_id: "fakesong" }, "ID3 fake song");
 }
-if (mode === "partial") {
-  console.error("[instagram][error] HttpError: '429 Too Many Requests'");
-  process.exit(4);
-}
-process.exit(0);
+process.exit(mode.startsWith("partial") ? 4 : 0);

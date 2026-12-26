@@ -348,8 +348,9 @@ describe("download runs", { timeout: 120_000 }, () => {
     const pr = await runs.problems(p.id, id);
     expect(pr.platform).toBe("tiktok");
     expect(pr.problems).toHaveLength(1);
-    expect(pr.problems[0]).toMatchObject({ url: `https://www.tiktok.com/@fake.dancer/video/${prof.items[1]!.id}`, reason: "This video is private.", title: "Dance number 2 at the market" });
-    expect(pr.problems[0]!.platformReason).toContain("Private video");
+    expect(pr.problems[0]).toMatchObject({ url: `https://www.tiktok.com/@fake.dancer/video/${prof.items[1]!.id}`, reason: "This video needs a sign-in the app does not have.", title: "Dance number 2 at the market" });
+    // what TikTok answers for a private video (FR-1029)
+    expect(pr.problems[0]!.platformReason).toContain("You do not have permission to view this post.");
   });
 
   it("Resume tries again the failed and the not reached ones, in order", async () => {
@@ -388,7 +389,7 @@ describe("download runs", { timeout: 120_000 }, () => {
     expect(itemDownloads().slice(before)).toEqual([prof.items[1]!.id]);
     expect(run).toMatchObject({ state: "finished", total: 3, done: 2, failed: 1, notCompleted: 1 });
     expect(runLines(run).resume).toBe("Resume downloads (1 did not complete)");
-    expect((await runs.problems(p.id, id)).problems.map((x) => x.reason)).toEqual(["This video is private."]);
+    expect((await runs.problems(p.id, id)).problems.map((x) => x.reason)).toEqual(["This video needs a sign-in the app does not have."]);
   });
 
   it("pause finishes the video in hand and the run stays paused across a re-read", async () => {
@@ -783,8 +784,8 @@ describe("download runs", { timeout: 120_000 }, () => {
     expect((await readRun(repo, p.id, id))?.record.run.errorCode).toBe("POLICY_DENIED");
     expect(runLines(refused!).why).toBe((err as PolicyDeniedError).reason);
     expect(runLines(refused!).resume).toBe("Resume downloads (3 did not complete)");
-    expect((await runs.problems(p.id, id)).problems.map((x) => x.reason)).toEqual(["This video is private."]);
-    expect((await readRunItems(repo, p.id, id)).map((i) => [i.status, i.item.errorCode])).toEqual([["failed", "PRIVATE"], ["running", undefined], ["queued", undefined]]);
+    expect((await runs.problems(p.id, id)).problems.map((x) => x.reason)).toEqual(["This video needs a sign-in the app does not have."]);
+    expect((await readRunItems(repo, p.id, id)).map((i) => [i.status, i.item.errorCode])).toEqual([["failed", "LOGIN_REQUIRED"], ["running", undefined], ["queued", undefined]]);
 
     await writeFile(gov, GOV);
     delete prof.items[0]!.error;
@@ -842,8 +843,8 @@ describe("download runs", { timeout: 120_000 }, () => {
     process.env.FAKE_TOOL_MODE = "enumnetwork";
     const run = await runs.resume(p.id, id, "researcher", control().ctl);
     expect(run).toMatchObject({ state: "failed", done: 1, failed: 1, reason: plainReason("NETWORK_LOST_GAVE_UP") });
-    expect((await runs.problems(p.id, id)).problems.map((x) => x.reason)).toEqual(["This video is private."]);
-    expect((await readRunItems(repo, p.id, id)).map((i) => [i.status, i.item.errorCode])).toEqual([["failed", "PRIVATE"], ["done", undefined], ["queued", undefined]]);
+    expect((await runs.problems(p.id, id)).problems.map((x) => x.reason)).toEqual(["This video needs a sign-in the app does not have."]);
+    expect((await readRunItems(repo, p.id, id)).map((i) => [i.status, i.item.errorCode])).toEqual([["failed", "LOGIN_REQUIRED"], ["done", undefined], ["queued", undefined]]);
   });
 
   it("a Resume whose listing came back cut short before a failed video keeps its failure and says why", async () => {
@@ -857,7 +858,7 @@ describe("download runs", { timeout: 120_000 }, () => {
     process.env.FAKE_TOOL_MODE = "enumbroken";
     const cut = await runs.resume(p.id, id, "researcher", control().ctl);
     expect(cut).toMatchObject({ state: "failed", done: 11, failed: 1, reason: plainReason("LIST_INCOMPLETE") });
-    expect((await runs.problems(p.id, id)).problems.map((x) => x.reason)).toEqual(["This video is private."]);
+    expect((await runs.problems(p.id, id)).problems.map((x) => x.reason)).toEqual(["This video needs a sign-in the app does not have."]);
   });
 
   it.each([

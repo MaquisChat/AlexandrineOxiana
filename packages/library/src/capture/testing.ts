@@ -3,7 +3,7 @@
  * the media worker's HTTP API that runs `capture.download` with whatever `yt-dlp` / `gallery-dl` is
  * first on PATH (the fake tools in tests/fixtures/fake-tools), mirroring the Python worker's
  * arguments, refusals, output listing (comments split out, partial results) and error mapping (as of
- * worker commit 6814636; see "The worker's own rules" below and testing.test.ts), and answers `audio.transcribe` with a canned
+ * FR-1029; see "The worker's own rules" below and testing.test.ts), and answers `audio.transcribe` with a canned
  * transcript (one of two segments flagged).
  */
 import { spawn } from "node:child_process";
@@ -32,29 +32,30 @@ export interface ToolWorker {
   close(): Promise<void>;
 }
 
-// ---- The worker's own rules (services/media-worker/ao_worker/download.py at worker commit 6814636,
-// the integration branch, R674 B and R678): the error patterns in the same order with the same HTTP-answer guard,
+// ---- The worker's own rules (services/media-worker/ao_worker/download.py as of FR-1029, R674 B and R678):
+// how the downloaders' lines are read (the error patterns in the same order with the same guards),
 // the arguments per quality, the ffmpeg refusal, when a failed download is kept as partial, and the
 // platform's reason. Not copied: the worker's redaction of the reason, all of the redaction of the error detail but the
-// queries of its addresses, the progress lines, the JavaScript runtime argument, and its recursive output listing.
+// queries of its addresses, its look at the disk's free space, the progress lines, the JavaScript runtime argument, and
+// its recursive output listing.
 
 // First match wins; the order matters ("Private video. Sign in if ..." is PRIVATE, not LOGIN_REQUIRED).
 // Its cases, shared with the worker's tests: services/media-worker/tests/fixtures/download-error-cases.json (FR-773).
 export const ERROR_PATTERNS: Array<[string, RegExp]> = [
   // A YouTube channel without the type of video that was asked for (the library lists its other types).
-  ["NO_SUCH_TAB", /This channel does not have a \w+ tab/],
+  ["NO_SUCH_TAB", /This channel does not have a \w+ tab/i],
   ["TOOL_NOT_INSTALLED", /ffmpeg not found|ffmpeg is not installed/i],
   ["PRIVATE", /private video|this (account|profile|user) is private|is private\b|private (account|profile|post)/i],
-  ["GEO_BLOCKED", /not (made this video )?available in your (country|region|location)|geo[- ]?(restrict|block)/i],
+  ["GEO_BLOCKED", /not (made this video )?available in your (country|region|location)|geo[- ]?(restrict|block)|region locked|blocked it in your country/i],
   // 5xx: the server asks to be tried later (before NOT_FOUND_OR_REMOVED: "Service Unavailable").
-  ["RATE_LIMITED", /\b429\b|too many requests|rate[- ]?limit|HTTP ?Error:? '?5\d\d|content isn'?t available, try again later/i],
-  ["LOGIN_REQUIRED", /sign in to confirm|log ?in required|login required|requires? (a )?log ?in|--cookies|authentication|age[- ]?restricted|you need to log in|log in to/i],
+  ["RATE_LIMITED", /\b429\b|too many requests|rate[- ]?limit|HTTP ?Error:? '?5\d\d|content isn'?t available, try again later|captcha challenge/i],
+  ["LOGIN_REQUIRED", /sign in to confirm|log ?in required|login required|requires? (a )?log ?in|--cookies|authentication|age[- ]?restricted|you need to log in|log in to|HTTP redirect to (login|challenge) page/i],
   ["DISK_FULL", /No space left on device|ENOSPC|disk (is )?full/i],
   [
     "NETWORK_LOST",
-    /urlopen error|timed out|Connection (reset|refused|aborted)|Network is unreachable|No route to host|Temporary failure in name resolution|Name or service not known|nodename nor servname|getaddrinfo failed|Remote end closed connection|IncompleteRead|Did not get any data blocks|fragment \d+ not found/i,
+    /urlopen error|timed out|Failed to resolve '|Failed to establish a new connection|Connection (reset|refused|aborted|broken)|EOF occurred in violation of protocol|\d+ bytes read, \d+ more expected|Got error: \d+ bytes read|Downloaded \d+ bytes, expected \d+ bytes|Network is unreachable|No route to host|Temporary failure in name resolution|Name or service not known|nodename nor servname|getaddrinfo failed|Remote end closed connection|IncompleteRead|Did not get any data blocks|fragment \d+ not found|Network is down|curl: \((?:6|7|16|18|28|35|52|55|56|92)\)/i,
   ],
-  ["NOT_FOUND_OR_REMOVED", /video unavailable|has been removed|\b404\b|not found|does not exist|no longer available|has been deleted|account (has been )?(terminated|suspended)|unavailable/i],
+  ["NOT_FOUND_OR_REMOVED", /video unavailable|requested post not available|has been removed|\b404\b|not found|does not exist|no longer available|has been deleted|account (has been )?(terminated|suspended)|unavailable/i],
 ];
 
 /**
@@ -66,14 +67,64 @@ function downloaderLines(stderr: string): string[] {
   return stderr.split(/\r\n|\r|\n/);
 }
 
-/** The worker's `map_error`: the error lines (yt-dlp `ERROR:`, gallery-dl `[x][error]`), else the whole text. */
-export function mapError(stderr: string): string {
-  const lines = downloaderLines(stderr).filter((l) => l.includes("ERROR") || /\]\[error\]/i.test(l));
-  const text = lines.length ? lines.join("\n") : stderr;
+/** The worker's rules for reading the lines, by their names there (`_SPLIT_ERROR_RE` and so on; why, is said there). */
+const SPLIT_ERROR_RE = /(ERROR:)\s+(?=\[download\])/g;
+const HTTP_ANSWER_RE = /HTTP ?Error:? '?\d{3}/i;
+const PIECE_RE = /fragment \d+ not found/i;
+const GDL_ERROR_RE = /^\[[^\]\s]+\]\[error\] /i;
+const NAMELESS_RE = /^\[[^\]\s]+\]\[error\] (?:An unexpected error occurred: UnboundLocalError|NotFoundError: Requested \w+ could not be found|Failed to download )|^ERROR: \[tiktok:user\] [^:]+: Unable to extract secondary user ID/;
+const SLOWED_RE = /^\[[^\]\s]+\]\[(?:info|warning)\] .*429 Too Many Requests/;
+const CAUSE_RE = /^(?:\[downloader\.\w+\]\[warning\]|gallery_dl\.exception\.HttpError:|WARNING: \[tiktok:user\] [^:]+: Unable to download user webpage:) (.*?)(?: for '.*)?$/;
+const FALLBACK_RE = /^\[download\]\[info\] Trying fallback URL #(\d+)/;
+
+const GONE_WORDS_RE = /^\[[^\]\s]+\]\[error\] .*Requested post not available$/;
+const IG_401_RE = /^(?:\[instagram\]\[error\] |gallery_dl\.exception\.)HttpError: '401 Unauthorized'/;
+const IG_400_RE = /^\[instagram\]\[error\] HttpError: '400 Bad Request' for 'https:\/\/www\.instagram\.com\/api\/v1\/media\/\d+\/info\/'/;
+const NOT_THE_TOOLS_RE = /https?:\/\/[^\s'"]+|(?<=\] )(?<!\]\[error\] )[^\s:]+(?=: )|(?<=: )['"](?:\/|\\\\|[A-Za-z]:\\).*|(?<=members on level: ).*/g;
+
+const NO_COOKIES_RE = /^(?:\[cookies\]\[info\] )?Extracted 0 cookies from /m;
+const NOT_SIGNED_IN_RE = /^WARNING: (?:find-generic-password failed|cannot decrypt v10 cookies|.*account cookies are no longer valid)|^\[[^\]\s]+\]\[warning\] cookies: /m;
+const MISSING_MEDIA_RE = /^\[instagram\]\[warning\] Missing media in post /m;
+
+/** The worker's `map_error`: the error lines (yt-dlp `ERROR:`, gallery-dl `[x][error]`), else the whole text; for lines that name no cause, what stands before them. */
+export function mapError(stderr: string, signedIn = false): string {
+  const every = downloaderLines(stderr.replace(SPLIT_ERROR_RE, "$1 "));
+  const own = every.filter((l) => GDL_ERROR_RE.test(l));
+  const lines = own.length ? own : every.filter((l) => l.includes("ERROR"));
+  const named = lines.filter((l) => !NAMELESS_RE.test(l));
+  const code = named.length || !lines.length ? codeOf(named.length ? named.join("\n").replace(NOT_THE_TOOLS_RE, "") : stderr) : "EXTRACTOR_ERROR";
+  if (code === "NOT_FOUND_OR_REMOVED" && named.some((l) => GONE_WORDS_RE.test(l)) && every.some((l) => SLOWED_RE.test(l))) return "RATE_LIMITED";
+  if (code === "EXTRACTOR_ERROR" && named.some((l) => IG_400_RE.test(l))) return "NOT_FOUND_OR_REMOVED";
+  if (code === "EXTRACTOR_ERROR" && every.some((l) => IG_401_RE.test(l))) return signedIn ? "RATE_LIMITED" : "LOGIN_REQUIRED";
+  if (code !== "EXTRACTOR_ERROR" || named.length === lines.length) return code;
+  const causes = new Set<string | undefined>();
+  let cause: string | undefined;
+  let before: Array<string | undefined> = [];
+  let slowed = false;
+  for (const l of every) {
+    const slow = SLOWED_RE.test(l);
+    slowed ||= slow;
+    const m = CAUSE_RE.exec(l);
+    const next = FALLBACK_RE.exec(l);
+    if (slow) cause = "RATE_LIMITED";
+    else if (m) cause = codeOf(`HttpError: ${m[1]}`);
+    else if (next) before = next[1] === "1" ? [cause] : [...before, cause];
+    else if (NAMELESS_RE.test(l)) {
+      const picture = l.includes("[error] Failed to download ");
+      for (const c of picture || !slowed ? [cause, ...before] : ["RATE_LIMITED"]) causes.add(c);
+    }
+  }
+  return ["RATE_LIMITED", "NETWORK_LOST"].find((c) => causes.has(c)) ?? code;
+}
+
+/** The worker's `_code_of`. */
+function codeOf(text: string): string {
   // An HTTP answer means the connection worked: such a text is never a lost connection.
-  const httpAnswer = /HTTP ?Error/i.test(text);
+  const httpAnswer = HTTP_ANSWER_RE.test(text);
   for (const [code, re] of ERROR_PATTERNS) {
     if (code === "NETWORK_LOST" && httpAnswer) continue;
+    // A piece of the file that did not come says nothing about the post: it is there.
+    if (code === "NOT_FOUND_OR_REMOVED" && PIECE_RE.test(text)) continue;
     if (re.test(text)) return code;
   }
   return "EXTRACTOR_ERROR";
@@ -172,16 +223,22 @@ export function gallerydlArgs(url: string, out: string, p: Record<string, unknow
     if (filters.length) args.push("--post-filter", filters.join(" and "));
     if (p.maxItems) args.push("--post-range", `1-${Math.trunc(Number(p.maxItems))}`);
   }
-  if (p.metadataOnly) args.push("--no-download");
-  if (p.cookiesFromBrowser) args.push("--cookies-from-browser", String(p.cookiesFromBrowser));
+  if (p.metadataOnly) args.push("--no-download", "--verbose");
+  if (p.cookiesFromBrowser) {
+    const site = /(?:^|\.)(instagram\.com|tiktok\.com)$/i.exec(new URL(url).hostname)?.[1];
+    args.push("--cookies-from-browser", site ? `${String(p.cookiesFromBrowser)}/.${site}` : String(p.cookiesFromBrowser));
+  }
   return [...args, "--", url];
 }
 
 /** After these a download never counts as partial, whatever was written. */
 const DOWNLOAD_FAILS_ALWAYS = new Set(["NETWORK_LOST", "DISK_FULL", "TOOL_NOT_INSTALLED"]);
+/** The same for the picture tool's posts: the whole post is asked for again. */
+const PICTURES_FAIL_ALWAYS = new Set(["RATE_LIMITED", "NETWORK_LOST", "DISK_FULL"]);
 const MEDIA_SUFFIXES = new Set([".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".flv", ".3gp", ".ts", ".mpg", ".mpeg", ".mp3", ".m4a", ".aac", ".opus", ".ogg", ".oga", ".wav", ".flac", ".weba"]);
 /** abc.f137.mp4, abc.fhls-720p.mp4: one stream, not yet joined. */
 const UNJOINED_RE = /\.f[^.]+\.[^.]+$/;
+const NOT_JOINED = "merging of multiple formats but ffmpeg is not installed";
 const SKIP_SUFFIXES = [".part", ".ytdl", ".temp", ".tmp"];
 
 function isFinishedMedia(path: string): boolean {
@@ -195,14 +252,15 @@ function isFinishedMedia(path: string): boolean {
 /**
  * Whether a job that ended with an error keeps what it wrote (partial) or fails (the worker's rule):
  * a yt-dlp download is kept only when a finished video or audio file was written and the failure is
- * not a lost connection, a full disk or a missing ffmpeg; an enumeration keeps what it listed, a
- * yt-dlp list only when at least one post (`posts`) came.
+ * not a lost connection, a full disk or a missing ffmpeg; a picture post is kept unless it was slowed down
+ * or lost its connection, or the disk is full; an enumeration keeps the details files it wrote, a yt-dlp
+ * list only when at least one post (`posts`) came, and neither on a full disk.
  */
 export function downloadKept(tool: string, p: Record<string, unknown>, code: string, files: string[], infos: string[], posts?: number): boolean {
   const enumeration = !!(p.flatList || p.metadataOnly);
   if (tool === "yt-dlp" && !enumeration) return !DOWNLOAD_FAILS_ALWAYS.has(code) && files.some(isFinishedMedia);
-  if (tool === "yt-dlp" && p.flatList) return !!posts;
-  return (enumeration ? infos : files).length > 0;
+  if (enumeration) return code !== "DISK_FULL" && (tool === "yt-dlp" && p.flatList ? !!posts : infos.length > 0);
+  return !PICTURES_FAIL_ALWAYS.has(code) && files.length > 0;
 }
 
 /** The worker's `_name_thumbnails`: TikTok's `<id>.image` gets the ending of what it is. */
@@ -224,15 +282,23 @@ const URL_RE = /\b[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s'"<>]+/g;
 const REASON_REFUSED = ["Errno", "urlopen", "ConnectionPool", "HTTP Error", "Traceback", "/Users/", "/home/", "/var/", "/tmp/", "~/"];
 /** Only for these failures is the platform's sentence about the video. */
 const PLATFORM_REASON_CODES = new Set(["PRIVATE", "GEO_BLOCKED", "NOT_FOUND_OR_REMOVED", "LOGIN_REQUIRED"]);
+const ABOUT_THE_VIDEO_RE = /^(Join this channel to get access|This video is available to this channel.s members|Premieres? (in|will begin)|This live event will begin|This video requires payment|This video is DRM protected)/;
 const PLATFORM_REASON_MAX = 200;
 
+/** The worker's `_whole_sentences`. */
+function wholeSentences(text: string): string {
+  const end = [...text.matchAll(/[.!?](?=\s|$)/g)].at(-1);
+  return end ? text.slice(0, end.index + 1) : "";
+}
+
 /**
- * The worker's `platform_reason`, by its visible rule: only for the four codes about the video, the
+ * The worker's `shown_reason`, by its visible rule: only for the four codes about the video (and the known refusals
+ * that have no code of their own), the
  * words after the last `ERROR: [x] id: `, cut where the downloader speaks for itself, links removed,
- * at most 200 characters ending in `…` at a word. (The worker's redaction is not copied.)
+ * at most 200 characters, whole sentences (one that alone is too long ends in `…` at a word). (The worker's redaction is not copied.)
  */
 export function platformReason(stderr: string, code: string): string | undefined {
-  if (!PLATFORM_REASON_CODES.has(code)) return undefined;
+  if (!PLATFORM_REASON_CODES.has(code) && code !== "EXTRACTOR_ERROR") return undefined;
   let reason: string | undefined;
   for (const line of downloaderLines(stderr)) {
     const m = PLATFORM_REASON_RE.exec(line);
@@ -243,14 +309,15 @@ export function platformReason(stderr: string, code: string): string | undefined
   const option = OPTION_CUT_RE.exec(reason);
   if (option) cuts.push(option.index);
   if (cuts.length) reason = reason.slice(0, Math.min(...cuts));
+  if (option && option.index === Math.min(...cuts)) reason = wholeSentences(reason) || reason;
   reason = reason.replace(URL_RE, "").replace(/ {2,}/g, " ").trim();
   if (!reason || REASON_REFUSED.some((bad) => reason!.includes(bad))) return undefined;
   if (reason.length > PLATFORM_REASON_MAX) {
     const head = reason.slice(0, PLATFORM_REASON_MAX - 1);
     const space = head.lastIndexOf(" ");
-    reason = `${(space > 0 ? head.slice(0, space) : head).trimEnd()}…`;
+    reason = wholeSentences(head) || `${(space > 0 ? head.slice(0, space) : head).trimEnd()}…`;
   }
-  return reason;
+  return code !== "EXTRACTOR_ERROR" || ABOUT_THE_VIDEO_RE.test(reason) ? reason : undefined;
 }
 
 function run(cmd: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
@@ -320,6 +387,11 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
   const args = tool === "yt-dlp" ? ytdlpArgs(body.input, out, p, ffmpeg) : gallerydlArgs(body.input, out, p);
   const version = (await run(tool, ["--version"])).stdout.trim().split("\n")[0] ?? null;
   const r = await run(tool, args);
+  // An ffmpeg that is there but cannot start: picture and sound stay two files, and yt-dlp may end with 0.
+  const unjoined = (f: string) => MEDIA_SUFFIXES.has(f.slice(f.lastIndexOf(".")).toLowerCase()) && UNJOINED_RE.test(f);
+  if (tool === "yt-dlp" && !enumeration && (r.stderr.includes(NOT_JOINED) || (r.code === 0 && (await readdir(out)).some(unjoined)))) {
+    return { status: "failed", error: { code: "TOOL_NOT_INSTALLED", message: "ffmpeg is not installed", tool: "ffmpeg" } };
+  }
   if (tool === "yt-dlp" && !enumeration && r.code === 0 && (await readdir(out)).some(isFinishedMedia)) {
     // As the worker's `_fetch_captions` (its time limit and its log line are not copied).
     for (const n of (await readdir(out)).filter((x) => x.endsWith(".info.json"))) {
@@ -328,7 +400,8 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
       await run(tool, [
         "--ignore-config", "--newline", "--no-color", "-o", join(out, "%(id)s.%(ext)s"),
         "--ignore-errors", "--no-overwrites", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", names.join(","),
-        ...(onTikTok(body.input) ? [] : ["--sleep-subtitles", "2"]), "--retries", "3", "--load-info-json", join(out, n),
+        ...(onTikTok(body.input) ? [] : ["--sleep-subtitles", "2"]), "--retries", "3",
+        ...(p.cookiesFromBrowser ? ["--cookies-from-browser", String(p.cookiesFromBrowser)] : []), "--load-info-json", join(out, n),
       ]);
     }
   }
@@ -350,9 +423,12 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
   }
   const meta: Record<string, unknown> = { files, infoJson: infos, comments, tool, toolVersion: version, partial: false };
   if (p.includeComments && tool !== "yt-dlp") meta.commentsUnsupported = true;
+  const signedIn = !!p.cookiesFromBrowser && !(NO_COOKIES_RE.test(r.stdout) || NO_COOKIES_RE.test(r.stderr) || NOT_SIGNED_IN_RE.test(r.stderr));
+  if (p.cookiesFromBrowser && !signedIn) meta.signInNotUsed = true;
   const unread = isList && r.code === 0 && (posts === undefined || SHORT_LIST_RE.test(r.stderr));
-  if (r.code !== 0 || unread) {
-    const mapped = unread ? "EXTRACTOR_ERROR" : mapError(r.stderr);
+  const refused = tool === "gallery-dl" && !files.length && !infos.length && downloaderLines(r.stderr).some((l) => GDL_ERROR_RE.test(l));
+  if (r.code !== 0 || unread || refused) {
+    const mapped = unread ? "EXTRACTOR_ERROR" : mapError(r.stderr, signedIn);
     const code = tool === "yt-dlp" && mapped === "EXTRACTOR_ERROR" && LIMITED_WARNING_RE.test(r.stderr) ? "RATE_LIMITED" : mapped;
     if (!downloadKept(tool, p, code, files, infos, posts)) {
       // ffmpeg went away while the job ran, or no ready-made file is offered without it: named as the missing tool.
@@ -362,7 +438,7 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
       return { status: "failed", error: { code, message: `${tool} failed (${code})`, detail, ...(reason ? { platformReason: reason } : {}) } };
     }
     Object.assign(meta, { partial: true, errorCode: code, errorDetail: "redacted" });
-  }
+  } else if (tool === "gallery-dl" && !enumeration && files.length && MISSING_MEDIA_RE.test(r.stderr)) Object.assign(meta, { partial: true, errorCode: "MEDIA_MISSING" });
   return { status: "done", result: { output: out, meta } };
 }
 

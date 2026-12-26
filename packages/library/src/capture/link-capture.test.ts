@@ -110,6 +110,7 @@ beforeEach(async () => {
   repo = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
   process.env.PATH = `${FAKE_TOOLS_DIR}${delimiter}${savedEnv.PATH ?? ""}`;
   delete process.env.FAKE_TOOL_MODE;
+  delete process.env.FAKE_NO_SIGN_IN;
   delete process.env.FAKE_ARGV_FILE;
   delete process.env.FAKE_FIXTURE;
   delete process.env.FAKE_REFUSED_CAPTIONS;
@@ -386,8 +387,69 @@ describe("captureUrl", () => {
     process.env.FAKE_TOOL_MODE = "login";
     const out = await capture.captureUrl(p.id, YT, { transcribe: false });
     // The stand-in gives the platform's own words as the worker does (R674 B), cut where yt-dlp speaks.
-    expect(out).toEqual({ url: YT, status: "failed", errorCode: "LOGIN_REQUIRED", reason: LOGIN_SENTENCE, platformReason: "Sign in to confirm you're not a bot." });
+    expect(out).toEqual({ url: YT, status: "failed", errorCode: "LOGIN_REQUIRED", reason: LOGIN_SENTENCE, platformReason: "Sign in to confirm you’re not a bot." });
     expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
+  it("a picture post that Instagram answers with its sign-in page needs a sign-in (FR-1029)", async () => {
+    const p = await project();
+    process.env.FAKE_TOOL_MODE = "login";
+    const out = await capture.captureUrl(p.id, IG, { transcribe: false });
+    expect(out).toEqual({ url: IG, status: "failed", errorCode: "LOGIN_REQUIRED", reason: LOGIN_SENTENCE });
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
+  it("a TikTok picture post that is gone, needs a sign-in or is closed here says so, although the tool ends with status 0 (FR-1029)", async () => {
+    const p = await project();
+    const TTP = "https://www.tiktok.com/@fake.dancer/photo/7000000000000000002";
+    for (const [mode, code] of [["ttgone", "NOT_FOUND_OR_REMOVED"], ["ttlogin", "LOGIN_REQUIRED"], ["ttregion", "GEO_BLOCKED"]] as const) {
+      process.env.FAKE_TOOL_MODE = mode;
+      expect(await capture.captureUrl(p.id, TTP, { transcribe: false })).toEqual({ url: TTP, status: "failed", errorCode: code, reason: plainReason(code) });
+    }
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
+  it("a picture that Instagram gives no address for makes the post incomplete, with the plain sentence (FR-1029)", async () => {
+    const p = await project();
+    process.env.FAKE_TOOL_MODE = "missingmedia";
+    const out = await capture.captureUrl(p.id, IG, { transcribe: false });
+    expect(out).toMatchObject({ status: "incomplete", reason: "Only part of this post was saved." });
+    const sf = await repo.getSource(p.id, out.sourceId!);
+    expect(sf.source.availability).toMatchObject({ status: "incomplete", reason: "Only part of this post was saved." });
+    expect(fileOf(sf, "image")).toHaveLength(2);
+  });
+
+  it("a disk that becomes full in the middle of a picture post keeps nothing of it (FR-1029)", async () => {
+    const p = await project();
+    process.env.FAKE_TOOL_MODE = "diskfull";
+    expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toEqual({ url: IG, status: "failed", errorCode: "DISK_FULL", reason: plainReason("DISK_FULL") });
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
+  it("video tools that are there but cannot start: the silent video is not saved, the missing tool is named (FR-1029)", async () => {
+    const p = await project();
+    process.env.FAKE_TOOL_MODE = "unjoined";
+    const out = await capture.captureUrl(p.id, YT, { transcribe: false });
+    expect(out).toMatchObject({ status: "failed", errorCode: "TOOL_NOT_INSTALLED", tool: "ffmpeg", reason: toolMissingReason("ffmpeg") });
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
+  it("the record says 'signed in' only when the browser's sign-in was used (FR-1032)", async () => {
+    const p = await project();
+    await repo.acknowledge(p.id, "cookies");
+    const other = await project();
+    await repo.acknowledge(other.id, "cookies");
+    const accessOf = async (url: string, id = p.id) => {
+      const out = await capture.captureUrl(id, url, { transcribe: false, cookiesFromBrowser: "chrome" });
+      expect(out.status).toBe("created");
+      const { access, legal } = (await repo.getSource(id, out.sourceId!)).source.provenance;
+      return [access, legal.status];
+    };
+    expect(await accessOf(IG)).toEqual(["signed-in-session", "unknown"]);
+    expect(await accessOf(YT, other.id)).toEqual(["signed-in-session", "unknown"]);
+    process.env.FAKE_NO_SIGN_IN = "1"; // the Mac refuses the password, or nobody is signed in there
+    expect(await accessOf(YT)).toEqual(["public", "public"]); // YouTube itself says "public"
+    expect(await accessOf("https://www.tiktok.com/@fake.dancer/photo/7000000000000000002")).toEqual(["public", "unknown"]);
   });
 
   it("FR-665: a link whose address held a secret the app does not keep: its fetch's failure says so; the secret is kept nowhere", async () => {
@@ -483,6 +545,20 @@ describe("captureUrl", () => {
     const sf = await repo.getSource(p.id, out.sourceId!);
     expect(sf.source.availability).toMatchObject({ status: "incomplete", reason: out.reason });
     expect(fileOf(sf, "video")).toHaveLength(1);
+  });
+
+  it("a picture post whose second picture was slowed down or cut off is not saved in part; one whose picture was refused is (FR-1029)", async () => {
+    const p = await project();
+    process.env.FAKE_TOOL_MODE = "partial";
+    for (const code of ["RATE_LIMITED", "NETWORK_LOST"]) {
+      expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toEqual({ url: IG, status: "failed", errorCode: code, reason: plainReason(code) });
+      expect(repo.listSourceIds(p.id)).toEqual([]);
+      process.env.FAKE_TOOL_MODE = "partialnetwork";
+    }
+    process.env.FAKE_TOOL_MODE = "partialrefused";
+    const out = await capture.captureUrl(p.id, IG, { transcribe: false });
+    expect(out).toMatchObject({ status: "incomplete", errorCode: "EXTRACTOR_ERROR", reason: `Only part of this post was saved. ${plainReason("EXTRACTOR_ERROR")}` });
+    expect(fileOf(await repo.getSource(p.id, out.sourceId!), "image")).toHaveLength(2);
   });
 
   it("using the browser session needs the one-time acknowledgement, which is recorded and audited", async () => {

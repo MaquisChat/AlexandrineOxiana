@@ -9,6 +9,18 @@ from ao_worker import download
 from ao_worker.download import build_ytdlp_args, map_error, strip_url
 
 URL = "https://www.youtube.com/watch?v=abc123"
+POST = "https://www.instagram.com/p/XYZ/"
+
+
+def picture_job(worker, monkeypatch, out, stderr, exit_code=4, written="", **params):
+    """A job of the picture tool that writes these files and exactly this text, and ends with this exit status."""
+    from conftest import FAKE_BIN
+
+    monkeypatch.setenv("AO_GALLERYDL_BIN", str(FAKE_BIN / "gallery-dl"))
+    monkeypatch.setenv("FAKE_GALLERYDL_STDERR", stderr)
+    monkeypatch.setenv("FAKE_GALLERYDL_EXIT", str(exit_code))
+    monkeypatch.setenv("FAKE_GALLERYDL_WRITE", written)
+    return worker.run("capture.download", POST, str(out), {"tool": "gallery-dl", **params})
 
 
 def test_capture_download_with_fake_ytdlp_lists_files(worker, tmp_path, monkeypatch):
@@ -96,7 +108,7 @@ def test_the_captions_come_by_the_details_file_in_a_run_of_their_own(worker, tmp
     assert json.loads(Path(f"{argv_file}.caption").read_text()) == [
         "--ignore-config", "--newline", "--no-color", "-o", os.path.join(out, "%(id)s.%(ext)s"),
         "--ignore-errors", "--no-overwrites", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", "de,en,en-orig",
-        "--sleep-subtitles", "2", "--retries", "3", "--load-info-json", os.path.join(out, "abc123.info.json"),
+        "--sleep-subtitles", "2", "--retries", "3", "--cookies-from-browser", "firefox", "--load-info-json", os.path.join(out, "abc123.info.json"),
     ]
 
 
@@ -309,6 +321,13 @@ def test_build_ytdlp_args_params():
         "cookiesFromBrowser": "firefox", "archiveFile": "/a.txt", "flatList": True, "dateBefore": "20261231", "metadataOnly": True,
     })
     assert args[args.index("--cookies-from-browser") + 1] == "firefox"
+    # the picture tool is told the site: it then reads (and counts) no other site's sign-ins; yt-dlp does not know the form
+    for url, browser in (("https://www.instagram.com/p/XYZ/", "chrome/.instagram.com"), ("https://vm.tiktok.com/x/", "chrome/.tiktok.com"),
+                         ("https://notinstagram.com/p/", "chrome")):
+        g = download.build_gallerydl_args(url, "/out", {"cookiesFromBrowser": "chrome"})
+        assert g[g.index("--cookies-from-browser") + 1] == browser
+    y = build_ytdlp_args("https://www.instagram.com/reel/XYZ/", "/out", {"cookiesFromBrowser": "chrome"})
+    assert y[y.index("--cookies-from-browser") + 1] == "chrome"
     assert args[args.index("--download-archive") + 1] == "/a.txt"
     assert "--flat-playlist" in args and "--skip-download" in args and "--no-playlist" not in args
     assert args[args.index("--datebefore") + 1] == "20261231"
@@ -333,31 +352,8 @@ def test_ytdlp_quality_selects_a_format(monkeypatch):
     assert validate_params("https://x.test/p", {"quality": "720p", "tool": "gallery-dl"}) is not None
 
 
-@pytest.mark.parametrize("stderr,code", [
-    ("ERROR: [youtube] x: Sign in to confirm you're not a bot", "LOGIN_REQUIRED"),
-    ("ERROR: [instagram] x: login required to access this", "LOGIN_REQUIRED"),
-    ("ERROR: unable to download webpage: HTTP Error 429: Too Many Requests", "RATE_LIMITED"),
-    ("ERROR: [youtube] x: Video unavailable. This video has been removed by the uploader", "NOT_FOUND_OR_REMOVED"),
-    ("ERROR: HTTP Error 404: Not Found", "NOT_FOUND_OR_REMOVED"),
-    ("ERROR: [youtube] x: The uploader has not made this video available in your country", "GEO_BLOCKED"),
-    ("ERROR: [youtube] x: Private video. Sign in if you've been granted access to this video", "PRIVATE"),
-    ("ERROR: [tiktok] x: Unable to extract universal data for rehydration", "EXTRACTOR_ERROR"),
-    ("ERROR: unable to write data: [Errno 28] No space left on device", "DISK_FULL"),
-    ("ERROR: [youtube] x: Unable to download webpage: <urlopen error timed out>", "NETWORK_LOST"),
-    ("ERROR: [youtube] x: Read timed out.", "NETWORK_LOST"),
-    ("ERROR: unable to download video data: Connection reset by peer", "NETWORK_LOST"),
-    ("ERROR: [youtube] x: Temporary failure in name resolution", "NETWORK_LOST"),
-    ("ERROR: [youtube] abc: Unable to download webpage: HTTP Error 404: Not Found (caused by <HTTPError 404: Not Found>)", "NOT_FOUND_OR_REMOVED"),
-    ("ERROR: unable to download video data: HTTP Error 403: Forbidden", "EXTRACTOR_ERROR"),
-    ("ERROR: [youtube] abc: Unable to download webpage: HTTP Error 429: Too Many Requests", "RATE_LIMITED"),
-    ("ERROR: [youtube] abc: Unable to download webpage: <urlopen error [Errno -3] Temporary failure in name resolution> (caused by URLError(...))", "NETWORK_LOST"),
-    ("ERROR: [youtube] abc: Unable to download webpage: <urlopen error [Errno 8] nodename nor servname provided, or not known>", "NETWORK_LOST"),
-    ("ERROR: unable to download video data: [Errno 104] Connection reset by peer", "NETWORK_LOST"),
-    ("ERROR: [youtube] abc: Unable to download webpage: The read operation timed out", "NETWORK_LOST"),
-    ("ERROR: [youtube] abc: Video unavailable. This video has been removed by the uploader", "NOT_FOUND_OR_REMOVED"),
-])
-def test_map_error(stderr, code):
-    assert map_error(stderr) == code
+# Which text of a downloader means which code (`map_error`) is in fixtures/download-error-cases.json, in the
+# real tools' own words, and tested by test_download_error_cases.py (FR-773, FR-1029).
 
 
 def test_ffmpeg_location_is_handed_to_ytdlp_when_found(worker, tmp_path, monkeypatch):
@@ -507,11 +503,39 @@ def test_platform_reason_is_given_only_for_codes_the_platform_explains(worker, t
     assert ("platformReason" in job["error"]) is given
 
 
+@pytest.mark.parametrize("words,shown", [
+    ("Join this channel to get access to members-only content like this video, and other exclusive perks.", True),
+    ("This video is available to this channel's members on level: Supporter (or any higher level). Join this channel to get access to members-only content and other exclusive perks.", True),
+    ("This video is available to this channel's members on level: 429 Club (or any higher level). Join this channel to get access to members-only content and other exclusive perks.", True),
+    ("Premieres in 3 hours", True),
+    ("Premiere will begin shortly", True),
+    ("This live event will begin in 2 days.", True),
+    ("This video requires payment to watch.", True),
+    ("This video is DRM protected", True),
+    # the tool's own words or guesses
+    ("Your IP address is blocked from accessing this post", False),
+    ("Requested format is not available. Use --list-formats for a list of available formats", False),
+    ("The page needs to be reloaded.", False),
+])
+def test_a_refusal_without_a_code_of_its_own_shows_the_platforms_words(worker, tmp_path, monkeypatch, words, shown):
+    monkeypatch.setenv("FAKE_YTDLP_STDERR", "ERROR: [youtube] abc: " + words)
+    job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"})
+    assert job["error"]["code"] == "EXTRACTOR_ERROR" and job["error"].get("platformReason") == (words if shown else None)
+
+
+def test_the_platforms_words_end_with_a_whole_sentence():
+    from ao_worker.download import platform_reason
+    empty = ("ERROR: [Instagram] CDUMkliABpa: Instagram sent an empty media response. Check if this post is accessible in your browser without being logged-in. "
+             "If it is not, then use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ")
+    assert platform_reason(empty) == "Instagram sent an empty media response. Check if this post is accessible in your browser without being logged-in."
+    assert platform_reason("ERROR: [youtube] abc: This video is gone. " + " ".join(["wordy"] * 80)) == "This video is gone."
+
+
 def test_failure_json_carries_platform_reason(worker, tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_YTDLP_MODE", "login")
     job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"})
     assert job["status"] == "failed"
-    assert job["error"]["platformReason"].startswith("Sign in to confirm you're not a bot.")
+    assert job["error"]["platformReason"].startswith("Sign in to confirm you’re not a bot.")
     assert "://" not in job["error"]["platformReason"]
     # a job that fails for another reason carries no such key
     from ao_worker.jobs import JobError
@@ -641,27 +665,6 @@ def test_downloads_abort_on_unavailable_fragments():
     assert "--abort-on-unavailable-fragments" not in build_ytdlp_args("https://x.test/p", "/out", {"flatList": True})
 
 
-GDL_WARN = "[urllib3.connectionpool][warning] Retrying (Retry(total=3)) after connection broken by 'ReadTimeoutError(\"Read timed out. (read timeout=30)\")'"
-
-
-@pytest.mark.parametrize("stderr,code", [
-    (GDL_WARN + "\n[instagram][error] HttpError: '404 Not Found' for 'https://www.instagram.com/p/abc/'", "NOT_FOUND_OR_REMOVED"),
-    ("[instagram][error] HttpError: '429 Too Many Requests' for 'https://www.instagram.com/p/abc/'", "RATE_LIMITED"),
-    ("ERROR: [youtube] abc: Unable to download webpage: HTTP Error 504: Gateway Time-out (caused by <HTTPError 504: Gateway Time-out>); the read operation timed out", "RATE_LIMITED"),
-    # the HTTP guard: an answer with a timeout word in it is still not a lost connection
-    ("ERROR: [youtube] abc: Unable to download webpage: HTTP Error 404: Not Found (caused by timed out)", "NOT_FOUND_OR_REMOVED"),
-    ("ERROR: [youtube] abc: HTTP Error 403: Forbidden; Connection reset by peer", "EXTRACTOR_ERROR"),
-    ("ERROR: [youtube] abc: Unable to download webpage: HTTP Error 503: Service Unavailable", "RATE_LIMITED"),
-    ("ERROR: [youtube] abc: Unable to download webpage: HTTP Error 500: Internal Server Error", "RATE_LIMITED"),
-    ("ERROR: [youtube] abc: Video unavailable. This content isn't available, try again later.", "RATE_LIMITED"),
-    ("ERROR: [youtube] abc: Video unavailable", "NOT_FOUND_OR_REMOVED"),
-    ("ERROR: Did not get any data blocks", "NETWORK_LOST"),
-    ("ERROR: fragment 3 not found, unable to continue", "NETWORK_LOST"),
-])
-def test_map_error_gallery_dl_http_answers_and_fragments(stderr, code):
-    assert map_error(stderr) == code
-
-
 def test_a_missing_ffmpeg_during_the_job_is_a_missing_tool_not_a_removed_video(worker, tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_YTDLP_STDERR", "ERROR: Postprocessing: ffprobe and ffmpeg not found. Please install or provide the path using --ffmpeg-location")
     assert map_error(os.environ["FAKE_YTDLP_STDERR"]) == "TOOL_NOT_INSTALLED"
@@ -674,21 +677,16 @@ def test_a_missing_ffmpeg_during_the_job_is_a_missing_tool_not_a_removed_video(w
 FIRST = "abc123.info.json,abc123.en.vtt,abc123.webp,abc123.mp4.part"
 
 
-def test_a_gallery_dl_failure_is_not_named_after_a_retry_warning_before_it():
-    text = GDL_WARN + "\n[instagram][error] NotFoundError: Requested user could not be found"
-    assert map_error(text) != "NETWORK_LOST"
-    assert map_error(text) == "EXTRACTOR_ERROR"
-
-
 @pytest.mark.parametrize("stderr,written,code", [
-    ("ERROR: [Errno 54] Connection reset by peer. Giving up after 3 retries", FIRST, "NETWORK_LOST"),
+    # yt-dlp writes a carriage return after "ERROR: " here
+    ("ERROR: \r[download] Got error: 0 bytes read, 1081120 more expected. Giving up after 3 retries", FIRST, "NETWORK_LOST"),
     ("ERROR: unable to write data: [Errno 28] No space left on device", FIRST, "DISK_FULL"),
     ("ERROR: Postprocessing: ffprobe and ffmpeg not found. Please install or provide the path using --ffmpeg-location",
      FIRST + ",abc123.f137.mp4,abc123.f140.m4a,abc123.f251.webm", "TOOL_NOT_INSTALLED"),
     ("ERROR: [youtube] abc123: HTTP Error 429: Too Many Requests", "abc123.info.json,abc123.en.vtt,abc123.webp", "RATE_LIMITED"),
     ("ERROR: [youtube] abc123: Private video. Sign in if you've been granted access", "abc123.webp", "PRIVATE"),
     # a lost connection fails even when a finished file is there
-    ("ERROR: [Errno 54] Connection reset by peer", FIRST + ",abc123.mp4", "NETWORK_LOST"),
+    ("ERROR: \r[download] Got error: HTTPConnectionPool(host='127.0.0.1', port=8111): Read timed out.. Giving up after 3 retries", FIRST + ",abc123.mp4", "NETWORK_LOST"),
 ])
 def test_a_failure_in_the_middle_of_a_download_is_a_failure(worker, tmp_path, monkeypatch, stderr, written, code):
     monkeypatch.setenv("FAKE_YTDLP_STDERR", stderr)
@@ -698,6 +696,254 @@ def test_a_failure_in_the_middle_of_a_download_is_a_failure(worker, tmp_path, mo
     assert job["error"]["code"] == code
     if code == "TOOL_NOT_INSTALLED":
         assert job["error"]["tool"] == "ffmpeg"
+
+
+def test_the_picture_tools_lost_connection_is_a_lost_connection(worker, tmp_path, monkeypatch):
+    # gallery-dl writes "HttpError:" before these words too; only a number after it is an answer of the site
+    job = picture_job(worker, monkeypatch, tmp_path / "c",
+                      "[instagram][error] HttpError:  NameResolutionError: Failed to resolve 'www.instagram.com' ([Errno -3] Temporary failure in name resolution)")
+    assert job["status"] == "failed" and job["error"]["code"] == "NETWORK_LOST"
+
+
+@pytest.mark.parametrize("cause,code", [
+    ("'429 Too Many Requests' for 'https://scontent.cdninstagram.invalid/pic2_n.jpg?stp=dst-jpg&oh=SIG2'", "RATE_LIMITED"),
+    ("('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (5/5)", "NETWORK_LOST"),
+    ("'403 Forbidden' for 'https://scontent.cdninstagram.invalid/pic2_n.jpg?stp=dst-jpg&oh=SIG2'", None),
+])
+def test_a_picture_that_was_slowed_down_or_cut_off_fails_the_whole_post(worker, tmp_path, monkeypatch, cause, code):
+    # gallery-dl names the cause in a warning, its last line only the file; the other pictures are there. Saved in part, the
+    # post would never be completed: it is asked for again as a whole. A picture that is refused for good stays missing.
+    job = picture_job(worker, monkeypatch, tmp_path / "c", f"[downloader.http][warning] {cause}\n[download][error] Failed to download 2.jpg",
+                      written="1.jpg,1.jpg.json,3.jpg,3.jpg.json")
+    if code:
+        assert (job["status"], job["error"]["code"] if job.get("error") else None) == ("failed", code)
+    else:
+        meta = job["result"]["meta"]
+        assert (meta["partial"], meta["errorCode"], [Path(f).name for f in meta["files"]]) == (True, "EXTRACTOR_ERROR", ["1.jpg", "3.jpg"])
+
+
+def test_each_picture_that_failed_has_its_own_cause():
+    lost = "[downloader.http][warning] ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response')) (5/5)"
+    refused = "[downloader.http][warning] '403 Forbidden' for 'https://scontent.cdninstagram.invalid/pic3_n.jpg?oh=SIG3'"
+    assert map_error(f"{lost}\n[download][error] Failed to download 2.jpg\n{refused}\n[download][error] Failed to download 3.jpg") == "NETWORK_LOST"
+    # the words of a caption, in a file's name, are not the cause
+    assert map_error(f"{refused}\n[download][error] Failed to download 2 we got 429 Too Many Requests.jpg") == "EXTRACTOR_ERROR"
+
+
+def test_a_wait_that_was_over_does_not_throw_the_post_away(worker, tmp_path, monkeypatch):
+    # gallery-dl waited, then the details and two pictures came; the third is refused for good
+    job = picture_job(worker, monkeypatch, tmp_path / "c", "[instagram][info] Waiting for 1 minutes until 05:29:26 (429 Too Many Requests)\n"
+                      "[downloader.http][warning] '404 Not Found' for 'https://scontent.cdninstagram.invalid/pic2_n.jpg?oh=SIG2'\n"
+                      "[download][error] Failed to download 2.jpg", written="1.jpg,1.jpg.json,3.jpg,3.jpg.json")
+    meta = job["result"]["meta"]
+    assert (meta["partial"], meta["errorCode"], len(meta["files"])) == (True, "EXTRACTOR_ERROR", 2)
+
+
+def test_instagrams_401_is_a_slow_down_only_with_the_browsers_sign_in(worker, tmp_path, monkeypatch):
+    refused = "[instagram][error] HttpError: '401 Unauthorized' for 'https://www.instagram.com/api/v1/media/3700000000000000000/info/'"
+    alone = picture_job(worker, monkeypatch, tmp_path / "c", refused)
+    assert alone["error"]["code"] == "LOGIN_REQUIRED"
+    signed = picture_job(worker, monkeypatch, tmp_path / "d", "[cookies][info] Extracted 1 cookies from Firefox\n" + refused, cookiesFromBrowser="firefox")
+    assert signed["error"]["code"] == "RATE_LIMITED"
+
+
+@pytest.mark.parametrize("stderr,code", [
+    ("ERROR: [tiktok:user] market.429: Unable to extract something", "EXTRACTOR_ERROR"),
+    ("[tiktok][error] https://www.tiktok.com/@market.404/video/7000000000000000002: Received unknown error code 10999 ('')", "EXTRACTOR_ERROR"),
+    ("[instagram][error] Unable to download data:  OSError: [Errno 28] No space left on device: '/out/7_01 429 days at sea.jpg.part'", "DISK_FULL"),
+])
+def test_words_of_the_person_or_the_post_do_not_decide(stderr, code):
+    assert map_error(stderr) == code
+
+
+TIKTOK_POST = "https://www.tiktok.com/@fake.dancer/video/7000000000000000002"
+
+
+@pytest.mark.parametrize("line,code", [
+    ("Requested post not available", "NOT_FOUND_OR_REMOVED"),
+    ("Login required to access this post", "LOGIN_REQUIRED"),
+    ("Region locked - Try downloading with a VPN/proxy connection", "GEO_BLOCKED"),
+    ("Failed to extract post (AuthorizationError: HTTP redirect to login page ('https://www.tiktok.com/login'))", "LOGIN_REQUIRED"),
+    ("Received unknown error code 10999 ('')", "EXTRACTOR_ERROR"),
+])
+@pytest.mark.parametrize("params", [{}, {"metadataOnly": True}])
+def test_a_refusal_that_ends_with_status_0_is_a_failure(worker, tmp_path, monkeypatch, line, code, params):
+    job = picture_job(worker, monkeypatch, tmp_path / "c", f"[tiktok][error] {TIKTOK_POST}: {line}\n[tiktok][info] No results for {TIKTOK_POST}", exit_code=0, **params)
+    assert job["status"] == "failed" and job["error"]["code"] == code
+
+
+def test_status_0_with_files_or_without_an_error_line_stays_what_it_was(worker, tmp_path, monkeypatch):
+    line = f"[tiktok][error] {TIKTOK_POST}: Requested post not available"
+    kept = picture_job(worker, monkeypatch, tmp_path / "c", line, exit_code=0, written="1.jpg,1.jpg.json")
+    assert kept["status"] == "done" and kept["result"]["meta"]["partial"] is False
+    empty = picture_job(worker, monkeypatch, tmp_path / "d", "[instagram][info] No results for https://www.instagram.com/river.photos/posts/", exit_code=0)
+    assert empty["status"] == "done" and empty["result"]["meta"]["files"] == []
+
+
+def test_one_refused_post_does_not_make_a_list_incomplete(worker, tmp_path, monkeypatch):
+    listed = picture_job(worker, monkeypatch, tmp_path / "c", f"[tiktok][error] {TIKTOK_POST}: Requested post not available",
+                         exit_code=0, written="1.jpg.json", metadataOnly=True)
+    meta = listed["result"]["meta"]
+    assert listed["status"] == "done" and (len(meta["infoJson"]), meta["partial"], "errorCode" in meta) == (1, False, False)
+
+
+def test_after_a_slow_down_a_post_that_is_not_there_is_not_believed():
+    gone = f"[tiktok][error] {TIKTOK_POST}: Requested post not available"
+    assert map_error(gone) == "NOT_FOUND_OR_REMOVED"
+    assert map_error("[tiktok][info] Waiting for 1 minutes until 05:29:26 (429 Too Many Requests)\n" + gone) == "RATE_LIMITED"
+
+
+def test_a_picture_without_an_address_makes_the_post_incomplete(worker, tmp_path, monkeypatch):
+    warned = "[instagram][warning] Missing media in post DNZCmWE8gGQ"
+    job = picture_job(worker, monkeypatch, tmp_path / "c", warned, exit_code=0, written="1.jpg,1.jpg.json,3.jpg,3.jpg.json")
+    meta = job["result"]["meta"]
+    assert meta["partial"] is True and meta["errorCode"] == "MEDIA_MISSING" and len(meta["files"]) == 2
+    # details alone (a list, a refresh) are whole without the pictures
+    listed = picture_job(worker, monkeypatch, tmp_path / "d", warned, exit_code=0, written="1.jpg.json", metadataOnly=True)
+    assert listed["result"]["meta"]["partial"] is False
+
+
+FULL = "[instagram][error] Unable to download data:  OSError: [Errno 28] No space left on device"
+
+
+@pytest.mark.parametrize("params", [{}, {"metadataOnly": True}])
+def test_a_full_disk_keeps_nothing_of_the_picture_tool(worker, tmp_path, monkeypatch, params):
+    job = picture_job(worker, monkeypatch, tmp_path / "c", FULL, exit_code=128, written="1.jpg,1.jpg.json", **params)
+    assert job["status"] == "failed" and job["error"]["code"] == "DISK_FULL"
+
+
+@pytest.mark.parametrize("line", [
+    "ERROR: Postprocessing: Conversion failed!",
+    "[PYI-17410:ERROR] Failed to extract curl_cffi/_wrapper.abi3.so: decompression resulted in return code -1!\n[PYI-17410:ERROR] Failed to extract entry: curl_cffi/_wrapper.abi3.so.",
+])
+def test_a_failure_without_a_cause_is_a_full_disk_when_little_space_is_free(worker, tmp_path, monkeypatch, line):
+    import collections
+    usage = collections.namedtuple("usage", "total used free")
+    monkeypatch.setenv("FAKE_YTDLP_STDERR", line)
+    monkeypatch.setenv("FAKE_YTDLP_WRITE", "abc123.info.json,abc123.f137.mp4,abc123.f140.m4a")
+    for free, code in ((60 * 1024 * 1024, "DISK_FULL"), (50 * 1024 ** 3, "EXTRACTOR_ERROR")):
+        monkeypatch.setattr(download.shutil, "disk_usage", lambda p, free=free: usage(10 ** 12, 10 ** 12 - free, free))
+        job = worker.run("capture.download", URL, str(tmp_path / code), {"tool": "yt-dlp"})
+        assert job["status"] == "failed" and job["error"]["code"] == code
+
+
+@pytest.mark.parametrize("where,free,size,code", [
+    ("everywhere", 1024 ** 3, 1024 ** 3, "DISK_FULL"),  # two streams of 1 GB do not fit joined into the 1 GB that is free
+    ("everywhere", 3 * 1024 ** 3, 1024 ** 3, "EXTRACTOR_ERROR"),
+    ("work folder", 60 * 1024 ** 2, 1, "DISK_FULL"),
+    ("output folder", 60 * 1024 ** 2, 1, "DISK_FULL"),
+])
+def test_little_space_is_measured_on_both_disks_and_by_the_files_to_join(worker, tmp_path, monkeypatch, where, free, size, code):
+    import collections
+    usage = collections.namedtuple("usage", "total used free")
+    out, real = tmp_path / "c", os.path.getsize
+
+    def disk_usage(p):
+        here = "output folder" if Path(p) == out else "work folder"
+        left = free if where in ("everywhere", here) else 50 * 1024 ** 3
+        return usage(10 ** 12, 10 ** 12 - left, left)
+
+    monkeypatch.setattr(download.shutil, "disk_usage", disk_usage)
+    monkeypatch.setattr(download.os.path, "getsize", lambda p: size if str(p).endswith((".mp4", ".m4a")) else real(p))
+    monkeypatch.setenv("FAKE_YTDLP_STDERR", "ERROR: Postprocessing: Conversion failed!")
+    monkeypatch.setenv("FAKE_YTDLP_WRITE", "abc123.info.json,abc123.f137.mp4,abc123.f140.m4a")
+    job = worker.run("capture.download", URL, str(out), {"tool": "yt-dlp"})
+    assert job["status"] == "failed" and job["error"]["code"] == code
+
+
+NOT_JOINED = "WARNING: You have requested merging of multiple formats but ffmpeg is not installed. The formats won't be merged"
+
+
+@pytest.mark.parametrize("stderr,written,missing", [
+    (NOT_JOINED, "abc123.info.json,abc123.f136.mp4,abc123.f140.m4a", True),
+    ("WARNING: something else", "abc123.info.json,abc123.f136.mp4,abc123.f140.m4a", True),
+    (NOT_JOINED, "abc123.info.json,abc123.mp4", True),
+    ("WARNING: something else", "abc123.info.json,abc123.mp4,abc123.fr.vtt", False),  # French captions are no stream
+])
+def test_an_ffmpeg_that_cannot_start_is_a_missing_tool_never_a_silent_video(worker, tmp_path, monkeypatch, stderr, written, missing):
+    monkeypatch.setenv("FAKE_YTDLP_STDERR", stderr)
+    monkeypatch.setenv("FAKE_YTDLP_WRITE", written)
+    monkeypatch.setenv("FAKE_YTDLP_EXIT", "0")
+    job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"})
+    if missing:
+        assert job["status"] == "failed" and (job["error"]["code"], job["error"]["tool"]) == ("TOOL_NOT_INSTALLED", "ffmpeg")
+    else:
+        assert job["status"] == "done"
+
+
+@pytest.mark.parametrize("params", [{"flatList": True}, {"metadataOnly": True}])
+def test_a_list_joins_nothing_and_needs_no_ffmpeg(worker, tmp_path, monkeypatch, params):
+    monkeypatch.setenv("FAKE_YTDLP_STDERR", NOT_JOINED)
+    monkeypatch.setenv("FAKE_YTDLP_WRITE", "abc123.info.json")
+    monkeypatch.setenv("FAKE_YTDLP_EXIT", "0")
+    assert worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp", **params})["status"] == "done"
+
+
+@pytest.mark.parametrize("line,used", [
+    ("[cookies][info] Extracted 1 cookies from Firefox", True),
+    ("[cookies][info] Extracted 0 cookies from Firefox", False),
+    ("[cookies][info] Extracted 0 cookies from Chrome (12 could not be decrypted)", False),
+    ("[instagram][warning] cookies: file is not a database", False),
+    ("[instagram][warning] cookies: Unable to find Firefox cookies database", False),
+])
+def test_a_sign_in_that_the_picture_tool_did_not_use_is_told(worker, tmp_path, monkeypatch, line, used):
+    job = picture_job(worker, monkeypatch, tmp_path / "c", line, exit_code=0, written="1.jpg,1.jpg.json", cookiesFromBrowser="firefox")
+    assert job["status"] == "done" and ("signInNotUsed" not in job["result"]["meta"]) is used
+    refused = f"{line}\n[instagram][error] HttpError: '401 Unauthorized' for 'https://www.instagram.com/api/v1/media/3700000000000000000/info/'"
+    slowed = picture_job(worker, monkeypatch, tmp_path / "d", refused, cookiesFromBrowser="firefox")
+    assert slowed["error"]["code"] == ("RATE_LIMITED" if used else "LOGIN_REQUIRED")
+
+
+@pytest.mark.parametrize("line,used", [
+    ("WARNING: find-generic-password failed", False),
+    ("WARNING: cannot decrypt v10 cookies: no key found", False),
+    ("WARNING: [Instagram] CDUMkliABpa: The provided Instagram account cookies are no longer valid", False),
+    ("WARNING: [youtube] The provided YouTube account cookies are no longer valid. They have likely been rotated in the browser as a security measure.", False),
+    ("WARNING: [youtube] No supported JavaScript runtime could be found.", True),
+])
+def test_a_sign_in_that_the_video_tool_did_not_use_is_told(worker, tmp_path, monkeypatch, line, used):
+    monkeypatch.setenv("FAKE_YTDLP_STDERR", line)
+    monkeypatch.setenv("FAKE_YTDLP_EXIT", "0")
+    monkeypatch.setenv("FAKE_YTDLP_WRITE", "abc123.info.json,abc123.mp4")
+    job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp", "cookiesFromBrowser": "chrome"})
+    assert job["status"] == "done" and ("signInNotUsed" not in job["result"]["meta"]) is used
+    # nothing is said about a sign-in that nobody asked for
+    without = worker.run("capture.download", URL, str(tmp_path / "d"), {"tool": "yt-dlp"})
+    assert "signInNotUsed" not in without["result"]["meta"]
+
+
+def test_a_browser_without_any_cookie_is_told_by_the_video_tool_on_its_output(worker, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_YTDLP_STDOUT", "Extracting cookies from firefox\nExtracted 0 cookies from firefox")
+    job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp", "cookiesFromBrowser": "firefox"})
+    assert job["status"] == "done" and job["result"]["meta"]["signInNotUsed"] is True
+
+
+def test_a_list_of_the_picture_tool_says_more_and_only_its_error_lines_are_kept(worker, tmp_path, monkeypatch, caplog):
+    from ao_worker.download import build_gallerydl_args
+
+    # a profile that cannot be opened names its cause only with --verbose, which also writes pages, tokens and folders
+    assert "--verbose" in build_gallerydl_args("https://x.test/p", "/out", {"metadataOnly": True})
+    assert "--verbose" not in build_gallerydl_args("https://x.test/p", "/out", {})
+    caplog.set_level("DEBUG", logger="ao_worker")
+    user = "[instagram][error] NotFoundError: Requested user could not be found"
+    said = "\n".join([
+        f"[cookies][debug] Extracting cookies from {Path.home()}/.mozilla/firefox/x.default/cookies.sqlite",
+        "[instagram][debug] Found 'lsd=TOKENONE' & 'fb_dtsg=TOKENTWO'",
+        "[instagram][debug] Server response:",
+        "<html><script>window.onerror = 'ERROR: log in to read PRIVATEWORDS'</script></html>",
+        user,
+        "[instagram][debug] ",
+        "Traceback (most recent call last):",
+        "gallery_dl.exception.NotFoundError: Requested user could not be found",
+    ])
+    job = picture_job(worker, monkeypatch, tmp_path / "c", said, metadataOnly=True)
+    assert job["status"] == "failed"
+    assert job["error"] == {"code": "EXTRACTOR_ERROR", "message": "gallery-dl failed (EXTRACTOR_ERROR)", "detail": user}
+    for private in ("TOKENONE", "TOKENTWO", "PRIVATEWORDS", "cookies.sqlite"):
+        assert private not in caplog.text
+    # the same for a list that was cut short
+    cut = picture_job(worker, monkeypatch, tmp_path / "d", said, written="1.jpg.json", metadataOnly=True)
+    assert cut["result"]["meta"]["partial"] is True and cut["result"]["meta"]["errorDetail"] == user
 
 
 @pytest.mark.parametrize("leftover", ["abc.temp.mp4", "abc.fhls-720p.mp4", "abc.f251-drc.webm", "abc.mp4.part", "abc.mp4.ytdl"])

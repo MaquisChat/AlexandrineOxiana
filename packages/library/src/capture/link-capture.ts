@@ -705,6 +705,8 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       // before the source exists. A path that is also an input or a caption is never handed in.
       const keep = new Set([...inputs.map((f) => resolve(f.path)), ...captions.map((f) => resolve(f))]);
       await dropStoredCopies({ root, projectId, work, paths: [...commentFiles, ...others].filter((f) => !keep.has(resolve(f))) });
+      // Asked for the browser's sign-in, and nothing in the tool's lines shows that it was not used (FR-1032).
+      const signedIn = cookies && meta.signInNotUsed !== true;
       const provenance: Provenance = {
         captureMethod: "downloader",
         capturedAt: at,
@@ -715,9 +717,9 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
         platformSnapshot: snap,
         identification: { method: "platform-json", confidence: applyVerification(1, report) },
         // Public only when the platform itself says so and no signed-in session was used.
-        legal: { status: !cookies && raw?.availability === "public" ? "public" : "unknown", ...(legalBasis ? { basis: legalBasis } : {}) },
+        legal: { status: !signedIn && raw?.availability === "public" ? "public" : "unknown", ...(legalBasis ? { basis: legalBasis } : {}) },
         identifiable,
-        access: cookies ? "signed-in-session" : "public",
+        access: signedIn ? "signed-in-session" : "public",
       };
       const needsReview = report.overall === "needs-review";
       // Something was saved but the tool stopped with an error, or no media file came back: an

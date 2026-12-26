@@ -95,24 +95,28 @@ ERROR_CODES = ("NO_SUCH_TAB", "LOGIN_REQUIRED", "RATE_LIMITED", "NOT_FOUND_OR_RE
 # First match wins; the order matters ("Private video. Sign in if ..." is PRIVATE, not LOGIN_REQUIRED).
 _ERROR_PATTERNS = [
     # A YouTube channel without the type of video that was asked for (the library lists its other types).
-    ("NO_SUCH_TAB", re.compile(r"This channel does not have a \w+ tab")),
+    ("NO_SUCH_TAB", re.compile(r"This channel does not have a \w+ tab", re.I)),
     ("TOOL_NOT_INSTALLED", re.compile(r"ffmpeg not found|ffmpeg is not installed", re.I)),
     ("PRIVATE", re.compile(r"private video|this (account|profile|user) is private|is private\b|private (account|profile|post)", re.I)),
-    ("GEO_BLOCKED", re.compile(r"not (made this video )?available in your (country|region|location)|geo[- ]?(restrict|block)", re.I)),
+    ("GEO_BLOCKED", re.compile(r"not (made this video )?available in your (country|region|location)|geo[- ]?(restrict|block)|region locked|blocked it in your country", re.I)),
     # 5xx: the server asks to be tried later. Placed before NOT_FOUND_OR_REMOVED ("Service Unavailable").
     ("RATE_LIMITED", re.compile(
-        r"\b429\b|too many requests|rate[- ]?limit|HTTP ?Error:? '?5\d\d|content isn'?t available, try again later", re.I)),
+        r"\b429\b|too many requests|rate[- ]?limit|HTTP ?Error:? '?5\d\d|content isn'?t available, try again later|captcha challenge", re.I)),
     ("LOGIN_REQUIRED", re.compile(
         r"sign in to confirm|log ?in required|login required|requires? (a )?log ?in|--cookies|authentication|"
-        r"age[- ]?restricted|you need to log in|log in to", re.I)),
+        r"age[- ]?restricted|you need to log in|log in to|HTTP redirect to (login|challenge) page", re.I)),
     ("DISK_FULL", re.compile(r"No space left on device|ENOSPC|disk (is )?full", re.I)),
     ("NETWORK_LOST", re.compile(
-        r"urlopen error|timed out|Connection (reset|refused|aborted)|Network is unreachable|No route to host|"
+        r"urlopen error|timed out|Failed to resolve '|Failed to establish a new connection|"
+        r"Connection (reset|refused|aborted|broken)|EOF occurred in violation of protocol|\d+ bytes read, \d+ more expected|Got error: \d+ bytes read|"
+        r"Downloaded \d+ bytes, expected \d+ bytes|Network is unreachable|No route to host|"
         r"Temporary failure in name resolution|Name or service not known|nodename nor servname|"
         r"getaddrinfo failed|Remote end closed connection|IncompleteRead|"
-        r"Did not get any data blocks|fragment \d+ not found", re.I)),
+        r"Did not get any data blocks|fragment \d+ not found|Network is down|"
+        # yt-dlp's curl part (TikTok): no name, no connection, one that broke or stood still. (A file cut off while it is read, curl's 18, it says as "bytes read".)
+        r"curl: \((?:6|7|16|18|28|35|52|55|56|92)\)", re.I)),
     ("NOT_FOUND_OR_REMOVED", re.compile(
-        r"video unavailable|has been removed|\b404\b|not found|does not exist|no longer available|"
+        r"video unavailable|requested post not available|has been removed|\b404\b|not found|does not exist|no longer available|"
         r"has been deleted|account (has been )?(terminated|suspended)|unavailable", re.I)),
 ]
 
@@ -151,14 +155,96 @@ def redact(text: str) -> str:
     return out
 
 
-def map_error(stderr: str) -> str:
+# yt-dlp writes a failure in the middle of a file as "ERROR: ", a carriage return and "[download] Got error: ..."
+# (a line end once the text is read from the job's file): one line, whose words come after the break.
+_SPLIT_ERROR_RE = re.compile(r"(ERROR:)\s+(?=\[download\])")
+# An answer of the site has its number: "HTTP Error 404" (yt-dlp), "HttpError: '404" (gallery-dl, which writes
+# "HttpError:" before the words of a lost connection too).
+_HTTP_ANSWER_RE = re.compile(r"HTTP ?Error:? '?\d{3}", re.I)
+_PIECE_RE = re.compile(r"fragment \d+ not found", re.I)
+_GDL_ERROR_RE = re.compile(r"\[[^\]\s]+\]\[error\] ", re.I)
+# Error lines that name no cause (the words after "Failed to download" are a file name, with words of the post; the
+# last is yt-dlp's, for a TikTok profile whose page did not come).
+_NAMELESS_RE = re.compile(
+    r"\[[^\]\s]+\]\[error\] (?:An unexpected error occurred: UnboundLocalError|"
+    r"NotFoundError: Requested \w+ could not be found|Failed to download )|"
+    r"ERROR: \[tiktok:user\] [^:]+: Unable to extract secondary user ID")
+# There the cause stands before: in gallery-dl's waiting lines, in the warnings of its downloads, at the end of a
+# trace (--verbose), or in yt-dlp's warning.
+_SLOWED_RE = re.compile(r"\[[^\]\s]+\]\[(?:info|warning)\] .*429 Too Many Requests")
+_CAUSE_RE = re.compile(
+    r"(?:\[downloader\.\w+\]\[warning\]|gallery_dl\.exception\.HttpError:|"
+    r"WARNING: \[tiktok:user\] [^:]+: Unable to download user webpage:) (.*?)(?: for '.*)?$")
+# Another address of the same picture is tried: what stopped the one before is a cause of that picture too.
+# Not seen: that the other address worked, which the tool does not say. The next picture that fails without another address
+# then has the cause of that one too; the careful side, since a slow-down asks for the whole post again.
+_FALLBACK_RE = re.compile(r"\[download\]\[info\] Trying fallback URL #(\d+)")
+
+
+# gallery-dl's own words for a post that is not there: after "429 Too Many Requests" they are not to be believed.
+_GONE_WORDS_RE = re.compile(r"\[[^\]\s]+\]\[error\] .*Requested post not available$")
+# Two answers of Instagram of which gallery-dl writes only the number. 401 is "Please wait a few minutes before you try
+# again" for a person who is signed in; 400 at a post's details means that the post is gone.
+_IG_401_RE = re.compile(r"(?:\[instagram\]\[error\] |gallery_dl\.exception\.)HttpError: '401 Unauthorized'")
+_IG_400_RE = re.compile(r"\[instagram\]\[error\] HttpError: '400 Bad Request' for 'https://www\.instagram\.com/api/v1/media/\d+/info/'")
+# Addresses, the name or number after yt-dlp's "ERROR: [site]", and the file that a system's error names are words of the
+# person or of the post, and the name of a membership level is the channel owner's: they never decide what a line means.
+# (Python writes a file's name in double quotes when an apostrophe is in it.)
+_NOT_THE_TOOLS_RE = re.compile(r"https?://[^\s'\"]+|(?<=\] )(?<!\]\[error\] )[^\s:]+(?=: )|(?<=: )['\"](?:/|\\\\|[A-Za-z]:\\).*|(?<=members on level: ).*")
+
+
+# What shows that the browser's sign-in was not used, although it was asked for: the password store refused, the platform
+# does not know the sign-in any more, the browser's store could not be read, or it holds none (yt-dlp says that on stdout).
+# Not seen: a browser that is signed out but still holds other cookies of the site; neither tool's lines tell it apart.
+_NO_COOKIES_RE = re.compile(r"^(?:\[cookies\]\[info\] )?Extracted 0 cookies from ", re.M)
+_NOT_SIGNED_IN_RE = re.compile(
+    r"^WARNING: (?:find-generic-password failed|cannot decrypt v10 cookies|.*account cookies are no longer valid)|"
+    r"^\[[^\]\s]+\]\[warning\] cookies: ", re.M)
+# A picture (or video) of the post that Instagram gave no address for: gallery-dl warns, saves the others and ends with 0.
+_MISSING_MEDIA_RE = re.compile(r"^\[instagram\]\[warning\] Missing media in post ", re.M)
+
+
+def map_error(stderr: str, signed_in: bool = False) -> str:
     # yt-dlp writes `ERROR: ...`, gallery-dl `[instagram][error] ...`; warnings are not the failure.
-    lines = [l for l in stderr.splitlines() if "ERROR" in l or re.search(r"\]\[error\]", l, re.I)]
-    text = "\n".join(lines) if lines else stderr
+    every = _SPLIT_ERROR_RE.sub(r"\1 ", stderr).splitlines()
+    lines = [l for l in every if _GDL_ERROR_RE.match(l)] or [l for l in every if "ERROR" in l]
+    named = [l for l in lines if not _NAMELESS_RE.match(l)]
+    code = _code_of(_NOT_THE_TOOLS_RE.sub("", "\n".join(named)) if named else stderr) if named or not lines else "EXTRACTOR_ERROR"
+    if code == "NOT_FOUND_OR_REMOVED" and any(_GONE_WORDS_RE.match(l) for l in named) and any(_SLOWED_RE.match(l) for l in every):
+        return "RATE_LIMITED"
+    if code == "EXTRACTOR_ERROR" and any(_IG_400_RE.match(l) for l in named):
+        return "NOT_FOUND_OR_REMOVED"
+    if code == "EXTRACTOR_ERROR" and any(_IG_401_RE.match(l) for l in every):
+        return "RATE_LIMITED" if signed_in else "LOGIN_REQUIRED"
+    if code != "EXTRACTOR_ERROR" or len(named) == len(lines):
+        return code
+    # Each of these lines has its own cause: the last one before it. One lost connection among several pictures counts.
+    # A slow-down that was waited out is not the cause of a picture that is refused later; but after one, neither the
+    # tool's stumble nor its "could not be found" is believed.
+    causes, cause, before, slowed = set(), None, set(), False
+    for l in every:
+        slow = _SLOWED_RE.match(l) is not None
+        slowed = slowed or slow
+        if slow:
+            cause = "RATE_LIMITED"
+        elif m := _CAUSE_RE.match(l):
+            cause = _code_of(f"HttpError: {m.group(1)}")
+        elif m := _FALLBACK_RE.match(l):
+            before = {cause} if m.group(1) == "1" else before | {cause}
+        elif _NAMELESS_RE.match(l):
+            picture = "[error] Failed to download " in l
+            causes |= {cause, *before} if picture or not slowed else {"RATE_LIMITED"}
+    return next((c for c in ("RATE_LIMITED", "NETWORK_LOST") if c in causes), code)
+
+
+def _code_of(text: str) -> str:
     # An HTTP answer means the connection worked: such a text is never a lost connection.
-    http_answer = re.search(r"HTTP ?Error", text, re.I) is not None
+    http_answer = _HTTP_ANSWER_RE.search(text) is not None
     for code, pat in _ERROR_PATTERNS:
         if code == "NETWORK_LOST" and http_answer:
+            continue
+        # A piece of the file that did not come says nothing about the post: it is there.
+        if code == "NOT_FOUND_OR_REMOVED" and _PIECE_RE.search(text):
             continue
         if pat.search(text):
             return code
@@ -177,6 +263,18 @@ _REASON_REFUSED = ("Errno", "urlopen", "ConnectionPool", "HTTP Error", "Tracebac
 _DRIVE_RE = re.compile(r"\b[A-Za-z]:[\\/]")
 # Only for these failures is the platform's sentence about the video; for the rest it is yt-dlp's or Python's.
 PLATFORM_REASON_CODES = ("PRIVATE", "GEO_BLOCKED", "NOT_FOUND_OR_REMOVED", "LOGIN_REQUIRED")
+# With EXTRACTOR_ERROR only these are about the video: for members only, a premiere or stream to come, paid, protected.
+# (Other texts there may be yt-dlp's guesses, as "Your IP address is blocked" is for a TikTok post that is gone.)
+_ABOUT_THE_VIDEO_RE = re.compile(
+    r"^(Join this channel to get access|This video is available to this channel.s members|Premieres? (in|will begin)|"
+    r"This live event will begin|This video requires payment|This video is DRM protected)")
+_SENTENCE_END_RE = re.compile(r"[.!?](?=\s|$)")
+
+
+def shown_reason(stderr: str, code: str) -> str | None:
+    """The platform's words to show beside this code's sentence, or None."""
+    reason = platform_reason(stderr) if code in (*PLATFORM_REASON_CODES, "EXTRACTOR_ERROR") else None
+    return reason if reason and (code != "EXTRACTOR_ERROR" or _ABOUT_THE_VIDEO_RE.search(reason)) else None
 
 
 def platform_reason(stderr: str) -> str | None:
@@ -184,8 +282,8 @@ def platform_reason(stderr: str) -> str | None:
 
     Redacted, links and invisible characters removed, cut where yt-dlp starts speaking itself, and
     None when what is left is empty or carries a Python or network detail or a path. At most 200
-    characters, cut at a word and ended with an ellipsis. Callers give it only for the codes in
-    PLATFORM_REASON_CODES."""
+    characters. A cut inside a sentence leaves that sentence out; one that alone is too long is cut at
+    a word and ended with an ellipsis. Which codes show it: `shown_reason`."""
     reason = None
     for line in stderr.splitlines():
         m = _PLATFORM_REASON_RE.search(line)
@@ -200,6 +298,8 @@ def platform_reason(stderr: str) -> str | None:
         cuts.append(option.start())
     if cuts:
         reason = reason[: min(cuts)]
+        if option and option.start() == min(cuts):
+            reason = _whole_sentences(reason) or reason
     reason = re.sub(r" {2,}", " ", _URL_RE.sub("", reason)).strip()
     if not reason or any(bad in reason for bad in _REASON_REFUSED) or _DRIVE_RE.search(reason):
         return None
@@ -212,8 +312,14 @@ def platform_reason(stderr: str) -> str | None:
     if len(reason) > PLATFORM_REASON_MAX:
         head = reason[: PLATFORM_REASON_MAX - 1]
         space = head.rfind(" ")
-        reason = (head[:space] if space > 0 else head).rstrip() + "…"
+        reason = _whole_sentences(head) or (head[:space] if space > 0 else head).rstrip() + "…"
     return reason
+
+
+def _whole_sentences(text: str) -> str:
+    """`text` up to the end of its last whole sentence ("" when it has none)."""
+    ends = [m.end() for m in _SENTENCE_END_RE.finditer(text)]
+    return text[: ends[-1]] if ends else ""
 
 
 # ---------- yt-dlp binary management ----------
@@ -519,7 +625,7 @@ def captions_to_fetch(info: object) -> list[str]:
     return names if spoken is None or spoken in names else [*names, spoken]
 
 
-def _fetch_captions(ctx: JobContext, cmd: list[str], out: Path, url: str) -> None:
+def _fetch_captions(ctx: JobContext, cmd: list[str], out: Path, url: str, browser: str | None = None) -> None:
     """After a finished download, by a run of its own: the captions. It reads the first run's info JSON, so it asks for no
     page again. A caption that is refused, late or missing leaves the download as it is (FR-1025); a cancel ends the job,
     as at any other moment."""
@@ -533,7 +639,8 @@ def _fetch_captions(ctx: JobContext, cmd: list[str], out: Path, url: str) -> Non
                 *cmd, "--ignore-config", "--newline", "--no-color", "-o", os.path.join(out, "%(id)s.%(ext)s"),
                 "--ignore-errors", "--no-overwrites", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", ",".join(names),
                 # TikTok's lie on its file servers, often dozens: no pause between them.
-                *([] if _on_tiktok(url) else ["--sleep-subtitles", "2"]), "--retries", "3", "--load-info-json", str(info),
+                *([] if _on_tiktok(url) else ["--sleep-subtitles", "2"]), "--retries", "3",
+                *(["--cookies-from-browser", browser] if browser else []), "--load-info-json", str(info),
             ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
             late = threading.Timer(min(start + each * len(names), most), kill_tree, [proc])
             late.start()
@@ -554,6 +661,11 @@ def _gdl_date(d: str, plus_days: int = 0) -> str:
 
 
 _HIGHLIGHTS_LIST = re.compile(r"instagram\.com/[^/]+/highlights/?$")
+def _browser_for_site(url: str, browser: str) -> str:
+    """gallery-dl's `BROWSER/DOMAIN`: only this site's sign-ins are read, so none is counted when only others are there."""
+    host = (urlsplit(url).hostname or "").lower()
+    site = next((s for s in ("instagram.com", "tiktok.com") if host == s or host.endswith("." + s)), None)
+    return f"{browser}/.{site}" if site else browser
 
 
 def build_gallerydl_args(url: str, out: str, params: dict) -> list[str]:
@@ -583,9 +695,10 @@ def build_gallerydl_args(url: str, out: str, params: dict) -> list[str]:
         if params.get("maxItems"):
             args += ["--post-range", f"1-{int(params['maxItems'])}"]
     if params.get("metadataOnly"):
-        args.append("--no-download")
+        # A profile that cannot be opened names its cause (a lost connection) only with --verbose: see map_error.
+        args += ["--no-download", "--verbose"]
     if params.get("cookiesFromBrowser"):
-        args += ["--cookies-from-browser", params["cookiesFromBrowser"]]
+        args += ["--cookies-from-browser", _browser_for_site(url, params["cookiesFromBrowser"])]
     return [*args, "--", url]
 
 
@@ -677,9 +790,17 @@ def _name_thumbnails(out: Path) -> None:
 _NOT_JOINED = "merging of multiple formats but ffmpeg is not installed"
 # After these a download never counts as partial, whatever was written.
 DOWNLOAD_FAILS_ALWAYS = ("NETWORK_LOST", "DISK_FULL", "TOOL_NOT_INSTALLED")
+# The same for the picture tool's posts: a post saved in part is never completed later, so after a slow-down or a lost
+# connection the whole post is to be asked for again (FR-1029). Nothing is kept on a full disk either.
+PICTURES_FAIL_ALWAYS = ("RATE_LIMITED", "NETWORK_LOST", "DISK_FULL")
 _MEDIA_SUFFIXES = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".flv", ".3gp", ".ts", ".mpg", ".mpeg",
                    ".mp3", ".m4a", ".aac", ".opus", ".ogg", ".oga", ".wav", ".flac", ".weba"}
 _UNJOINED_RE = re.compile(r"\.f[^.]+\.[^.]+$")  # abc.f137.mp4, abc.fhls-720p.mp4: one stream, not yet joined
+
+
+def _is_unjoined(path: str) -> bool:
+    """One stream of a recording, picture or sound (captions have such names too: abc.fr.vtt)."""
+    return Path(path).suffix.lower() in _MEDIA_SUFFIXES and _UNJOINED_RE.search(Path(path).name) is not None
 
 
 def _is_finished_media(path: str) -> bool:
@@ -688,6 +809,21 @@ def _is_finished_media(path: str) -> bool:
     if ".temp." in name or ".part" in name or name.endswith(".ytdl"):  # a join or download still in progress
         return False
     return Path(name).suffix.lower() in _MEDIA_SUFFIXES and not _UNJOINED_RE.search(name)
+
+
+# Two failures that name no cause and are a full disk when little space is left: ffmpeg's last line after a join, and
+# yt-dlp's own start, which unpacks about 90 MB into the job's folder.
+_DISK_PERHAPS_RE = re.compile(r"^ERROR: Postprocessing: Conversion failed!|^\[PYI-\d+:ERROR\] Failed to extract ", re.M)
+LITTLE_SPACE = 200 * 1024 * 1024
+
+
+def _little_space(folders: list[Path], files: list[str]) -> bool:
+    """Whether a folder's disk has less free than the start of yt-dlp needs, or less than a join of these files would."""
+    try:
+        needed = max(LITTLE_SPACE, sum(os.path.getsize(f) for f in files))
+        return any(shutil.disk_usage(f).free < needed for f in folders)
+    except OSError:
+        return False
 
 
 # What yt-dlp takes out of an info JSON it cleans (`YoutubeDL.sanitize_info`, the same from 2024.12.23 to 2026.11.23),
@@ -792,7 +928,9 @@ def run(job: Job, ctx: JobContext) -> dict:
                          text=True, encoding="utf-8", errors="replace", bufsize=1, extra_env=extra_env)
         assert proc.stdout is not None
         item, items = 1, 1
+        no_cookies = False
         for line in proc.stdout:
+            no_cookies = no_cookies or _NO_COOKIES_RE.match(line) is not None
             m = _ITEM.search(line)
             if m:
                 item, items = int(m.group(1)), max(1, int(m.group(2)))
@@ -804,10 +942,13 @@ def run(job: Job, ctx: JobContext) -> dict:
         errf.seek(0)
         stderr = errf.read()
 
-    if tool == "yt-dlp" and downloads and _NOT_JOINED in stderr:
+    signed_in = bool(params.get("cookiesFromBrowser")) and not (
+        no_cookies or _NO_COOKIES_RE.search(stderr) or _NOT_SIGNED_IN_RE.search(stderr))
+    # An ffmpeg that is there but cannot start: picture and sound stay two files, and yt-dlp may end with 0.
+    if tool == "yt-dlp" and downloads and (_NOT_JOINED in stderr or (rc == 0 and any(_is_unjoined(str(f)) for f in out.iterdir()))):
         raise not_installed("ffmpeg")
     if tool == "yt-dlp" and downloads and rc == 0 and any(_is_finished_media(str(f)) for f in out.iterdir()):
-        _fetch_captions(ctx, cmd, out, job.input)
+        _fetch_captions(ctx, cmd, out, job.input, params.get("cookiesFromBrowser"))
     comments_wanted = bool(params.get("includeComments"))
     is_list = tool == "yt-dlp" and bool(params.get("flatList"))
     posts = _clean_lists(out) if is_list else None
@@ -818,25 +959,35 @@ def run(job: Job, ctx: JobContext) -> dict:
     meta = {"files": files, "infoJson": infos, "comments": comments, "tool": tool, "toolVersion": version, "partial": False}
     if comments_wanted and tool != "yt-dlp":
         meta["commentsUnsupported"] = True
+    if params.get("cookiesFromBrowser") and not signed_in:
+        meta["signInNotUsed"] = True  # so that the record does not say "signed in"
     enumeration = bool(params.get("flatList") or params.get("metadataOnly"))
     # A list that came without its posts, or shorter than the tool should have made it, is told by no exit code.
     unread = is_list and rc == 0 and (posts is None or _SHORT_LIST_RE.search(stderr) is not None)
-    if rc != 0 or unread:
-        code = "EXTRACTOR_ERROR" if unread else map_error(stderr)
+    # A post that TikTok refuses ends gallery-dl with exit status 0: only its error line says so.
+    refused = tool == "gallery-dl" and not files and not infos and any(_GDL_ERROR_RE.match(l) for l in stderr.splitlines())
+    if rc != 0 or unread or refused:
+        code = "EXTRACTOR_ERROR" if unread else map_error(stderr, signed_in=signed_in)
         # yt-dlp tells YouTube's refusal of one video only as a warning; its ERROR line names no reason.
         if tool == "yt-dlp" and code == "EXTRACTOR_ERROR" and _LIMITED_WARNING_RE.search(stderr):
             code = "RATE_LIMITED"
-        detail = redact("\n".join(stderr.strip().splitlines()[-20:]))
+        if code == "EXTRACTOR_ERROR" and _DISK_PERHAPS_RE.search(stderr) and _little_space([out, Path(ctx.workdir)], files):
+            code = "DISK_FULL"
+        said = stderr.strip().splitlines()
+        if "--verbose" in argv:  # it also writes whole pages, tokens and the browser's folders: only its error lines are kept
+            said = [l for l in said if _GDL_ERROR_RE.match(l)]
+        detail = redact("\n".join(said[-20:]))
         if tool == "yt-dlp" and not enumeration:
             # Info JSON and the thumbnail are written before the picture and sound, so they
             # prove nothing. A lost connection, a full disk or a vanished ffmpeg always fails; any other
             # failure is partial only when a finished video or audio file was written.
             keep = code not in DOWNLOAD_FAILS_ALWAYS and any(_is_finished_media(f) for f in files)
         elif is_list:
-            keep = bool(posts)  # nothing listed: the list failed, with its own reason
+            keep = code != "DISK_FULL" and bool(posts)  # nothing listed: the list failed, with its own reason
+        elif enumeration:
+            keep = code != "DISK_FULL" and bool(infos)  # asked for details, only a details file is an answer (FR-1028)
         else:
-            # Asked for a list or for details, only a details file is an answer (FR-1028).
-            keep = bool(infos if enumeration else files)
+            keep = code not in PICTURES_FAIL_ALWAYS and bool(files)
         if keep:
             log.warning("capture job %s partial code=%s", job.id, code)
             meta.update(partial=True, errorCode=code, errorDetail=detail)
@@ -845,6 +996,8 @@ def run(job: Job, ctx: JobContext) -> dict:
             no_ready_made = tool == "yt-dlp" and ffmpeg is None and not params.get("quality") and "Requested format is not available" in stderr
             if code == "TOOL_NOT_INSTALLED" or no_ready_made:
                 raise not_installed("ffmpeg")
-            raise JobError(code, f"{tool} failed ({code})", detail, platform_reason=platform_reason(stderr) if code in PLATFORM_REASON_CODES else None)
+            raise JobError(code, f"{tool} failed ({code})", detail, platform_reason=shown_reason(stderr, code))
+    elif tool == "gallery-dl" and not enumeration and files and _MISSING_MEDIA_RE.search(stderr):
+        meta.update(partial=True, errorCode="MEDIA_MISSING")
     log.info("capture job %s finished files=%d", job.id, len(files))
     return {"output": str(out), "meta": meta}

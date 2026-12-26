@@ -42,6 +42,8 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     expect(a.at(-1)).toBe("https://x.test/p");
     expect(after(a, "--sleep-requests")).toBe("2");
     expect(after(ytdlpArgs("https://x.test/p", "/out", { cookiesFromBrowser: "firefox" }, true), "--cookies-from-browser")).toBe("firefox");
+    // the picture tool is told the site whose sign-in it may read
+    expect(after(gallerydlArgs("https://www.instagram.com/p/x/", "/out", { cookiesFromBrowser: "chrome" }), "--cookies-from-browser")).toBe("chrome/.instagram.com");
     // gallery-dl: inclusive dates, as the worker filters them, and a number, both of whole posts, not of their pictures
     // (FR-1035), the number after the dates; the list is read no further than the first post that is too old and not pinned
     const limits = (p: Record<string, unknown>, url = "https://www.instagram.com/x/") => gallerydlArgs(url, "/out", p).flatMap((a, i, all) => (/^--(post-)?(range|filter)$/.test(a) ? [`${a} ${all[i + 1]}`] : []));
@@ -56,7 +58,9 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     // a wait before every file that is downloaded, none for a list (FR-1035); the tool's own pause between requests is not touched
     expect(after(g, "--sleep")).toBe("3-8");
     const list = gallerydlArgs("https://www.instagram.com/x/", "/out", { flatList: true, metadataOnly: true });
-    expect(list).toContain("--no-download");
+    expect(list).toEqual(expect.arrayContaining(["--no-download", "--verbose"]));
+    // only a list says more than its error lines (FR-1029)
+    expect(g).not.toContain("--verbose");
     expect(list).not.toContain("--sleep");
     expect(list.filter((a) => a.includes("sleep-request"))).toEqual([]);
     // the tool keeps nothing it learned about a person, and no file of its own (FR-1033)
@@ -103,7 +107,11 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
       expect([tool, downloadKept(tool, { metadataOnly: true }, "EXTRACTOR_ERROR", ["/o/a.webp"], [])]).toEqual([tool, false]);
       expect([tool, downloadKept(tool, { metadataOnly: true }, "EXTRACTOR_ERROR", ["/o/a.webp"], ["/o/a.info.json"])]).toEqual([tool, true]);
     }
-    expect(downloadKept("gallery-dl", {}, "NETWORK_LOST", ["/o/1.jpg"], [])).toBe(true);
+    expect(downloadKept("yt-dlp", { flatList: true }, "DISK_FULL", [], ["/o/p.info.json"], 1)).toBe(false);
+    // after a slow-down or a lost connection the whole picture post is asked for again (FR-1029)
+    expect(downloadKept("gallery-dl", {}, "EXTRACTOR_ERROR", ["/o/1.jpg"], [])).toBe(true);
+    for (const code of ["NETWORK_LOST", "RATE_LIMITED"]) expect([code, downloadKept("gallery-dl", {}, code, ["/o/1.jpg"], [])]).toEqual([code, false]);
+    expect(downloadKept("gallery-dl", { metadataOnly: true }, "RATE_LIMITED", [], ["/o/1.jpg.json"])).toBe(true);
   });
 
   it("the platform's reason is taken from the last error line, lines split at a lone \\r as the worker splits them (R705)", () => {
@@ -126,7 +134,10 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     expect(platformReason(signIn.replace("%s", "Use"), "LOGIN_REQUIRED")).toBe("Sign in to confirm you’re not a bot.");
     expect(platformReason(signIn.replace("%s", "use"), "LOGIN_REQUIRED")).toBe("Sign in to confirm you’re not a bot.");
     expect(platformReason("ERROR: [youtube] abc: This video is private --ask the owner", "PRIVATE")).toBe("This video is private");
-    expect(platformReason("ERROR: [youtube] abc: Removed. Please see --help", "NOT_FOUND_OR_REMOVED")).toBe("Removed. Please see");
+    expect(platformReason("ERROR: [youtube] abc: Removed. Please see --help", "NOT_FOUND_OR_REMOVED")).toBe("Removed.");
+    // a refusal that has no code of its own shows its words, a guess of the tool's does not (FR-1029)
+    expect(platformReason("ERROR: [youtube] abc: Premieres in 3 hours", "EXTRACTOR_ERROR")).toBe("Premieres in 3 hours");
+    expect(platformReason("ERROR: [TikTok] 7: Your IP address is blocked from accessing this post", "EXTRACTOR_ERROR")).toBeUndefined();
     expect(platformReason("ERROR: [youtube] abc: The uploader has not made this video available (caused by X)", "GEO_BLOCKED")).toBe("The uploader has not made this video available");
     // the last such line counts
     expect(platformReason("ERROR: [youtube] abc: first\nERROR: [youtube] abc: second", "NOT_FOUND_OR_REMOVED")).toBe("second");
