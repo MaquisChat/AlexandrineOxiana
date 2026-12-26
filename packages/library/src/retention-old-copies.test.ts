@@ -1827,4 +1827,93 @@ describe("FR-1132: a destruction made after a split, before the app looked by pr
     expect(await amendmentsOf(x, x.r)).toBe(0);
     expect(await warned(x.repo, x.stays.id)).toBe(false);
   });
+
+  /** The roots of the old places a pass looks at. */
+  const askedIn = async (repo: Repo, id: string) => {
+    const asked: string[] = [];
+    oldCopyLookSeams.hang = async (root) => (asked.push(root), "none");
+    try {
+      await resumeDestruction(repo, id);
+    } finally {
+      delete oldCopyLookSeams.hang;
+    }
+    return asked;
+  };
+
+  it("only the copies the destruction may have missed are looked at: not one of the open library's own, nor one whose move did not take the project", async () => {
+    const x = await movedThenSplit();
+    const C = join(kit.tmp, "C");
+    await moveTo(x.lib, x.repo, C);
+    const repo = await openAt(C);
+    const a = await later({ repo, lib: opened.at(-1)!, stays: x.stays });
+    await destroyRaw(repo, x.stays.id, [a.id], "tester");
+    expect(await askedIn(repo, x.stays.id)).toEqual([x.X]);
+  });
+
+  it("a copy the app deleted and that was seen empty is not looked at", async () => {
+    const x = await movedThenSplit({ deletedBefore: true });
+    const n = await openAt(x.N);
+    await rm(x.X, { recursive: true });
+    await resumeDestruction(n, x.goes.id);
+    expect((await listedCopies()).find((r) => r.id === x.whole)!.deleted).toMatchObject({ emptied: true });
+    await destroyRaw(x.repo, x.stays.id, [x.s.id], "tester");
+    expect(await askedIn(x.repo, x.stays.id)).toEqual([]);
+  });
+
+  /** A file named like `path`, in the trash of the library folder `root`. */
+  const trashed = async (root: string, path: string) => {
+    const dir = join(root, ".tmp", "trash-01");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, basename(path)), "a file of that name");
+  };
+
+  it("a file of the same name in the trash of the library a split left in place says nothing against a right certificate", async () => {
+    const goes = await makeProject(kit, GOV, false, "Goes");
+    const too = await makeProject(kit, GOV, false, "Goes too");
+    const stays = await makeProject(kit, GOV, false, "Stays");
+    const g = (await rawSource(goes)).assets[0]!;
+    for (const p of [too, stays]) await rawSource(p);
+    const N = join(kit.tmp, "N");
+    await moveTo(kit.lib, kit.repo, N, [stays]);
+    const first = await openAt(N);
+    await moveTo(opened.at(-1)!, first, join(kit.tmp, "M"), [goes]);
+    const repo = await openAt(N);
+    await rm(inPlace(kit.lib.root, goes.folder), { recursive: true });
+    kit.clock.now = DUE;
+    const r = await destroyRaw(repo, goes.id, [g.id], "tester");
+    expect(saidOf(r).status).toBe("none");
+    await trashed(kit.lib.root, g.path);
+    await resumeDestruction(repo, goes.id);
+    expect(await amendmentsOf({ repo, stays: goes }, r)).toBe(0);
+    expect(await warned(repo, goes.id)).toBe(false);
+  });
+
+  it("nor does one in the trash of a library that is in use where a whole move left its old copy", async () => {
+    const goes = await makeProject(kit, GOV, false, "Goes");
+    const stays = await makeProject(kit, GOV, false, "Stays");
+    await rawSource(goes);
+    const s = (await rawSource(stays)).assets[0]!;
+    const [A, B] = [kit.lib.root, join(kit.tmp, "B")];
+    await moveTo(kit.lib, kit.repo, B);
+    await rm(A, { recursive: true });
+    const whole = await openAt(B);
+    await moveTo(opened.at(-1)!, whole, A, [stays]);
+    const repo = await openAt(B);
+    kit.clock.now = DUE;
+    const r = await destroyRaw(repo, stays.id, [s.id], "tester");
+    expect(saidOf(r).status).toBe("none");
+    await trashed(A, s.path);
+    await resumeDestruction(repo, stays.id);
+    expect(await amendmentsOf({ repo, stays }, r)).toBe(0);
+    expect(await warned(repo, stays.id)).toBe(false);
+  });
+
+  it("in the trash of an old copy left by a whole move it is found", async () => {
+    const x = await missedOne();
+    await rm(join(x.X, "Projects"), { recursive: true });
+    await trashed(x.X, x.s.path);
+    await resumeDestruction(x.repo, x.stays.id);
+    expect(await amendmentsOf(x, x.r)).toBe(1);
+    expect(await warned(x.repo, x.stays.id)).toBe(true);
+  });
 });

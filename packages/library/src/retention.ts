@@ -1336,6 +1336,11 @@ interface DestroyedData {
   projectName: string;
   /** The project's key id, when it is encrypted (how a sealed backup without a manifest or owner entry is told, R429 d). */
   keyId?: string | undefined;
+  /**
+   * FR-1132: a look for a copy the destruction may have missed. A file in the trash is told by its name only; in a library
+   * in use it can be another project's, which is no proof against a certificate already made.
+   */
+  missed?: boolean;
 }
 
 const readJson = (p: string): Promise<Record<string, unknown> | undefined> =>
@@ -1455,9 +1460,12 @@ async function lookAtPlace(root: string, what: DestroyedData): Promise<OldPlaceL
   });
   if (backups === "holds") return "holds";
   const trash = await oldTrashLook(root, new Set(what.paths.map(baseName)));
-  if (trash === "holds") return "holds";
+  if (trash === "holds") return what.missed && (await libraryInUseAt(root)) ? "cannot-tell" : "holds";
   return unsure || backups === "cannot-tell" || trash === "cannot-tell" ? "cannot-tell" : "none";
 }
+
+/** Whether a library stands at `root` without the mark of a move: one in use, no old copy. */
+const libraryInUseAt = async (root: string): Promise<boolean> => (await exists(join(root, "library.json"))) === "yes" && (await exists(join(root, MOVED_MARKER))) !== "yes";
 
 /** How long one look at an old place may take in all (R409 e, M4). */
 export const OLD_PLACE_LOOK_MS = 2000;
@@ -1763,9 +1771,9 @@ async function settleOldCopies(
   } catch {
     return;
   }
-  const look = async (r: PendingOldCopy): Promise<OldPlaceLook> => {
+  const look = async (r: PendingOldCopy, missed = false): Promise<OldPlaceLook> => {
     if (opts.silent.has(r.id)) return "cannot-tell";
-    const seen = await oldCopyLook(repo, r, what);
+    const seen = await oldCopyLook(repo, r, missed ? { ...what, missed } : what);
     if (seen === "cannot-tell" && [r.oldRoot, r.newRoot].some((p) => typeof p === "string" && looksGivenUp.has(resolve(p)))) opts.silent.add(r.id);
     return seen;
   };
@@ -1773,7 +1781,7 @@ async function settleOldCopies(
   if (unchecked) {
     for (const r of records) if (!r.deleted?.emptied && (await look(r)) !== "none") found.push(refOf(r));
   } else {
-    for (const r of opts.missed) if ((await look(r)) === "holds") found.push(refOf(r));
+    for (const r of opts.missed) if ((await look(r, true)) === "holds") found.push(refOf(r));
   }
   const needCheck = unchecked || found.length > 0;
   const removed: string[] = [];
