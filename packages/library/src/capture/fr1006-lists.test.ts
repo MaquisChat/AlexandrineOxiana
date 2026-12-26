@@ -12,6 +12,7 @@ import { IndexHandle } from "../index/db.js";
 import { createIndexSink } from "../index/sink.js";
 import { createLibrary, type Library } from "../library.js";
 import type { Repo } from "../repo/index.js";
+import { decryptBytes } from "../repo/io.js";
 import { openTestRepo } from "../repo/testing.js";
 import { WorkerClient } from "../worker-client.js";
 import { createLinkCapture, type LinkCapture } from "./link-capture.js";
@@ -50,6 +51,7 @@ let tmp: string;
 let lib: Library;
 let handle: IndexHandle;
 let repo: Repo;
+let ring: KeyRing;
 let worker: ToolWorker;
 let capture: LinkCapture;
 let project: string;
@@ -57,7 +59,7 @@ const savedEnv = { PATH: process.env.PATH, FAKE_TOOL_MODE: process.env.FAKE_TOOL
 
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-fr1006-"));
-  const ring = new KeyRing();
+  ring = new KeyRing();
   const deps = { clock: () => new Date(), deviceId: "dev-A", hostname: "host-A", pid: process.pid, isPidAlive: () => true, appConfigDir: join(tmp, "config"), settleMs: 0, setInterval: () => ({}), clearInterval: () => {} };
   lib = await createLibrary(join(tmp, "Lib"), "Lib", deps);
   handle = new IndexHandle(lib.root);
@@ -107,7 +109,9 @@ const marked = async () => (await sources()).filter((sf) => sf.source.availabili
 async function newest(folder: string, kind: "snapshots" | "reports"): Promise<string> {
   const dir = join(lib.root, repo.getProject(project).folder, "profiles", folder, kind);
   const all = await Promise.all((await readdir(dir)).map(async (n) => ({ path: join(dir, n), at: (await stat(join(dir, n))).mtimeMs })));
-  return readFile(all.sort((a, b) => b.at - a.at)[0]!.path, "utf8");
+  const { path } = all.sort((a, b) => b.at - a.at)[0]!;
+  const raw = await readFile(path);
+  return (path.endsWith(".enc") ? await decryptBytes((id) => ring.get(id), raw) : raw).toString("utf8");
 }
 
 describe("what a list proves (R1168, ruling 4)", { timeout: 60_000 }, () => {
@@ -291,6 +295,38 @@ describe("a playlist is captured as itself, not as its maker's channel", { timeo
     const named = await run(walks);
     expect([named.said, named.duplicates]).toEqual([done, 0]);
     expect([await folders(), await collections()]).toEqual([[own, `youtube-${nameless.profileSourceId!}`].sort(), ["Profile: P-001", `Profile: ${nameless.profileSourceId!}`].sort()]);
+  });
+
+  it("with codes in place of names, a playlist whose maker takes a handle that is another participant's keeps its own maker's code, in its report too", async () => {
+    project = (await repo.createProject({ name: "Coded", governanceYaml: CODED_GOV, encryption: { enabled: true, passphrase: "pw" } })).project.id;
+    const other = { handle: "othermaker", displayName: "Other Maker" };
+    await site(A, { ...B, ...other });
+    const first = await run(list("PLfakeCooking01"));
+    const second = await run(list("PLfakeWalks0001"));
+    const own = `youtube-P-001-${first.profileSourceId!}`;
+    const others = `youtube-P-002-${second.profileSourceId!}`;
+    expect(await newest(others, "reports")).toContain("P-002");
+    await site({ ...A, ...other }, { ...B, ...other });
+    const again = await run(list("PLfakeCooking01"));
+    expect([again.said, again.duplicates, again.profileSourceId]).toEqual([done, 0, first.profileSourceId]);
+    expect((await readdir(join(lib.root, repo.getProject(project).folder, "profiles"))).sort()).toEqual([own, others]);
+    expect(await readdir(join(lib.root, repo.getProject(project).folder, "profiles", own, "reports"))).toHaveLength(2);
+    const report = await newest(own, "reports");
+    expect(report).toContain("P-001");
+    expect(report).not.toContain("P-002");
+  });
+
+  it("with codes in place of names, a playlist whose source is there but no folder of profiles yet (its first run was stopped in between) is captured into its own folder", async () => {
+    project = (await repo.createProject({ name: "Coded", governanceYaml: CODED_GOV, encryption: { enabled: true, passphrase: "pw" } })).project.id;
+    const url = list("PLfakeCooking01");
+    await site(A);
+    const first = await run(url);
+    expect(first.said).toEqual({ ...done, created: 2 });
+    const dir = join(lib.root, repo.getProject(project).folder, "profiles");
+    await rm(dir, { recursive: true });
+    const again = await run(url);
+    expect([again.said, again.duplicates, again.profileSourceId]).toEqual([done, 2, first.profileSourceId]);
+    expect(await readdir(dir)).toEqual([`youtube-P-001-${first.profileSourceId!}`]);
   });
 
   it("with codes in place of names, no name of a file, a folder or a collection holds the maker's name or the playlist's id; its title names only its own source, as a video's does", async () => {
