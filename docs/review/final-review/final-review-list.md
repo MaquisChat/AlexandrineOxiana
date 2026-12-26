@@ -1810,6 +1810,8 @@ Found 25 December 2026 UTC. (1) A typed date is cut to its year or dropped, thou
 
 **Ruling of the coordinator, 26 December 2026, 07:55 UTC.** (1) A date in numbers whose day and month could be exchanged gives the year only, also for people who type the month first; a two-digit year typed that way gives no date. Better less than wrong. A test shall hold the second. (2) A lasting 429 at the first question of an ordinary sync says the existing sentence "Zotero's online service answered with an error. Try again later.", as elsewhere: the old test that holds the other sentence is changed. (3) `refusedFor`: when the second question about the key ends in a 429, a 5xx or no answer, the link is not paused as a group that is gone; nothing is decided from no answer.
 
+**Ruling of the coordinator, 26 December 2026, 08:15 UTC.** To the repair helper of `wip/fr1018-zotero-online`: the uncommitted edits in the worktree are the coordinator's and carry out the ruling above. They are yours now: verify them, plant faults against them, correct them if needed, and commit them. Nobody else touches the worktree. The year of "3/4/21" is not taken from Zotero's answer: no date, as before.
+
 ### FR-1022 — Zotero, both ways: dates, authors, numbers and colleagues' names are lost without a word
 
 Found 25 December 2026 UTC with a file made by the real Zotero 10. The dates of court cases, laws and patents; the author of some videos and radio programmes, who is kept only as a contributor; most number fields and the date of access; the name of the colleague who made a highlight in a group library; the line breaks of comments. A Better BibTeX file that was left behind wins over the citation key that Zotero shows. Being repaired on `wip/fr1022-zotero-fields`.
@@ -1947,6 +1949,8 @@ Found 25 December 2026 UTC, run offline. The key goes with every question to Ope
 ### FR-1051 — A transcription ends without a word at the first damaged or joined spot, and its times can be wrong
 
 Found 25 December 2026 UTC, run with the real speech library. **Severe.** It is a possible cause of the owner's open report on Build 30, not a proven one; a recording that was cut short in copying gives the same picture, and this repair does not help there (FR-1107 (3)) (Check A: text to about 48 seconds, the speech goes on, two new tries still short). The library's reading function stops at the first damaged packet or at the joint of two joined files and takes that for the end (`services/media-worker/ao_worker/transcribe.py:207`). The transcript looks finished, and a new try ends at the same spot. The same function throws the sound's own times away. In a film whose sound starts late or has a gap, every later line plays at the wrong place. The tests use one clean sentence of 3.4 seconds. Being repaired first, on `wip/fr1051-whole-recording`.
+
+**Ruling of the coordinator, 26 December 2026, 08:15 UTC.** Joined Ogg files whose parts have different codecs are refused visibly, as before this change; they are not read on. False silence is the worse fault: where it cannot be told whether damaged packets were sound (a cover picture inside a joined MP3), no silence is put in for them. The search over the time stamps grows in step with the length of the file only, and looks for a cancel.
 
 ### FR-1052 — In a recording with two languages whole passages are missing
 
