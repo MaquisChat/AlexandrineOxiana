@@ -506,10 +506,11 @@ def test_status_0_with_files_or_without_an_error_line_stays_what_it_was(worker, 
     assert empty["status"] == "done" and empty["result"]["meta"]["files"] == []
 
 
-def test_one_refused_post_does_not_lose_the_others_of_a_list(worker, tmp_path, monkeypatch):
+def test_one_refused_post_does_not_make_a_list_incomplete(worker, tmp_path, monkeypatch):
     listed = picture_job(worker, monkeypatch, tmp_path / "c", f"[tiktok][error] {TIKTOK_POST}: Requested post not available",
                          exit_code=0, written="1.jpg.json", metadataOnly=True)
-    assert listed["status"] == "done" and len(listed["result"]["meta"]["infoJson"]) == 1
+    meta = listed["result"]["meta"]
+    assert listed["status"] == "done" and (len(meta["infoJson"]), meta["partial"], "errorCode" in meta) == (1, False, False)
 
 
 def test_after_a_slow_down_a_post_that_is_not_there_is_not_believed():
