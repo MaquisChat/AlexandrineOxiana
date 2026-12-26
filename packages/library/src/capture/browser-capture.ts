@@ -89,6 +89,9 @@ export interface BrowserCaptureResult {
   download?: CaptureOutcome;
 }
 
+/** The numbers of a post the extension may read, each only where the page gives the whole number (never "12.4K"). */
+const COUNTS = ["likes", "comments", "views", "shares"] as const;
+
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const text = (v: unknown, max: number = BROWSER_CAPTURE_LIMITS.fieldChars): string | undefined =>
   typeof v === "string" && v.trim() ? v.trim().slice(0, max) : undefined;
@@ -121,6 +124,11 @@ function validate(input: BrowserCaptureInput): { url: URL; permalink: string | u
     const v = text(e[k]);
     if (v) ex[k] = v;
   }
+  const counts = e.counts && typeof e.counts === "object" ? (e.counts as Record<string, unknown>) : {};
+  for (const k of COUNTS) {
+    const n = counts[k];
+    if (typeof n === "number" && Number.isSafeInteger(n) && n >= 0) (ex.counts ??= {})[k] = n;
+  }
   return { url, permalink, ...(png ? { png } : {}), ...(input.html ? { html: input.html } : {}), moved: input.movedInside === true, ex };
 }
 
@@ -140,6 +148,16 @@ function extensionDay(ex: ExtractedPage): string | undefined {
 function extensionAuthor(ex: ExtractedPage): Creator[] | undefined {
   if (ex.handle) return [{ handle: ex.handle, ...(ex.displayName ? { literal: ex.displayName } : {}), role: "author" }];
   return ex.displayName ? [{ literal: ex.displayName, role: "author" }] : undefined;
+}
+
+/**
+ * The numbers as the page showed them, each with the (UTC) day it was read (FR-1085): kept in the page's own record beside
+ * its provenance, since a like or a view belongs to a day. The addresses of the page's media are not kept: they end after
+ * some hours.
+ */
+function pageCounts(ex: ExtractedPage, at: string): Record<string, { value: number; on: string }> | undefined {
+  const all = Object.entries(ex.counts ?? {});
+  return all.length ? Object.fromEntries(all.map(([k, value]) => [k, { value, on: at.slice(0, 10) }])) : undefined;
 }
 
 /** The page's data as `page-dom` field evidence (only what the extension read; nothing guessed). */
@@ -381,11 +399,13 @@ async function storeBrowserPage(
       tagIds: [],
       participantIds: [],
     };
+    const counts = pageCounts(ex, at);
     const snapshot = {
       ...(conflict ? { genericPageText: false } : {}),
       // Classification can erase a suffix such as /liked_by/. Retain the refusal, never the raw address.
       ...(c.platform === "instagram" && c.kind === "post" && v.permalink !== c.postId ? { instagramPermalink: false } : {}),
       ...(v.moved && !social ? { movedInside: true } : {}),
+      ...(counts ? { pageCounts: counts } : {}),
     };
     const provenance: Provenance = {
       captureMethod: "browser_capture",

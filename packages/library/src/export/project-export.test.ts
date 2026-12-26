@@ -726,3 +726,23 @@ describe("R379 (FR-A14, I4): no absolute path leaves the computer in an open-for
     expect(checked).toBeGreaterThanOrEqual(5);
   });
 });
+
+it("the numbers a page showed go into the export with the page's own record, and nowhere else (FR-1085)", async () => {
+  const platformSnapshot = { pageCounts: { likes: { value: 987654, on: "2026-11-10" } } };
+  for (const gov of [OPEN_GOV, PSEUDO_GOV]) {
+    const p = await makeProject(kit, gov, gov === PSEUDO_GOV);
+    const draft: SourceDraft = {
+      projectIds: [p.id], type: "social-post", title: { variants: [{ lang: "en", kind: "original", value: "Herons" }] }, creators: [{ literal: "@maria.cocina", handle: "@maria.cocina", role: "uploader" }],
+      identifiers: { platform: "tiktok" }, caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [],
+    };
+    await kit.repo.createSource(p.id, draft, [], {
+      provenance: { captureMethod: "manual_upload", capturedAt: kit.clock.now.toISOString(), tool: { name: "t", version: "1" }, platformSnapshot, fileHashes: {}, legal: { status: "consented", basis: "consent" }, identifiable: gov === PSEUDO_GOV },
+    });
+    const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+    const holding: string[] = [];
+    for (const n of await walk(r.path)) if ((await stat(join(r.path, n))).isFile() && (await readFile(join(r.path, n), "utf8")).includes("987654")) holding.push(n);
+    expect(holding).toHaveLength(1);
+    expect(holding[0]).toMatch(/\/source\.json$/);
+    expect(JSON.parse(await readFile(join(r.path, holding[0]!), "utf8")).source.provenance.platformSnapshot).toEqual(platformSnapshot);
+  }
+});

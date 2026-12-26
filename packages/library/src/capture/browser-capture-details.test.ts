@@ -490,3 +490,31 @@ it("a post without a handle has the shown channel name as its author, in the sou
   expect(await save({ handle: "coastlab.example", displayName: "Coast Lab Example" })).toEqual([both, [both]]);
   expect(await save({})).toEqual([[], []]);
 });
+
+describe("the numbers a page showed (FR-1085)", () => {
+  const save = async (extracted: Record<string, unknown>, url = "https://www.tiktok.com/@riverwatch.example/video/7300000000000000001") => {
+    const p = await makeProject(kit, GOV);
+    const r = await captureBrowserPage(kit.repo, p.id, { url, screenshotPng: PNG, extracted });
+    return kit.repo.getSource(p.id, r.sourceId);
+  };
+
+  it("are kept with the capture, each with its day; the addresses of the media are not", async () => {
+    const sf = await save({ caption: "Herons", counts: { likes: 1204, comments: 0, views: 48213, shares: 1050 }, mediaUrls: ["https://media.example/ends-in-hours.jpg"] });
+    const on = "2026-11-10"; // the kit's clock
+    expect(sf.source.provenance.platformSnapshot).toEqual({ pageCounts: { likes: { value: 1204, on }, comments: { value: 0, on }, views: { value: 48213, on }, shares: { value: 1050, on } } });
+    expect(JSON.stringify(sf)).not.toContain("ends-in-hours");
+    // They decide nothing: the same details are checked as without them.
+    expect(sf.verification).toEqual((await save({ caption: "Herons" })).verification);
+  });
+
+  it("anything that is no whole number is left out, and nothing is noted when no number is left", async () => {
+    const sf = await save({ caption: "Herons", counts: { likes: "12.4K", comments: -1, views: 1.5, shares: 7, saves: 3 } });
+    expect(sf.source.provenance.platformSnapshot).toEqual({ pageCounts: { shares: { value: 7, on: "2026-11-10" } } });
+    for (const counts of [{ likes: null }, "many", null, undefined]) expect((await save({ caption: "Herons", counts })).source.provenance.platformSnapshot).toBeUndefined();
+  });
+
+  it("stand beside the refusal an Instagram address may carry", async () => {
+    const sf = await save({ caption: "Herons", counts: { likes: 3 } }, "https://www.instagram.com/p/C0FAKEPOST1/liked_by/");
+    expect(sf.source.provenance.platformSnapshot).toEqual({ instagramPermalink: false, pageCounts: { likes: { value: 3, on: "2026-11-10" } } });
+  });
+});
