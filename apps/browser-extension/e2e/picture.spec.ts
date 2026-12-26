@@ -258,6 +258,7 @@ for (const [name, path, markup] of [
       ["transform", "position:fixed;top:50%;left:50%;transform:translate(-50%,-50%)"],
       ["translate", "position:fixed;top:50%;left:50%;translate:-50% calc(-50% + 10px)"],
       ["relative", "position:relative;top:50%;margin:auto;transform:translateY(-50%)"],
+      ["enlarged", "position:fixed;top:50%;left:50%;transform:translate(-50%,-50%) scale(1.25)"],
     ] as const
   ).map(([how, css]) => [`a window in the page, centred by its own height (${how})`, `/centred-${how}`, `<style>html,body{height:100%;margin:0;background:#fff} main{${css};width:900px;max-height:80vh;overflow:auto}</style><main>${LONG_TEXT}</main>`] as const),
 ] as const) {
@@ -285,7 +286,7 @@ for (const [name, path, markup] of [
     expect(height).toBeGreaterThan(2500);
     const end = at(columns[0]!, "10,200,30");
     expect(end).toHaveLength(1);
-    expect(end[0]![1]! - end[0]![0]!).toBe(40);
+    expect(Math.abs(end[0]![1]! - end[0]![0]! - (path === "/centred-enlarged" ? 50 : 40))).toBeLessThanOrEqual(path === "/centred-enlarged" ? 1 : 0);
     expect(end[0]![1]).toBeGreaterThan(height - 100); // the last line stands at the picture's end
     // The open dialog and its shade stand over the first screen, once.
     if (path === "/held") expect(at(columns[1]!, "200,20,20").map(([a, b]) => b! - a!)).toEqual([100]);
@@ -311,24 +312,42 @@ test("what a page undoes itself during the picture stays undone: a body released
   await page.close();
 });
 
-test("a chat that loads earlier messages at its top: the text is in the picture, and the reader stays at the same message (FR-1079)", async () => {
-  const lines = Array.from({ length: 60 }, (_, i) => `<p style="background:rgb(${i},77,77)">Message ${i}</p>`).join("");
+const MESSAGES = Array.from({ length: 60 }, (_, i) => `<p style="background:rgb(${i},77,77)">Message ${i}</p>`);
+const MARK = `<div id="s" style="height:10px"></div>`;
+for (const [name, path, markup, top, where] of [
+  ["nothing above them", "/chat", MARK + MESSAGES.join(""), 10, "afterend"],
+  ["a sticky day heading above them", "/chat-day", `<h2>Monday</h2>${MARK}${MESSAGES.join("")}`, 50, "afterend"],
+  ["a line above them that says so", "/chat-line", `<p>Loading earlier messages</p>${MARK}${MESSAGES.join("")}`, 60, "afterend"],
+  ["the newest first in the document, shown from the bottom up", "/chat-reverse", [...MESSAGES].reverse().join("") + MARK, 10, "beforebegin"],
+] as const) test(`a chat that loads earlier messages at its top: the text is in the picture, and the reader stays at the same message: ${name} (FR-1079)`, async () => {
   serve(
-    "/chat",
-    `<!doctype html><title>Chat</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}#c{height:100vh;overflow-y:auto}p{margin:0;height:50px}</style><div id="c"><div id="s" style="height:10px"></div>${lines}</div>
-    <script>const c=document.querySelector("#c"),s=document.querySelector("#s");c.scrollTop=1500;let k=0;
-    new IntersectionObserver(()=>{(function more(){const r=s.getBoundingClientRect();if(r.bottom<0||c.scrollTop>300||k>=1000)return;for(let i=0;i<10;i++)s.insertAdjacentHTML("afterend",'<p class="old">Earlier '+k+++'</p>');setTimeout(more,200)})()}).observe(s)</script>`,
+    path,
+    `<!doctype html><title>Chat</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}#c{height:100vh;overflow-y:auto}p{margin:0;height:50px;flex:none}h2{margin:0;height:40px;position:sticky;top:0;background:#fff}${path === "/chat-reverse" ? "#c{display:flex;flex-direction:column-reverse}#s{flex:none}" : ""}</style><div id="c">${markup}</div>
+    <script>const c=document.querySelector("#c"),s=document.querySelector("#s");c.scrollTop=${path === "/chat-reverse" ? H - 1510 : 1500};let k=0;
+    new IntersectionObserver(()=>{(function more(){const r=s.getBoundingClientRect();if(r.bottom<0||c.scrollTop>300||k>=1000)return;for(let i=0;i<10;i++)s.insertAdjacentHTML("${where}",'<p class="old">Earlier '+k+++'</p>');setTimeout(more,200)})()}).observe(s)</script>`,
   );
-  const page = await open(`${SITE}/chat`);
+  const page = await open(`${SITE}${path}`);
   await page.waitForTimeout(300);
   const seen = () => page.evaluate(() => { const el = document.elementFromPoint(300, 300)!; return [el.textContent, Math.round(el.getBoundingClientRect().top), document.querySelector("#c")!.getAttribute("style")]; });
   const before = await seen();
-  const { height, columns } = await read(await capture(`${SITE}/chat`), 640);
+  const { height, columns } = await read(await capture(`${SITE}${path}`), 640);
   expect(await page.evaluate(() => document.querySelectorAll(".old").length)).toBeGreaterThan(0); // it did load some
   expect(await seen()).toEqual(before);
   expect(await page.evaluate(() => document.querySelectorAll(".old[style]").length)).toBe(0);
-  expect(height).toBe(3010);
-  for (let i = 0; i < 60; i++) expect(at(columns[0]!, `${i},77,77`), `message ${i}`).toEqual([[10 + 50 * i, 60 + 50 * i]]);
+  expect(height).toBe(3000 + top);
+  for (let i = 0; i < 60; i++) expect(at(columns[0]!, `${i},77,77`), `message ${i}`).toEqual([[top + 50 * i, top + 50 + 50 * i]]);
+  await page.close();
+});
+
+test("text that the page puts in the place of another part of its text stays in the picture (FR-1079)", async () => {
+  serve(
+    "/replaced",
+    `<!doctype html><title>Replaced</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}main{height:100vh;overflow-y:auto}</style><main>${Array.from({ length: 6 }, (_, i) => `${words(20)}<div class="later" data-i="${i}" style="height:300px"></div>`).join("")}${words(20)}</main>
+    <script>const o=new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting){o.unobserve(e.target);e.target.insertAdjacentHTML("afterend",'<section style="height:310px;background:rgb('+e.target.dataset.i+',90,90)">Section</section>');e.target.remove()}});document.querySelectorAll(".later").forEach(d=>o.observe(d))</script>`,
+  );
+  const page = await open(`${SITE}/replaced`);
+  const { columns } = await read(await capture(`${SITE}/replaced`), 1000);
+  for (let i = 0; i < 6; i++) expect(at(columns[0]!, `${i},90,90`).map(([a, b]) => b! - a!), `section ${i}`).toEqual([310]);
   await page.close();
 });
 
@@ -349,18 +368,19 @@ test("a list beside the text that follows the reader is put back to its place (F
   await page.close();
 });
 
-test("the field the person types in keeps the focus, and the page's own transitions do not run (FR-1079)", async () => {
+const BAR = `<style>header{position:fixed;top:0;left:0;width:100%;height:60px;background:rgb(200,9,9);z-index:2}</style><header style="top:0;"><input id="q" style="background:rgb(9,9,200);width:400px;height:40px"></header>`;
+for (const inside of ["the page", "a component"]) test(`the field the person types in keeps the focus: one in a bar of ${inside}; and the page's own transitions do not run (FR-1079)`, async () => {
   serve(
     "/focus",
-    `<!doctype html><title>Focus</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}#app{display:flex;flex-direction:column;height:100vh}header{position:fixed;top:0;left:0;width:100%;height:60px;background:rgb(200,9,9);z-index:2}main{flex:1 1 0;min-height:0;overflow-y:auto;transition:all .6s}</style>
-    <div id="app"><header style="top:0;"><input id="q" style="background:rgb(9,9,200);width:400px;height:40px"></header><main>${LONG_TEXT}</main></div>
+    `<!doctype html><title>Focus</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}#app{display:flex;flex-direction:column;height:100vh}main{flex:1 1 0;min-height:0;overflow-y:auto;transition:all .6s}</style>
+    <div id="app">${inside === "the page" ? BAR : `<x-bar><template shadowrootmode="open">${BAR}</template></x-bar>`}<main>${LONG_TEXT}</main></div>
     <script>window.seen=[];for(const t of ["blur","focusout","focus","transitionrun"])document.addEventListener(t,(e)=>seen.push(t+" "+e.target.localName+" "+(e.propertyName||"")),true)</script>`,
   );
   const page = await ctx.newPage(); // not by open(): the style attributes stay as they are written here
   await page.goto(`${SITE}/focus`);
   await page.bringToFront();
   await page.evaluate(() => {
-    const q = document.querySelector<HTMLInputElement>("#q")!;
+    const q = (document.querySelector("x-bar")?.shadowRoot ?? document).querySelector<HTMLInputElement>("#q")!;
     q.value = "typed words";
     q.focus();
     q.setSelectionRange(2, 5);
@@ -371,8 +391,8 @@ test("the field the person types in keeps the focus, and the page's own transiti
   await page.waitForTimeout(200);
   expect(
     await page.evaluate(() => {
-      const q = document.querySelector<HTMLInputElement>("#q")!;
-      return { on: document.activeElement?.id, chosen: [q.selectionStart, q.selectionEnd], seen: (window as unknown as { seen: string[] }).seen };
+      const q = (document.querySelector("x-bar")?.shadowRoot ?? document).querySelector<HTMLInputElement>("#q")!;
+      return { on: (document.querySelector("x-bar")?.shadowRoot ?? document).activeElement?.id, chosen: [q.selectionStart, q.selectionEnd], seen: (window as unknown as { seen: string[] }).seen };
     }),
   ).toEqual({ on: "q", chosen: [2, 5], seen: [] });
   expect(height).toBeGreaterThan(2500);
@@ -457,22 +477,28 @@ for (const on of ["html", "body"]) {
   });
 }
 
-test("an article that grows while its pictures arrive is photographed to its end, every part once (FR-1086)", async () => {
+const FIGURE = `const f=document.createElement("figure");f.append(i);f.insertAdjacentHTML("beforeend","<figcaption>The estuary</figcaption>");e.target.replaceWith(f)`;
+for (const [name, path, put] of [
+  ["put into places kept for them", "/article", "e.target.append(i)"],
+  ["put in the place of others", "/article-replaced", "e.target.replaceWith(i)"],
+  ["put in the place of others with their captions", "/article-figures", FIGURE],
+  ["put before what marks their places, with their captions, in a box of its own", "/article-box", FIGURE.replace("replaceWith", "before")],
+] as const) test(`an article that grows while its pictures arrive is photographed to its end, every part once: ${name} (FR-1086)`, async () => {
   const svg = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="800" height="500"><rect width="800" height="500" fill="rgb(200,30,30)"/></svg>`);
   for (let i = 0; i < 12; i++) serve(`/late-${i}.svg`, { type: "image/svg+xml", body: svg, after: 700 });
   const part = (i: number) => `<h2 style="margin:0;height:40px;background:rgb(${i},100,200)">Part</h2>${words(45)}`;
   // Half of them fetched by the browser when the reader comes near, half put in by the page itself; no sizes given.
   const picture = (i: number) => (i % 2 ? `<img loading="lazy" style="display:block" src="/late-${i}.svg">` : `<div class="later" data-src="/late-${i}.svg"></div>`);
   serve(
-    "/article",
-    `<!doctype html><title>Article</title><style>body{margin:0;width:800px;background:#fff}</style>${Array.from({ length: 12 }, (_, i) => part(i) + picture(i)).join("")}<div style="height:50px;background:rgb(10,200,30)"></div>
-    <script>const o=new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting){o.unobserve(e.target);const i=new Image();i.style.display="block";i.src=e.target.dataset.src;e.target.append(i)}},{rootMargin:"300px"});document.querySelectorAll(".later").forEach(d=>o.observe(d))</script>`,
+    path,
+    `<!doctype html><title>Article</title><style>body{margin:0;width:800px;background:#fff}${path === "/article-box" ? "html,body{height:100%;overflow:hidden}main{height:100vh;overflow-y:auto;scrollbar-width:none}" : ""}</style><main>${Array.from({ length: 12 }, (_, i) => part(i) + picture(i)).join("")}<div style="height:50px;background:rgb(10,200,30)"></div></main>
+    <script>const o=new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting){o.unobserve(e.target);const i=new Image();i.style.display="block";i.src=e.target.dataset.src;${put}}},{rootMargin:"300px"});document.querySelectorAll(".later").forEach(d=>o.observe(d))</script>`,
   );
-  const page = await open(`${SITE}/article`);
+  const page = await open(`${SITE}${path}`);
   const first = await page.evaluate(() => document.documentElement.scrollHeight);
-  const { height, columns } = await read(await capture(`${SITE}/article`), 790);
+  const { height, columns } = await read(await capture(`${SITE}${path}`), 790);
   const column = columns[0]!;
-  expect(height).toBe(first + 12 * 500);
+  if (path === "/article") expect(height).toBe(first + 12 * 500);
   expect(at(column, "10,200,30")).toEqual([[height - 50, height]]);
   for (let i = 0; i < 12; i++) expect(at(column, `${i},100,200`).map(([a, b]) => b! - a!), `part ${i + 1}`).toEqual([40]);
   expect(at(column, "200,30,30").map(([a, b]) => b! - a!)).toEqual(Array.from({ length: 12 }, () => 500));
@@ -497,17 +523,18 @@ test("a feed that adds entries as it is scrolled gives the picture of the page a
 });
 
 const PICTURE_ENTRY = `<img style="display:block;height:300px" src="/entry.svg">`;
-for (const [name, path, added] of [
+for (const [name, path, added, before] of [
   ["entries of text", "/feed-text", "<article>Entry</article>".repeat(4)],
   ["pictures alone", "/feed-pictures", PICTURE_ENTRY.repeat(4)],
   ["one picture with the next article's text", "/feed-next", PICTURE_ENTRY + "<p>The next article</p>".repeat(4)],
-] as const) {
+  ["pictures alone, before its last line", "/feed-before", PICTURE_ENTRY.repeat(4), true],
+] as Array<[string, string, string, true?]>) {
   test(`a feed that adds to its page at every scroll is not followed: ${name} (FR-1086)`, async () => {
     serve("/entry.svg", { type: "image/svg+xml", body: Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300"><rect width="300" height="300" fill="rgb(9,9,9)"/></svg>`) });
     serve(
       path,
       `<!doctype html><title>Feed</title><style>body{margin:0;background:#fff} article,p{height:300px;margin:0}</style><main>${"<article>Entry</article>".repeat(10)}</main>
-      <script>const add=${JSON.stringify(added)};let n=0;addEventListener("scroll",()=>{if(n++<${path === "/feed-next" ? 1 : 50})document.querySelector("main").insertAdjacentHTML("beforeend",add)})</script>`,
+      <script>const add=${JSON.stringify(added)};let n=0;addEventListener("scroll",()=>{if(n++<${path === "/feed-next" ? 1 : 50})document.querySelector("main")${before ? `.lastElementChild.insertAdjacentHTML("beforebegin",add)` : `.insertAdjacentHTML("beforeend",add)`}})</script>`,
     );
     const page = await open(SITE + path);
     expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBe(3000);

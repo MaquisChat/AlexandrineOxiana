@@ -203,6 +203,17 @@ it("what the page itself replaces or removes during the screenshot does not come
   vi.restoreAllMocks();
 });
 
+it("a value that the page writes over the screenshot's own stays, also when the screenshot changes it once more", () => {
+  const { api, heading } = headingInScreenshot("position: fixed; visibility: visible");
+  api.screenshotHideFixed();
+  heading.style.visibility = "collapse";
+  api.screenshotHideFixed();
+  expect(heading.style.visibility).toBe("hidden");
+  api.screenshotRestore();
+  expect(heading.style.visibility).toBe("collapse");
+  vi.restoreAllMocks();
+});
+
 it("a style attribute is put back letter by letter, as the page wrote it", () => {
   const { api, before, heading } = headingInScreenshot("position:sticky;top:0;");
   expect(heading.style.position).toBe("relative");

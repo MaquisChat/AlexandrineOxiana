@@ -121,7 +121,9 @@ export interface ScrolledTo {
 
 const heightOf = (el: Element): number => el.getBoundingClientRect().height;
 const PICTURE = /^(?:img|picture|video|iframe|embed|object)$/;
-const hasText = (node: Node): boolean => /\S/.test(Reflect.get(Node.prototype, "textContent", node) as string);
+const lettersIn = (node: Node): number => (Reflect.get(Node.prototype, "textContent", node) as string).replace(/\s+/g, "").length;
+/** A picture (or frame) by itself, or in a wrapper that holds no words but a figure's caption. */
+const isPicture = (el: Element): boolean => PICTURE.test(nameOf(el)) || (!!el.querySelector("img, video, iframe, embed, object") && (nameOf(el) === "figure" || !lettersIn(el)));
 
 /** One element's own style before and after the capture's changes, to put it back exactly. */
 interface Changed {
@@ -151,8 +153,8 @@ export class PageScroller {
   /** Where the boxes inside the page were scrolled to, and what stood at the top of each, how far down. */
   private scrolled: Array<{ el: Element; left: number; top: number; seen?: { el: Element; top: number } }> = [];
   private firstHeight = 0;
-  /** The place in the page and the height, at the start, of all that stood in the page then. */
-  private readonly atStart = new WeakMap<Element, { top: number; height: number }>();
+  /** The place in the page (NaN: not shown), the height and the element around it, at the start, of all that stood in the page then. */
+  private readonly atStart = new Map<Element, { top: number; height: number; place: Element | null }>();
   private waitLeft = PICTURES_WAIT_MS;
   private earlier: MutationObserver | undefined;
   private over = false;
@@ -168,7 +170,7 @@ export class PageScroller {
       if (this.body && !/^(?:none)?$/.test(this.css(this.body).scrollSnapType)) this.put(this.body, { "scroll-snap-type": "none" });
       this.liftBox();
       this.unstick();
-      for (const el of shownElements(this.root)) this.atStart.set(el, { top: this.topOf(el), height: heightOf(el) });
+      for (const el of shownElements(this.root)) this.atStart.set(el, { top: el.getClientRects().length ? this.topOf(el) : NaN, height: heightOf(el), place: around(el) });
       this.firstHeight = this.fullHeight();
     } catch (e) {
       this.restore();
@@ -351,45 +353,102 @@ export class PageScroller {
 
   /**
    * A chat loads earlier messages when the top of its box comes into view, as it does in the picture. They are not shown
-   * until the picture is taken: they would push out of it the text that stood there. Called before the browser paints.
+   * until the picture is taken: they would push out of it the text that stood there. Told by where they stand, not by
+   * their order in the document (a chat can be built from the bottom up): added text that pushes down more of the text
+   * that was there than stands above it. Text put in the place of a part that was taken away stays, unless it is the
+   * first. Called before the browser paints.
    */
   private holdBack(records: MutationRecord[]): void {
     for (const parent of new Set(records.map((r) => r.target as Element))) {
       if (!this.atStart.has(parent)) continue;
-      const children = Array.from(childrenOf(parent)).filter((n): n is Element => typeOf(n) === 1);
-      const first = children.findIndex((el) => this.atStart.has(el) && hasText(el));
-      if (first < 1 || this.topOf(children[first]!) <= this.atStart.get(children[first]!)!.top + 1) continue;
-      const added = children.slice(0, first).filter((el) => !this.atStart.has(el));
-      if (added.some(hasText)) for (const el of added) this.put(el, { display: "none" });
+      const replaces = records.some((r) => r.target === parent && Array.from(r.removedNodes).some((n) => this.atStart.has(n as Element)));
+      const added: Element[] = [];
+      const shown: Array<{ el: Element; top: number; before?: { top: number }; letters: number }> = [];
+      let below = 0;
+      for (const node of Array.from(childrenOf(parent))) {
+        if (typeOf(node) !== 1) continue;
+        const el = node as Element;
+        const { display, position } = this.css(el);
+        const before = this.atStart.get(el);
+        if (display === "none") {
+          if (!before && this.changed.has(el)) added.push(el); // held back already
+        } else if (!/^(?:absolute|fixed)$/.test(position)) {
+          const top = this.topOf(el);
+          const letters = before ? lettersIn(el) : 0;
+          if (before && top > before.top + 1) below += letters;
+          shown.push({ el, top, before, letters });
+        }
+      }
+      let above = 0;
+      for (const { el, top, before, letters } of shown.sort((a, b) => a.top - b.top)) {
+        if (before) {
+          above += letters;
+          if (top > before.top + 1) below -= letters;
+        } else if (below > above && !(above && replaces)) added.push(el);
+      }
+      if (added.some((el) => lettersIn(el) && !isPicture(el))) for (const el of added) this.put(el, { display: "none" });
     }
   }
 
   /**
    * The height of the page now, as far as it grew by pictures (and frames) of its own that have arrived since the start:
-   * by those that stood in it then, and by one that is all that was put into a place that did. What else makes a page
-   * longer while it is scrolled is new content that the scrolling asked for, such as a feed's next entries; it does not
-   * count, so the picture of a feed ends where its page ended.
+   * by those that stood in it then, and by those that were put into it, one at a place or one for each element that they
+   * replace. What else makes a page longer while it is scrolled is new content that the scrolling asked for, such as a
+   * feed's next entries; it does not count, so the picture of a feed ends where its page ended.
    */
   private ownHeight(): number {
     const now = this.fullHeight();
     if (now <= this.firstHeight) return now;
     let grown = 0;
-    const added = new Map<Element, Element[]>();
+    const within = new Map<Element, Element[]>();
+    const added = new Set<Element>();
+    const places = new Map<Element, Element[]>();
     for (const el of shownElements(this.root)) {
+      const place = around(el);
+      if (place && !within.get(place)?.push(el)) within.set(place, [el]);
       const before = this.atStart.get(el);
       if (before) {
         if (PICTURE.test(nameOf(el)) && nameOf(el) !== "picture") grown += Math.max(0, heightOf(el) - before.height);
+      } else if (place && this.atStart.has(place)) {
+        const picture = nameOf(place) === "picture" ? place : el;
+        added.add(picture);
+        places.set(around(picture)!, []);
+      }
+    }
+    if (places.size) for (const [el, { place }] of this.atStart) if (place) places.get(place)?.push(el);
+    for (const [place, stood] of places) grown += this.grownWithin(place, within.get(place)!, stood, added);
+    return Math.min(now, this.firstHeight + Math.ceil(grown));
+  }
+
+  /**
+   * By how much the pictures among `added` have moved apart what stood around them in `place`: `now` is what stands in it,
+   * `stood` what stood in it at the start.
+   */
+  private grownWithin(place: Element, now: Element[], stood: Element[], added: Set<Element>): number {
+    const start = (el: Element) => this.atStart.get(el)!;
+    let grown = 0;
+    let above: Element | undefined;
+    let between: Element[] = [];
+    for (const el of [...now, undefined]) {
+      if (el && !el.getClientRects().length) continue;
+      if (el && added.has(el)) {
+        between.push(el);
         continue;
       }
-      let place = around(el);
-      if (!place || !this.atStart.has(place)) continue;
-      if (nameOf(place) === "picture") place = around(place)!;
-      if (!added.get(place)?.push(el)) added.set(place, [el]);
+      if (el && Number.isNaN(start(el).top)) continue;
+      if (between.length && between.every(isPicture)) {
+        const gone = stood.slice(above ? stood.indexOf(above) + 1 : 0, el ? stood.indexOf(el) : undefined).filter((e) => !now.includes(e)).length;
+        if (between.length <= Math.max(1, gone)) {
+          const gap = (top: (of: Element) => number, height: (of: Element) => number) =>
+            (el ? top(el) : top(place) + height(place)) - (above ? top(above) + height(above) : top(place));
+          const more = gap((of) => this.topOf(of), heightOf) - gap((of) => start(of).top, (of) => start(of).height);
+          if (more > 0) grown += more;
+        }
+      }
+      between = [];
+      above = el;
     }
-    for (const [place, els] of added) {
-      if (els.length === 1 && PICTURE.test(nameOf(els[0]!))) grown += Math.max(0, heightOf(place) - this.atStart.get(place)!.height);
-    }
-    return Math.min(now, this.firstHeight + Math.ceil(grown));
+    return grown;
   }
 
   restore(): void {
@@ -420,6 +479,7 @@ export class PageScroller {
     // Read first: Chromium does not remove an attribute that it has not written out yet.
     for (const c of all) if (c.attribute === null && c.el.getAttribute("style") === "") c.el.removeAttribute("style");
     this.changed.clear();
+    this.atStart.clear();
     for (const { el, left, top, seen } of this.scrolled) {
       el.scrollTo({ left, top, behavior: "instant" });
       // Where the page has put more above it meanwhile, the reader still stands at the same text.
