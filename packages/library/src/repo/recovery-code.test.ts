@@ -502,6 +502,18 @@ describe("a new code another computer issued is still being put in place (fault 
     expect((await audit(pid)).at(-1)!.action).toBe("key.recovery-activated");
   });
 
+  it("the computer that issued it was replaced long ago: this one, alone now, finishes it and says that the code was not shown", async () => {
+    const pid = await stopped("recovery-mid-activate");
+    await asOther(1);
+    await repo.unlockProject(pid, PASS);
+    await repo.createTag(pid, "harbour");
+    expect(await exists(stagingPath(pid))).toBe(true);
+    await asOther(24 * 40);
+    expect(await unshown(pid)).toBe(true);
+    expect(await exists(stagingPath(pid))).toBe(false);
+    expect((await audit(pid)).at(-1)!.action).toBe("key.recovery-activated");
+  });
+
   it("the waiting file came first: nothing is done for a day, then as before", async () => {
     const pid = await stopped("recovery-before-activate");
     const [staged, active, log] = [await readFile(stagingPath(pid)), await keyFileBytes(pid), await audit(pid)];
