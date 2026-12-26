@@ -452,6 +452,7 @@ describe("FR-1142: a backup is removed as unfinished only when that is certain",
     seams.failAuditAppendFor = undefined;
     expect(unrecorded.integrityWarnings.map((w) => w.kind)).toContain("truncated");
     expect(await events(f.p, "audit.anchor-mismatch")).toEqual([]);
+    expect(await listBackups(unrecorded, f.p.id)).toEqual([]); // settles what is pending, as every backup operation does
     expect(await backupFiles()).toEqual(f.files);
     // Recorded at the next opening; at the one after it, nothing but that entry tells of it.
     for (let i = 0; i < 2; i++) {
@@ -466,8 +467,9 @@ describe("FR-1142: a backup is removed as unfinished only when that is certain",
   it("a log that had lost its end before the backup began: an unfinished one is still cleared", async () => {
     const p = await makeProject(kit, OPEN_GOV, false, "Sure");
     const log = join(kit.lib.root, ...p.folder.split("/"), "audit", "0001.jsonl");
-    await backupProject(kit.repo, p.id);
-    await writeFile(log, (await readFile(log, "utf8")).replace(/[^\n]*\n$/u, ""));
+    for (let i = 0; i < 3; i++) await backupProject(kit.repo, p.id);
+    // So many lines that the new backup begins below the end recorded before the loss.
+    await writeFile(log, (await readFile(log, "utf8")).replace(/(?:[^\n]*\n){6}$/u, ""));
     await kit.reopen();
     expect(await events(p, "audit.anchor-mismatch")).toHaveLength(1);
     const before = await backupFiles();
@@ -476,6 +478,19 @@ describe("FR-1142: a backup is removed as unfinished only when that is certain",
     await expect(backupProject(kit.repo, p.id)).rejects.toBeInstanceOf(SimulatedCrash);
     await kit.reopen();
     expect(await backupFiles()).toEqual(before);
+    expect(await pending()).toEqual([]);
+  });
+
+  it("a log found changed that still holds the end recorded for it: an unfinished backup is cleared, also with entries after its archive was made", async () => {
+    const p = await makeProject(kit, OPEN_GOV, false, "Sure");
+    backupSeams.beforeCommit = async () => void (await addSource(kit, p, { title: "Meanwhile" }));
+    backupSeams.crashAt = "before-commit";
+    await expect(backupProject(kit.repo, p.id)).rejects.toBeInstanceOf(SimulatedCrash);
+    const log = join(kit.lib.root, ...p.folder.split("/"), "audit", "0001.jsonl");
+    await damage(log, "first");
+    await kit.reopen();
+    expect(await readFile(log, "utf8")).toContain('"action":"audit.anchor-mismatch"');
+    expect(await backupFiles()).toEqual([]);
     expect(await pending()).toEqual([]);
   });
 
