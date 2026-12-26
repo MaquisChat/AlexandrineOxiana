@@ -427,6 +427,9 @@ def build_ytdlp_args(url: str, out: str, params: dict, js_runtime: str | None = 
     # One post is asked for: an address that names a list as well (`watch?v=…&list=…`) gives its one video, and one filmed
     # with several cameras one view (FR-1026). A post that holds several videos keeps them all.
     args.append("--flat-playlist" if params.get("flatList") else "--no-playlist")
+    if _on_tiktok(url) and not params.get("flatList"):
+        # A short link may lead to a whole profile. No post of TikTok's is a list: of a list only its own info JSON comes.
+        args += ["--playlist-items", "0"]
     if params.get("maxItems"):
         args += ["--playlist-end", str(int(params["maxItems"]))]
     if params.get("dateAfter"):

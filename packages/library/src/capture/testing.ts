@@ -102,6 +102,7 @@ export function ytdlpArgs(url: string, out: string, p: Record<string, unknown>, 
   ];
   if (p.archiveFile) args.push("--download-archive", String(p.archiveFile));
   args.push(p.flatList ? "--flat-playlist" : "--no-playlist");
+  if (onTikTok(url) && !p.flatList) args.push("--playlist-items", "0");
   if (p.maxItems) args.push("--playlist-end", String(Math.trunc(Number(p.maxItems))));
   if (p.dateAfter) args.push("--dateafter", String(p.dateAfter));
   if (p.dateBefore) args.push("--datebefore", String(p.dateBefore));

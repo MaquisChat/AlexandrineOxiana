@@ -193,6 +193,15 @@ def test_a_link_to_one_video_of_a_list_is_that_one_video(worker, tmp_path, param
     assert not [n for n in _names(job) if not n.startswith("abc123.")]
 
 
+def test_nothing_of_a_tiktok_list_is_downloaded_but_its_details():
+    """FR-1026: a short link may lead to a whole profile. An Instagram post is a list to the tool when it has several videos."""
+    for url in ("https://vm.tiktok.com/ZMabc/", "https://www.tiktok.com/@someone/video/7000000000000000001"):
+        args = build_ytdlp_args(url, "/out", {})
+        assert args[args.index("--playlist-items") + 1] == "0"
+    assert "--playlist-items" not in build_ytdlp_args("https://www.tiktok.com/@someone", "/out", {"flatList": True})
+    assert "--playlist-items" not in build_ytdlp_args("https://www.instagram.com/reel/post9/", "/out", {})
+
+
 def test_gallery_dl_via_env_binary(worker, tmp_path, monkeypatch):
     from conftest import FAKE_BIN
 

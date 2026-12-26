@@ -228,6 +228,12 @@ function picturePost(address: unknown): ClassifiedUrl | undefined {
   return c.platform === "tiktok" && c.kind === "carousel" ? c : undefined;
 }
 
+/** One Instagram story, by an address of a kind that `toolFor` gives to the picture tool; undefined for anything else (FR-1026). */
+function pictureStory(c: ClassifiedUrl): ClassifiedUrl | undefined {
+  const one = c.platform === "instagram" && c.kind === "unknown" && /^\/stories\/[^/]+\/\d+/.test(new URL(c.canonicalUrl).pathname);
+  return one ? { ...c, kind: "story-highlight" } : undefined;
+}
+
 /** Of a post with several parts the video tool writes details of every part and of the post itself: the post's are the ones to read (FR-1030). */
 function detailsOfPost(details: Array<Record<string, unknown> | undefined>, c: ClassifiedUrl): Record<string, unknown> | undefined {
   return details.find((d) => d && d.id === c.postId) ?? details.find((d) => d?._type === "playlist") ?? details[0];
@@ -560,7 +566,7 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
     let existing = c.postId ? await findExisting(projectId, platform, c.postId) : undefined;
     if (existing && !opts.refreshIfExists) return { url, status: "duplicate", sourceId: existing };
 
-    /** The same link once more: what it leads to is a picture post of TikTok, so the picture tool is asked, by the post's own address (FR-1027). */
+    /** The same link once more: what it leads to is a picture post of TikTok (by the post's own address, FR-1027) or a picture story, so the picture tool is asked. */
     const withPictureTool = (post: ClassifiedUrl) => captureOne(projectId, url, post, opts, item, control, { identifiable, ...(legalBasis ? { legalBasis } : {}) });
 
     const root = repoLibrary(repo).root;
@@ -590,6 +596,8 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       const tool = (toolName === "gallery-dl" ? "gallery-dl" : "yt-dlp") as CaptureTool;
       const details = await Promise.all((tool === "yt-dlp" ? infoFiles : infoFiles.slice(0, 1)).map((f) => readJson(f, result.encrypted, projectId)));
       const raw = detailsOfPost(details, c);
+      // A short link of TikTok's that leads to a whole profile, or to a sound: no post (FR-1026).
+      if (tool === "yt-dlp" && platform === "tiktok" && raw?._type === "playlist") return failed(url, "UNSUPPORTED_URL");
       // FR-848: the raw info has been read for the last time (into memory); every info file leaves the work folder now,
       // read or not, and whether it could be read or not.
       await dropStoredCopies({ root, projectId, work, paths: infoFiles });
@@ -618,7 +626,11 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
           return await withPictureTool(post);
         }
       }
-      if (!raw && files.length === 0) return failed(url, partialCode ?? "NOTHING_SAVED");
+      if (!raw && files.length === 0) {
+        // A story that is a picture gives the video tool nothing, and no error.
+        const story = tool === "yt-dlp" && !partialCode ? pictureStory(c) : undefined;
+        return story ? await withPictureTool(story) : failed(url, partialCode ?? "NOTHING_SAVED");
+      }
 
       // 6. Draft, evidence, verification.
       const at = repoClock(repo)().toISOString();

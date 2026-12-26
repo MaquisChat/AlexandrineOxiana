@@ -5,7 +5,7 @@
 // noready (the platform offers picture and sound apart, and no file ready-made).
 // FAKE_REFUSED_CAPTIONS: names of captions, comma-separated, or "translated" (the machine translations): refused with 429.
 // FAKE_FIXTURE names the fixture for links without one of their own (short links; `tiktok-pictures.info.json`: a picture post; a film
-// that must be paid, for which the real tool goes to the trailer). The fixture is the tests/fixtures/capture/*.info.json whose "id" appears in the URL.
+// that must be paid, for which the real tool goes to the trailer; `profile`: a short link that leads to a whole TikTok profile). The fixture is the tests/fixtures/capture/*.info.json whose "id" appears in the URL.
 // FAKE_ARGV_FILE (optional) receives the arguments as JSON (FAKE_ARGV_LOG: appended, one line per run); those of a run by
 // a details file (--load-info-json) go to `<that file>.caption`.
 import { appendFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -228,9 +228,9 @@ function profileRun(prof) {
 const known = readdirSync(fixtures).filter((n) => n.endsWith(".info.json")).sort().map((f) => JSON.parse(readFileSync(join(fixtures, f), "utf8")));
 // A list of videos, all of which the real tool takes: a page of YouTube that is neither a video nor a clip (a search, a feed,
 // a hashtag, the home page, a channel's name), a sound or hashtag of TikTok, and a YouTube video's address that names a list
-// too unless --no-playlist is given. The list's own details file is written first, then each video as a post of its own.
+// too unless --no-playlist is given. (A channel that is to be listed is one of FAKE_PROFILE_FILE's, above.) The list's own details file is written first, then each video as a post of its own.
 const { hostname, pathname, search } = new URL(url);
-const list =
+const list = args.includes("--flat-playlist") ? undefined :
   (/youtube\.com$/.test(hostname) && !/^\/(watch|shorts|clip|live|embed|v|e)\b/.test(pathname)) || (/tiktok\.com$/.test(hostname) && /^\/(music|sticker|tag)\//.test(pathname))
     ? { id: "a-page-of-videos", title: "A page of many people's videos" }
     : /[?&]list=/.test(search) && !args.includes("--no-playlist")
@@ -242,6 +242,16 @@ if (list) {
   process.exit(0);
 }
 
+// Instagram's stories are asked for by one address each; of a story that is a picture this tool finds nothing, and ends well.
+if (/^\/stories\/(?!highlights\/)[^/]+\/\d+/.test(pathname) && !/\.info\.json$/.test(process.env.FAKE_FIXTURE ?? "")) {
+  console.error("WARNING: Extractor instagram:story returned nothing");
+  process.exit(0);
+}
+if (process.env.FAKE_FIXTURE === "profile") {
+  writeFileSync(join(out, "MS4wFAKE.info.json"), JSON.stringify({ _type: "playlist", id: "MS4wFAKE", title: "fake.dancer", webpage_url: "https://www.tiktok.com/@fake.dancer", extractor_key: "TikTokUser" }));
+  if (!args.includes("--playlist-items")) for (const j of known.filter((x) => x.extractor === "TikTok")) savePost(j);
+  process.exit(0);
+}
 let info = known.find((j) => url.includes(String(j.id)));
 if (!info && process.env.FAKE_FIXTURE) {
   // A short link: the tool follows it.

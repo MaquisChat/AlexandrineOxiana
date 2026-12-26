@@ -35,6 +35,7 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     for (const [quality, f] of Object.entries({ best: "b/bv*+ba", "1080p": "b/bv*+ba", "720p": "b/bv*+ba", audio: "b/ba", ready: "b" })) {
       const args = ytdlpArgs("https://vm.tiktok.com/ZMabc/", "/out", { quality }, true);
       expect([quality, after(args, "-f"), args.includes("-x")]).toEqual([quality, f, quality === "audio"]);
+      expect(after(args, "--playlist-items")).toBe("0"); // test_nothing_of_a_tiktok_list_is_downloaded_but_its_details
     }
     const a = ytdlpArgs("https://x.test/p", "/out", { quality: "720p" }, true);
     expect(a.indexOf("-f")).toBeLessThan(a.indexOf("--"));

@@ -560,6 +560,41 @@ describe("FR-1026: one link, one post", () => {
     expect(JSON.parse(await readFile(join(lib.root, kept[1]!.path), "utf8"))).toMatchObject({ id: "aoTest00001" });
   });
 
+  it("a TikTok short link that leads to a whole profile is no post: refused, and none of its videos is downloaded", async () => {
+    process.env.FAKE_FIXTURE = "profile";
+    const p = await project();
+    const listed: unknown[] = [];
+    const submit = client.submit.bind(client);
+    vi.spyOn(client, "submit").mockImplementation(async (...args) => {
+      const r = await submit(...args);
+      listed.push(r.meta.files);
+      return r;
+    });
+    const url = "https://vm.tiktok.com/ZMfake789/";
+    expect(await capture.captureUrl(p.id, url, { transcribe: false })).toEqual({
+      url, status: "failed", errorCode: "UNSUPPORTED_URL", reason: "This link is not a YouTube, Instagram or TikTok post, so the downloader cannot capture it.",
+    });
+    expect(listed).toEqual([[]]);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
+  it("a story that is a picture is asked of the picture tool, by the same address; a story that is a video is not", async () => {
+    const story = "https://www.instagram.com/stories/fake.photographer/3100000000000000001/";
+    const asked = () => worker.submitted.map((j) => [j.params.tool, j.input]);
+    process.env.FAKE_FIXTURE = "instagram-carousel.json";
+    const p = await project();
+    const out = await capture.captureUrl(p.id, story, { transcribe: false });
+    expect(out).toMatchObject({ status: "created" });
+    expect(asked()).toEqual([["yt-dlp", story], ["gallery-dl", story]]);
+    const sf = await repo.getSource(p.id, out.sourceId!);
+    expect(sf.source.provenance).toMatchObject({ originalUrl: story, tool: { name: "gallery-dl" } });
+    expect(fileOf(sf, "image").length).toBeGreaterThan(0);
+    worker.submitted.length = 0;
+    process.env.FAKE_FIXTURE = "instagram-reel.info.json";
+    expect(await capture.captureUrl(p.id, story, { transcribe: false })).toMatchObject({ status: "created" });
+    expect(asked()).toEqual([["yt-dlp", story]]);
+  });
+
   it.each([
     "https://www.youtube.com/results?search_query=market+dance", "https://www.youtube.com/feed/trending", "https://www.youtube.com/hashtag/market", "https://www.youtube.com/",
     "https://www.tiktok.com/tag/market", "https://www.instagram.com/explore/tags/market/", "https://www.instagram.com/reels/audio/123456/",
