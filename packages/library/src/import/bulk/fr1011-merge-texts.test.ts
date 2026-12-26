@@ -461,6 +461,52 @@ describe("a review merge carries over what was made from the files (FR-1011)", (
     expect(after.source).toMatchObject({ participantIds: [w.people.direct], sessionId: w.session });
   });
 
+  it.each(["transcript", "note"] as const)("undo keeps the link to a person while an edited %s of the merge stays for another import", async (what) => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const person = (await kit.repo.createParticipant(p.id, {})).id;
+    const own = await plain(p, [["film.mp4", "film"]]);
+    for (const [batch, participantIds] of [[BATCH, [person]], [BATCH2, []]] as Array<[string, string[]]>) {
+      const r = await waiting(p, [["film.mp4", "film"]], { participantIds }, { batch, annotations: (id, assets) => [imported("zotero:BOTH0002", id, assets[0]!.id, "both imports have it")] });
+      await transcribed(p, r.source.id, r.assets[0]!.id);
+      await batchOf(p, r.source.id, batch);
+      await mergeInto(p, r.source.id, own.source.id);
+    }
+    const t = await kit.repo.getSource(p.id, own.source.id);
+    if (what === "transcript") await addTranscriptVersion(kit.repo, p.id, own.source.id, { text: EDITED, format: "vtt", basedOn: transcriptVersions(t).find((a) => a.path.includes(".vtt"))!.id });
+    else await kit.repo.updateAnnotation(p.id, own.source.id, t.annotations[0]!.id, { body: "about this person" });
+    await undoBatch(kit.repo, p.id, BATCH);
+    expect((await kit.repo.getSource(p.id, own.source.id)).source.participantIds).toEqual([person]);
+  });
+
+  it("undo takes the link to a person off when nothing of the merge was changed, also while its texts stay for another import", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const person = (await kit.repo.createParticipant(p.id, {})).id;
+    const own = await plain(p, [["film.mp4", "film"]]);
+    for (const [batch, participantIds] of [[BATCH, [person]], [BATCH2, []]] as Array<[string, string[]]>) {
+      const r = await waiting(p, [["film.mp4", "film"]], { participantIds }, { batch });
+      const [vtt] = await transcribed(p, r.source.id, r.assets[0]!.id);
+      await addTranscriptVersion(kit.repo, p.id, r.source.id, { text: EDITED, format: "vtt", basedOn: vtt!.id }); // both imports' own
+      await batchOf(p, r.source.id, batch);
+      await mergeInto(p, r.source.id, own.source.id);
+    }
+    await undoBatch(kit.repo, p.id, BATCH);
+    expect((await kit.repo.getSource(p.id, own.source.id)).source.participantIds).toEqual([]);
+  });
+
+  it("undo keeps an edit of a carried edit with every version behind it", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const own = await plain(p, [["film.mp4", "film"]]);
+    const r = await waiting(p, [["film.mp4", "film"]]);
+    const [vtt] = await transcribed(p, r.source.id, r.assets[0]!.id);
+    const carried = await addTranscriptVersion(kit.repo, p.id, r.source.id, { text: EDITED, format: "vtt", basedOn: vtt!.id });
+    await batchOf(p, r.source.id);
+    const t = await mergeInto(p, r.source.id, own.source.id);
+    expect(t.assets).toHaveLength(4);
+    const mine = await addTranscriptVersion(kit.repo, p.id, own.source.id, { text: EDITED.replace("old", "new"), format: "vtt", basedOn: t.assets.find((a) => a.sha256 === carried.sha256)!.id });
+    await undoBatch(kit.repo, p.id, BATCH);
+    expect((await kit.repo.getSource(p.id, own.source.id)).assets.map((a) => a.id)).toEqual([...t.assets.map((a) => a.id), mine.id]);
+  });
+
   it("undo leaves another session the person chose since", async () => {
     const w = await world();
     await merge(w);
@@ -709,6 +755,41 @@ describe("a review merge carries over what was made from the files (FR-1011)", (
     expect((await kit.repo.getSource(p.id, own.source.id)).pendingProxies).toEqual(t.pendingProxies);
     await undoBatch(kit.repo, p.id, BATCH2);
     expect(settled(await kit.repo.getSource(p.id, own.source.id))).toEqual(settled(own));
+  });
+
+  it("text recognition that waits for a file left to another import is left too", () => {
+    const parts = { assetIds: [], annotationIds: [], deletedKeys: [], participantIds: [], sessionIds: [], tagIds: [], jobIds: [], reviewIds: [] };
+    const rec = { addedAssetIds: ["scan", "mine"], filled: [], addedEvidence: [], addedJobIds: ["ocr-scan", "ocr-mine", "proxy-scan"] };
+    const job = (id: string, assetId: string) => ({ id, assetId }) as never;
+    const r = shareOut(rec, BATCH, [{ batchId: BATCH2, undone: false, merge: { addedAssetIds: [], filled: [], addedEvidence: [], found: { ...parts, assetIds: ["scan"] } } }], {
+      pendingOcr: [job("ocr-scan", "scan"), job("ocr-mine", "mine")],
+      pendingProxies: [job("proxy-scan", "scan")],
+    });
+    expect(r.rec).toMatchObject({ addedAssetIds: ["mine"], addedJobIds: ["ocr-mine"] });
+    expect(r.left).toMatchObject({ assetIds: ["scan"], forBatches: [BATCH2] });
+  });
+
+  it("an undo cut short, and an import merged before it runs again: what is left is noted for that import too", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const own = await plain(p, [["o.pdf", "%PDF-1.4 o"]]);
+    const add = async (batch: string) => {
+      const r = await waiting(p, [["talk.mp4", "film"]], {}, { batch });
+      await batchOf(p, r.source.id, batch);
+      await mergeInto(p, r.source.id, own.source.id);
+    };
+    await add(BATCH);
+    await add(BATCH2);
+    seams.crashAt = "before-marker-delete";
+    await expect(undoBatch(kit.repo, p.id, BATCH)).rejects.toBeInstanceOf(SimulatedCrash);
+    seams.crashAt = undefined;
+    await kit.reopen();
+    await add(BATCH3);
+    await undoBatch(kit.repo, p.id, BATCH);
+    expect((await journalOf(p)).filter((e) => e.merge?.left).at(-1)!.merge!.left!.forBatches.sort()).toEqual([BATCH2, BATCH3]);
+    await undoBatch(kit.repo, p.id, BATCH2);
+    expect((await kit.repo.getSource(p.id, own.source.id)).assets).toHaveLength(2);
+    await undoBatch(kit.repo, p.id, BATCH3);
+    expect((await kit.repo.getSource(p.id, own.source.id)).assets).toEqual(own.assets);
   });
 
   it("a viewing copy two imports wait for, of a file the target has itself, waits until both are undone", async () => {

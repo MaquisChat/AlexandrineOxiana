@@ -175,7 +175,7 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
         const now = await ops.readSource(e.mergedInto!);
         // FR-1011: read inside the change, so a merge decided while this undo runs is seen.
         const shared = shareOut(e.merge!, batchId, await others(e.mergedInto!), now);
-        const r = revertMerge(now, shared.rec, ops.tx.at, ops.tx.actor, (id) => undone.has(id));
+        const r = revertMerge(now, shared.rec, ops.tx.at, ops.tx.actor, (id) => undone.has(id), shared.left);
         for (const a of r.removed) await ops.trashAssetFile(a);
         for (const path of r.kept) kept.push({ kind: "field", id: path, sourceId: e.mergedInto!, reason: "changed after the import; kept" });
         // Z6 (R177 c): a conflict this batch raised and the undo took off: its pending capture entry is resolved

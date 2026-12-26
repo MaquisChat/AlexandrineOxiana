@@ -274,6 +274,8 @@ export function revertMerge(
   actor: string,
   /** Z5 (R224 b): whether a batch is undone (a mark it made is then never put back). Default: none is. */
   undone: (batchId: string) => boolean = () => false,
+  /** FR-1011: what the merge brought and another import that stands needs (`shareOut`): it stays, as an edit of it does. */
+  left?: MergeRecord["left"],
 ): {
   next: SourceFile;
   removed: Asset[];
@@ -304,7 +306,8 @@ export function revertMerge(
   for (const a of cur.assets) if (a.derivation?.parents.some((p) => ids.has(p))) ids.add(a.id);
   const carriedStays =
     cur.assets.some((a) => brought.has(a.id) && !ids.has(a.id)) ||
-    cur.annotations.some((a) => rec.addedAnnotationIds?.includes(a.id) && rec.carriedAnnotations?.[a.id] !== undefined && annotationHash(a) !== rec.carriedAnnotations[a.id]);
+    cur.assets.some((a) => !ids.has(a.id) && typeof a.derivation?.params.basedOn === "string" && left?.assetIds.includes(a.derivation.params.basedOn) && !left.assetIds.includes(a.id)) ||
+    cur.annotations.some((a) => (rec.addedAnnotationIds?.includes(a.id) || left?.annotationIds.includes(a.id)) && rec.carriedAnnotations?.[a.id] !== undefined && annotationHash(a) !== rec.carriedAnnotations[a.id]);
   const removed = cur.assets.filter((a) => ids.has(a.id));
   const jobsOff = new Set(rec.addedJobIds ?? []);
   const pendingLeft = (cur.pendingProxies ?? []).filter((j) => !ids.has(j.assetId) && !jobsOff.has(j.id));
