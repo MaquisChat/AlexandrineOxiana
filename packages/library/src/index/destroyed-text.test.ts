@@ -128,15 +128,15 @@ describe("FR-833: a destruction with derived files clears the destroyed text fro
     expect(found("harbour")).toEqual([sf.source.id]);
   });
 
-  it("two originals with an OCR text each: the newest text destroyed, the remaining live text is indexed in its place", async () => {
+  it("two originals with an OCR text each: the newest text destroyed, the remaining live text stays indexed", async () => {
     const p = await makeProject(kit, GOV(false));
     const sf = await rawSource(p, 2);
     const [o1, o2] = sf.assets;
     await derived(p, sf, "ocr-text", "txt", "older brantlewick page", o1!.id, "2026-11-10T09:00:00.000Z");
     await derived(p, sf, "ocr-text", "txt", "newest skelvorn page", o2!.id, "2026-11-10T10:00:00.000Z");
-    // Only the newest text of a kind is indexed: before, the index held the second text alone.
+    // The newest text of each original is indexed (FR-1011): before, the index held both.
     expect(found("skelvorn")).toEqual([sf.source.id]);
-    expect(found("brantlewick")).toEqual([]);
+    expect(found("brantlewick")).toEqual([sf.source.id]);
     await destroyRaw(kit.repo, p.id, [o2!.id], "tester", { includeDerived: true });
     expect(found("skelvorn")).toEqual([]);
     expect(found("brantlewick")).toEqual([sf.source.id]);
