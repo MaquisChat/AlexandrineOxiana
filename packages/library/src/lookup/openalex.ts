@@ -13,7 +13,7 @@ interface OpenAlexWork {
   type?: string | null;
   authorships?: Array<{ author?: { display_name?: string | null } | null; raw_author_name?: string | null }> | null;
   biblio?: { volume?: string | null; issue?: string | null; first_page?: string | null; last_page?: string | null } | null;
-  primary_location?: { source?: { display_name?: string | null; host_organization_name?: string | null } | null } | null;
+  primary_location?: { source?: { display_name?: string | null; host_organization_name?: string | null; issn_l?: string | null; issn?: string[] | null } | null } | null;
 }
 
 const TYPES: Record<string, SourceType> = {
@@ -43,6 +43,7 @@ export function mapOpenAlex(w: OpenAlexWork): LookupResult | null {
   const first = b?.first_page?.trim();
   const last = b?.last_page?.trim();
   const page = first && last && last !== first ? `${first}–${last}` : first || undefined;
+  const issn = source?.issn_l ?? source?.issn?.[0];
   return {
     title,
     creators,
@@ -52,7 +53,7 @@ export function mapOpenAlex(w: OpenAlexWork): LookupResult | null {
     ...(source?.host_organization_name ? { publisher: clean(source.host_organization_name) } : {}),
     // An own property only: a kind such as "constructor" or "__proto__" is "other" (R271 M1).
     type: typeof w.type === "string" && Object.hasOwn(TYPES, w.type) ? TYPES[w.type]! : "other",
-    identifiers: doi ? { doi } : {},
+    identifiers: { ...(doi ? { doi } : {}), ...(issn ? { issn } : {}) },
     provider: "openalex",
   };
 }

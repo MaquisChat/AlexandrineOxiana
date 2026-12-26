@@ -34,7 +34,7 @@ import { isSensitive, providerAllowed, stopOf, type LookupContext, type LookupRe
 import { mapCrossref } from "../lookup/crossref.js";
 import { LookupHttpError, retryAfterMs, type GetOptions, type HttpClient, type RateLimitAnswer } from "../lookup/http.js";
 import { mapOpenAlex } from "../lookup/openalex.js";
-import type { WorkCandidate } from "./candidates.js";
+import { ISSN_MAX, WORK_DETAIL_MAX, detailsOf, type WorkCandidate } from "./candidates.js";
 import { elicitAsk } from "./elicit.js";
 import { FIND_DOI_MAX } from "./types.js";
 import { cleanText, parseReference, segmentTokens, segmentsOf, tokensOf, type Reference, type Segment } from "./reference.js";
@@ -65,7 +65,12 @@ export const STOP_WORDS: ReadonlySet<string> = new Set(["and", "et", "al", "by",
 /** Parts of a family name that do not identify it on their own ("de" Beauvoir, "van" Gennep). */
 const PARTICLES: ReadonlySet<string> = new Set(["de", "da", "di", "du", "del", "della", "der", "den", "des", "van", "von", "la", "le", "y", "bin", "ibn", "al", "el", "ten", "ter"]);
 
-const CROSSREF_SELECT = "DOI,title,subtitle,author,editor,issued,type,container-title,publisher,ISBN";
+/**
+ * What Crossref is asked for, by its own names (FR-1038): only names on its published list, which
+ * tests/crossref-double.ts holds. One other name gets the whole search refused (HTTP 400).
+ */
+const CROSSREF_SELECT =
+  "DOI,title,subtitle,author,editor,issued,published-print,approved,type,container-title,volume,issue,page,article-number,ISSN,publisher,publisher-location,ISBN";
 
 /** Percent-encodes every character outside the URL-unreserved set (so the URL parser changes nothing). */
 const enc = (s: string) => encodeURIComponent(s).replace(/[!'()*]/gu, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
@@ -213,6 +218,7 @@ function crossrefItem(v: unknown): CrossrefWorkIn | null {
     ? [(v.issued["date-parts"][0] as unknown[]).slice(0, 3).map((n) => (typeof n === "number" ? n : null))]
     : undefined;
   const isbn = Array.isArray(v.ISBN) ? v.ISBN.slice(0, ISBN_MAX).filter((s): s is string => typeof s === "string" && s.length <= 40) : undefined;
+  const issn = Array.isArray(v.ISSN) ? v.ISSN.slice(0, 5).filter((s): s is string => typeof s === "string" && s.length <= ISSN_MAX) : undefined;
   return defined({
     DOI: short(v.DOI, DOI_MAX),
     type: short(v.type, 60),
@@ -223,11 +229,16 @@ function crossrefItem(v: unknown): CrossrefWorkIn | null {
     issued: issued ? { "date-parts": issued } : undefined,
     "container-title": container ? [container] : undefined,
     publisher: str(v.publisher),
+    volume: short(v.volume, WORK_DETAIL_MAX.volume),
+    issue: short(v.issue, WORK_DETAIL_MAX.issue),
+    page: short(v.page, WORK_DETAIL_MAX.page),
+    "article-number": short(v["article-number"], WORK_DETAIL_MAX.page),
     ISBN: isbn,
+    ISSN: issn,
   });
 }
 
-/** One OpenAlex result reduced to the fields mapOpenAlex reads (no biblio), each bounded. */
+/** One OpenAlex result reduced to the fields mapOpenAlex reads, each bounded. */
 function openAlexItem(v: unknown): OpenAlexWorkIn | null {
   if (!isRecord(v)) return null;
   const authorships = Array.isArray(v.authorships)
@@ -236,6 +247,7 @@ function openAlexItem(v: unknown): OpenAlexWorkIn | null {
       )
     : undefined;
   const source = isRecord(v.primary_location) && isRecord(v.primary_location.source) ? v.primary_location.source : undefined;
+  const b = isRecord(v.biblio) ? v.biblio : undefined;
   return defined({
     doi: short(v.doi, DOI_MAX),
     title: str(v.title),
@@ -244,7 +256,17 @@ function openAlexItem(v: unknown): OpenAlexWorkIn | null {
     publication_year: typeof v.publication_year === "number" && Number.isInteger(v.publication_year) ? v.publication_year : undefined,
     type: short(v.type, 60),
     authorships,
-    primary_location: source ? { source: { display_name: str(source.display_name) ?? null, host_organization_name: str(source.host_organization_name) ?? null } } : undefined,
+    biblio: b
+      ? {
+          volume: short(b.volume, WORK_DETAIL_MAX.volume) ?? null,
+          issue: short(b.issue, WORK_DETAIL_MAX.issue) ?? null,
+          first_page: short(b.first_page, WORK_DETAIL_MAX.page) ?? null,
+          last_page: short(b.last_page, WORK_DETAIL_MAX.page) ?? null,
+        }
+      : undefined,
+    primary_location: source
+      ? { source: { display_name: str(source.display_name) ?? null, host_organization_name: str(source.host_organization_name) ?? null, issn_l: short(source.issn_l, ISSN_MAX) ?? null } }
+      : undefined,
   });
 }
 
@@ -274,6 +296,7 @@ function toCandidate(r: LookupResult, provider: SearchSource): WorkCandidate | n
   const isbn = (r.identifiers.isbn ?? []).slice(0, ISBN_MAX);
   const container = r.container ? cut(cleanText(r.container), CONTAINER_MAX) : "";
   const publisher = r.publisher ? cut(cleanText(r.publisher), FIND_NAME_MAX) : "";
+  const issn = r.identifiers.issn;
   return {
     id: "",
     title,
@@ -282,7 +305,8 @@ function toCandidate(r: LookupResult, provider: SearchSource): WorkCandidate | n
     type: r.type,
     ...(container ? { container } : {}),
     ...(publisher ? { publisher } : {}),
-    identifiers: { ...(doi ? { doi } : {}), ...(isbn.length ? { isbn } : {}) },
+    ...detailsOf(r),
+    identifiers: { ...(doi ? { doi } : {}), ...(isbn.length ? { isbn } : {}), ...(issn && issn.length <= ISSN_MAX ? { issn } : {}) },
     providers: [provider],
   };
 }
@@ -334,11 +358,12 @@ export async function fetchItems(ctx: LookupContext, url: string, opts: GetOptio
 const crossrefItems = (json: unknown) => (isRecord(json) && isRecord(json.message) && Array.isArray(json.message.items) ? json.message.items : null);
 const openAlexResults = (json: unknown) => (isRecord(json) && Array.isArray(json.results) ? json.results : null);
 
+/** The key's "works-2" (FR-1038): an answer kept from before volume, pages and ISSN were asked for is not used again. */
 async function askCrossref(ref: Reference, ctx: LookupContext): Promise<Asked> {
   if (!providerAllowed(ctx, "crossref")) return { found: [] };
   let items: unknown[] | null;
   try {
-    items = await fetchItems(ctx, crossrefSearchUrl(ref.text), { cacheKey: `find:crossref:works:${ref.text}`, ttlDays: SEARCH_TTL_DAYS, sensitive: isSensitive(ctx) }, crossrefItems);
+    items = await fetchItems(ctx, crossrefSearchUrl(ref.text), { cacheKey: `find:crossref:works-2:${ref.text}`, ttlDays: SEARCH_TTL_DAYS, sensitive: isSensitive(ctx) }, crossrefItems);
   } catch (e) {
     return e instanceof BadAnswer ? badShape(ctx, "crossref") : failed(ctx, "crossref", e);
   }
@@ -452,6 +477,7 @@ function merge(a: WorkCandidate, b: WorkCandidate): WorkCandidate {
   const issued = a.issued ?? b.issued;
   const container = a.container ?? b.container;
   const publisher = a.publisher ?? b.publisher;
+  const issn = a.identifiers.issn ?? b.identifiers.issn;
   return {
     ...a,
     creators: a.creators.length ? a.creators : b.creators,
@@ -459,7 +485,9 @@ function merge(a: WorkCandidate, b: WorkCandidate): WorkCandidate {
     type: a.type === "other" ? b.type : a.type,
     ...(container ? { container } : {}),
     ...(publisher ? { publisher } : {}),
-    identifiers: { ...(doi ? { doi } : {}), ...(isbn.length ? { isbn } : {}) },
+    ...detailsOf(b),
+    ...detailsOf(a),
+    identifiers: { ...(doi ? { doi } : {}), ...(isbn.length ? { isbn } : {}), ...(issn ? { issn } : {}) },
     providers: [...new Set([...a.providers, ...b.providers])],
   };
 }

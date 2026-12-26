@@ -196,7 +196,7 @@ describe("elicitSearch", () => {
 });
 
 describe("Elicit in the search", () => {
-  const crPath = (text: string) => `/works?query.bibliographic=${enc(text)}&rows=5&select=DOI,title,subtitle,author,editor,issued,type,container-title,publisher,ISBN`;
+  const crPath = (text: string) => `/works?query.bibliographic=${enc(text)}&rows=5&select=DOI,title,subtitle,author,editor,issued,published-print,approved,type,container-title,volume,issue,page,article-number,ISSN,publisher,publisher-location,ISBN`;
 
   it("its candidates join the others through the merge; a candidate only Elicit gave is offered, never sure (decideMatch unchanged)", async () => {
     agent.get("https://api.crossref.org").intercept({ path: crPath(LINE), method: "GET" }).reply(200, fixture("crossref-empty.json"), JSON_H);

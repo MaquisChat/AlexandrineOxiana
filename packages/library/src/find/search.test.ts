@@ -10,10 +10,12 @@ import { Agent, MockAgent } from "undici";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_CONCURRENCY, HttpClient, LookupHttpError, USER_AGENT } from "../lookup/http.js";
 import type { LookupContext } from "../lookup/context.js";
+import { CROSSREF_SELECT_FIELDS, crossrefSearchAnswer } from "../../tests/crossref-double.js";
 import type { WorkCandidate } from "./candidates.js";
 import { parseReference, type Reference } from "./reference.js";
 import {
   FIND_MAX_CANDIDATES,
+  crossrefSearchUrl,
   decideMatch,
   openAlexSearchPausedUntil,
   scoreCandidate,
@@ -24,7 +26,7 @@ import {
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "../../tests/fixtures/find");
 const fixture = (n: string) => readFileSync(join(FIX, n), "utf8");
 const JSON_HEADERS = { headers: { "content-type": "application/json" } };
-const SELECT = "DOI,title,subtitle,author,editor,issued,type,container-title,publisher,ISBN";
+const SELECT = "DOI,title,subtitle,author,editor,issued,published-print,approved,type,container-title,volume,issue,page,article-number,ISSN,publisher,publisher-location,ISBN";
 
 const crPath = (text: string) => `/works?query.bibliographic=${encodeURIComponent(text)}&rows=5&select=${SELECT}`;
 const oaPath = (text: string) => `/works?search=${encodeURIComponent(text)}&per-page=5`;
@@ -79,7 +81,18 @@ function answer(origin: string, path: string, body: string, status = 200, header
       return { statusCode: status, data: body, responseOptions: { headers: { "content-type": "application/json", ...headers } } };
     });
 }
-const crossref = (text: string, file: string) => answer("https://api.crossref.org", crPath(text), fixture(file));
+/** Crossref's search for `text` when it knows `body`: it answers as the service does, with the fields asked for only (FR-1038). */
+function crossrefSays(text: string, body: unknown) {
+  const origin = "https://api.crossref.org";
+  agent
+    .get(origin)
+    .intercept({ path: (p) => p.startsWith("/works?") && new URL(p, origin).searchParams.get("query.bibliographic") === text, method: "GET" })
+    .reply((opts) => {
+      seen.push({ origin, path: opts.path, headers: headersOf(opts.headers) });
+      return { ...crossrefSearchAnswer(opts.path, body), responseOptions: JSON_HEADERS };
+    });
+}
+const crossref = (text: string, file: string) => crossrefSays(text, JSON.parse(fixture(file)));
 const openalex = (text: string, file: string) => answer("https://api.openalex.org", oaPath(text), fixture(file));
 
 function ref(line: string): Reference {
@@ -570,6 +583,111 @@ describe("what is sent, and to whom", () => {
     const r = await search("?!", ctx(client()));
     expect(r).toEqual({ candidates: [], notes: [] });
     expect(seen).toEqual([]);
+  });
+});
+
+describe("where an article stands: volume, issue, pages, ISSN (FR-1038)", () => {
+  const LINE = "Okafor, Taste and Social Standing in Upland Villages 2019";
+  /** The whole record, as the service holds it (the journal and the people are made up). */
+  const ARTICLE = {
+    DOI: "10.5555/ao.find.taste.2019",
+    type: "journal-article",
+    title: ["Taste and Social Standing in Upland Villages"],
+    author: [{ given: "Amara", family: "Okafor", sequence: "first", affiliation: [] }],
+    issued: { "date-parts": [[2019, 5]] },
+    "container-title": ["Journal of Upland Studies"],
+    publisher: "Fixture University Press",
+    volume: "12",
+    issue: "3",
+    page: "201-219",
+    ISSN: ["2378-0231", "2378-024X"],
+    "is-referenced-by-count": 4,
+  };
+  const oaArticle = (over: Record<string, unknown> = {}) => ({
+    id: "https://openalex.org/W2000000019",
+    doi: "https://doi.org/10.5555/ao.find.taste.2019",
+    title: "Taste and Social Standing in Upland Villages",
+    publication_date: "2019-05-06",
+    publication_year: 2019,
+    type: "article",
+    authorships: [{ author: { display_name: "Amara Okafor" } }],
+    biblio: { volume: "12", issue: "3", first_page: "201", last_page: "219" },
+    primary_location: { source: { display_name: "Journal of Upland Studies", type: "journal", issn_l: "2378-0231", issn: ["2378-0231", "2378-024X"], host_organization_name: "Fixture University Press" } },
+    ...over,
+  });
+  const openalexSays = (text: string, ...results: unknown[]) => answer("https://api.openalex.org", oaPath(text), JSON.stringify({ meta: { count: results.length }, results }));
+
+  it("Crossref is asked only for fields on its published list: with one other name it refuses the whole search", async () => {
+    const asked = new URL(crossrefSearchUrl("x")).searchParams.get("select")!.split(",");
+    expect(asked.filter((f) => !CROSSREF_SELECT_FIELDS.has(f))).toEqual([]);
+    expect(new Set(asked).size).toBe(asked.length);
+    expect(asked).toEqual(expect.arrayContaining(["volume", "issue", "page", "article-number", "ISSN"]));
+    // Names that Crossref's records hold but its list does not.
+    for (const f of ["edition-number", "language", "institution"]) expect(CROSSREF_SELECT_FIELDS.has(f)).toBe(false);
+    // The stand-in refuses as the service does.
+    expect(crossrefSearchAnswer("/works?query.bibliographic=x&select=DOI,edition-number", { message: { items: [ARTICLE] } }).statusCode).toBe(400);
+    expect(JSON.parse(crossrefSearchAnswer("/works?query.bibliographic=x&select=DOI,volume", { message: { items: [ARTICLE] } }).data)).toEqual({ message: { items: [{ DOI: ARTICLE.DOI, volume: "12" }] } });
+  });
+
+  it("an article from Crossref keeps its volume, issue, pages and ISSN", async () => {
+    crossrefSays(LINE, { message: { items: [ARTICLE] } });
+    const { candidates, notes: n } = await search(LINE, ctx(client()), ["crossref"]);
+    expect(n).toEqual([]);
+    expect(candidates[0]).toMatchObject({ container: "Journal of Upland Studies", volume: "12", issue: "3", page: "201-219", identifiers: { doi: ARTICLE.DOI, issn: "2378-0231" } });
+  });
+
+  it("an article that has a number in place of pages keeps the number; where it has both, the pages", async () => {
+    const { page: _p, ...noPages } = ARTICLE;
+    crossrefSays(LINE, { message: { items: [{ ...noPages, "article-number": "2378023119" }] } });
+    const { candidates } = await search(LINE, ctx(client()), ["crossref"]);
+    expect(candidates[0]!.page).toBe("2378023119");
+    await rm(join(tmp, "Lib"), { recursive: true, force: true });
+    crossrefSays(LINE, { message: { items: [{ ...ARTICLE, "article-number": "2378023119" }] } });
+    expect((await search(LINE, ctx(client()), ["crossref"])).candidates[0]!.page).toBe("201-219");
+  });
+
+  it("OpenAlex's volume, issue and pages serve where Crossref has none; Crossref's own win", async () => {
+    // OpenAlex alone.
+    openalexSays(LINE, oaArticle());
+    const alone = await search(LINE, ctx(client()), ["openalex"]);
+    expect(alone.candidates[0]).toMatchObject({ container: "Journal of Upland Studies", volume: "12", issue: "3", page: "201–219", identifiers: { issn: "2378-0231" } });
+    // Crossref's record without them: the gaps are filled.
+    await rm(join(tmp, "Lib"), { recursive: true, force: true });
+    const { volume: _v, issue: _i, page: _p, ...bare } = ARTICLE;
+    crossrefSays(LINE, { message: { items: [bare] } });
+    openalexSays(LINE, oaArticle());
+    const filled = await search(LINE, ctx(client()));
+    expect(filled.candidates).toHaveLength(1);
+    expect(filled.candidates[0]).toMatchObject({ providers: ["crossref", "openalex"], volume: "12", issue: "3", page: "201–219", identifiers: { issn: "2378-0231" } });
+    // Both have them: Crossref's stay.
+    await rm(join(tmp, "Lib"), { recursive: true, force: true });
+    crossrefSays(LINE, { message: { items: [ARTICLE] } });
+    openalexSays(LINE, oaArticle({ biblio: { volume: "99", issue: "9", first_page: "9", last_page: "10" } }));
+    expect((await search(LINE, ctx(client()))).candidates[0]).toMatchObject({ volume: "12", issue: "3", page: "201-219" });
+  });
+
+  it("an answer kept from before these fields were asked for is not used again", async () => {
+    // What an earlier version kept for a week: the same words, asked with the shorter list.
+    const old = "DOI,title,subtitle,author,editor,issued,type,container-title,publisher,ISBN";
+    const http = client();
+    const { volume: _v, issue: _i, page: _p, ISSN: _s, ...short } = ARTICLE;
+    answer("https://api.crossref.org", `/works?query.bibliographic=${encodeURIComponent(LINE)}&rows=5&select=${old}`, JSON.stringify({ message: { items: [short] } }));
+    await http.getText(`https://api.crossref.org/works?query.bibliographic=${encodeURIComponent(LINE)}&rows=5&select=${old}`, { cacheKey: `find:crossref:works:${LINE}`, ttlDays: 7, sensitive: false });
+    crossrefSays(LINE, { message: { items: [ARTICLE] } });
+    const { candidates } = await search(LINE, ctx(http), ["crossref"]);
+    expect(candidates[0]!.volume).toBe("12");
+  });
+
+  it("strings of 100,000 characters are left out, never cut to something that looks like a number", async () => {
+    const huge = "9".repeat(100_000);
+    crossrefSays(LINE, { message: { items: [{ ...ARTICLE, volume: huge, issue: huge, page: huge, ISSN: [huge] }] } });
+    openalexSays(LINE, oaArticle({ doi: null, title: "Another title of the same length", biblio: { volume: huge, issue: huge, first_page: huge, last_page: huge }, primary_location: { source: { display_name: "J", type: "journal", issn_l: huge } } }));
+    const { candidates } = await search(LINE, ctx(client()));
+    expect(candidates).toHaveLength(2);
+    for (const c of candidates) {
+      for (const k of ["volume", "issue", "page"] as const) expect(c[k]).toBeUndefined();
+      expect(c.identifiers.issn).toBeUndefined();
+    }
   });
 });
 

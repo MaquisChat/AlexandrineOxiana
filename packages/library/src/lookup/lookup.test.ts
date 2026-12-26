@@ -207,7 +207,7 @@ describe("lookupDoi", () => {
       issue: "3",
       page: "201–219",
       type: "article-journal",
-      identifiers: { doi: DOI },
+      identifiers: { doi: DOI, issn: "1234-5679" },
       provider: "openalex",
     });
     expect(notes.some((n) => n.includes("crossref") && n.includes("not permitted"))).toBe(true);

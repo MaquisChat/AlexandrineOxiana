@@ -785,6 +785,11 @@ describe("fix round 1 (R226): nothing unreadable is destroyed, a caller cannot c
       ["people", { people: Array.from({ length: 21 }, (_, i) => ({ id: `A${i}`, name: "N", worksCount: 1, subjects: [] })) }],
       ["works", { works: Array.from({ length: 201 }, (_, i) => candidate({ id: `w${i}` })) }],
       ["type", { candidates: [candidate({ type: "spaceship" as never })] }],
+      // FR-1038: where a work stands (volume, issue, pages, ISSN).
+      ["volume", { candidates: [candidate({ volume: "9".repeat(201) })] }],
+      ["issue", { candidates: [candidate({ issue: 3 as never })] }],
+      ["page", { candidates: [candidate({ page: "9".repeat(201) })] }],
+      ["issn", { candidates: [candidate({ identifiers: { issn: "9".repeat(21) } })] }],
     ];
     for (const [, extra] of refused) {
       const err = await append(p, [entry(p, extra)]).catch((e: unknown) => e as Error);
@@ -804,6 +809,11 @@ describe("fix round 1 (R226): nothing unreadable is destroyed, a caller cannot c
     expect(raw).not.toContain("diary");
     expect(raw).not.toContain('"hidden"');
     expect((await read(p)).get(exact.id)?.candidates?.[0]?.title).toHaveLength(1000);
+    // FR-1038: volume, issue, pages and ISSN are kept as given.
+    const where = candidate({ type: "article-journal", container: "Journal of Invented Studies", volume: "28", issue: "1", page: "167-195", identifiers: { doi: "10.9999/zorblatt", issn: "2378-0231" } });
+    const article = entry(p, { state: "choose", candidates: [where] });
+    await append(p, [article]);
+    expect((await read(p)).get(article.id)?.candidates).toEqual([where]);
   });
 
   it("M5/M8: an automatic compaction that fails leaves ONE note per failure state (the append itself stays committed); the next success clears the way", async () => {
