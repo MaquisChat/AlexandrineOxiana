@@ -4,7 +4,7 @@
 
 This is one list of everything that waits for your answer, from November until this morning. What you have answered already, and what became pointless because the app changed, is left out. The app is still being compared with the real tools and services it works with. The new questions from that are not ready yet; the end of part E names them.
 
-**Since this list was written:** you answered part A on 25 December (“Approve all nine”). All of it is built now, but not in a build you have. Part G, at the end, holds twelve new questions.
+**Since this list was written:** you answered part A on 25 December (“Approve all nine”). All of it is built now, but not in a build you have. Part G, at the end, holds eighteen new questions.
 
 ## Read this first: until a newer build
 
@@ -1127,7 +1127,7 @@ These will come to you later, each with its own choices.
 
 ## Part G. New on 25 December
 
-G1 and G2 came up in the reviews of today's work and are not in a build you have. G3 and G4 come from the comparison with the real services. G5 to G12 are older faults and gaps that the reviews found.
+G1 and G2 came up in the reviews of today's work and are not in a build you have. G3 and G4 come from the comparison with the real services. G5 to G12 are older faults and gaps that the reviews found. G13 to G18 belong together: two computers with one library in a synced folder.
 
 ### G1. Text you are typing into the rules disappears
 
@@ -1293,6 +1293,64 @@ May I write proposals for these and show you the exact words before anything is 
 - **(b) Leave them as they are.**
 
 Small. Since 26 December.
+
+### G13. Files that arrive late: may the larger part be built?
+
+If two computers share a library in a synced folder, may the app check, before each change, whether newer files of the other computer have arrived?
+
+*Today:* The app reads a project once, when the library opens, and later writes it back whole. If newer files of the other computer arrive in between, they can be overwritten: people, consents, tags or sources that were added there. The audit log can then fail its check for good.
+
+- **(a) Yes, build it (recommended).** With one computer nothing changes. With two, the app may refuse a change for up to ten minutes while files arrive, with a message that exists already. Each project's record gets a small number that says which version it is. Your files keep that number from then on. It does not help when nothing newer has arrived yet; G14 and G15 are for that.
+- **(b) Not now.** Then use such a library on one computer at a time, and wait until the folder is up to date.
+
+Medium to large. Since 26 December. (FR-1065 to FR-1070)
+
+### G14. A part that is not here yet
+
+The other computer added people or notes, and the synced folder has not brought them yet. What should happen when you change the same part?
+
+- **(a) Refuse this one change (recommended)** and say: "Part of {project} was written on another computer and is not here yet. Wait until your synced folder is up to date, then try again." If the part never comes, the app goes on without it: after ten minutes for the project itself, after a day for the details of people and sessions.
+- **(b) As today.** Details that arrive later can be lost.
+
+Small, after G13. Since 26 December.
+
+### G15. Another computer has the library open but is silent
+
+It has been silent for more than two minutes. It may be asleep, or its newest changes may still be on their way.
+
+- **(a) Ask first (recommended):** "This library was last open on {name} and was not closed there (last sign of life: {time}). Its newest changes may not be here yet." Buttons: "Open without changes", "Open for changes".
+- **(b) Open without changes,** with the notice the app has today.
+- **(c) Take over without a word,** as today.
+
+Small. Since 26 December.
+
+### G16. Destroying raw data when a file is not on this computer
+
+*Today:* The certificate says that the file was overwritten, which is not true.
+
+- **(a) Destroy the others and keep this file on the list (recommended).** The certificate says: "{n} files were not on this computer and were not overwritten."
+- **(b) Refuse the whole destruction until every file is here.** This needs a sentence too.
+- **(c) As today.**
+
+Small. Since 26 December.
+
+### G17. A project that is only half here, or that cannot be read
+
+*Today:* The first is shown as a damaged project or a changed log. The second can keep the whole library closed.
+
+- **(a) Leave out this project alone (recommended).** If parts have not arrived: "The folder {folder} holds a project that has not completely arrived on this computer. It appears by itself when the rest is here. Leave the folder where it is." If its files cannot be read: "Some files of {project} could not be read, so it is not shown for now. The other projects are not affected, and nothing was changed. If these files are kept online only, check that this computer is connected."
+- **(b) As today.**
+
+Small. Since 26 December.
+
+### G18. Two computers changed one project at the same time
+
+With G13, one version stays in use, and the other is kept as a file in the project's folder. There can be more than one. In a project without encryption that file can hold people's details; if you delete a person, the app deletes them there too.
+
+- **(a) Say it (recommended):** "Another computer changed {project} at the same time as this one. The changes made on this computer stay in use. The other version is kept in the project's folder and has not been joined in."
+- **(b) Keep it without a word.**
+
+Small, after G13. Since 26 December.
 
 ---
 

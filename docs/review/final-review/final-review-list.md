@@ -2643,3 +2643,7 @@ Found 26 December 2026 UTC. `watched-folders-routes.test.ts:1511` (400 in place 
 ### FR-1180 — A join of two lists of highlights writes no line for a version it replaced
 
 Found 26 December 2026 UTC. Found with FR-1005. Nothing is lost from the list itself; the change log lacks the older wording. Not repaired.
+
+### FR-1181 — Two new people in one imported group: the first one's record is lost
+
+Found 26 December 2026 UTC by reading, by two readers of the design for late files; not run yet. `packages/library/src/repo/sources.ts:677`. In an encrypted project that puts codes in place of names, an import stores up to 32 sources in one change. When two of them bring new people, the second write of the project's record begins from the state before the change, so the first person is missing in it, though the first source names that person. One computer is enough. **It touches data.** Test first; next batch.

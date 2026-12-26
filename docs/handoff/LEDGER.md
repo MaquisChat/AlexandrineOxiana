@@ -6478,4 +6478,14 @@ Written 13:35 UTC, from the coordinator's notes since R1174.
 6. **FR-1151** (a computer that wakes from sleep) is planned, checked by two readers and ruled. It is built next, on the joined line.
 7. **Listed:** FR-1168 to FR-1180. **For the owner:** G12. 64 questions wait. Still unanswered: G7's three sentences, a backup branch for unfinished work, and whether only some projects were ever moved out of a library that matters.
 
-Next ruling R1176. Next list number FR-1181.
+## R1176 — Files that arrive late: the design is settled, the larger part waits for the owner (26 December 2026 UTC)
+
+Written 14:21 UTC.
+
+1. **The design** is `briefs/plans-r1175/FR-1065-late-files-design.md`. Six readings, all without running the app: two of the first text, two of the corrected one, two of the settled one. An idea with checksums in the log fell, because a readable log must not let a guess be confirmed (R369 (b)).
+2. **Built now, without a new word (steps 0, 4, 7, 8 and 9):** the lost first person of a group (FR-1181), no destruction because of an older rules file, three small places, the first automatic backup ten minutes after an opening, and no entry by itself into a log that is not here.
+3. **Two rulings change older ones** for a library that several computers use. The first automatic backup and "look up again" wait ten minutes, unless the last backup is over three days old (R99, I7). An opening leaves a missing log empty and only warns, when this computer has no record of it (R82).
+4. **Waits for the owner (G13):** steps 1, 2, 3 and 5. They change the form of files for good and are larger work. Step 6 waits for FR-1151.
+5. **For the owner:** G13 to G18. 70 questions wait.
+
+Next ruling R1177. Next list number FR-1182.
