@@ -90,6 +90,7 @@ const DEFAULT_QUALITY = "720p";
 
 /** The worker's `_on_tiktok`. */
 const onTikTok = (url: string) => /^(.+\.)?tiktok\.com$/.test(new URL(url).hostname);
+const onInstagram = (url: string) => /^(.+\.)?instagram\.com$/.test(new URL(url).hostname);
 
 /** The worker's `build_ytdlp_args` (`ffmpeg`: whether ffmpeg was found; the stand-in names no path). */
 export function ytdlpArgs(url: string, out: string, p: Record<string, unknown>, ffmpeg: boolean): string[] {
@@ -120,7 +121,7 @@ export function ytdlpArgs(url: string, out: string, p: Record<string, unknown>, 
   }
   if (!enumeration) {
     // The captions are only listed here; a run of its own fetches them once the video is there (FR-1025).
-    args.push("--write-subs", "--sub-langs", "-all", "--abort-on-error", "--match-filters", "!is_live");
+    args.push("--write-subs", "--sub-langs", "-all", ...(onInstagram(url) ? [] : ["--abort-on-error"]), "--match-filters", "!is_live");
     // A video whose pieces could not all be fetched fails; it is never stored cut short.
     args.push("--abort-on-unavailable-fragments");
   }

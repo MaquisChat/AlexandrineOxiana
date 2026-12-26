@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Fake yt-dlp for tests (no network). Behaviour from FAKE_TOOL_MODE: ok (default), login, notfound, partial (the post's
-// last video is refused with 429: a post with several videos keeps those before it), infoonly (no video comes),
+// last video is refused with 429: a post with several videos keeps the others), partial-first (its first video is: the tool goes on
+// to the next one, unless --abort-on-error is given), infoonly (no video comes),
 // live (the post is a stream that is live now: with the filter "!is_live" the run ends well and writes nothing),
 // noready (the platform offers picture and sound apart, and no file ready-made).
 // FAKE_REFUSED_CAPTIONS: names of captions, comma-separated, or "translated" (the machine translations): refused with 429.
@@ -35,6 +36,7 @@ function fail(line) {
   console.error(line);
   process.exit(1);
 }
+let partFailed = false;
 
 /** The names --sub-langs asks for: "all" or a pattern matched whole, in any case; "-" before it takes away. */
 function captionsAsked(names) {
@@ -83,7 +85,13 @@ function savePost(info, { noMedia = false, refused = false, noDetails = false, b
   if (noDetails) fail(`ERROR: Cannot write video metadata to JSON file ${join(out, `${info.id}.info.json`)}`);
   if (args.includes("--write-info-json")) writeFileSync(join(out, `${info.id}.info.json`), JSON.stringify(info));
   if (args.includes("--skip-download") || noMedia) return;
-  if (refused) fail("ERROR: unable to download video data: HTTP Error 429: Too Many Requests");
+  if (refused) {
+    const why = "ERROR: unable to download video data: HTTP Error 429: Too Many Requests";
+    if (args.includes("--abort-on-error")) fail(why);
+    console.error(why);
+    partFailed = true;
+    return;
+  }
   for (const pct of [25, 50, 100]) console.log(`[download] ${pct.toFixed(1).padStart(5)}% of 1.00MiB at 1.00MiB/s ETA 00:00`);
   const ending = args.includes("-x") || info.vcodec === "none" ? "m4a" : "mp4";
   writeFileSync(join(out, `${info.id}.${ending}`), Buffer.from(`\0\0\0\x18ftypmp42 ${bytes}${info.id}${soundOf(info)}`));
@@ -267,5 +275,5 @@ if (!info) {
 const { entries, ...post } = info;
 if (entries && args.includes("--write-info-json")) writeFileSync(join(out, `${info.id}.info.json`), JSON.stringify(post));
 const parts = entries ?? [info];
-for (const [i, part] of parts.entries()) savePost(part, { noMedia: mode === "infoonly", refused: mode === "partial" && i === parts.length - 1 });
-process.exit(0);
+for (const [i, part] of parts.entries()) savePost(part, { noMedia: mode === "infoonly", refused: (mode === "partial" && i === parts.length - 1) || (mode === "partial-first" && i === 0) });
+process.exit(partFailed ? 1 : 0);

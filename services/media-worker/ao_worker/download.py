@@ -409,9 +409,13 @@ def update_tools() -> dict:
 # ---------- arguments ----------
 
 
-def _on_tiktok(url: str) -> bool:
+def _on(site: str, url: str) -> bool:
     host = urlsplit(url).hostname or ""
-    return host == "tiktok.com" or host.endswith(".tiktok.com")
+    return host == site or host.endswith(f".{site}")
+
+
+def _on_tiktok(url: str) -> bool:
+    return _on("tiktok.com", url)
 
 
 def build_ytdlp_args(url: str, out: str, params: dict, js_runtime: str | None = None, ffmpeg: str | None = None) -> list[str]:
@@ -458,7 +462,10 @@ def build_ytdlp_args(url: str, out: str, params: dict, js_runtime: str | None = 
         # are only listed in the info JSON (without --write-subs TikTok's are not); _fetch_captions gets them (FR-1025).
         args += ["--write-subs", "--sub-langs", "-all"]
         # An ffmpeg that cannot start ends the run before the download; without this, picture and sound stay two files.
-        args.append("--abort-on-error")
+        # Not for Instagram: a post there may have several parts, and one that fails (a picture does) would end the run
+        # before the others are saved; run() looks for the tool's warning instead.
+        if not _on("instagram.com", url):
+            args.append("--abort-on-error")
         # A stream that is live now would keep the job until it ends: nothing is saved of it.
         args += ["--match-filters", "!is_live"]
         # A video whose pieces could not all be fetched fails; it is never stored cut short.
@@ -638,6 +645,8 @@ def _name_thumbnails(out: Path) -> None:
             log.warning("a thumbnail kept its name: %s", type(e).__name__)
 
 
+# yt-dlp's warning when picture and sound stay two files because ffmpeg cannot start.
+_NOT_JOINED = "merging of multiple formats but ffmpeg is not installed"
 # After these a download never counts as partial, whatever was written.
 DOWNLOAD_FAILS_ALWAYS = ("NETWORK_LOST", "DISK_FULL", "TOOL_NOT_INSTALLED")
 _MEDIA_SUFFIXES = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".flv", ".3gp", ".ts", ".mpg", ".mpeg",
@@ -714,6 +723,8 @@ def run(job: Job, ctx: JobContext) -> dict:
         errf.seek(0)
         stderr = errf.read()
 
+    if tool == "yt-dlp" and downloads and _NOT_JOINED in stderr:
+        raise not_installed("ffmpeg")
     if tool == "yt-dlp" and downloads and rc == 0 and any(_is_finished_media(str(f)) for f in out.iterdir()):
         _fetch_captions(ctx, cmd, out, job.input)
     comments_wanted = bool(params.get("includeComments"))

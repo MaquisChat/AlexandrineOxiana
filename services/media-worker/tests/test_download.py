@@ -55,6 +55,15 @@ def test_partial_capture_is_kept_and_labeled(worker, tmp_path, monkeypatch):
     assert [Path(f).name for f in meta["files"]] == ["part1.mp4", "part1.webp", "part2.webp"]
 
 
+@pytest.mark.parametrize("mode,code,first", [("ratelimit-first", "RATE_LIMITED", ["part1.webp"]), ("picture-first", "EXTRACTOR_ERROR", [])])
+def test_a_first_part_that_fails_does_not_cost_the_others(worker, tmp_path, monkeypatch, mode, code, first):
+    monkeypatch.setenv("FAKE_YTDLP_MODE", mode)
+    job = worker.run("capture.download", "https://www.instagram.com/reel/post9/", str(tmp_path / "c"), {"tool": "yt-dlp"})
+    assert job["status"] == "done", job
+    assert (job["result"]["meta"]["partial"], job["result"]["meta"]["errorCode"]) == (True, code)
+    assert _names(job) == [*first, "part2.mp4", "part2.webp"]
+
+
 # ---------- FR-1025: a caption never costs the video ----------
 
 
@@ -103,12 +112,22 @@ def test_only_a_finished_download_asks_for_captions(worker, tmp_path, monkeypatc
     monkeypatch.setenv("FAKE_YTDLP_MODE", "ratelimit-video")
     assert worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"})["status"] == "failed"
     assert not second.exists()
+    # Nor does one that ended with an error after its video was finished: the platform may be refusing requests just then.
+    out = tmp_path / "d"
+    out.mkdir()
+    (out / "listed.info.json").write_text(json.dumps({"id": "listed", "subtitles": {"en": SPOKEN}}))
+    monkeypatch.setenv("FAKE_YTDLP_STDERR", "ERROR: HTTP Error 429: Too Many Requests")
+    monkeypatch.setenv("FAKE_YTDLP_WRITE", "listed.mp4")
+    job = worker.run("capture.download", URL, str(out), {"tool": "yt-dlp"})
+    assert job["status"] == "done" and job["result"]["meta"]["partial"] is True, job
+    assert not second.exists()
 
 
-def test_a_caption_that_never_comes_is_given_up(worker, tmp_path, monkeypatch):
+@pytest.mark.parametrize("limits", [(0.4, 0.2, 120.0), (60.0, 20.0, 1.0)])  # a time for each caption, and never more than the most
+def test_a_caption_that_never_comes_is_given_up(worker, tmp_path, monkeypatch, limits):
     monkeypatch.setenv("FAKE_YTDLP_MODE", "hang-caption")
     monkeypatch.setenv("FAKE_CHILD_PID_FILE", str(tmp_path / "child.pid"))
-    monkeypatch.setattr(download, "CAPTIONS_SEC", (0.4, 0.2, 2.0))
+    monkeypatch.setattr(download, "CAPTIONS_SEC", limits)
     job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"}, timeout=30)
     assert job["status"] == "done", job
     assert job["result"]["meta"]["partial"] is False
@@ -144,9 +163,10 @@ def test_a_stream_that_is_live_ends_at_once_with_nothing(worker, tmp_path, monke
     assert (job["result"]["meta"]["files"], job["result"]["meta"]["infoJson"]) == ([], [])
 
 
-def test_an_ffmpeg_that_cannot_start_is_a_missing_tool_not_a_silent_video(worker, tmp_path, monkeypatch):
+@pytest.mark.parametrize("url", [URL, "https://www.instagram.com/reel/post9/"])
+def test_an_ffmpeg_that_cannot_start_is_a_missing_tool_not_a_silent_video(worker, tmp_path, monkeypatch, url):
     monkeypatch.setenv("FAKE_YTDLP_MODE", "broken-ffmpeg")
-    job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp"})
+    job = worker.run("capture.download", url, str(tmp_path / "c"), {"tool": "yt-dlp"})
     assert job["status"] == "failed", job
     assert job["error"]["code"] == "TOOL_NOT_INSTALLED" and job["error"]["tool"] == "ffmpeg"
 
@@ -199,7 +219,8 @@ def test_nothing_of_a_tiktok_list_is_downloaded_but_its_details():
         args = build_ytdlp_args(url, "/out", {})
         assert args[args.index("--playlist-items") + 1] == "0"
     assert "--playlist-items" not in build_ytdlp_args("https://www.tiktok.com/@someone", "/out", {"flatList": True})
-    assert "--playlist-items" not in build_ytdlp_args("https://www.instagram.com/reel/post9/", "/out", {})
+    for url in ("https://www.instagram.com/reel/post9/", "https://nottiktok.com/x", "https://tiktok.com.example.org/x"):
+        assert "--playlist-items" not in build_ytdlp_args(url, "/out", {})
 
 
 def test_gallery_dl_via_env_binary(worker, tmp_path, monkeypatch):

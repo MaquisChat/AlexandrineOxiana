@@ -58,6 +58,8 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
       "--retries", "3", "--no-playlist", "-f", "b", "--write-subs", "--sub-langs", "-all", "--abort-on-error", "--match-filters", "!is_live",
       "--abort-on-unavailable-fragments", "--", "https://x.test/p",
     ]);
+    // Instagram's posts have parts: one that fails does not end the run.
+    expect(ytdlpArgs("https://www.instagram.com/reel/post9/", "/out", {}, false)).not.toContain("--abort-on-error");
     for (const p of [{ flatList: true }, { metadataOnly: true }]) {
       const args = ytdlpArgs("https://x.test/p", "/out", p, true);
       expect(args.filter((a) => a.includes("sub") || a === "--abort-on-error" || a === "!is_live")).toEqual([]);

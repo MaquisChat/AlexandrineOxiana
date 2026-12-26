@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Fake yt-dlp for tests. Mode from FAKE_YTDLP_MODE: ok (default), login, ratelimit-video (the post's last video is
-refused with 429), ratelimit-flat (a list: its info JSON, then 429), ratelimit-comments (a page of comments is refused),
+refused with 429), ratelimit-first (of a post with two videos the first is), picture-first (its first part is a picture), ratelimit-flat (a list: its info JSON, then 429), ratelimit-comments (a page of comments is refused),
 hang, hang-caption (the run by an info JSON hangs), live (a stream that is live now: it ends only when the stream does),
 broken-ffmpeg (an ffmpeg that is there and cannot start: picture and sound stay two files, and the run ends well),
 no-ready-made (the platform offers picture and sound apart, and no file ready-made);
@@ -12,7 +12,8 @@ thumbnail, the info JSON; with --skip-download the run ends there; then the vide
 author in German and English, a live chat, and an automatic English caption with its machine translations (three here,
 about 157 on YouTube). FAKE_YTDLP_REFUSED_CAPTIONS: caption names, comma-separated, or "translated" for the machine
 translations: they are refused with 429, and the first refusal ends the run with exit 1 before anything else is written,
-unless --ignore-errors makes it a warning. A `/reel/` link is a post with two videos (as the real tool writes one: an
+unless --ignore-errors makes it a warning. A part that fails ends the run only with --abort-on-error; without it the
+tool goes on to the next part and ends with exit 1. A `/reel/` link is a post with two videos (as the real tool writes one: an
 info JSON of the post, then thumbnail, info JSON and video of each part). TikTok's thumbnail is named `.image`, whatever it
 is (the ending of its address); FAKE_YTDLP_THUMBNAIL: its bytes, in hex (default: a JPEG's)."""
 import json, os, re, subprocess, sys, time
@@ -63,6 +64,14 @@ def fail(line):
     sys.exit(1)
 
 
+def fail_part(line):
+    global failed
+    if "--abort-on-error" in args:
+        fail(line)
+    print(line, file=sys.stderr)
+    failed = True
+
+
 def caption(address):
     return [{"ext": "vtt", "url": "https://www.youtube.com/api/timedtext?v=abc123&fmt=vtt&" + address}]
 
@@ -102,8 +111,10 @@ def write_captions(info):
             (out / f"{info['id']}.{name}.vtt").write_text("WEBVTT\n\n00:00.000 --> 00:01.000\nhello\n")
 
 
-def write_post(info, refused=False):
+def write_post(info, refused=False, picture=False):
     global failed
+    if picture:  # noticed before anything of the part is written
+        return fail_part(f"ERROR: [Instagram] {info['id']}: No video formats found!")
     if mode == "no-ready-made" and "-f" in args and args[args.index("-f") + 1] == "b":
         fail(f"ERROR: [youtube] {info['id']}: Requested format is not available. Use --list-formats for a list of available formats")
     if mode == "live" and "!is_live" in args:  # looked at before anything is written
@@ -141,7 +152,7 @@ def write_post(info, refused=False):
         (out / f"{pid}.f140.m4a").write_bytes(b"sound")
         return
     if refused:
-        fail("ERROR: unable to download video data: HTTP Error 429: Too Many Requests")
+        return fail_part("ERROR: unable to download video data: HTTP Error 429: Too Many Requests")
     for pct in (25.0, 50.0, 100.0):
         print(f"[download] {pct:5.1f}% of 1.00MiB at 1.00MiB/s ETA 00:00", flush=True)
     (out / f"{pid}.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42fake")
@@ -160,7 +171,7 @@ elif "list=" in url and "--no-playlist" not in args:  # the whole list: its own 
 elif "/reel/" in url:
     if "--write-info-json" in args:
         (out / "post9.info.json").write_text(json.dumps({"_type": "playlist", "id": "post9", "webpage_url": url}))
-    write_post({"id": "part1", "title": "Test video", "webpage_url": url})
+    write_post({"id": "part1", "title": "Test video", "webpage_url": url}, refused=mode == "ratelimit-first", picture=mode == "picture-first")
     write_post({"id": "part2", "title": "Test video", "webpage_url": url}, refused=mode == "ratelimit-video")
 else:
     write_post({"id": "abc123", "title": "Test video", "webpage_url": url, "extractor_key": "Youtube", **CAPTIONS}, refused=mode == "ratelimit-video")
