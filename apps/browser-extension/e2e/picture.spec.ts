@@ -333,9 +333,10 @@ for (const [name, path, markup, top, where] of [
   const { height, columns } = await read(await capture(`${SITE}${path}`), 640);
   expect(await page.evaluate(() => document.querySelectorAll(".old").length)).toBeGreaterThan(0); // it did load some
   expect(await seen()).toEqual(before);
-  expect(await page.evaluate(() => document.querySelectorAll(".old[style]").length)).toBe(0);
-  expect(height).toBe(3000 + top);
-  for (let i = 0; i < 60; i++) expect(at(columns[0]!, `${i},77,77`), `message ${i}`).toEqual([[top + 50 * i, top + 50 + 50 * i]]);
+  // The earlier ones stand in the picture too, which is longer by them: every message that stood there is in it, in order.
+  expect(height).toBeGreaterThan(3000 + top);
+  const last = Array.from({ length: 60 }, (_, i) => at(columns[0]!, `${i},77,77`).at(-1));
+  expect(last).toEqual(last.map((_, i) => [height - 50 * (60 - i), height - 50 * (59 - i)]));
   await page.close();
 });
 
@@ -348,6 +349,36 @@ test("text that the page puts in the place of another part of its text stays in 
   const page = await open(`${SITE}/replaced`);
   const { columns } = await read(await capture(`${SITE}/replaced`), 1000);
   for (let i = 0; i < 6; i++) expect(at(columns[0]!, `${i},90,90`).map(([a, b]) => b! - a!), `section ${i}`).toEqual([310]);
+  await page.close();
+});
+
+test("a section that takes the place of its placeholder, which stood first in it, is in the picture (FR-1079)", async () => {
+  serve(
+    "/sections",
+    `<!doctype html><title>Sections</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}main{height:100vh;overflow-y:auto}p{margin:0;height:200px}</style><main>${words(30)}${Array.from({ length: 6 }, (_, i) => `<section><div class="later" data-i="${i}" style="height:300px"></div><p>Its last words</p></section>`).join("")}</main>
+    <script>const o=new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting){o.unobserve(e.target);const d=document.createElement("div");d.style="height:310px;background:rgb("+e.target.dataset.i+",90,90)";d.textContent="Section";e.target.replaceWith(d)}});document.querySelectorAll(".later").forEach(d=>o.observe(d))</script>`,
+  );
+  const page = await open(`${SITE}/sections`);
+  const { columns } = await read(await capture(`${SITE}/sections`), 1000);
+  for (let i = 0; i < 6; i++) expect(at(columns[0]!, `${i},90,90`).map(([a, b]) => b! - a!), `section ${i}`).toEqual([310]);
+  await page.close();
+});
+
+for (const real of [50, 60]) test(`a list that draws only the rows near the reader: its picture begins with the first row and has no gap, rows guessed 50 px high and ${real} px high (FR-1079)`, async () => {
+  serve(
+    `/rows-${real}`,
+    `<!doctype html><title>Rows</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}#c{height:100vh;overflow-y:auto}p{margin:0;height:${real}px}</style><div id="c"><div id="l"></div></div>
+    <script>const c=document.querySelector("#c"),l=document.querySelector("#l"),N=100;let a=-1,b=-1;
+    function draw(){const top=c.scrollTop-l.offsetTop+scrollY,view=Math.max(innerHeight,c.clientHeight),x=Math.max(0,Math.floor(top/${real})-5),y=Math.min(N,Math.ceil((top+view)/50)+5);if(x===a&&y===b)return;a=x;b=y;
+    l.style.paddingTop=x*50+"px";l.style.paddingBottom=(N-y)*50+"px";l.innerHTML=Array.from({length:y-x},(_,i)=>'<p style="background:rgb('+(x+i)+',66,66)">Row '+(x+i)+'</p>').join("")}
+    c.scrollTop=0;draw();c.addEventListener("scroll",draw);new ResizeObserver(draw).observe(c);c.scrollTop=2500</script>`,
+  );
+  const page = await open(`${SITE}/rows-${real}`);
+  await page.waitForTimeout(200);
+  const { columns } = await read(await capture(`${SITE}/rows-${real}`), 1000);
+  const shown = Array.from({ length: 100 }, (_, i) => at(columns[0]!, `${i},66,66`).length);
+  expect(shown.slice(0, 80)).toEqual(Array.from({ length: 80 }, () => 1));
+  if (real === 50) expect(shown).toEqual(Array.from({ length: 100 }, () => 1));
   await page.close();
 });
 
@@ -482,13 +513,19 @@ for (const [name, path, put] of [
   ["put into places kept for them", "/article", "e.target.append(i)"],
   ["put in the place of others", "/article-replaced", "e.target.replaceWith(i)"],
   ["put in the place of others with their captions", "/article-figures", FIGURE],
+  ["put in the place of others, each in a wrapper without a box of its own", "/article-contents", "e.target.replaceWith(i)"],
+  ["put as picture elements in the place of others", "/article-picture", 'const w=document.createElement("picture");w.append(i);e.target.replaceWith(w)'],
   ["put before what marks their places, with their captions, in a box of its own", "/article-box", FIGURE.replace("replaceWith", "before")],
 ] as const) test(`an article that grows while its pictures arrive is photographed to its end, every part once: ${name} (FR-1086)`, async () => {
   const svg = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="800" height="500"><rect width="800" height="500" fill="rgb(200,30,30)"/></svg>`);
   for (let i = 0; i < 12; i++) serve(`/late-${i}.svg`, { type: "image/svg+xml", body: svg, after: 700 });
   const part = (i: number) => `<h2 style="margin:0;height:40px;background:rgb(${i},100,200)">Part</h2>${words(45)}`;
   // Half of them fetched by the browser when the reader comes near, half put in by the page itself; no sizes given.
-  const picture = (i: number) => (i % 2 ? `<img loading="lazy" style="display:block" src="/late-${i}.svg">` : `<div class="later" data-src="/late-${i}.svg"></div>`);
+  const picture = (i: number) => {
+    const later = `<div class="later" data-src="/late-${i}.svg"></div>`;
+    if (i % 2) return `<img loading="lazy" style="display:block" src="/late-${i}.svg">`;
+    return path === "/article-contents" ? `<div style="display:contents">${later}</div>` : later;
+  };
   serve(
     path,
     `<!doctype html><title>Article</title><style>body{margin:0;width:800px;background:#fff}${path === "/article-box" ? "html,body{height:100%;overflow:hidden}main{height:100vh;overflow-y:auto;scrollbar-width:none}" : ""}</style><main>${Array.from({ length: 12 }, (_, i) => part(i) + picture(i)).join("")}<div style="height:50px;background:rgb(10,200,30)"></div></main>

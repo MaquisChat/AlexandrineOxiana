@@ -122,6 +122,8 @@ export interface ScrolledTo {
 const heightOf = (el: Element): number => el.getBoundingClientRect().height;
 const PICTURE = /^(?:img|picture|video|iframe|embed|object)$/;
 const lettersIn = (node: Node): number => (Reflect.get(Node.prototype, "textContent", node) as string).replace(/\s+/g, "").length;
+/** The letters of the text directly in `el`. */
+const ownLetters = (el: Element): number => Array.from(childrenOf(el)).reduce((sum, node) => sum + (typeOf(node) === 3 ? (node.nodeValue ?? "").replace(/\s+/g, "").length : 0), 0);
 /** A picture (or frame) by itself, or in a wrapper that holds no words but a figure's caption. */
 const isPicture = (el: Element): boolean => PICTURE.test(nameOf(el)) || (!!el.querySelector("img, video, iframe, embed, object") && (nameOf(el) === "figure" || !lettersIn(el)));
 
@@ -156,7 +158,7 @@ export class PageScroller {
   /** The place in the page (NaN: not shown), the height and the element around it, at the start, of all that stood in the page then. */
   private readonly atStart = new Map<Element, { top: number; height: number; place: Element | null }>();
   private waitLeft = PICTURES_WAIT_MS;
-  private earlier: MutationObserver | undefined;
+  private boxLifted = false;
   private over = false;
 
   constructor(private readonly win: Window) {
@@ -170,7 +172,7 @@ export class PageScroller {
       if (this.body && !/^(?:none)?$/.test(this.css(this.body).scrollSnapType)) this.put(this.body, { "scroll-snap-type": "none" });
       this.liftBox();
       this.unstick();
-      for (const el of shownElements(this.root)) this.atStart.set(el, { top: el.getClientRects().length ? this.topOf(el) : NaN, height: heightOf(el), place: around(el) });
+      for (const el of shownElements(this.root)) this.atStart.set(el, { top: el.getClientRects().length ? this.topOf(el) : NaN, height: heightOf(el), place: this.boxAround(el) });
       this.firstHeight = this.fullHeight();
     } catch (e) {
       this.restore();
@@ -189,6 +191,13 @@ export class PageScroller {
 
   private topOf(el: Element): number {
     return el.getBoundingClientRect().top + this.win.scrollY;
+  }
+
+  /** The nearest element around `el` that has a box of its own (a wrapper with `display: contents`, or a slot, has none). */
+  private boxAround(el: Element): Element | null {
+    let at = around(el);
+    while (at && this.css(at).display === "contents") at = around(at);
+    return at;
   }
 
   private fullHeight(): number {
@@ -282,7 +291,7 @@ export class PageScroller {
       const el = all[i]!;
       let own = 0;
       if (!/^(?:script|style|noscript|template|title|textarea)$/.test(nameOf(el))) {
-        for (const node of Array.from(childrenOf(el))) if (typeOf(node) === 3) own += (node.nodeValue ?? "").replace(/\s+/g, "").length;
+        own = ownLetters(el);
       }
       const sum = (amount.get(el) ?? 0) + (own && el.checkVisibility({ visibilityProperty: true }) ? own : 0);
       amount.set(el, sum);
@@ -332,8 +341,7 @@ export class PageScroller {
       changes.push([el, values]);
     }
     for (const [el, values] of changes) this.put(el, values);
-    this.earlier = new MutationObserver((records) => this.holdBack(records));
-    this.earlier.observe(box, { childList: true, subtree: true });
+    this.boxLifted = true;
   }
 
   /** What stands first in a scrolled box as the reader sees it, to find the place again if the page puts more above it. */
@@ -352,49 +360,31 @@ export class PageScroller {
   }
 
   /**
-   * A chat loads earlier messages when the top of its box comes into view, as it does in the picture. They are not shown
-   * until the picture is taken: they would push out of it the text that stood there. Told by where they stand, not by
-   * their order in the document (a chat can be built from the bottom up): added text that pushes down more of the text
-   * that was there than stands above it. Text put in the place of a part that was taken away stays, unless it is the
-   * first. Called before the browser paints.
+   * How far down most of the text that stood in the lifted box at the start has moved since: a chat loads its earlier
+   * messages when the top of its box comes into view, as it does in the picture. Nothing that the page adds is hidden;
+   * the picture becomes longer by as much, so that the text that stood there is still in it to its end.
    */
-  private holdBack(records: MutationRecord[]): void {
-    for (const parent of new Set(records.map((r) => r.target as Element))) {
-      if (!this.atStart.has(parent)) continue;
-      const replaces = records.some((r) => r.target === parent && Array.from(r.removedNodes).some((n) => this.atStart.has(n as Element)));
-      const added: Element[] = [];
-      const shown: Array<{ el: Element; top: number; before?: { top: number }; letters: number }> = [];
-      let below = 0;
-      for (const node of Array.from(childrenOf(parent))) {
-        if (typeOf(node) !== 1) continue;
-        const el = node as Element;
-        const { display, position } = this.css(el);
-        const before = this.atStart.get(el);
-        if (display === "none") {
-          if (!before && this.changed.has(el)) added.push(el); // held back already
-        } else if (!/^(?:absolute|fixed)$/.test(position)) {
-          const top = this.topOf(el);
-          const letters = before ? lettersIn(el) : 0;
-          if (before && top > before.top + 1) below += letters;
-          shown.push({ el, top, before, letters });
-        }
-      }
-      let above = 0;
-      for (const { el, top, before, letters } of shown.sort((a, b) => a.top - b.top)) {
-        if (before) {
-          above += letters;
-          if (top > before.top + 1) below -= letters;
-        } else if (below > above && !(above && replaces)) added.push(el);
-      }
-      if (added.some((el) => lettersIn(el) && !isPicture(el))) for (const el of added) this.put(el, { display: "none" });
+  private pushedDown(): number {
+    if (!this.boxLifted) return 0;
+    const moved: Array<{ by: number; letters: number }> = [];
+    let all = 0;
+    for (const [el, { top }] of this.atStart) {
+      if (Number.isNaN(top) || !el.isConnected || !el.getClientRects().length) continue;
+      const letters = ownLetters(el);
+      if (letters) moved.push({ by: this.topOf(el) - top, letters });
+      all += letters;
     }
+    let sum = 0;
+    for (const { by, letters } of moved.sort((a, b) => a.by - b.by)) if ((sum += letters) > all / 2) return Math.max(0, by);
+    return 0;
   }
 
   /**
    * The height of the page now, as far as it grew by pictures (and frames) of its own that have arrived since the start:
    * by those that stood in it then, and by those that were put into it, one at a place or one for each element that they
    * replace. What else makes a page longer while it is scrolled is new content that the scrolling asked for, such as a
-   * feed's next entries; it does not count, so the picture of a feed ends where its page ended.
+   * feed's next entries; it does not count, so the picture of a feed ends where its page ended. In a lifted box the
+   * text can also be pushed down (see pushedDown).
    */
   private ownHeight(): number {
     const now = this.fullHeight();
@@ -404,7 +394,7 @@ export class PageScroller {
     const added = new Set<Element>();
     const places = new Map<Element, Element[]>();
     for (const el of shownElements(this.root)) {
-      const place = around(el);
+      const place = this.boxAround(el);
       if (place && !within.get(place)?.push(el)) within.set(place, [el]);
       const before = this.atStart.get(el);
       if (before) {
@@ -412,12 +402,12 @@ export class PageScroller {
       } else if (place && this.atStart.has(place)) {
         const picture = nameOf(place) === "picture" ? place : el;
         added.add(picture);
-        places.set(around(picture)!, []);
+        places.set(this.boxAround(picture)!, []);
       }
     }
     if (places.size) for (const [el, { place }] of this.atStart) if (place) places.get(place)?.push(el);
     for (const [place, stood] of places) grown += this.grownWithin(place, within.get(place)!, stood, added);
-    return Math.min(now, this.firstHeight + Math.ceil(grown));
+    return Math.min(now, this.firstHeight + Math.ceil(grown + this.pushedDown()));
   }
 
   /**
@@ -453,7 +443,6 @@ export class PageScroller {
 
   restore(): void {
     this.over = true;
-    this.earlier?.disconnect();
     const all = [...this.changed.values()];
     const untouched = all.filter((c) => !c.touched && c.style.cssText === c.after);
     // Only the capture's own values are taken back: what the page has replaced or removed since stays so.

@@ -220,7 +220,8 @@ publication time.
 3. The scroll bar is hidden, and a page that snaps from section to section stops doing so.
 4. Scroll one viewport at a time and take `tabs.captureVisibleTab` at most twice a second (the browser's
    limit, through one limiter shared by every capture the extension runs). A page that grows while its own
-   pictures arrive is followed to its end; entries that a feed adds because it is scrolled are not.
+   pictures arrive is followed to its end; entries that a feed adds because it is scrolled are not. A chat that
+   loads earlier messages above its text gets a picture longer by those, so that its newest messages stay in it.
 5. Hide what is fixed to the window after the first frame, so it appears once.
 6. Stitch the frames on an `OffscreenCanvas`.
 
