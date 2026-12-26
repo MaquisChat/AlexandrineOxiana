@@ -409,17 +409,30 @@ const ENTRY = new RegExp(String.raw`^(?:${WORD} ){0,3}${WORD}, (${GIVEN})(?:(?:,
 const NAME_ONLY = new RegExp(String.raw`^(?:${WORD} ){0,3}${WORD}, (?:${NAME} ){0,2}\p{Lu}\.(?:[ -]?\p{Lu}\.)*,?(?: \(?\d{4}[a-z]?\)?\.?)?$`, "u");
 /** "Willis, Paul." or "Willis, P." with nothing after it. */
 const AUTHOR_ONLY = new RegExp(String.raw`^(?:${WORD} ){0,3}${WORD}, (?:${NAME}(?: \p{Lu}\.)*|\p{Lu}\.(?:[ -]?\p{Lu}\.)*)\.?$`, "u");
+/** What may stand before or after a person's name without being a part of it. */
+const beside = () => `(?:${[...ROLE_WORDS, "jr", "sr", "i{2,3}", "iv"].join("|")})`;
 /**
- * "King, Martin Luther" (or all in small letters): one family name and two or three words that can be given names as well
- * as a title ("Goffman, Frame Analysis"). No digit, so a year or a number says it is a work.
+ * "King, Martin Luther" (or all in small letters), "Van Dyke, Dick Wayne", "Garcia Marquez, Gabriel Jose (ed.)": a family
+ * name (with its particles) and two or three words that can be given names as well as a title ("Goffman, Frame Analysis").
+ * No digit, so a year or a number says it is a work.
  */
-const MAYBE_PERSON = new RegExp(String.raw`^(?:(?:\p{Ll}[\p{L}'’]* ){0,3}${NAME}, ${NAME}(?: ${NAME}){1,2}|(?!.*\p{Lu})(?!.* (?:a|an|the|of|and|in|by|for|to|on) )${WORD}, ${WORD}(?: ${WORD}){1,2})(?:,? (?:Jr|Sr|I{2,3}|IV))?\.?$`, "u");
+function maybePerson(text: string): boolean {
+  const line = cleanText(text)
+    .replace(new RegExp(String.raw`(?:[\s,;(]+${beside()}\b[.)]*)*[\s\p{P}]*$`, "iu"), "")
+    .replace(new RegExp(String.raw`(?<=[,;，])\s*(?:${beside()}\b\.?\s+)+`, "iu"), " ");
+  const [family = "", given = "", ...more] = line.split(/[,;，]/u).map((x) => x.trim().split(/\s+/u));
+  if (!given || more.length || given.length < 2 || given.length > 3) return false;
+  const names = [...family].filter((w) => !PARTICLES.has(w.toLowerCase()));
+  if (names.length < 1 || names.length > 3) return false;
+  const all = [...names, ...given];
+  return all.every((w) => new RegExp(`^${NAME}$`, "u").test(w)) || (!/\p{Lu}/u.test(line) && all.every((w) => new RegExp(`^${WORD}$`, "u").test(w) && !STOP_WORDS.has(w)));
+}
 /** ", 1977" at the end of a title: the year of the reference. */
 const YEAR_AT_END = /,\s*\(?(?:1\d{3}|20\d{2})[a-z]?\)?[\s.]*$/u;
 /** "(New York: Routledge, 1990)" at the end, or "New York: Routledge, 1990" after a full stop. */
 const PLACE_AND_PUBLISHER = /\s\([^()]*\b(?:1\d{3}|20\d{2})\)[\s.]*$|(?<=[.?!])\s+(?:\p{Lu}[^\s:.?!]*,? ){0,3}\p{Lu}[^\s:.?!]*: [^:.?!]*,\s*(?:1\d{3}|20\d{2})[\s.]*$/u;
 /** The line as far as a title that ends in a year of its own ("… since 1945.", "… 1875-1914."), where the reference's year ends the line. */
-const TITLE_WITH_YEAR = /^(.*?(?:(?<![\p{L}\p{M}'’-])(?!al\s)\p{Ll}[\p{L}\p{M}'’-]*\s|\d{4}\s?[–—-]\s?)(?:1\d{3}|20\d{2}))\.\s.*\b(?:1\d{3}|20\d{2})[\s.]*$/u;
+const TITLE_WITH_YEAR = /^(?=.*\p{Lu})(.*?(?:(?<![\p{L}\p{M}'’-])(?!(?:al|others|\p{Ll}+(?<=, \d{1,2} \p{Ll}+))\s)\p{Ll}[\p{L}\p{M}'’-]*\s|\d{4}\s?[–—-]\s?)(?:1\d{3}|20\d{2}))\.\s.*\b(?:1\d{3}|20\d{2})[\s.]*$/u;
 /**
  * FR-1040: the words of a typed line that can be its title, or undefined when the line gives none but itself: the quoted
  * phrase; else the sentence after the authors of a bibliography's entry, or after the year of a full reference ("Willis, P.
@@ -432,11 +445,11 @@ export function titleWordsOf(ref: Reference): string | undefined {
   const words = (s: string) => tokensOf(s).filter((t) => !STOP_WORDS.has(t)).length;
   const trim = (s: string) => cleanText(s).replace(/^[\s\p{P}]+|[\s\p{P}]+$/gu, "");
   const sentences = (s: string) => {
-    const all = s.split(SENTENCE_END);
-    // No other end: a single capital may end the title, when only words with capitals follow (a publisher).
-    const [, ...rest] = all.length === 1 ? s.split(LETTER_END) : [];
+    const [first = "", ...others] = s.split(SENTENCE_END);
+    // A single capital may end the title, when only words with capitals follow it in that sentence (a publisher).
+    const [title = "", ...rest] = first.split(LETTER_END);
     const publisher = rest.length > 0 && !rest.join(" ").split(/\s+/u).some((w) => /^\p{Ll}/u.test(w) && !STOP_WORDS.has(w));
-    return (publisher ? s.split(LETTER_END) : all).map((x) => x.trim());
+    return [...(publisher ? [title, ...rest] : [first]), ...others].map((x) => x.trim());
   };
   const comma = /[,;，、；。()[\]]|[.?!](?:\s+|$)|\s[–—-]\s/u;
   const entryTitle = (): string | undefined => {
@@ -600,7 +613,7 @@ export async function searchWorks(
   const title = asked[at]?.answered && !merged.some((c) => fits(prep, c)) ? titleWordsOf(ref) : undefined;
   let before: WorkCandidate[] | undefined;
   if (title) {
-    if (MAYBE_PERSON.test(ref.text)) before = merged;
+    if (maybePerson(ref.text)) before = merged.filter((c) => c.creators.length > 0); // one without an author made nobody sure
     const more = await askOpenAlex(title, ctx);
     asked[at] = { ...more, found: [...asked[at]!.found, ...more.found] };
     merged = mergeAll();

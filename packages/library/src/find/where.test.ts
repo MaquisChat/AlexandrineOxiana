@@ -83,6 +83,7 @@ describe("deriveLibraryAccess: the four forms, in the plan's order", () => {
     expect(deriveLibraryAccess("https://go.openathens.net/redirector/example.edu?url=https%3A%2F%2Fwww.jstor.org%2Fstable%2F1")).toEqual(OA);
     expect(deriveLibraryAccess("https://go.openathens.net/redirector/not_a_host?url=x")).toBeNull();
     // Its target, not encoded, can hold a resolver's names: it stays the redirector's link.
+    expect(deriveLibraryAccess("https://go.openathens.net/redirector/example.edu?url=https://resolver.example.com/openurl&ctx_ver=Z39.88-2004")).toEqual(OA);
     expect(deriveLibraryAccess("https://go.openathens.net/redirector/example.edu?url=https://resolver.example.com/openurl?ctx_ver=Z39.88-2004&rft_id=info:doi/10.5555/x")).toEqual(OA);
   });
 

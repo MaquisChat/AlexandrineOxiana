@@ -2468,6 +2468,17 @@ describe("F8: an author alone — the person, then their works", () => {
     expect(repo.listSourceIds(p.id)).toEqual([]);
   });
 
+  it("FR-1040: the people search for two given names fails: the work called like them is offered at once, saying so", async () => {
+    const p = await project();
+    const line = "Brackwater, Frame Ledgers";
+    know(line, cr(), OA_EMPTY);
+    know("Frame Ledgers", cr(), { ...OA_EMPTY, results: [{ ...oaWork(900, "Frame Ledgers", "1990-01-01"), authorships: [{ author: { display_name: "Anna Brackwater" } }] }] });
+    peopleAnswers.set(line, "fail");
+    const id = (await runner().add(p.id, [line])).added[0]!.id;
+    await stateIs(p, id, "choose");
+    expect((await entryOf(p, id))!).toMatchObject({ reason: { code: "people-unavailable" }, attempts: 0 });
+  });
+
   it("forty people: 20 listed, morePeople said, nothing added and no works asked", async () => {
     know("Smith", cr(), OA_EMPTY);
     peopleAnswers.set("Smith", peopleOf(Array.from({ length: 20 }, (_, i) => oaPerson(6000 + i, `${String.fromCharCode(65 + i)}. Smith`)), 40));

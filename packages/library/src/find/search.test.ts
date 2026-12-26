@@ -666,11 +666,18 @@ describe("OpenAlex knows no authors' names and wants every word (FR-1040): the t
     ["Mirabel Quillfeather. The Age of Looms, 1875-1914. New Fenwick: Tidewater Books, 1987.", "The Age of Looms"],
     ["Mirabel Quillfeather 1977. Learning the Loom. Tidewater House, 1981.", "Learning the Loom"],
     ["Quillfeather et al 1977. Learning the Loom. Tidewater, 1981.", "Learning the Loom"],
+    ["Quillfeather and others 1977. Learning the Loom. Tidewater, 1981.", "Learning the Loom"],
+    ["mirabel quillfeather 1977. learning the loom. tidewater, 1981", "learning the loom"],
+    ["quillfeather 1977. learning the loom. tidewater, 1981.", "learning the loom"],
+    ["Quillfeather, M., 5 may 1977. Learning the Loom. Tidewater, 1981.", "Learning the Loom"],
     ["Quillfeather, Mirabel. Loom Trouble, 1977. Tidewater House.", "Loom Trouble"],
     // A title can end in a single capital letter.
     ["Quillfeather, J. (2001). Plan B. Tidewater House.", "Plan B"],
     ["Quillfeather, J. (2001). Plan B. University of Fenwick Press.", "Plan B"],
     ["Quillfeather, Mirabel. Plan B. Tidewater House, 1990.", "Plan B"],
+    ["Quillfeather, Mirabel. Plan B. Tidewater House, 1990. Print.", "Plan B"],
+    ["Quillfeather, J. (2001). Plan B. Tidewater House. https://doi.org/10.5555/x", "Plan B"],
+    ["Quillfeather, J. (2001). Hepatitis B. Journal of Loom Studies, 12(3), 4-5. https://doi.org/10.5555/x", "Hepatitis B"],
     ["Quillfeather, J. (2001). Mirabel W. Heron and the loom war", "Heron and the loom war"],
     // A full stop after an abbreviation or an initial does not end the title; a title can be a number.
     ["Quillfeather, J. (2001). U.S. loom policy after the war. Tidewater.", "U.S. loom policy after the war"],
@@ -702,7 +709,11 @@ describe("OpenAlex knows no authors' names and wants every word (FR-1040): the t
     expect(titleCovered(ref(line), candidates)).toBe(false);
   });
 
-  it.each(["Quillfeather, Max Anton", "quillfeather, max anton", "van Quillfeather, Max Anton, Jr."])(
+  it.each([
+    "Quillfeather, Max Anton", "quillfeather, max anton", "van Quillfeather, Max Anton, Jr.", "Van Quillfeather, Max Anton", "Du Quillfeather, Max Anton", "Le Quillfeather, Max Anton",
+    "von quillfeather, max anton", "Quillfeather, Max Anton,", "Quillfeather , Max Anton", "Quillfeather; Max Anton", "Quillfeather, Max Anton (ed.)", "Quillfeather, Max Anton, ed.",
+    "Quillfeather, Dr. Max Anton", "Brackwater Quillfeather, Max Anton",
+  ])(
     "%s: words that can be two given names: a work that only they found is a choice, never sure, and does not stop the people search",
     async (line) => {
       noCrossref(line);
@@ -717,7 +728,25 @@ describe("OpenAlex knows no authors' names and wants every word (FR-1040): the t
     },
   );
 
-  it.each(["Quillfeather, Learning the Loom", "quillfeather, learning the loom", "Quillfeather, Max Anton 1990", "Mirabel Quillfeather, Loom Trouble"])("%s: not a person's name alone, judged as ever", async (line) => {
+  it("three words can be given names as well as two", async () => {
+    const line = "Quillfeather, Max Anton Paul";
+    noCrossref(line);
+    openalexKnows([work("Max Anton Paul", 1990, "Anna Quillfeather")]);
+    const { candidates, byTitle } = await search(line, ctx(client()));
+    expect(decideMatch(ref(line), candidates, byTitle).kind).toBe("choose");
+  });
+
+  it("a work that the first question found without an author, and only the second with one, is a choice too", async () => {
+    const line = "Quillfeather, Max Anton";
+    answer("https://api.openalex.org", oaPath(line), JSON.stringify({ results: [{ ...work("Max Anton", 1990, "Anna Quillfeather"), doi: "https://doi.org/10.5555/loom.7", authorships: [] }] }));
+    answer("https://api.openalex.org", oaPath("Max Anton"), JSON.stringify({ results: [{ ...work("Max Anton", 1990, "Anna Quillfeather"), doi: "https://doi.org/10.5555/loom.7" }] }));
+    noCrossref(line);
+    const { candidates, byTitle } = await search(line, ctx(client()));
+    expect(candidates).toHaveLength(1);
+    expect(decideMatch(ref(line), candidates, byTitle).kind).toBe("choose");
+  });
+
+  it.each(["Quillfeather, Learning the Loom", "quillfeather, learning the loom", "Quillfeather, Max Anton 1990", "Mirabel Quillfeather, Learning the Loom"])("%s: not a person's name alone, judged as ever", async (line) => {
     noCrossref(line);
     openalexKnows([LOOM, work("Max Anton", 1990, "Anna Quillfeather"), work("Loom Trouble", 1990, "Mirabel Quillfeather")]);
     const r = await search(line, ctx(client()));
