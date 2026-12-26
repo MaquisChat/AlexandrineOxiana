@@ -3,7 +3,7 @@
  * the media worker's HTTP API that runs `capture.download` with whatever `yt-dlp` / `gallery-dl` is
  * first on PATH (the fake tools in tests/fixtures/fake-tools), mirroring the Python worker's
  * arguments, refusals, output listing (comments split out, partial results) and error mapping (as of
- * worker commit 6814636; see "The worker's own rules" below and testing.test.ts), and answers `audio.transcribe` with a canned
+ * FR-1029; see "The worker's own rules" below and testing.test.ts), and answers `audio.transcribe` with a canned
  * transcript (one of two segments flagged).
  */
 import { spawn } from "node:child_process";
@@ -32,8 +32,8 @@ export interface ToolWorker {
   close(): Promise<void>;
 }
 
-// ---- The worker's own rules (services/media-worker/ao_worker/download.py at worker commit 6814636,
-// the integration branch, R674 B and R678): the error patterns in the same order with the same HTTP-answer guard,
+// ---- The worker's own rules (services/media-worker/ao_worker/download.py as of FR-1029, R674 B and R678):
+// how the downloaders' lines are read (the error patterns in the same order with the same guards),
 // the arguments per quality, the ffmpeg refusal, when a failed download is kept as partial, and the
 // platform's reason. Not copied: the worker's redaction of the reason and of the error detail, the
 // progress lines, the JavaScript runtime argument, and its recursive output listing.
@@ -50,7 +50,7 @@ export const ERROR_PATTERNS: Array<[string, RegExp]> = [
   ["DISK_FULL", /No space left on device|ENOSPC|disk (is )?full/i],
   [
     "NETWORK_LOST",
-    /urlopen error|timed out|Connection (reset|refused|aborted)|Network is unreachable|No route to host|Temporary failure in name resolution|Name or service not known|nodename nor servname|getaddrinfo failed|Remote end closed connection|IncompleteRead|Did not get any data blocks|fragment \d+ not found/i,
+    /urlopen error|timed out|Failed to resolve '|Failed to establish a new connection|Connection (reset|refused|aborted|broken)|EOF occurred in violation of protocol|\d+ bytes read, \d+ more expected|Downloaded \d+ bytes, expected \d+ bytes|Network is unreachable|No route to host|Temporary failure in name resolution|Name or service not known|nodename nor servname|getaddrinfo failed|Remote end closed connection|IncompleteRead|Did not get any data blocks|fragment \d+ not found/i,
   ],
   ["NOT_FOUND_OR_REMOVED", /video unavailable|has been removed|\b404\b|not found|does not exist|no longer available|has been deleted|account (has been )?(terminated|suspended)|unavailable/i],
 ];
@@ -64,14 +64,21 @@ function downloaderLines(stderr: string): string[] {
   return stderr.split(/\r\n|\r|\n/);
 }
 
+/** The worker's `_SPLIT_ERROR_RE`, `_HTTP_ANSWER_RE` and `_PIECE_RE` (why, is said there). */
+const SPLIT_ERROR_RE = /(ERROR:)\s+(?=\[download\])/g;
+const HTTP_ANSWER_RE = /HTTP ?Error:? '?\d{3}/i;
+const PIECE_RE = /fragment \d+ not found/i;
+
 /** The worker's `map_error`: the error lines (yt-dlp `ERROR:`, gallery-dl `[x][error]`), else the whole text. */
 export function mapError(stderr: string): string {
-  const lines = downloaderLines(stderr).filter((l) => l.includes("ERROR") || /\]\[error\]/i.test(l));
+  const lines = downloaderLines(stderr.replace(SPLIT_ERROR_RE, "$1 ")).filter((l) => l.includes("ERROR") || /\]\[error\]/i.test(l));
   const text = lines.length ? lines.join("\n") : stderr;
   // An HTTP answer means the connection worked: such a text is never a lost connection.
-  const httpAnswer = /HTTP ?Error/i.test(text);
+  const httpAnswer = HTTP_ANSWER_RE.test(text);
   for (const [code, re] of ERROR_PATTERNS) {
     if (code === "NETWORK_LOST" && httpAnswer) continue;
+    // A piece of the file that did not come says nothing about the post: it is there.
+    if (code === "NOT_FOUND_OR_REMOVED" && PIECE_RE.test(text)) continue;
     if (re.test(text)) return code;
   }
   return "EXTRACTOR_ERROR";

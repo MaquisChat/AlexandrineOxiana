@@ -45,7 +45,7 @@ if (mode === "notfound") {
 // (only the first `cutAfter` entries, default 7, then 429), enumbroken (the same, then an extractor
 // error), enumshort (the same, but no error: a list silently shorter than the profile), enumratelimit
 // (the enumeration fails with 429), enumnetwork (the enumeration fails with a lost connection). Items may have `listing` (YouTube: videos | shorts) and `noMedia`,
-// `duration` (seconds, carried on the flat entry) and `error` (private | removed (YouTube) | network | ratelimit | disk:
+// `duration` (seconds, carried on the flat entry) and `error` (private | removed (YouTube) | network | cut | ratelimit | disk:
 // the item's download prints the matching ERROR line and exits 1; TikTok answers a private video as one that needs a
 // sign-in). With `-x` (audio only) an item
 // writes `<id>.m4a` instead of `<id>.mp4`.
@@ -75,6 +75,7 @@ function profileRun(prof) {
         : `ERROR: ${tag} You do not have permission to view this post. Log into an account that has access. ${PASS_COOKIES}`,
       removed: `ERROR: ${tag} Video unavailable. This video has been removed by the uploader`,
       network: `ERROR: ${tag} ${page}: ${lost(host)}`,
+      cut: "ERROR: \r[download] Got error: 0 bytes read, 1081120 more expected. Giving up after 3 retries", // in the middle of the file
       ratelimit: `ERROR: ${tag} ${page}: ${SLOW_DOWN}`,
       disk: `\n\nERROR: unable to write data: [Errno 28] No space left on device`,
     };

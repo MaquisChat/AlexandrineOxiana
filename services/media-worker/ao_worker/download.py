@@ -94,7 +94,9 @@ _ERROR_PATTERNS = [
         r"age[- ]?restricted|you need to log in|log in to", re.I)),
     ("DISK_FULL", re.compile(r"No space left on device|ENOSPC|disk (is )?full", re.I)),
     ("NETWORK_LOST", re.compile(
-        r"urlopen error|timed out|Connection (reset|refused|aborted)|Network is unreachable|No route to host|"
+        r"urlopen error|timed out|Failed to resolve '|Failed to establish a new connection|"
+        r"Connection (reset|refused|aborted|broken)|EOF occurred in violation of protocol|\d+ bytes read, \d+ more expected|"
+        r"Downloaded \d+ bytes, expected \d+ bytes|Network is unreachable|No route to host|"
         r"Temporary failure in name resolution|Name or service not known|nodename nor servname|"
         r"getaddrinfo failed|Remote end closed connection|IncompleteRead|"
         r"Did not get any data blocks|fragment \d+ not found", re.I)),
@@ -138,14 +140,26 @@ def redact(text: str) -> str:
     return out
 
 
+# yt-dlp writes a failure in the middle of a file as "ERROR: ", a carriage return and "[download] Got error: ..."
+# (a line end once the text is read from the job's file): one line, whose words come after the break.
+_SPLIT_ERROR_RE = re.compile(r"(ERROR:)\s+(?=\[download\])")
+# An answer of the site has its number: "HTTP Error 404" (yt-dlp), "HttpError: '404" (gallery-dl, which writes
+# "HttpError:" before the words of a lost connection too).
+_HTTP_ANSWER_RE = re.compile(r"HTTP ?Error:? '?\d{3}", re.I)
+_PIECE_RE = re.compile(r"fragment \d+ not found", re.I)
+
+
 def map_error(stderr: str) -> str:
     # yt-dlp writes `ERROR: ...`, gallery-dl `[instagram][error] ...`; warnings are not the failure.
-    lines = [l for l in stderr.splitlines() if "ERROR" in l or re.search(r"\]\[error\]", l, re.I)]
+    lines = [l for l in _SPLIT_ERROR_RE.sub(r"\1 ", stderr).splitlines() if "ERROR" in l or re.search(r"\]\[error\]", l, re.I)]
     text = "\n".join(lines) if lines else stderr
     # An HTTP answer means the connection worked: such a text is never a lost connection.
-    http_answer = re.search(r"HTTP ?Error", text, re.I) is not None
+    http_answer = _HTTP_ANSWER_RE.search(text) is not None
     for code, pat in _ERROR_PATTERNS:
         if code == "NETWORK_LOST" and http_answer:
+            continue
+        # A piece of the file that did not come says nothing about the post: it is there.
+        if code == "NOT_FOUND_OR_REMOVED" and _PIECE_RE.search(text):
             continue
         if pat.search(text):
             return code

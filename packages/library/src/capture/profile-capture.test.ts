@@ -1161,7 +1161,7 @@ describe("run hooks (whole channels, Task 3)", { timeout: 120_000 }, () => {
   it("a second lost connection in a row waits instead of failing the next video", async () => {
     const prof = synthetic();
     prof.items[1]!.error = "network";
-    prof.items[2]!.error = "network";
+    prof.items[2]!.error = "cut"; // lost in the middle of the file (FR-1029)
     await setProfile(prof);
     const p = await project();
     const told: CaptureOutcome[] = [];

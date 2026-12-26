@@ -8,6 +8,18 @@ from ao_worker import download
 from ao_worker.download import build_ytdlp_args, map_error, strip_url
 
 URL = "https://www.youtube.com/watch?v=abc123"
+POST = "https://www.instagram.com/p/XYZ/"
+
+
+def picture_job(worker, monkeypatch, out, stderr, exit_code=4, written="", **params):
+    """A job of the picture tool that writes these files and exactly this text, and ends with this exit status."""
+    from conftest import FAKE_BIN
+
+    monkeypatch.setenv("AO_GALLERYDL_BIN", str(FAKE_BIN / "gallery-dl"))
+    monkeypatch.setenv("FAKE_GALLERYDL_STDERR", stderr)
+    monkeypatch.setenv("FAKE_GALLERYDL_EXIT", str(exit_code))
+    monkeypatch.setenv("FAKE_GALLERYDL_WRITE", written)
+    return worker.run("capture.download", POST, str(out), {"tool": "gallery-dl", **params})
 
 
 def test_capture_download_with_fake_ytdlp_lists_files(worker, tmp_path, monkeypatch):
@@ -357,14 +369,15 @@ FIRST = "abc123.info.json,abc123.en.vtt,abc123.webp,abc123.mp4.part"
 
 
 @pytest.mark.parametrize("stderr,written,code", [
-    ("ERROR: [Errno 54] Connection reset by peer. Giving up after 3 retries", FIRST, "NETWORK_LOST"),
+    # yt-dlp writes a carriage return after "ERROR: " here
+    ("ERROR: \r[download] Got error: 0 bytes read, 1081120 more expected. Giving up after 3 retries", FIRST, "NETWORK_LOST"),
     ("ERROR: unable to write data: [Errno 28] No space left on device", FIRST, "DISK_FULL"),
     ("ERROR: Postprocessing: ffprobe and ffmpeg not found. Please install or provide the path using --ffmpeg-location",
      FIRST + ",abc123.f137.mp4,abc123.f140.m4a,abc123.f251.webm", "TOOL_NOT_INSTALLED"),
     ("ERROR: [youtube] abc123: HTTP Error 429: Too Many Requests", "abc123.info.json,abc123.en.vtt,abc123.webp", "RATE_LIMITED"),
     ("ERROR: [youtube] abc123: Private video. Sign in if you've been granted access", "abc123.webp", "PRIVATE"),
     # a lost connection fails even when a finished file is there
-    ("ERROR: [Errno 54] Connection reset by peer", FIRST + ",abc123.mp4", "NETWORK_LOST"),
+    ("ERROR: \r[download] Got error: HTTPConnectionPool(host='127.0.0.1', port=8111): Read timed out.. Giving up after 3 retries", FIRST + ",abc123.mp4", "NETWORK_LOST"),
 ])
 def test_a_failure_in_the_middle_of_a_download_is_a_failure(worker, tmp_path, monkeypatch, stderr, written, code):
     monkeypatch.setenv("FAKE_YTDLP_STDERR", stderr)
@@ -374,6 +387,13 @@ def test_a_failure_in_the_middle_of_a_download_is_a_failure(worker, tmp_path, mo
     assert job["error"]["code"] == code
     if code == "TOOL_NOT_INSTALLED":
         assert job["error"]["tool"] == "ffmpeg"
+
+
+def test_the_picture_tools_lost_connection_is_a_lost_connection(worker, tmp_path, monkeypatch):
+    # gallery-dl writes "HttpError:" before these words too; only a number after it is an answer of the site
+    job = picture_job(worker, monkeypatch, tmp_path / "c",
+                      "[instagram][error] HttpError:  NameResolutionError: Failed to resolve 'www.instagram.com' ([Errno -3] Temporary failure in name resolution)")
+    assert job["status"] == "failed" and job["error"]["code"] == "NETWORK_LOST"
 
 
 @pytest.mark.parametrize("leftover", ["abc.temp.mp4", "abc.fhls-720p.mp4", "abc.f251-drc.webm", "abc.mp4.part", "abc.mp4.ytdl"])
