@@ -93,13 +93,23 @@ describe.skipIf(noBrowser)("a page whose text scrolls in a box of its own", () =
       <div style="margin-left:250px;height:100%;transform:translateZ(0)"><main style="position:fixed;inset:0;overflow:auto">${text}</main></div></div>`],
     ["in a frame with an edge", 270, 1260, `<div style="position:relative;margin-left:250px;border:20px solid #000;height:300px"><main style="position:fixed;top:0;bottom:0;left:270px;right:20px;overflow:auto">${text}</main></div>`],
     ["as wide as the window without a list", 250, 1280, `<div style="position:relative;margin-left:250px;height:300px"><main style="position:fixed;top:0;bottom:0;left:250px;width:calc(100% - 250px);overflow:auto">${text}</main></div>`],
+    ["in a frame wider than the window", 250, 1280, `<div style="position:relative;min-width:1400px;height:300px"><main style="position:fixed;top:0;bottom:0;left:250px;right:0;overflow:auto">${text}</main></div>`],
+    ["in a frame that reaches over the window's sides", 0, 1280, `<div style="position:relative;margin:0 -30px;height:300px"><main style="position:fixed;inset:0;overflow:auto">${text}</main></div>`],
+    ["in a centred frame, all over the window", 0, 1280, `<div style="position:relative;max-width:1000px;margin:0 auto;height:300px"><main style="position:fixed;inset:0;overflow:auto">${text}</main></div>`],
+    ["in a frame at the right", 250, 1280, `<div style="position:relative;margin-left:60%;height:300px"><main style="position:fixed;top:0;bottom:0;left:250px;right:0;overflow:auto">${text}</main></div>`],
+    ["in a part of the page that contains its layout", 250, 1280, `<div style="position:relative;height:100%"><nav style="position:absolute;width:250px">list</nav><div style="margin-left:250px;height:100%;contain:layout"><main style="position:fixed;inset:0;overflow:auto">${text}</main></div></div>`],
+    ["in a frame within a part that is moved", 350, 1280, `<div style="position:relative;margin-left:100px"><div style="margin-left:150px;transform:translateZ(0)"><div style="position:relative;margin:0 0 0 100px;height:300px"><main style="position:fixed;top:0;height:700px;left:100px;right:0;overflow:auto">${text}</main></div></div></div>`],
   ])("keeps a fixed box at its place: %s", async (_, left, right, markup) => {
     const result = await see(`<style>html,body{margin:0;height:100%}main{background:rgb(200,220,240);padding:0 8px;box-sizing:border-box}</style>${markup}`);
     expect(result.pngSize!.height).toBeGreaterThan(2500);
-    expect(await colours(result.png!, [[left + 2, 1500], [right - 3, 1500], [left - 30, 1500]])).toEqual(["200,220,240", "200,220,240", "255,255,255"]);
+    expect(await colours(result.png!, [[left + 2, 1500], [right - 3, 1500]])).toEqual(["200,220,240", "200,220,240"]);
+    if (left) expect(await colours(result.png!, [[left - 30, 1500]])).toEqual(["255,255,255"]);
+    // No line is cut at a side: each paragraph begins and ends with a whole word.
+    const pages = await pdfPages(result.pdf);
+    for (const word of ["line-1 ", "last-line"]) expect(pagesWith(pages, word), word).toHaveLength(1);
     expect(await colours(result.png!, [[left + 2, 2]])).toEqual(["200,220,240"]);
     // On the sheet the text is no narrow column.
-    expect((await pdfPages(result.pdf)).length).toBeLessThan(9);
+    expect(pages.length).toBeLessThan(9);
   });
 
   it("does not open a fixed list that hides an article which scrolls by itself", async () => {
