@@ -21,6 +21,8 @@ import { addProtocolDocuments, listProtocolDocuments, protocolSeams } from "../p
 import { seams } from "./seams.js";
 import { FieldworkInUseError, InvalidInputError, NotFoundError, type Repo } from "./index.js";
 import { decryptBytes } from "./io.js";
+import { flagLateLinkedSources } from "./fieldwork.js";
+import type { RepoCore } from "./state.js";
 import { projectDataKey, projectReviewEntries, setProjectTimeZone } from "./repo.js";
 import { openTestRepo } from "./testing.js";
 
@@ -558,6 +560,140 @@ describe("FR-1067: a source that arrives after the withdrawal (a folder that a s
     expect(await allFor(pid, late[0]!.id)).toHaveLength(1);
     expect(await withdrawals(pid)).toHaveLength(2);
     expect((await repo.verifyAudit(pid)).ok).toBe(true);
+  });
+
+  const listPath = () => path(`${folder()}/review/pending.jsonl`);
+  const logText = () => readFile(path(`${folder()}/audit/0001.jsonl`), "utf8");
+  const absent = () => expect(readFile(listPath())).rejects.toMatchObject({ code: "ENOENT" });
+  const linkedTo = (ids: Partial<SourceDraft>) => repo.createSource(pid, draft(ids), [{ path: pdf, role: "original", handling: "copy" }], { provenance: provenance() });
+  const consentOf = async () => {
+    const p = await repo.createParticipant(pid, {});
+    return { p, c: await repo.createConsent(pid, { participantId: p.id, scope: "audio", date: "2026-03-14" }) };
+  };
+
+  it("a withdrawal that found no source: the late one begins the list, dated by the day of the withdrawal, not of the opening", async () => {
+    const { p, c } = await consentOf();
+    const s = (await linkedTo({ participantIds: [p.id] })).source;
+    await rename(path(s.folder), join(tmp, "away"));
+    await reopen();
+    expect((await repo.withdrawConsent(pid, c.id)).flaggedSourceIds).toEqual([]);
+    await absent();
+    await rename(join(tmp, "away"), path(s.folder));
+    repo = await openTestRepo(lib, ring, { clock: () => new Date("2026-11-20T14:30:00.000Z"), tz: "UTC", actor: "tester", scryptN: FAST });
+    const [e, ...more] = await allFor(pid, s.id);
+    expect(more).toEqual([]);
+    expect(e!.createdAt).toBe("2026-11-20T14:30:00.000Z");
+    expect(e!.reasons[0]).toContain("was withdrawn on 2026-11-09");
+  });
+
+  it.each(["directly", "through a session", "by adding the person to the session"])("a source linked after the withdrawal (%s) and decided: while the review list is missing or older, nothing is begun or asked again", async (how) => {
+    const { p, c } = await consentOf();
+    const session = await repo.createSession(pid, { date: "2026-03-14", participantIds: how === "through a session" ? [p.id] : [] });
+    const late = (await linkedTo({ participantIds: [p.id] })).source;
+    await rename(path(late.folder), join(tmp, "away"));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    const other = await linkedTo({});
+    await repo.updateSource(pid, other.source.id, { participantIds: [p.id] });
+    const older = await readFile(listPath(), "utf8");
+    const s = (await linkedTo(how === "directly" ? { participantIds: [p.id] } : { sessionId: session.id })).source;
+    if (how.startsWith("by")) await repo.updateSession(pid, session.id, { participantIds: [p.id] });
+    await repo.reviewedAfterWithdrawal(pid, (await allFor(pid, s.id))[0]!.id, "kept with their consent");
+    const whole = await readFile(listPath(), "utf8");
+    const log = await logText();
+    await rm(listPath());
+    await reopen();
+    await absent();
+    await writeFile(listPath(), older);
+    await reopen();
+    expect(await readFile(listPath(), "utf8")).toBe(older);
+    // Nor for another source that is late in truth: the list is not here in full.
+    await rename(join(tmp, "away"), path(late.folder));
+    await reopen();
+    expect(await readFile(listPath(), "utf8")).toBe(older);
+    expect(await logText()).toBe(log);
+    // The whole list is here: only the late one is put up.
+    await writeFile(listPath(), whole);
+    await reopen();
+    expect((await allFor(pid, s.id)).map((e) => e.status)).toEqual(["resolved"]);
+    expect((await allFor(pid, late.id)).map((e) => e.status)).toEqual(["pending"]);
+    expect((await readFile(listPath(), "utf8")).startsWith(whole)).toBe(true);
+  });
+
+  it("a missing review list is not begun when the log or a record shows that one was there, for whatever reason", async () => {
+    const { p, c } = await consentOf();
+    const s = (await linkedTo({ participantIds: [p.id] })).source;
+    await rename(path(s.folder), join(tmp, "away"));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    const second = await consentOf();
+    const theirs = (await linkedTo({ participantIds: [second.p.id] })).source;
+    await repo.withdrawConsent(pid, second.c.id);
+    await repo.deleteSource(pid, theirs.id);
+    await rm(listPath());
+    await rename(join(tmp, "away"), path(s.folder));
+    const log = await logText();
+    await reopen();
+    await absent();
+    expect(await logText()).toBe(log);
+  });
+
+  it("a missing review list is not begun when a record holds a conflict, which is always listed there", async () => {
+    const { p, c } = await consentOf();
+    const s = (await linkedTo({ participantIds: [p.id] })).source;
+    const conflicting = (await linkedTo({})).source;
+    await rename(path(s.folder), join(tmp, "away"));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    const rec = path(`${conflicting.folder}/source.json`);
+    const j = JSON.parse(await readFile(rec, "utf8")) as { verification: Record<string, unknown> };
+    const before = JSON.stringify(j);
+    j.verification["/publisher"] = { status: "conflict", reason: "two publishers" };
+    await writeFile(rec, JSON.stringify(j));
+    await rename(join(tmp, "away"), path(s.folder));
+    await reopen();
+    await absent();
+    await writeFile(rec, before);
+    await reopen();
+    expect(await allFor(pid, s.id)).toHaveLength(1);
+  });
+
+  it.each([false, true])("a decided entry counts, and one from before causes were recorded (cause taken out: %s): only what came later is put up", async (old) => {
+    const { c, here, late } = await withdrawnWhileAway(pid);
+    for (const [i, s] of late.entries()) await rename(path(s.folder), join(tmp, `away-${i}`));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    await repo.reviewedAfterWithdrawal(pid, (await allFor(pid, here))[0]!.id, "kept with their consent");
+    if (old) {
+      const lines = (await readFile(listPath(), "utf8")).trimEnd().split("\n").map((l) => ({ ...(JSON.parse(l) as object), cause: undefined }));
+      await writeFile(listPath(), lines.map((l) => `${JSON.stringify(l)}\n`).join(""));
+    }
+    await rename(join(tmp, "away-0"), path(late[0]!.folder));
+    await reopen();
+    expect((await allFor(pid, here)).map((e) => e.status)).toEqual(["resolved"]);
+    expect(await allFor(pid, late[0]!.id)).toHaveLength(1);
+    expect((await withdrawals(pid)).map((w) => w.flagged)).toEqual([1, 1]);
+  });
+
+  it("rules that refuse the change: no entry in the log at any opening; two looks at once, once they allow it, put up one entry", async () => {
+    const { c, late } = await withdrawnWhileAway(pid);
+    await rename(path(late[0]!.folder), join(tmp, "away"));
+    await reopen();
+    await repo.withdrawConsent(pid, c.id);
+    await rename(join(tmp, "away"), path(late[0]!.folder));
+    const rules = path(`${folder()}/governance.yaml`);
+    const readable = await readFile(rules, "utf8");
+    await writeFile(rules, "identifiability: [");
+    const log = await logText();
+    for (let i = 0; i < 3; i++) await reopen();
+    expect(await logText()).toBe(log);
+    expect(await allFor(pid, late[0]!.id)).toEqual([]);
+    await writeFile(rules, readable);
+    const lines = (await readFile(listPath(), "utf8")).split("\n").length;
+    const core = (repo as unknown as { core: RepoCore }).core;
+    await Promise.all([flagLateLinkedSources(core, pid), flagLateLinkedSources(core, pid)]);
+    expect((await readFile(listPath(), "utf8")).split("\n")).toHaveLength(lines + 1);
+    expect(await withdrawals(pid)).toHaveLength(2);
   });
 });
 

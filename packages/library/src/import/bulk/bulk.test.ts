@@ -1094,6 +1094,11 @@ describe("review round 1: undo (R61)", () => {
     const cols = (await projectCollectionsAndTags(repo, p2.id)).collections;
     const fieldwork = cols.find((c) => c.name === "Fieldwork")!;
     const mine = await repo.createCollection(p2.id, "My subfolder", fieldwork.id);
+    // Neither is a source that may use them (FR-1067): the Finder's file, and the app's own folder left by a crash.
+    for (const x of [p, p2]) {
+      await writeFile(join(lib.root, ...repo.getProject(x.id).folder.split("/"), "Sources", ".DS_Store"), "x");
+      await mkdir(join(lib.root, ...repo.getProject(x.id).folder.split("/"), "Sources", ".creating-x"));
+    }
 
     const u = await bulk.undoBatch(p.id, h.batchId);
     expect(u.kept).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "tag", id: theory.id })]));

@@ -1,16 +1,18 @@
 /** Fieldwork entities (spec 3.6): participants, sessions, consent records, source links. */
-import { ConsentRecord, Participant, Session, newId, type SourceFile } from "@ao/core";
-import { FieldworkInUseError, InvalidInputError, NotFoundError, ProjectLockedError } from "./errors.js";
+import { ConsentRecord, Participant, Session, newId, type Change, type SourceFile } from "@ao/core";
+import { FieldworkInUseError, InvalidInputError, NotFoundError, PolicyDeniedError, ProjectLockedError } from "./errors.js";
 import { runMutation, type MutateRequest } from "./mutate.js";
-import { appendReviewEntry, readReviewEntries, reviewCauseOf, type ReviewEntry } from "./review.js";
+import { FIND_HELD_OPS, appendReviewEntry, readReviewEntries, reviewCauseOf, type ReviewEntry } from "./review.js";
 import { isUnlocked, readFullData, writeProjectData } from "./projects.js";
-import { decryptBytes, readMaybe } from "./io.js";
+import { decryptBytes, openLine, readMaybe } from "./io.js";
 import { loadPseudonyms, nextParticipantCode } from "./pseudonyms.js";
 import { flagIfWithdrawn, linkedParticipants } from "./withdrawn.js";
 import { createHash } from "node:crypto";
 import * as fsp from "node:fs/promises";
+import { join } from "node:path";
 import { AuditStore } from "./audit-store.js";
-import { encName, eventDay } from "@ao/core";
+import { KeyNotAvailableError } from "../crypto/format.js";
+import { encName, eventDay, type AuditEvent } from "@ao/core";
 import type { ProjectJson } from "./state.js";
 import { editSource, readSourceFile, storeRequest } from "./sources.js";
 import type { ProjectState, RepoCore } from "./state.js";
@@ -485,6 +487,68 @@ function lateEntryId(projectId: string, sourceId: string, consentId: string): st
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
+/**
+ * What the project's change log says of links made after a withdrawal (each put the source up for review in the same change):
+ * the consents whose withdrawal the log names, and for each such link the sources of which at least one must be on the
+ * review list for that consent. (Usually one; several when a person was added to a session: the log names the session's
+ * sources, but one of them may not have been here then.)
+ */
+async function linkedAfterWithdrawal(core: RepoCore, st: ProjectState, consents: readonly ConsentRecord[]): Promise<{ named: Set<string>; put: Array<{ consentId: string; anyOf: string[] }> }> {
+  const dir = core.abs(`${st.rel}/changes`);
+  const key = core.encrypted(st) ? core.key(st).key : null;
+  const months = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
+  const changes: Change[] = [];
+  for (const m of months.filter((e) => e.isFile() && e.name.endsWith(".jsonl")).map((e) => e.name).sort()) {
+    for (const line of (await fsp.readFile(join(dir, m), "utf8")).split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const c = JSON.parse(key ? openLine(key, st.project.id, line) : line) as Change;
+        if (["source", "session", "consent"].includes(c.entity.type)) changes.push(c);
+      } catch (err) {
+        if (err instanceof KeyNotAvailableError) throw err; // locked meanwhile: nothing is known
+        // a line cut off or damaged: left out
+      }
+    }
+  }
+  type Links = { participantIds?: string[]; sessionId?: string };
+  const sources = new Map<string, Links>();
+  const sessions = new Map<string, Links>();
+  const people = (s: Links | undefined) => new Set([...(s?.participantIds ?? []), ...((s?.sessionId && sessions.get(s.sessionId)?.participantIds) || [])]);
+  const named = new Set<string>();
+  const put: Array<{ consentId: string; anyOf: string[] }> = [];
+  for (let i = 0; i < changes.length; ) {
+    const { entity, at } = changes[i]!;
+    // The lines of one change of one record together: a person may move from the source's own links to its session's.
+    const lines: Change[] = [];
+    while (i < changes.length && changes[i]!.entity.type === entity.type && changes[i]!.entity.id === entity.id && changes[i]!.at === at) lines.push(changes[i++]!);
+    if (entity.type === "consent") {
+      if (lines.some((c) => c.field === "/withdrawn" && !c.removed)) named.add(entity.id);
+      continue;
+    }
+    const all = entity.type === "source" ? sources : sessions;
+    const reached = entity.type === "source" ? [entity.id] : [...sources].filter(([, s]) => s.sessionId === entity.id).map(([id]) => id);
+    const before = reached.map((id) => people(sources.get(id)));
+    for (const c of lines) {
+      if (c.op === "delete") all.delete(entity.id);
+      else if (c.op === "create") all.set(entity.id, c.value as Links);
+      else if (c.field === "/participantIds" || c.field === "/sessionId") all.set(entity.id, { ...all.get(entity.id), [c.field.slice(1)]: c.value });
+    }
+    for (const c of consents) {
+      if (!named.has(c.id)) continue;
+      const anyOf = reached.filter((id, n) => people(sources.get(id)).has(c.participantId) && !before[n]!.has(c.participantId));
+      if (anyOf.length) put.push({ consentId: c.id, anyOf });
+    }
+  }
+  return { named, put };
+}
+
+/** Whether an entry of the project's log says that something was on the review list. */
+function saysListed(e: AuditEvent): boolean {
+  const d = e.details;
+  if (!d || e.decision?.result === "deny") return false;
+  return (typeof d.op === "string" && (d.op.startsWith("review.") || d.op === FIND_HELD_OPS.hold)) || Number(d.flaggedSources ?? 0) > 0 || d.reviewQueued !== undefined || d.reviewResolved !== undefined;
+}
+
 /** Thrown inside a change that finds nothing left to do: nothing of it is kept or recorded. */
 class NothingLate extends Error {}
 
@@ -494,9 +558,12 @@ class NothingLate extends Error {}
  * to a withdrawn consent and has no entry for it, open or decided, is put up with the words of the withdrawal: one
  * governed change for each consent, audited as the withdrawal is (`flaggedSources`; `late: true`).
  *
- * Left for a later opening while the project's own files are not all here: the log must name the withdrawal, and the
- * review list must hold as many entries for it as the log says were made. Otherwise this would begin a new list over one
- * that is still on its way, and ask again what was decided there. A source that cannot be read is left out.
+ * Left for a later opening while the project's own files are not all here: both logs must name the withdrawal, and the
+ * review list must hold as many entries for it as the audit log says were made, and an entry for each link that the change
+ * log says was made after a withdrawal. A list that is missing is begun only when neither the audit log nor a source with
+ * a field in conflict (always listed, R193 b) says that there was one. Otherwise this would begin a new list over one that
+ * is still on its way, and ask again what was decided there. A source that cannot be read is left out. Rules that refuse
+ * the change leave it for a later opening too, without an entry in the log: nobody asked for it.
  */
 export async function flagLateLinkedSources(core: RepoCore, projectId: string): Promise<void> {
   const st = core.state(projectId);
@@ -504,6 +571,7 @@ export async function flagLateLinkedSources(core: RepoCore, projectId: string): 
   const withdrawn = st.data.consents.filter((c) => c.withdrawn);
   if (!withdrawn.length) return;
   const entries = await readReviewEntries(core, st);
+  let inConflict = false;
   const seen = new Map(withdrawn.map((c) => [c.id, new Set(entries.filter((e) => isOfWithdrawal(e, c)).map((e) => e.sourceId))]));
   /** The source's participants, from its record alone (this runs at each opening, for every source); undefined when it cannot be read. */
   const linked = async (data: ProjectJson, id: string): Promise<Set<string> | undefined> => {
@@ -514,7 +582,8 @@ export async function flagLateLinkedSources(core: RepoCore, projectId: string): 
       const raw = await readMaybe(core.abs(`${folder}/${k ? "source.json.enc" : "source.json"}`));
       if (!raw) return undefined;
       const text = k ? await decryptBytes((keyId) => (keyId === k.keyId ? k.key : undefined), raw) : raw;
-      const { source } = JSON.parse(text.toString("utf8")) as { source: { participantIds?: string[]; sessionId?: string } };
+      const { source, verification } = JSON.parse(text.toString("utf8")) as { source: { participantIds?: string[]; sessionId?: string }; verification?: Record<string, { status?: string }> };
+      if (Object.values(verification ?? {}).some((v) => v?.status === "conflict")) inConflict = true;
       return linkedParticipants(data, { participantIds: source.participantIds ?? [], sessionId: source.sessionId });
     } catch {
       return undefined;
@@ -529,12 +598,16 @@ export async function flagLateLinkedSources(core: RepoCore, projectId: string): 
   }
   if (!late.size) return;
   const made = new Map<string, number>();
-  for (const e of (await AuditStore.readMatching(st.audit.dir, ["consent.withdraw"])).events) {
+  const { events } = await AuditStore.readMatching(st.audit.dir, ["consent.withdraw", '"review.', '"reviewQueued"', '"reviewResolved"', FIND_HELD_OPS.hold]);
+  if (!entries.length && (inConflict || events.some(saysListed))) return;
+  const { named, put } = await linkedAfterWithdrawal(core, st, withdrawn);
+  if (put.some((x) => !x.anyOf.some((id) => seen.get(x.consentId)!.has(id)))) return;
+  for (const e of events) {
     if (e.details?.op !== "consent.withdraw" || e.decision?.result === "deny" || !e.entity) continue;
     made.set(e.entity.id, (made.get(e.entity.id) ?? 0) + Number(e.details.flaggedSources ?? 0));
   }
   for (const [consentId, sourceIds] of late) {
-    if (!(seen.get(consentId)!.size >= (made.get(consentId) ?? Infinity))) continue;
+    if (!named.has(consentId) || !(seen.get(consentId)!.size >= (made.get(consentId) ?? Infinity))) continue;
     let flagged = 0;
     await runMutation(
       core,
@@ -561,9 +634,9 @@ export async function flagLateLinkedSources(core: RepoCore, projectId: string): 
         }
         if (!flagged) throw new NothingLate();
       },
-      { op: "consent.withdraw", entity: { type: "consent", id: consentId }, auditDetails: () => ({ flaggedSources: flagged, late: true }) },
+      { op: "consent.withdraw", entity: { type: "consent", id: consentId }, auditDetails: () => ({ flaggedSources: flagged, late: true }), unauditedDeny: true },
     ).catch((err: unknown) => {
-      if (!(err instanceof NothingLate)) throw err;
+      if (!(err instanceof NothingLate || err instanceof PolicyDeniedError)) throw err;
     });
   }
 }
