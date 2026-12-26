@@ -236,3 +236,69 @@ test("a tab that shows a PDF or a picture by itself is not saved as a web page (
   }
   expect(stub.captures.length).toBe(count);
 });
+
+const END = `<p id="end" style="height:40px;margin:0;background:rgb(10,200,30)">The last line</p>`;
+const LONG_TEXT = Array.from({ length: 12 }, (_, i) => `<h3 style="position:sticky;top:0;margin:0;height:30px;background:rgb(${i},50,150)">Part</h3>${words(40)}`).join("") + END;
+
+for (const [name, path, markup] of [
+  ["an app of rows and columns, its lists beside the text", "/box-app", `<style>html,body{margin:0;height:100%;overflow:hidden;background:#fff} #app{display:flex;flex-direction:column;height:100vh}
+    #row{display:flex;flex:1 1 0;min-height:0} nav{width:200px;overflow:auto} main{flex:1;overflow-y:auto;scroll-behavior:smooth}</style>
+    <div id="app"><header style="height:60px">head</header><div id="row"><nav>${"<p>entry</p>".repeat(60)}</nav><main>
+    <textarea id="typed" style="height:60px"></textarea><details id="opened"><summary>more</summary>opened words</details>${LONG_TEXT}</main></div></div>`],
+  ["an app that is itself fixed to the window", "/box-fixed", `<style>body{margin:0;background:#fff} #app{position:fixed;inset:0;overflow:hidden} main{position:absolute;inset:50px 0 0;overflow-y:scroll;transition:all .5s}</style>
+    <div id="app"><header>head</header><main style="top: 50px; inset-inline: 0 !important">${LONG_TEXT}</main></div>`],
+  ["a grid within a component", "/box-grid", `<style>html,body{margin:0;height:100%;background:#fff}</style><x-app style="display:block;height:100%"><template shadowrootmode="open">
+    <style>div{display:grid;grid-template-rows:60px calc(100vh - 60px);height:100vh;overflow:hidden}main{overflow:auto}</style><div><header>head</header><main><slot></slot></main></div></template>${LONG_TEXT}</x-app>`],
+  ["html and body held still by an open dialog", "/held", `<style>html,body{margin:0;height:100%;overflow:hidden;background:#fff} dialog{border:0;outline:0;padding:0;width:300px;height:100px;background:rgb(200,20,20)}</style>${LONG_TEXT}
+    <dialog></dialog><script>document.querySelector("dialog").showModal()</script>`],
+  ["a body that a dialog fixed where the reader was", "/held-fixed", `<style>body{margin:0;background:#fff}</style><body style="position: fixed; top: -900px; width: 100%; overflow: hidden">${LONG_TEXT}`],
+] as const) {
+  test(`the picture holds the whole text of ${name}, and the page is put back (FR-1079)`, async () => {
+    serve(path, `<!doctype html><title>Box</title>${markup}`);
+    const page = await open(SITE + path);
+    const state = () =>
+      page.evaluate(() => ({
+        html: document.documentElement.outerHTML,
+        typed: document.querySelector<HTMLTextAreaElement>("#typed")?.value,
+        window: window.scrollY,
+        boxes: [...document.querySelectorAll("*"), ...(document.querySelector("x-app")?.shadowRoot?.querySelectorAll("*") ?? [])].map((el) => el.scrollTop),
+        heights: [...document.querySelectorAll("*")].map((el) => el.getBoundingClientRect().height),
+      }));
+    await page.evaluate(() => {
+      const main = document.querySelector("main") ?? document.querySelector("x-app")?.shadowRoot?.querySelector("main");
+      main?.scrollTo({ top: 987, behavior: "instant" });
+      const typed = document.querySelector<HTMLTextAreaElement>("#typed");
+      if (typed) typed.value = "a note that was typed";
+      document.querySelector("#opened")?.toggleAttribute("open", true);
+      document.querySelector("nav")?.scrollTo(0, 300);
+    });
+    const before = await state();
+    const { height, columns } = await read(await capture(SITE + path), 1000, 640);
+    expect(height).toBeGreaterThan(2500);
+    const end = at(columns[0]!, "10,200,30");
+    expect(end).toHaveLength(1);
+    expect(end[0]![1]! - end[0]![0]!).toBe(40);
+    expect(end[0]![1]).toBeGreaterThan(height - 100); // the last line stands at the picture's end
+    // The open dialog and its shade stand over the first screen, once.
+    if (path === "/held") expect(at(columns[1]!, "200,20,20").map(([a, b]) => b! - a!)).toEqual([100]);
+    for (let i = path === "/held" ? 4 : 0; i < 12; i++) expect(at(columns[0]!, `${i},50,150`), `part ${i + 1}`).toHaveLength(1);
+    expect(at(columns[0]!, "none")).toEqual([]);
+    expect(await state()).toEqual(before);
+    await page.close();
+  });
+}
+
+test("a page that scrolls as a whole keeps its small boxes as they are (FR-1079)", async () => {
+  serve("/small", `<!doctype html><title>Small</title><style>body{margin:0;background:#fff}</style><div style="height:300px;overflow:auto;background:rgb(1,2,3)">${words(60)}</div>${words(300)}<div style="height:10px;background:rgb(10,200,30)"></div>`);
+  const page = await open(`${SITE}/small`);
+  const height = await page.evaluate(() => {
+    document.documentElement.style.scrollbarWidth = "none";
+    const h = document.documentElement.scrollHeight;
+    document.documentElement.removeAttribute("style");
+    return h;
+  });
+  const picture = await read(await capture(`${SITE}/small`), 1279);
+  expect(Math.abs(picture.height - height)).toBeLessThanOrEqual(80); // the scroll bar's width breaks the lines elsewhere
+  expect(at(picture.columns[0]!, "10,200,30").length).toBeLessThanOrEqual(1);
+  await page.close();
+});

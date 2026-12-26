@@ -215,10 +215,12 @@ publication time.
 
 1. Sticky headings and table heads get their ordinary place in the page for the time of the picture, so that each
    appears once, where it belongs.
-2. Scroll one viewport at a time and take `tabs.captureVisibleTab` at most twice a second (the browser's
+2. When most of the text scrolls in a box of its own, or a dialog holds the page still, that box grows to the height
+   of its text for the time of the picture. Small scrolling boxes stay as they are.
+3. Scroll one viewport at a time and take `tabs.captureVisibleTab` at most twice a second (the browser's
    limit, through one limiter shared by every capture the extension runs).
-3. Hide what is fixed to the window after the first frame, so it appears once.
-4. Stitch the frames on an `OffscreenCanvas`.
+4. Hide what is fixed to the window after the first frame, so it appears once.
+5. Stitch the frames on an `OffscreenCanvas`.
 
 Size limits:
 
