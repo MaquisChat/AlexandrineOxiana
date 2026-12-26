@@ -141,6 +141,9 @@ export class LookupHttpError extends Error {
   }
 }
 
+/** An answer larger than the client reads (MAX_BODY_BYTES): the same question for less may still be answered (FR-1039). */
+export class LookupTooLargeError extends LookupHttpError {}
+
 /**
  * FR-749 (R546 2, 3): the library session this lookup runs for has begun to close — the client was stopped (`stop`) or
  * the work runs for a closing session (`whileOpen`) — so the lookup was let go:
@@ -1078,7 +1081,7 @@ async function readBounded(body: AsyncIterable<Buffer | Uint8Array> & { destroy?
     size += c.length;
     if (size > MAX_BODY_BYTES) {
       body.destroy?.();
-      throw new LookupHttpError("The metadata service's response is too large");
+      throw new LookupTooLargeError("The metadata service's response is too large");
     }
     chunks.push(Buffer.from(c));
   }

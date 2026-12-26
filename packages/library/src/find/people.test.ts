@@ -235,7 +235,7 @@ describe("decidePerson (the Global Constraint's rule)", () => {
     // That person's works, newest first, whatever order they arrive in; two pages of 100 at most.
     const first = Array.from({ length: 100 }, (_, i) => oaWork({ n: i, title: `Invented Essay ${i}`, date: `${1980 + (i % 40)}-0${1 + (i % 9)}-15` }));
     const second = Array.from({ length: 30 }, (_, i) => oaWork({ n: 100 + i, title: `Invented Note ${i}`, date: `1979-01-${String(1 + (i % 28)).padStart(2, "0")}` }));
-    expect(personWorksUrl("A1", 1)).toBe(`${OA}/works?filter=authorships.author.id:A1&sort=publication_date:desc&per-page=100&page=1`);
+    expect(personWorksUrl("A1", 1)).toBe(`${OA}/works?filter=authorships.author.id:A1&sort=publication_date:desc&per-page=100&page=1&select=id,doi,title,display_name,publication_date,publication_year,type,primary_location,authorships`);
     answer(pathOf(personWorksUrl("A1", 1)), page(first, 130));
     answer(pathOf(personWorksUrl("A1", 2)), page(second, 130, 2));
     const r = await worksOf("A1", ctx());
@@ -313,6 +313,47 @@ describe("worksOf and fetchWork", () => {
     const r = await worksOf("A1", ctx());
     expect(seen).toHaveLength(1);
     expect(r).toMatchObject({ more: false, works: [{ id: "W101", title: "Only Work", type: "book", issued: "2001-02-03", creators: [{ family: "Hochschild", role: "author" }] }] });
+  });
+
+  /** OpenAlex's list of a person's works as it is: works of real size (a recorded one), the page asked for, only the fields asked for. */
+  function realWorks(total: number, authorsOf: (i: number) => number): void {
+    const real = JSON.parse(readFileSync(new URL("../../tests/fixtures/lookup/openalex-work-W3015927993.json", import.meta.url), "utf8")) as Record<string, unknown> & { authorships: unknown[] };
+    const work = (i: number) => ({
+      ...real,
+      id: `https://openalex.org/W${1000 + i}`,
+      title: `Invented Survey ${i}`,
+      display_name: `Invented Survey ${i}`,
+      authorships: Array.from({ length: authorsOf(i) }, (_, k) => real.authorships[k % real.authorships.length]),
+    });
+    agent
+      .get(OA)
+      .intercept({ path: (p: string) => p.startsWith("/works?filter="), method: "GET" })
+      .reply((o) => {
+        seen.push(String(o.path));
+        const q = new URL(`${OA}${String(o.path)}`).searchParams;
+        const [size, n, fields] = [Number(q.get("per-page")), Number(q.get("page")), q.get("select")?.split(",")];
+        const list = Array.from({ length: Math.max(0, Math.min(size, total - (n - 1) * size)) }, (_, i) => work((n - 1) * size + i));
+        const cutTo = (w: Record<string, unknown>) => (fields ? Object.fromEntries(Object.entries(w).filter(([k]) => fields.includes(k))) : w);
+        return { statusCode: 200, data: JSON.stringify({ meta: { count: total, page: n, per_page: size }, results: list.map(cutTo) }), responseOptions: JSON_HEADERS };
+      })
+      .persist();
+  }
+
+  it("FR-1039: 45 of a page's 100 works have a hundred authors each: the list comes, asked with the fields that are read", async () => {
+    realWorks(100, (i) => (i % 20 < 9 ? 100 : 2));
+    const r = await worksOf("A1", ctx());
+    expect(r.works).toHaveLength(100);
+    expect(r.more).toBe(false);
+    expect(r.works[0]).toMatchObject({ title: "Invented Survey 0", creators: [{ role: "author" }], container: expect.any(String), identifiers: { doi: expect.any(String) }, issued: expect.any(String) });
+    expect(seen).toHaveLength(1);
+  });
+
+  it("FR-1039: every work has a hundred authors: fewer works a page are asked, still at most 200 in all", async () => {
+    realWorks(450, () => 100);
+    const r = await worksOf("A1", ctx());
+    expect(r.works.map((w) => w.id)).toEqual(Array.from({ length: 200 }, (_, i) => `W${1000 + i}`));
+    expect(r.more).toBe(true);
+    expect(seen.map((p) => /per-page=(\d+)&page=(\d+)/u.exec(p)!.slice(1).join(":"))).toEqual(["100:1", "40:1", "40:2", "40:3", "40:4", "40:5"]);
   });
 
   it("a works page that fails: a FindPeopleError, and nothing half-kept", async () => {

@@ -18,7 +18,7 @@ import { SourceType, normalizeTitle } from "@ao/core";
 import { InvalidInputError } from "../repo/errors.js";
 import { parseName } from "../extract/names.js";
 import { isSensitive, providerAllowed, stopOf, type LookupContext } from "../lookup/context.js";
-import { LookupHttpError } from "../lookup/http.js";
+import { LookupHttpError, LookupTooLargeError } from "../lookup/http.js";
 import { mapOpenAlex } from "../lookup/openalex.js";
 import type { WorkCandidate } from "./candidates.js";
 import { cleanText, segmentsOf, tokensOf, type Reference } from "./reference.js";
@@ -30,6 +30,13 @@ export const FIND_PEOPLE_MAX = 20;
 /** At most this many works of a person are kept for choosing (two pages of 100, newest first). */
 export const FIND_PERSON_WORKS_MAX = 200;
 export const FIND_PERSON_WORKS_PAGE = 100;
+/**
+ * FR-1039: the works a page when a page of 100 is larger than the client reads. OpenAlex lists up to a hundred authors
+ * for a work, of up to 1.2 KB each: 40 such works still fit.
+ */
+const PERSON_WORKS_SMALL_PAGE = 40;
+/** The fields of a work that are read (`personWorkOf`): without `select` a work is ten times as large. */
+const PERSON_WORK_FIELDS = "id,doi,title,display_name,publication_date,publication_year,type,primary_location,authorships";
 /** What is kept of a work for choosing: its title cut to this many characters … */
 export const FIND_PERSON_TITLE_MAX = 300;
 /** … and where it was published, cut to this many. */
@@ -68,9 +75,9 @@ const enc = (s: string) => encodeURIComponent(s).replace(/[!'()*]/gu, (c) => `%$
 
 /** The one address the people search asks, for the typed text. */
 export const peopleSearchUrl = (text: string): string => `https://api.openalex.org/authors?search=${enc(text)}&per-page=${FIND_PEOPLE_MAX}`;
-/** A page (1 or 2) of a person's works, newest first. `id` is checked by the caller (`A<digits>`: nothing to encode). */
-export const personWorksUrl = (id: string, page: number): string =>
-  `https://api.openalex.org/works?filter=authorships.author.id:${id}&sort=publication_date:desc&per-page=${FIND_PERSON_WORKS_PAGE}&page=${page}`;
+/** A page of a person's works, newest first. `id` is checked by the caller (`A<digits>`: nothing to encode). */
+export const personWorksUrl = (id: string, page: number, size = FIND_PERSON_WORKS_PAGE): string =>
+  `https://api.openalex.org/works?filter=authorships.author.id:${id}&sort=publication_date:desc&per-page=${size}&page=${page}&select=${PERSON_WORK_FIELDS}`;
 /** One work by its id (`W<digits>`), free of the daily allowance. */
 export const workUrl = (id: string): string => `https://api.openalex.org/works/${id}`;
 
@@ -286,11 +293,17 @@ async function askListed(ctx: LookupContext, url: string, cacheKey: string): Pro
       ctx.debug?.("people search via openalex paused: its free daily allowance is used up");
       throw new FindPeopleError("budget");
     }
+    if (e instanceof LookupTooLargeError) throw e; // `worksOf` asks for fewer
     // The note names an HTTP status only: never the address, the typed words or a person.
     const status = e instanceof LookupHttpError && e.status ? ` (HTTP ${e.status})` : e instanceof BadAnswer ? " (an answer of another shape)" : "";
     ctx.debug?.(`people search via openalex failed${status}`);
     throw new FindPeopleError("failed");
   }
+}
+
+/** An answer larger than the client reads, with nothing smaller to ask for: a failure as any other. */
+function tooLargeFails(e: unknown): never {
+  throw e instanceof LookupTooLargeError ? new FindPeopleError("failed") : e;
 }
 
 /**
@@ -300,7 +313,7 @@ async function askListed(ctx: LookupContext, url: string, cacheKey: string): Pro
  */
 export async function searchPeople(ref: Reference, ctx: LookupContext): Promise<{ people: PersonCandidate[]; more: boolean }> {
   if (!providerAllowed(ctx, "openalex")) return { people: [], more: false };
-  const { items, count } = await askListed(ctx, peopleSearchUrl(ref.text), `find:openalex:authors:${ref.text}`);
+  const { items, count } = await askListed(ctx, peopleSearchUrl(ref.text), `find:openalex:authors:${ref.text}`).catch(tooLargeFails);
   const people: PersonCandidate[] = [];
   for (const item of items.slice(0, FIND_PEOPLE_MAX)) {
     const p = personOf(item);
@@ -313,25 +326,33 @@ export async function searchPeople(ref: Reference, ctx: LookupContext): Promise<
 
 /**
  * A person's works, newest first: page 1 of 100, and page 2 only when page 1 was full and OpenAlex reports more — at
- * most two requests, at most 200 works, each checked and bounded for choosing (`more` when OpenAlex has more than are
+ * most two requests (FR-1039: when a page of 100 is too large to read, at most five pages of 40 instead), at most 200 works, each checked and bounded for choosing (`more` when OpenAlex has more than are
  * kept). `personId` must be `A<digits>` (else InvalidInputError, nothing asked). A page that fails, or the allowance
  * used up before or between the pages, is FindPeopleError: nothing of a half answer is given.
  */
 export async function worksOf(personId: string, ctx: LookupContext): Promise<{ works: WorkCandidate[]; more: boolean }> {
   if (!isPersonId(personId)) throw new InvalidInputError("That is not a person's id that OpenAlex gives.");
   if (!providerAllowed(ctx, "openalex")) return { works: [], more: false };
-  const first = await askListed(ctx, personWorksUrl(personId, 1), `find:openalex:person-works:${personId}:1`);
-  let items = first.items.slice(0, FIND_PERSON_WORKS_PAGE);
-  // R271 M2: an answer with no count is taken as "more may exist" when its page is full.
-  const count = first.count;
-  const firstFull = items.length >= FIND_PERSON_WORKS_PAGE;
-  let lastFull = firstFull;
-  if (firstFull && (count === undefined || count > FIND_PERSON_WORKS_PAGE)) {
-    const second = await askListed(ctx, personWorksUrl(personId, 2), `find:openalex:person-works:${personId}:2`);
-    const more = second.items.slice(0, FIND_PERSON_WORKS_PAGE);
-    lastFull = more.length >= FIND_PERSON_WORKS_PAGE;
-    items = [...items, ...more];
-  }
+  const pages = async (size: number, cacheKey: string) => {
+    let items: unknown[] = [];
+    let count: number | undefined;
+    // R271 M2: an answer with no count is taken as "more may exist" when its page is full.
+    let lastFull = true;
+    for (let n = 1; lastFull && items.length < FIND_PERSON_WORKS_MAX && (n === 1 || count === undefined || count > items.length); n++) {
+      const got = await askListed(ctx, personWorksUrl(personId, n, size), `${cacheKey}:${n}`);
+      if (n === 1) count = got.count;
+      const page = got.items.slice(0, size);
+      lastFull = page.length >= size;
+      items = [...items, ...page];
+    }
+    return { items, count, lastFull };
+  };
+  const { items, count, lastFull } = await pages(FIND_PERSON_WORKS_PAGE, `find:openalex:person-works:${personId}`)
+    .catch((e: unknown) => {
+      if (!(e instanceof LookupTooLargeError)) throw e;
+      return pages(PERSON_WORKS_SMALL_PAGE, `find:openalex:person-works:${personId}:by-${PERSON_WORKS_SMALL_PAGE}`);
+    })
+    .catch(tooLargeFails);
   const works: WorkCandidate[] = [];
   for (const item of items) {
     // One bad item is skipped, never the whole list (R271 M1).
