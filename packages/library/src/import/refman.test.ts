@@ -454,6 +454,8 @@ describe("calibreAdapter", () => {
       // Calibre reads these too: another offset, and none (UTC).
       ["America/New_York", "1 January 2019, with its offset", "2019-01-01 00:00:00-05:00", "2019-01"],
       ["Africa/Lagos", "1 January 2019, without an offset", "2018-12-31 23:00:00", "2019-01"],
+      ["Africa/Lagos", "1 January 2019, with a fraction of a second", "2018-12-31 23:00:00.131361+00:00", "2019-01"],
+      ["Africa/Lagos", "1 January 2019, with a T before the time", "2018-12-31T23:00:00+00:00", "2019-01"],
     ])("in %s: %s", async (zone, _day, stored, month) => {
       expect(await issuedIn(zone, stored)).toBe(month);
     });
@@ -463,8 +465,9 @@ describe("calibreAdapter", () => {
       expect(await issuedIn(zone, null)).toBeUndefined();
     });
 
-    it("a bare year stays the year", async () => {
+    it("a bare year stays the year, and a day without a time gives its month", async () => {
       expect(await issuedIn("America/New_York", "2001")).toBe("2001");
+      expect(await issuedIn("America/New_York", "2019-03-14")).toBe("2019-03");
     });
   });
 
@@ -481,12 +484,12 @@ describe("calibreAdapter", () => {
     ident.run("doi", "10.5555/ao.2019|markets");
     ident.run("isbn", "9780306406157|9780262533058");
     // Older versions of Calibre kept the colon of an address as a bar too; Calibre reads one near the front as a colon.
-    ident.run("url", "https|//example.org/markets|memory");
+    ident.run("url", "https|//example.org/markets|memory|2019");
     db.close();
     expect(await identifiers()).toEqual({
       doi: "10.5555/ao.2019,markets",
       isbn: ["9780306406157", "9780262533058"],
-      url: "https://example.org/markets,memory",
+      url: "https://example.org/markets,memory,2019",
     });
   });
 
@@ -538,13 +541,17 @@ describe("calibreAdapter", () => {
     db.close();
   });
 
-  it("FR-1024 (4): a library without the series tables is read as before", async () => {
+  it.each([
+    ["the series tables", "DROP TABLE books_series_link; DROP TABLE series;", undefined],
+    ["the table that links books to series", "DROP TABLE books_series_link;", undefined],
+    ["the numbers in a series", "ALTER TABLE books DROP COLUMN series_index;", "Urban Histories"],
+  ])("FR-1024 (4): a library without %s is read as before", async (_what, sql, series) => {
     const db = new Database(calibre.db);
-    db.exec("DROP TABLE books_series_link; DROP TABLE series;");
+    db.exec(sql);
     db.close();
     const items = await collect(calibreAdapter(calibre.dir));
     expect(items.map(title)).toEqual(["Feeding the City", "Markets and Memory", "Outside the Library", "Absolute Path", "Sneaky Name", "Lost Format"]);
-    expect(items[0]!.referenceMetadata).not.toHaveProperty("collectionTitle");
+    expect(items[0]!.referenceMetadata?.collectionTitle).toBe(series);
     expect(items[0]!.referenceMetadata).not.toHaveProperty("collectionNumber");
   });
 
