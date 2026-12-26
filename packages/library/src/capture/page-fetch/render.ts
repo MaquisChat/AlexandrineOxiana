@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { CDPSession, Page } from "playwright-core";
 import { BROWSER_CAPTURE_LIMITS } from "../browser-capture.js";
+import { PAGE_TOOLS, PLACE_FIXED_ONCE } from "./page-view.js";
 
 const PAGE_SCROLL_MS = 10_000;
 const PAGE_PICTURE_MAX_HEIGHT_PX = 16_384;
@@ -119,6 +120,7 @@ export async function renderPage(page: Page, stop: AbortSignal): Promise<Rendere
   try {
     await page.emulateMedia({ media: "screen" });
     const evaluate = await isolatedWorld(session, stop);
+    await evaluate(PAGE_TOOLS);
     await scroll(session, evaluate, stop);
     // Freeze site handlers after lazy loading. A beforeprint or afterprint
     // rewrite could otherwise change the page count or the archived DOM.
@@ -126,6 +128,28 @@ export async function renderPage(page: Page, stop: AbortSignal): Promise<Rendere
     // CSS animations and transitions can still change layout with scripts
     // disabled. Hold the document timeline through both print calls.
     await session.send("Animation.setPlaybackRate", { playbackRate: 0 }, { signal: stop });
+    // Match page.content()'s doctype + root, but check the serialized length
+    // before crossing the pipe. Avoid named elements shadowing Document fields.
+    // Take it before the page is made ready for the picture and the print: it stays as the page was.
+    const snapshot = await evaluate(`(() => {
+      const field = key => Reflect.get(Document.prototype, key, document);
+      const root = field("documentElement");
+      const doctype = field("doctype");
+      const prefix = doctype ? new XMLSerializer().serializeToString(doctype) : "";
+      const markup = root?.outerHTML ?? "";
+      const text = root instanceof HTMLElement && root.getClientRects().length ? root.innerText.trim() : "";
+      return {
+        title: field("title").slice(0, ${BROWSER_CAPTURE_LIMITS.fieldChars}),
+        blocked: text.length < 200,
+        html: prefix.length + markup.length > ${BROWSER_CAPTURE_LIMITS.htmlChars} ? null : prefix + markup
+      };
+    })()`);
+    stop.throwIfAborted();
+    result.title = snapshot.title;
+    if (snapshot.blocked) result.notes.push("looks-blocked");
+    if (snapshot.html === null) result.notes.push("html-too-large");
+    else result.html = snapshot.html;
+
     const { cssContentSize: { height } } = await session.send("Page.getLayoutMetrics", {}, { signal: stop });
     const clip = { x: 0, y: 0, width: 1280, height: Math.min(Math.ceil(height), PAGE_PICTURE_MAX_HEIGHT_PX) };
     // Playwright waits for a body when measuring a full-page screenshot.
@@ -149,6 +173,7 @@ export async function renderPage(page: Page, stop: AbortSignal): Promise<Rendere
       if (height > PAGE_PICTURE_MAX_HEIGHT_PX) result.notes.push("picture-cut");
     }
 
+    await evaluate(PLACE_FIXED_ONCE);
     const pdf = await readPdf(session, stop);
     stop.throwIfAborted();
     if (pdf) {
@@ -160,26 +185,6 @@ export async function renderPage(page: Page, stop: AbortSignal): Promise<Rendere
       result.notes.push("pdf-too-large");
     }
 
-    // Match page.content()'s doctype + root, but check the serialized length
-    // before crossing the pipe. Avoid named elements shadowing Document fields.
-    const snapshot = await evaluate(`(() => {
-      const field = key => Reflect.get(Document.prototype, key, document);
-      const root = field("documentElement");
-      const doctype = field("doctype");
-      const prefix = doctype ? new XMLSerializer().serializeToString(doctype) : "";
-      const markup = root?.outerHTML ?? "";
-      const text = root instanceof HTMLElement && root.getClientRects().length ? root.innerText.trim() : "";
-      return {
-        title: field("title").slice(0, ${BROWSER_CAPTURE_LIMITS.fieldChars}),
-        blocked: text.length < 200,
-        html: prefix.length + markup.length > ${BROWSER_CAPTURE_LIMITS.htmlChars} ? null : prefix + markup
-      };
-    })()`);
-    stop.throwIfAborted();
-    result.title = snapshot.title;
-    if (snapshot.blocked) result.notes.push("looks-blocked");
-    if (snapshot.html === null) result.notes.push("html-too-large");
-    else result.html = snapshot.html;
     return result;
   } finally {
     await session.detach().catch(() => {});
