@@ -51,6 +51,11 @@
  * nothing to lock, R717), and the watch pauses for the lock as before. What is kept per file (`Rec`, about 255 bytes at 40,000 files) grows with the folder, not with time
  * (review M6).
  *
+ * Files the project's rules refused (FR-845): each one's record says so in memory, and whether as a file with a location
+ * (attach's `refusedByRules`). While there are any, the rules are asked again each time the folder is listed, and at once
+ * after a save of the rules in the app (`rulesSaved`): at most two questions, with no audit entry (`askRules`). Files that
+ * may come in now go through the whole order above again; the others are not read, and nothing is written about them.
+ *
  * The register (Task W3; R207 2 and 3, which replace R81's "a changed file is imported again"): each watch keeps,
  * in the project, which file became which source (repo/watch-register.ts). The engine NOTES what a colleague later
  * does to such a file and never acts on it:
@@ -124,7 +129,16 @@ import { constants as fsConstants, watch as nodeWatch, type BigIntStats, type FS
 import fsp, { type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { WatchedFolderOptions, isId, type WatchedFolder, type WatchedFolderOptions as WatchedFolderOptionsT } from "@ao/core";
+import {
+  LOCATION_NEEDS_ENCRYPTION,
+  LOCATION_NEEDS_ENCRYPTION_UNREAD,
+  LOCATION_REFUSAL,
+  LOCATION_UNREAD_REFUSAL,
+  WatchedFolderOptions,
+  isId,
+  type WatchedFolder,
+  type WatchedFolderOptions as WatchedFolderOptionsT,
+} from "@ao/core";
 import { raiseDeviceNotice } from "../device-notices.js";
 import { writeSmallFileAtomic } from "../fs/atomic.js";
 import { SOURCE_STALL_MS, sourceReadsOutstandingUnder } from "../fs/source-stop.js";
@@ -133,9 +147,10 @@ import { isClosed, type Library } from "../library.js";
 import type { LocationEnv } from "../location.js";
 import type { HttpClient } from "../lookup/index.js";
 import { InvalidInputError, LibraryClosedError, ProjectLockedError, ReadOnlyLibraryError } from "../repo/errors.js";
-import { addWatchedFolderEntry, hasSource, projectCollectionsAndTags, projectEncrypted, removeWatchedFolderEntry, type Repo } from "../repo/repo.js";
+import { addWatchedFolderEntry, hasSource, projectCollectionsAndTags, projectEncrypted, removeWatchedFolderEntry, whyRefused, type Repo } from "../repo/repo.js";
 import { WATCHED_FILE_STATES, isRegisterEntry, type WatchRegisterEntry, type WatchedFileState } from "../repo/watch-register.js";
 import { ATTACH_REASONS, NOT_DOWNLOADED_REASON, WATCHED_FOLDER_TOOL, createAttach, type Attach, type AttachOutcome, type AttachStatus } from "./attach.js";
+import { newFileRequests, storeInputs } from "./common.js";
 import { proxyQueueFor, type ProxyQueue } from "./proxies.js";
 import { SIDECAR_EXTS } from "./sidecar.js";
 import { WatchedFoldersUnreadableError, reserveWatchDownload, getWatchChoices, getWatchDownloadCount, type WatchChoices, type WatchDownloadCount } from "./watch-choices.js";
@@ -444,6 +459,12 @@ export interface FolderWatch {
    */
   setCollection(collectionId: string | undefined): void;
   /**
+   * The project's rules were saved in the app (FR-845): the watch asks them again, as soon as it is at work, about the
+   * files they refused (by itself it asks each time it lists the folder, WATCH_RESCAN_MS). Returns at once and never
+   * throws; a watch that has stopped does nothing.
+   */
+  rulesSaved(): void;
+  /**
    * Whether the new version of the registered file `key` is on this computer, as this watch last judged it (R251): kept
    * for files noted "changed" or "may-have-changed" only, from memory (it never reads the folder). "unknown" whenever the
    * watch cannot say: it is not watching (stopped, paused, the folder cannot be reached, the project is locked), the file
@@ -627,13 +648,22 @@ const sameReading = (a: Reading, b: Reading) => a.ino === b.ino && a.size === b.
  * files in flight.
  */
 type Kind = "in" | "known" | "nd" | "unknown" | "problem";
+/** FR-845: as what the rules refused a file: one without a location, one with, or one that counts as having one because its details could not be read. */
+type Refused = "plain" | "located" | "unread";
 interface Rec {
   ino: number;
   size: number;
   blocks: number;
   mtimeUs: number;
   kind: Kind;
+  /** Only on a "problem" the project's rules refused (FR-845); any later decision on the file makes a new record without it. */
+  refused?: Refused;
 }
+/** FR-845: the engine's two refusals of a file with a location, in its words for a file whose details could not be read (one question speaks for both, R770). */
+const UNREAD_WORDS = new Map<string, string>([
+  [LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL],
+  [LOCATION_NEEDS_ENCRYPTION, LOCATION_NEEDS_ENCRYPTION_UNREAD],
+]);
 const sameRec = (rec: Rec, r: Reading) => rec.ino === Number(r.ino) && rec.size === r.size && rec.blocks === r.blocks && rec.mtimeUs === Number(r.mtimeNs / 1000n);
 
 /** Flags of a file waiting to be looked at. QUIET: from a scan or a change (content already in the project is skipped silently). FORCE: look even if unchanged (a re-check found it local). */
@@ -870,6 +900,8 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
   let pollDue = false;
   let nextRescan = Date.now() + rescanMs;
   let nextRecheck = Date.now() + recheckMs;
+  /** FR-845: the rules are to be asked again about the files they refused (kept while the folder is paused, locked or out of reach). */
+  let rulesDue = false;
   /** The file being imported and its stability reading (for attach's `readable`). */
   let current: { abs: string; b: Reading } | null = null;
 
@@ -1293,14 +1325,16 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
     tally[old.kind]--;
     if (old.kind === "nd" || old.kind === "unknown") ndBytes -= old.size;
   }
-  function setRec(rel: string, r: Reading, kind: Kind) {
+  function setRec(rel: string, r: Reading, kind: Kind, refused?: Refused) {
     // FR-805: a reading is the file's presence; one made while a listing is under way counts as found by that listing
     // (a file that came in after its folder was listed is not dropped, noted "gone" or counted as disappeared). One that
     // went again before the listing ends is noted gone at the next listing.
     walk?.found.add(rel);
     const old = records.get(rel);
     if (old) untally(old);
-    records.set(rel, { ino: Number(r.ino), size: r.size, blocks: r.blocks, mtimeUs: Number(r.mtimeNs / 1000n), kind });
+    const rec: Rec = { ino: Number(r.ino), size: r.size, blocks: r.blocks, mtimeUs: Number(r.mtimeNs / 1000n), kind };
+    if (refused) rec.refused = refused;
+    records.set(rel, rec);
     tally[kind]++;
     if (kind === "nd" || kind === "unknown") {
       ndBytes += r.size;
@@ -1617,6 +1651,7 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
   }
   function startWalk(entries?: Entry[]) {
     walk = { dirs: [{ dir: realRoot, depth: 0, ...(entries ? { entries } : {}) }], found: new Set(), complete: true };
+    rulesDue = true; // FR-845: at every listing: the regular one, and when the folder goes on after a pause, a lock or an absence
     touch();
   }
   /** Lists one folder of the walk; its files wait in `pending`. */
@@ -1895,6 +1930,43 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
     }
   }
 
+  /**
+   * FR-845: asks the rules again about the files they refused, while there are any: may a file without a location come in,
+   * and may one with a location (one whose details could not be read counts as having one)? Both with the default legal
+   * basis as it stands now, and with no audit entry. Files whose question is answered yes go through the whole order
+   * again, so attach decides each of them as any file. The others are not read and nothing is written about them; where
+   * the rules refuse them for another reason now, the list says that one, in the same place.
+   */
+  async function askRules(): Promise<void> {
+    if (libraryGone()) {
+      void stopWith(WATCH_REASONS.libraryClosed, true);
+      return;
+    }
+    if (projectLocked()) return pauseForLock();
+    const plain: string[] = [];
+    const located: string[] = [];
+    for (const [rel, rec] of records) if (rec.refused) (rec.refused === "plain" ? plain : located).push(rel);
+    if (plain.length + located.length === 0) return;
+    const { identifiable, legalBasis } = await storeInputs(deps.repo, projectId, undefined, deps.debug);
+    for (const [files, hasLocation] of [[plain, false], [located, true]] as const) {
+      if (files.length === 0) continue;
+      const reason = await whyRefused(deps.repo, projectId, newFileRequests({ method: "manual_upload", identifiable, hasLocation }, legalBasis));
+      if (stopped) return;
+      const underWay = new Set(imports.map((j) => j.rel));
+      for (const rel of files) {
+        if (reason === null) {
+          if (!settling.has(rel) && !underWay.has(rel)) addPending(rel, QUIET | FORCE);
+          continue;
+        }
+        const said = (records.get(rel)?.refused === "unread" && UNREAD_WORDS.get(reason)) || reason;
+        const p = problemList.get(rel);
+        if (!p || p.reason === said) continue;
+        problemList.set(rel, { ...p, reason: said });
+        touch();
+      }
+    }
+  }
+
   /** Files not downloaded are asked again, up to RECHECK_PER_ROUND per round (one round per `recheckMs`; an event naming one asks it at once): one that is local now is looked at. */
   async function recheck(): Promise<void> {
     if (ndOrder.size === 0 && presenceRecheck.size === 0) return;
@@ -2143,7 +2215,8 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
     }
     if (o.outcome === "failed") {
       const reason = o.reason ?? WATCH_REASONS.failed;
-      setRec(rel, b, "problem");
+      const by = o.refusedByRules;
+      setRec(rel, b, "problem", by && (!by.hasLocation ? "plain" : by.locationUnread ? "unread" : "located"));
       setProblem(rel, { file: rel, kind: reason === ATTACH_REASONS.unsupported ? "not-supported" : "could-not-import", reason });
     } else {
       setRec(rel, b, o.outcome === "duplicate" ? "known" : "in");
@@ -2584,6 +2657,11 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
           await idle(pollMs);
           continue;
         }
+        if (rulesDue) {
+          rulesDue = false;
+          await askRules();
+          continue;
+        }
         if (imports.length > 0) {
           await importNext();
           continue;
@@ -2810,6 +2888,11 @@ export function watchFolder(deps: WatchDeps, projectId: string, dir: string, opt
     setCollection: (id) => {
       collectionId = id ?? undefined;
       if (!stopped) void checkCollection().catch(() => {});
+    },
+    rulesSaved: () => {
+      if (stopped) return;
+      rulesDue = true;
+      wake();
     },
     presence: (key) => (stateNow() === "watching" && regReady ? (judgedPresence.get(key) ?? "unknown") : "unknown"),
     origins: (sourceId) => (stopped || !regReady || !reg ? undefined : [...reg.values()].filter((e) => e.sourceId === sourceId).map((e) => ({ ...e }))),

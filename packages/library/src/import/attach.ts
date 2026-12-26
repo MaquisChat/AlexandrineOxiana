@@ -92,6 +92,13 @@ export interface AttachOutcome {
   note?: string;
   /** A watched folder's collection (`AttachOpts.collectionId`) no longer exists: the new source came in without one (Task W3). */
   noCollection?: true;
+  /**
+   * FR-845: only for a watched folder's new file (`AttachOpts.origin`): the project's rules refused it, and as what, a file
+   * with a location or one without (refused before it was read, it is one without). `locationUnread`: it counts as having
+   * one because its details could not be read (R57). The folder asks the rules again about such files. A drop's outcome
+   * never has it.
+   */
+  refusedByRules?: { hasLocation: boolean; locationUnread?: true };
 }
 
 /**
@@ -189,6 +196,9 @@ export function acceptedType(type: { ext: string; mime: string }): { ext: string
 }
 
 const failed = (path: string, reason: string): AttachOutcome => ({ path, outcome: "failed", reason });
+/** FR-845: the mark of a watched folder's new file the rules refused (`AttachOutcome.refusedByRules`); nothing for any other file. */
+const refusedAs = (opts: AttachOpts, hasLocation: boolean, unread?: boolean): Pick<AttachOutcome, "refusedByRules"> =>
+  opts.origin && !opts.toSourceId ? { refusedByRules: { hasLocation, ...(hasLocation && unread ? { locationUnread: true } : {}) } } : {};
 /** FR-780: the caller's own stop (`AttachOpts.stop`) let the file go before anything of it was written. */
 const stoppedByCaller = (path: string): AttachOutcome => ({ path, outcome: "cancelled" });
 
@@ -220,7 +230,7 @@ export function createAttach(deps: AttachDeps): Attach {
   /** Per call: the target source, the policy decision, the lookup context and the duplicate keys, each made once. */
   function session(projectId: string, toSourceId: string | undefined, stop: AbortSignal | undefined) {
     let target: Promise<SourceFile | null> | undefined;
-    let allowed: Promise<string | null> | undefined;
+    let allowed: Promise<{ reason: string; byRules: boolean } | null> | undefined;
     let lookup: Promise<LookupContext> | undefined;
     let keys: Promise<Array<DupKey & { sourceId: string }>> | undefined;
     let keysStale = false;
@@ -238,8 +248,8 @@ export function createAttach(deps: AttachDeps): Attach {
           }
         })()),
       /**
-       * null when allowed, else the plain-language reason (the deny is audited once). The store
-       * check uses what the transaction will use: the target source's own provenance (its legal
+       * null when allowed, else the plain-language reason (the deny is audited once); not `byRules`: the project is
+       * locked. The store check uses what the transaction will use: the target source's own provenance (its legal
        * basis), or the project's defaults for a new source.
        */
       policy: () =>
@@ -256,8 +266,8 @@ export function createAttach(deps: AttachDeps): Attach {
             await authorizeProcessing(repo, projectId, store, { op: "attach" });
             return null;
           } catch (err) {
-            if (err instanceof PolicyDeniedError) return err.reason;
-            if (err instanceof ProjectLockedError) return REASONS.locked;
+            if (err instanceof PolicyDeniedError) return { reason: err.reason, byRules: true };
+            if (err instanceof ProjectLockedError) return { reason: REASONS.locked, byRules: false };
             throw err;
           }
         })()),
@@ -415,22 +425,30 @@ export function createAttach(deps: AttachDeps): Attach {
     // meanwhile): one deleted since is not written; that change is taken back and the source made without it.
     let noCollection = false;
     let sf: SourceFile;
-    if (!opts.collectionId) sf = await create(r.draft.collectionIds);
-    else if (!(await collectionExists(projectId, opts.collectionId))) {
-      noCollection = true;
-      sf = await create(r.draft.collectionIds);
-    } else {
-      const wanted = opts.collectionId;
-      try {
-        sf = await create([...new Set([...r.draft.collectionIds, wanted])], async () => {
-          if (!(await collectionExists(projectId, wanted))) throw new CollectionGone();
-        });
-      } catch (err) {
-        if (!(err instanceof CollectionGone)) throw err;
+    try {
+      if (!opts.collectionId) sf = await create(r.draft.collectionIds);
+      else if (!(await collectionExists(projectId, opts.collectionId))) {
         noCollection = true;
-        if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON); // before the copy again
         sf = await create(r.draft.collectionIds);
+      } else {
+        const wanted = opts.collectionId;
+        try {
+          sf = await create([...new Set([...r.draft.collectionIds, wanted])], async () => {
+            if (!(await collectionExists(projectId, wanted))) throw new CollectionGone();
+          });
+        } catch (err) {
+          if (!(err instanceof CollectionGone)) throw err;
+          noCollection = true;
+          if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON); // before the copy again
+          sf = await create(r.draft.collectionIds);
+        }
       }
+    } catch (err) {
+      // FR-845: refused only here (for its location, or because the rules changed while it was looked up): a watched
+      // folder's file says as what. Any other file's refusal is answered in attachEach, as before.
+      const as = refusedAs(opts, r.hasLocation, r.locationUnread);
+      if (err instanceof PolicyDeniedError && as.refusedByRules) return { ...failed(path, err.reason), ...as };
+      throw err;
     }
     keys.push(dupKey(sf));
     // FR-658 (R379 ii): the file's title was not looked up online because the project holds identifiable data (the bulk
@@ -490,7 +508,7 @@ export function createAttach(deps: AttachDeps): Attach {
     const target = toSourceId ? await s.target() : null;
     if (toSourceId && !target) return failed(path, REASONS.noSource);
     const denied = await s.policy();
-    if (denied) return failed(path, denied);
+    if (denied) return { ...failed(path, denied.reason), ...(denied.byRules ? refusedAs(opts, false) : {}) };
     if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON); // before the hash
     const sha256 = await sha256File(real, { stop: now });
     // The copy inside the change: the library's closing and the caller's own stop reach it here; a lock (of any project

@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MockAgent } from "undici";
 import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { LOCATION_NEEDS_ENCRYPTION_UNREAD, newId, type Project } from "@ao/core";
+import { LOCATION_NEEDS_ENCRYPTION, LOCATION_NEEDS_ENCRYPTION_UNREAD, LOCATION_UNREAD_REFUSAL, newId, type Project } from "@ao/core";
 import { IndexHandle } from "../index/db.js";
 import { createBulkImport, folderAdapter } from "./bulk/index.js";
 import { ExifTool } from "exiftool-vendored";
@@ -19,6 +19,7 @@ import { proxyQueueFor } from "./proxies.js";
 import { proxyStub } from "./proxy-testing.js";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
+import { setExifReaderForTests } from "../extract/exif.js";
 import { shutdownExtractors } from "../extract/index.js";
 import { HALF_PLACE, placePhoto } from "../extract/place-testing.js";
 import { createLibrary, type Library } from "../library.js";
@@ -26,7 +27,7 @@ import { HttpClient } from "../lookup/index.js";
 import type { Repo } from "../repo/repo.js";
 import { WatchRegisterUnwritableError } from "../repo/watch-register.js";
 import { openTestRepo } from "../repo/testing.js";
-import { createAttach, type Attach } from "./attach.js";
+import { ATTACH_REASONS, createAttach, type Attach } from "./attach.js";
 import { POINTER_REASON, contentState, ignoredName as ignoredNameLocal } from "./watch-local.js";
 import { WATCH_CHOICES_FILE, getWatchChoices, getWatchDownloadCount, reserveWatchDownload, setWatchChoices, type WatchChoices } from "./watch-choices.js";
 import {
@@ -5111,5 +5112,436 @@ describe("R379 (FR-A12): a watched folder never sends a recording's name for a t
     expect(seen).toEqual([]);
     const sf = await repo.getSource(p.id, repo.listSourceIds(p.id)[0]!);
     expect(sf.source.title.variants[0]!.value).toBe("Interview about her eviction");
+  }, 30_000);
+});
+
+// FR-845: a file the project's rules refused was not looked at again until it changed or the app was opened again, so
+// files put in a folder before the project had a default legal basis stayed out after one was set. Each time the folder
+// is listed, and at once after a save of the rules in the app, the rules are now asked again: at most two questions, for
+// files without a location and for files with one, and nothing in the audit log.
+describe("FR-845: a watched folder asks the rules again about the files they refused", () => {
+  /** Lists the folder every 300 ms (the app: every five minutes, WATCH_RESCAN_MS). */
+  const LOOKS = { stabilityMs: 100, pollMs: 50, rescanMs: 300 } as const;
+  /** The next listing is five minutes away. */
+  const NO_LOOK = { stabilityMs: 100, pollMs: 50 } as const;
+  /** A project as the "New project" box makes it: identifiable information, every rule at its default, no default legal basis. */
+  const USUAL = "consent:\n  requireLegalBasis: true\nprocessing:\n  metadata_lookup: []\n";
+  /** The same rules where the project is not encrypted and may be so. */
+  const PLAIN = `${USUAL}identifiability:\n  pseudonymizeFileNames: false\nencryption:\n  atRest: optional\n`;
+  const withDefault = (yaml: string) => yaml.replace("requireLegalBasis: true", 'requireLegalBasis: true\n  defaultLegalBasis: { manual-upload: "consent" }');
+  const NO_BASIS = "Record a legal basis for identifiable data before storing it";
+  const NO_NUMBER = "An approved protocol number is required before capture";
+
+  const ruled = async (governanceYaml: string, encrypted = true): Promise<Project> =>
+    (await repo.createProject({ name: `R${Math.random().toString(36).slice(2, 7)}`, governanceYaml, encryption: encrypted ? { enabled: true, passphrase: "pw" } : { enabled: false } })).project;
+  /** The rules file as written outside the app (an editor, another computer; whole at once): nobody tells the watch. */
+  const setRules = async (p: Project, yaml: string) => {
+    const path = join(lib.root, p.folder, "governance.yaml");
+    await fsp.writeFile(`${path}.new`, yaml);
+    await fsp.rename(`${path}.new`, path);
+  };
+  /** The files that did not come in, newest first: name, kind, reason. */
+  const listed = (w: FolderWatch) => w.problems({ offset: 0, limit: 20 }).items.map((i) => [i.file, i.kind, i.reason]);
+  const refusals = (w: FolderWatch) => w.status().counts.didNotComeIn;
+  /** Every line of the project's audit log. */
+  async function auditLines(p: Project): Promise<string[]> {
+    const dir = join(lib.root, p.folder, "audit");
+    const files = (await readdir(dir)).sort();
+    return (await Promise.all(files.map((f) => readFile(join(dir, f), "utf8")))).flatMap((t) => t.split("\n").filter((l) => l.trim()));
+  }
+  /** A PDF put in the folder. */
+  const putPdf = async (name: string) => writeFile(join(inbox, name), await buildPdf({ title: name.replace(/\.pdf$/u, ""), extra: `fr845-${name}` }));
+  /** A photo with a location, built elsewhere (the fixture is written in two steps) and moved in whole. */
+  async function putPhoto(name: string): Promise<void> {
+    await buildCameraTiff(join(tmp, name));
+    await rename(join(tmp, name), join(inbox, name));
+  }
+  /** How often a file of the folder has been opened or read since the test began. */
+  async function readsOf(): Promise<(name: string) => number> {
+    const calls = readSpies();
+    const real = await realpath(inbox);
+    return (name) => calls(join(real, name)).length;
+  }
+  const told = (events: WatchEvent[], file: string) => events.filter((e) => e.file === file).map((e) => e.kind);
+
+  it("a refused file comes in at the next look after the default was written into the rules file outside the app; until then it is not read again, and nothing is written", async () => {
+    const p = await ruled(USUAL);
+    const reads = await readsOf();
+    const { w, events } = start(p, LOOKS);
+    await w.ready;
+    await putPdf("notes.pdf");
+    await until(() => refusals(w) === 1);
+    expect(listed(w)).toEqual([["notes.pdf", "could-not-import", NO_BASIS]]);
+    const [n, before] = [reads("notes.pdf"), await auditLines(p)];
+    expect(n).toBeGreaterThan(0);
+    await sleep(1200); // several looks
+    expect([reads("notes.pdf"), told(events, "notes.pdf")]).toEqual([n, ["failed"]]);
+    expect(await auditLines(p)).toEqual(before);
+
+    await setRules(p, withDefault(USUAL));
+    await until(() => told(events, "notes.pdf").includes("imported"), 10_000, () => JSON.stringify([w.status().counts, listed(w)]));
+    expect(w.status().counts).toMatchObject({ cameIn: 1, didNotComeIn: 0 });
+    expect(listed(w)).toEqual([]);
+    expect((await repo.getSource(p.id, repo.listSourceIds(p.id)[0]!)).source.provenance.legal.basis).toBe("consent");
+  }, 30_000);
+
+  it("a file refused because the protocol approval had not started comes in on the day it starts, with nothing saved", async () => {
+    let now = new Date("2026-11-11T09:00:00.000Z");
+    repo = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", clock: () => now, tz: "UTC" });
+    const p = await ruled(`${withDefault(USUAL)}protocol:\n  number: "2026-17"\n  approvedFrom: "2026-11-12"\n`);
+    const { w, events } = start(p, LOOKS);
+    await w.ready;
+    await putPdf("early.pdf");
+    await until(() => refusals(w) === 1);
+    await sleep(700);
+    expect(listed(w)).toEqual([["early.pdf", "could-not-import", "Protocol approval starts on 2026-11-12"]]);
+    now = new Date("2026-11-12T00:00:00.000Z");
+    await until(() => told(events, "early.pdf").includes("imported"), 10_000, () => JSON.stringify([w.status().counts, listed(w)]));
+    expect(w.status().counts).toMatchObject({ cameIn: 1, didNotComeIn: 0 });
+  }, 30_000);
+
+  it("so does a refused file that the full list no longer shows", async () => {
+    const p = await ruled(USUAL);
+    // Files enough to fill the list, each with a problem told by its name alone (Google's pointer files): one file on the
+    // disk, listed under 5,000 names once `full` is set.
+    const doc = join(tmp, "Doc.gdoc");
+    await fsp.writeFile(doc, "");
+    let full = false;
+    const names = Array.from({ length: WATCH_PROBLEMS_MAX }, (_, i) => ({ name: `Doc ${i}.gdoc`, isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false }));
+    const seam = {
+      readdir: async (d: string) => [...(await fsp.readdir(d, { withFileTypes: true })), ...(full ? names : [])],
+      lstat: (q: string) => fsp.lstat(q.endsWith(".gdoc") ? doc : q, { bigint: true }),
+    };
+    const { w, events } = start(p, { ...LOOKS, rescanMs: 1000, fs: seam });
+    await w.ready;
+    await putPdf("first.pdf");
+    await until(() => refusals(w) === 1);
+    full = true;
+    await until(() => refusals(w) === WATCH_PROBLEMS_MAX + 1, 30_000, () => JSON.stringify(w.status().counts));
+    const shown = w.problems({ offset: 0, limit: WATCH_PROBLEMS_MAX + 1 }).items.map((i) => i.file);
+    expect([shown.length, shown.includes("first.pdf")]).toEqual([WATCH_PROBLEMS_MAX, false]);
+
+    await setRules(p, withDefault(USUAL));
+    await until(() => told(events, "first.pdf").includes("imported"), 15_000, () => JSON.stringify(w.status().counts));
+    expect(w.status().counts).toMatchObject({ cameIn: 1, didNotComeIn: WATCH_PROBLEMS_MAX });
+  }, 60_000);
+
+  it('"University IRB": once the protocol number is there, the list names the missing legal basis instead, in the same place; no file is read, no one is told, nothing is written', async () => {
+    const irb = `profiles: [irb]\n${USUAL}`;
+    const p = await ruled(irb);
+    const reads = await readsOf();
+    const { w, events } = start(p, LOOKS);
+    await w.ready;
+    const names = ["one.pdf", "notes.txt", "two.pdf"];
+    for (const [i, name] of names.entries()) {
+      if (name.endsWith(".pdf")) await putPdf(name);
+      else await writeFile(join(inbox, name), "plain text");
+      await until(() => refusals(w) === i + 1);
+    }
+    const said = (reason: string) => [["two.pdf", "could-not-import", reason], ["notes.txt", "not-supported", ATTACH_REASONS.unsupported], ["one.pdf", "could-not-import", reason]];
+    expect(listed(w)).toEqual(said(NO_NUMBER));
+    const [n, before] = [names.map(reads), await auditLines(p)];
+
+    await setRules(p, `${irb}protocol:\n  number: "2026-17"\n`);
+    await until(() => listed(w)[0]![2] !== NO_NUMBER, 10_000, () => JSON.stringify(listed(w)));
+    expect(listed(w)).toEqual(said(NO_BASIS));
+    await sleep(700); // two more looks
+    expect(listed(w)).toEqual(said(NO_BASIS));
+    expect([names.map(reads), names.map((x) => told(events, x))]).toEqual([n, [["failed"], ["failed"], ["failed"]]]);
+    expect(await auditLines(p)).toEqual(before);
+  }, 30_000);
+
+  it("after a save of the rules in the app it asks at once, two questions however many files it holds", async () => {
+    const p = await ruled(withDefault(PLAIN), false);
+    const reads = await readsOf();
+    const rulesRead = readSpies();
+    const { w, events } = start(p, NO_LOOK);
+    await w.ready;
+    await putPhoto("IMG_0845.tif"); // refused for its location
+    await until(() => refusals(w) === 1);
+    await setRules(p, PLAIN);
+    const pdfs = ["a.pdf", "b.pdf", "c.pdf"]; // refused for want of a legal basis
+    for (const name of pdfs) await putPdf(name);
+    await until(() => refusals(w) === 4);
+    const reasons = () => Object.fromEntries(listed(w).map(([file, , reason]) => [file, reason]));
+    const all = (photo: string, rest: string) => ({ "IMG_0845.tif": photo, ...Object.fromEntries(pdfs.map((x) => [x, rest])) });
+    expect(reasons()).toEqual(all(LOCATION_NEEDS_ENCRYPTION, NO_BASIS));
+    const n = [...pdfs, "IMG_0845.tif"].map(reads);
+
+    const asked = () => rulesRead(join(lib.root, p.folder, "governance.yaml")).length;
+    await setRules(p, `profiles: [irb]\n${PLAIN}`);
+    const before = asked();
+    w.rulesSaved();
+    await until(() => Object.values(reasons()).every((r) => r === NO_NUMBER), 5000, () => JSON.stringify(reasons()));
+    // The rules are read for the default as it stands now, then once for each of the two questions.
+    expect(asked() - before).toBeGreaterThan(0);
+    expect(asked() - before).toBeLessThanOrEqual(3);
+    expect([...pdfs, "IMG_0845.tif"].map(reads)).toEqual(n);
+
+    await setRules(p, withDefault(PLAIN));
+    w.rulesSaved();
+    await until(() => w.status().counts.cameIn === 3, 10_000, () => JSON.stringify([w.status().counts, listed(w)]));
+    expect(listed(w)).toEqual([["IMG_0845.tif", "could-not-import", LOCATION_NEEDS_ENCRYPTION]]);
+    expect([reads("IMG_0845.tif"), told(events, "IMG_0845.tif")]).toEqual([n[3], ["failed"]]);
+  }, 40_000);
+
+  it("a save while it is asking is not lost: it asks once more, at once", async () => {
+    const p = await ruled(USUAL);
+    const { w, events } = start(p, NO_LOOK);
+    await w.ready;
+    await putPdf("notes.pdf");
+    await until(() => refusals(w) === 1);
+    // The first read of the rules after the first save answers with what they said then, but only once it is let go.
+    const rules = join(lib.root, p.folder, "governance.yaml");
+    const real = fsp.readFile;
+    let letGo = () => {};
+    const held = new Promise<void>((r) => (letGo = r));
+    letGoAtEnd(letGo);
+    let asking = false;
+    vi.spyOn(fsp, "readFile").mockImplementation((async (...a: Parameters<typeof real>) => {
+      const read = await real(...a);
+      if (a[0] === rules && !asking) {
+        asking = true;
+        await held;
+      }
+      return read;
+    }) as typeof real);
+    syncBuiltinESMExports();
+    w.rulesSaved();
+    await until(() => asking);
+    await setRules(p, withDefault(USUAL));
+    w.rulesSaved();
+    letGo();
+    await until(() => told(events, "notes.pdf").includes("imported"), 5000, () => JSON.stringify([w.status().counts, listed(w)]));
+    expect(w.status().counts).toMatchObject({ cameIn: 1, didNotComeIn: 0 });
+  }, 30_000);
+
+  it("a save while files let in are waiting to be brought in does not make it look at them once more", async () => {
+    const p = await ruled(USUAL);
+    const looks = new Map<string, number>();
+    const lstat = (q: string) => {
+      const name = q.slice(q.lastIndexOf("/") + 1);
+      looks.set(name, (looks.get(name) ?? 0) + 1);
+      return fsp.lstat(q, { bigint: true });
+    };
+    // The first file that comes in after the default was set is held back; the others wait behind it.
+    const real = createAttach({ repo, http });
+    let hold = false;
+    let holding = false;
+    let letGo = () => {};
+    const held = new Promise<void>((r) => (letGo = r));
+    letGoAtEnd(letGo);
+    const attach: Attach = {
+      attachFiles: async (...a) => {
+        if (hold && !holding) {
+          holding = true;
+          await held;
+        }
+        return real.attachFiles(...a);
+      },
+    };
+    const { w } = start(p, { ...NO_LOOK, attach, fs: { lstat } });
+    await w.ready;
+    const names = ["a.pdf", "b.pdf", "c.pdf", "d.pdf", "e.pdf"];
+    for (const name of names) await putPdf(name);
+    await until(() => refusals(w) === names.length);
+    const before = names.map((name) => looks.get(name)!);
+    await setRules(p, withDefault(USUAL));
+    hold = true;
+    w.rulesSaved();
+    await until(() => holding);
+    w.rulesSaved();
+    letGo();
+    await until(() => w.status().counts.cameIn === names.length, 15_000, () => JSON.stringify([w.status().counts, listed(w)]));
+    await sleep(800); // a further look would be over by now
+    // Each is looked at as often as the first, which was in hand and so could not be put in the queue again.
+    const more = names.map((name, i) => looks.get(name)! - before[i]!);
+    expect(more[0]).toBeGreaterThan(0);
+    expect(new Set(more).size, JSON.stringify(more)).toBe(1);
+    expect(repo.listSourceIds(p.id)).toHaveLength(names.length);
+  }, 40_000);
+
+  it("a project without identifiable information: a file refused for the protocol number comes in once the number is there, with no legal basis asked for", async () => {
+    const rules = `profiles: [irb]\n${USUAL}identifiability:\n  containsIdentifiable: false\n`;
+    const p = await ruled(rules);
+    const { w, events } = start(p, NO_LOOK);
+    await w.ready;
+    await putPdf("notes.pdf");
+    await until(() => refusals(w) === 1);
+    expect(listed(w)).toEqual([["notes.pdf", "could-not-import", NO_NUMBER]]);
+    await setRules(p, `${rules}protocol:\n  number: "2026-17"\n`);
+    w.rulesSaved();
+    await until(() => told(events, "notes.pdf").includes("imported"), 10_000, () => JSON.stringify([w.status().counts, listed(w)]));
+    expect(w.status().counts).toMatchObject({ cameIn: 1, didNotComeIn: 0 });
+  }, 30_000);
+
+  it("a reason that changes in the list is told to the screen, though no count changes", async () => {
+    const irb = `profiles: [irb]\n${USUAL}`;
+    const p = await ruled(irb);
+    const clock = new PushClock();
+    let pushes = 0;
+    const { w } = start(p, { ...NO_LOOK, statusClock: clock, onStatusAt: () => void pushes++ });
+    await w.ready;
+    await putPdf("notes.pdf");
+    await until(() => refusals(w) === 1 && !w.status().scanning && w.status().counts.waiting === 0);
+    await sleep(300);
+    clock.advance(WATCH_STATUS_INTERVAL_MS);
+    await sleep(300); // at rest: nothing more to tell
+    expect(clock.pending.size).toBe(0);
+    const before = pushes;
+    await setRules(p, `${irb}protocol:\n  number: "2026-17"\n`);
+    w.rulesSaved();
+    await until(() => listed(w)[0]![2] === NO_BASIS, 5000, () => JSON.stringify(listed(w)));
+    clock.advance(WATCH_STATUS_INTERVAL_MS);
+    expect(pushes).toBe(before + 1);
+  }, 30_000);
+
+  it("a photo with a location in an unencrypted project stays in the list after another rule is saved: not read, nothing written; it comes in once the rules keep locations", async () => {
+    const p = await ruled(PLAIN, false);
+    const reads = await readsOf();
+    const { w, events } = start(p, LOOKS);
+    await w.ready;
+    await putPhoto("IMG_0845.tif");
+    await until(() => refusals(w) === 1);
+    // Refused before it was read, as every file: as one without a location. With the default set it is read once.
+    expect(listed(w)).toEqual([["IMG_0845.tif", "could-not-import", NO_BASIS]]);
+    await setRules(p, withDefault(PLAIN));
+    await until(() => listed(w)[0]?.[2] === LOCATION_NEEDS_ENCRYPTION, 10_000, () => JSON.stringify(listed(w)));
+    const [n, before] = [reads("IMG_0845.tif"), await auditLines(p)];
+
+    await setRules(p, `${withDefault(PLAIN)}captureMethods: [manual_upload, zotero_import]\n`);
+    w.rulesSaved();
+    await sleep(1200); // several looks as well
+    expect(listed(w)).toEqual([["IMG_0845.tif", "could-not-import", LOCATION_NEEDS_ENCRYPTION]]);
+    expect([reads("IMG_0845.tif"), told(events, "IMG_0845.tif")]).toEqual([n, ["failed", "failed"]]);
+    expect(await auditLines(p)).toEqual(before);
+
+    await setRules(p, `${withDefault(PLAIN)}sharing:\n  locationMetadata: keep\n`);
+    await until(() => told(events, "IMG_0845.tif").includes("imported"), 10_000, () => JSON.stringify(listed(w)));
+    expect(w.status().counts).toMatchObject({ cameIn: 1, didNotComeIn: 0 });
+  }, 40_000);
+
+  it("a photo whose details could not be read keeps its own words at every look, also when the rules refuse it otherwise", async () => {
+    setExifReaderForTests(() => Promise.reject(new Error("exiftool timed out")));
+    onTestFinished(() => setExifReaderForTests(undefined));
+    const p = await ruled(withDefault(PLAIN), false);
+    const { w } = start(p, LOOKS);
+    await w.ready;
+    await putPhoto("IMG_0846.tif");
+    await until(() => refusals(w) === 1);
+    await sleep(700);
+    expect(listed(w)).toEqual([["IMG_0846.tif", "could-not-import", LOCATION_NEEDS_ENCRYPTION_UNREAD]]);
+    await setRules(p, withDefault(PLAIN).replace("atRest: optional", 'atRest: "off"'));
+    await until(() => listed(w)[0]![2] !== LOCATION_NEEDS_ENCRYPTION_UNREAD, 10_000, () => JSON.stringify(listed(w)));
+    expect(listed(w)).toEqual([["IMG_0846.tif", "could-not-import", LOCATION_UNREAD_REFUSAL]]);
+  }, 30_000);
+
+  it("a file with another problem is not looked at again when the rules let files in", async () => {
+    const p = await ruled(USUAL);
+    const reads = await readsOf();
+    const { w, events } = start(p, LOOKS);
+    await w.ready;
+    await writeFile(join(inbox, "notes.txt"), "plain text");
+    await until(() => refusals(w) === 1);
+    await putPdf("notes.pdf");
+    await until(() => refusals(w) === 2);
+    const n = reads("notes.txt");
+    await setRules(p, withDefault(USUAL));
+    w.rulesSaved();
+    await until(() => told(events, "notes.pdf").includes("imported"), 10_000, () => JSON.stringify(listed(w)));
+    await sleep(700);
+    expect(listed(w)).toEqual([["notes.txt", "not-supported", ATTACH_REASONS.unsupported]]);
+    expect([reads("notes.txt"), told(events, "notes.txt")]).toEqual([n, ["failed"]]);
+  }, 30_000);
+
+  it("a folder paused meanwhile reads nothing after the save, and asks when it goes on", async () => {
+    const p = await ruled(USUAL);
+    const wid = (await addWatchedFolder({ repo, lib }, p.id, inbox)).id;
+    const pause = async (paused: boolean) => {
+      await setWatchChoices({ repo, lib }, p.id, wid, { paused });
+      await w.refreshChoices();
+    };
+    const reads = await readsOf();
+    const { w, events } = start(p, { ...NO_LOOK, watchId: wid });
+    await w.ready;
+    await putPdf("notes.pdf");
+    await until(() => refusals(w) === 1);
+    await pause(true);
+    await until(() => w.status().state === "paused");
+    const n = reads("notes.pdf");
+    await setRules(p, withDefault(USUAL));
+    w.rulesSaved();
+    await sleep(800);
+    expect([reads("notes.pdf"), told(events, "notes.pdf"), refusals(w)]).toEqual([n, ["failed"], 1]);
+    await pause(false);
+    await until(() => told(events, "notes.pdf").includes("imported"), 10_000, () => JSON.stringify([w.status(), listed(w)]));
+  }, 30_000);
+
+  it("a project locked meanwhile, its rules file changed elsewhere: nothing is read, and the folder asks after the unlock", async () => {
+    const p = await ruled(USUAL);
+    const reads = await readsOf();
+    const { w, events } = start(p, NO_LOOK);
+    await w.ready;
+    await putPdf("notes.pdf");
+    await until(() => refusals(w) === 1);
+    repo.lockProject(p.id);
+    await until(() => w.status().state === "locked");
+    const n = reads("notes.pdf");
+    await setRules(p, withDefault(USUAL));
+    await sleep(800);
+    expect([reads("notes.pdf"), told(events, "notes.pdf"), refusals(w)]).toEqual([n, ["failed"], 1]);
+    await repo.unlockProject(p.id, "pw");
+    await until(() => told(events, "notes.pdf").includes("imported"), 10_000, () => JSON.stringify([w.status(), listed(w)]));
+  }, 30_000);
+
+  it("a save that finds the project locked: the folder pauses at once, and the rules are not read", async () => {
+    const p = await ruled(USUAL);
+    const rulesRead = readSpies();
+    const { w, events } = start(p, { ...NO_LOOK, pollMs: 60_000 }); // only the save can wake it
+    await w.ready;
+    await until(() => !w.status().scanning);
+    await putPdf("notes.pdf");
+    await until(() => refusals(w) === 1);
+    const asked = () => rulesRead(join(lib.root, p.folder, "governance.yaml")).length;
+    repo.lockProject(p.id);
+    const before = asked();
+    w.rulesSaved();
+    await until(() => w.status().state === "locked", 5000, () => w.status().state);
+    expect(events.at(-1)).toMatchObject({ kind: "paused", reason: WATCH_REASONS.locked });
+    expect(asked()).toBe(before);
+  }, 30_000);
+
+  it("a stopped folder does nothing after a save; one whose library has been closed stops, and reads nothing", async () => {
+    const p = await ruled(USUAL);
+    const reads = await readsOf();
+    const first = start(p, NO_LOOK);
+    await first.w.ready;
+    await putPdf("notes.pdf");
+    await until(() => refusals(first.w) === 1);
+    await first.w.stop();
+    const [n, said] = [reads("notes.pdf"), first.events.length];
+    await setRules(p, withDefault(USUAL));
+    first.w.rulesSaved();
+    await sleep(500);
+    expect([reads("notes.pdf"), first.events.length, repo.listSourceIds(p.id)]).toEqual([n, said, []]);
+
+    await setRules(p, USUAL);
+    let looks = 0;
+    const lstat = (q: string) => {
+      if (q.endsWith("notes.pdf")) looks++;
+      return fsp.lstat(q, { bigint: true });
+    };
+    const second = start(p, { ...NO_LOOK, pollMs: 60_000, fs: { lstat } }); // only the save can wake it
+    await second.w.ready;
+    await until(() => refusals(second.w) === 1);
+    const m = [reads("notes.pdf"), looks];
+    expect(looks).toBeGreaterThan(0);
+    await setRules(p, withDefault(USUAL));
+    await lib.close();
+    second.w.rulesSaved();
+    await until(() => second.w.stopped, 5000);
+    await second.w.stop();
+    expect(second.events.at(-1)).toMatchObject({ kind: "stopped", reason: WATCH_REASONS.libraryClosed });
+    expect([reads("notes.pdf"), looks]).toEqual(m); // not even looked at
   }, 30_000);
 });

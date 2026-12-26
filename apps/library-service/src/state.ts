@@ -1541,6 +1541,14 @@ export class ServiceState {
     return run;
   }
 
+  /**
+   * FR-845: the project's rules were saved: each of its watched folders asks them again about the files they refused, as
+   * soon as it is at work. Nothing is waited for: the folders ask by themselves.
+   */
+  askWatchesAgain(s: Session, projectId: string): void {
+    for (const w of s.watches.get(projectId) ?? []) w.rulesSaved();
+  }
+
   /** Starts the project's watched folders (all of them; replaces any running). */
   async startWatches(s: Session, projectId: string): Promise<void> {
     // R608 n2: a bring-in attaches leaving a held service out, so nothing starts before the holds are carried (never

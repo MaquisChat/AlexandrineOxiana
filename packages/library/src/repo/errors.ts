@@ -31,12 +31,17 @@ export class CloseInsideChangeError extends Error {
   }
 }
 
-/** The governance engine denied the action. The deny decision has been audited. */
+/**
+ * The governance engine denied the action. The deny decision has been audited. `missingDefaultBasis` (FR-845): a NEW file
+ * was refused only because no default legal basis is set for its kind of import; the kind, by its key in
+ * `consent.defaultLegalBasis`. A mark inside the program: no answer, audit entry or record holds it.
+ */
 export class PolicyDeniedError extends Error {
   override name = "PolicyDeniedError";
   constructor(
     readonly reason: string,
     readonly action: PolicyAction,
+    readonly missingDefaultBasis?: string,
   ) {
     super(reason);
   }

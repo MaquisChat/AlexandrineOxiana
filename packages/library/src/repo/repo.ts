@@ -1274,14 +1274,19 @@ export function authorizeProcessing(repo: Repo, projectId: string, req: MutateRe
  * entry: nothing is written. A governance file that cannot be read refuses (fail closed).
  */
 export async function wouldRefuse(repo: Repo, projectId: string, reqs: MutateRequest[]): Promise<boolean> {
+  return (await whyRefused(repo, projectId, reqs)) !== null;
+}
+
+/** Package-internal (FR-845): the same question as `wouldRefuse`, answered with the refusal's own sentence; null when the rules allow `reqs`. */
+export async function whyRefused(repo: Repo, projectId: string, reqs: MutateRequest[]): Promise<string | null> {
   const core = cores.get(repo)!;
   const st = core.state(projectId);
   core.assertUnlocked(st);
   try {
     await decide(core, st, reqs, core.clock().toISOString(), "check", undefined, undefined, true);
-    return false;
+    return null;
   } catch (err) {
-    if (err instanceof PolicyDeniedError) return true;
+    if (err instanceof PolicyDeniedError) return err.reason;
     throw err;
   }
 }

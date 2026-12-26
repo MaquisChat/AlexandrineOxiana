@@ -109,7 +109,7 @@ import { activeTemp, heldTemp, holdPlace, releasePlace } from "../../tmp-registr
 import { folderListing } from "./scan-read.js";
 import { SourceAbandonedError, SourceFolderNotAnsweringError, SourceWaitStoppedError, abandonReason, abandonable, noteAbandonedRead, sourceFolderOutstanding, sourceReadsOutstandingUnder, stallable, withSourceStop, type SourceStep } from "../../fs/source-stop.js";
 import { acceptedType } from "../attach.js";
-import { MANUAL_UPLOAD_CATEGORY, candidateKey, locationNote, itemProvenance, locationRule, reviewFor, sha256File, storeInputs, type LocationMode } from "../common.js";
+import { MANUAL_UPLOAD_CATEGORY, candidateKey, locationNote, itemProvenance, locationRule, missingDefaultBasis, reviewFor, sha256File, storeInputs, type LocationMode } from "../common.js";
 import { pendingFor, planProxies, proxyQueueFor, type ProxyPlan, type ProxyQueue } from "../proxies.js";
 import { LOCATED_MEDIA, resolveItem, type Resolution } from "../resolve.js";
 import { BIB_DOUBTS } from "../bib-blocks.js";
@@ -413,6 +413,8 @@ export class BatchRefusedError extends Error {
     /** The project's rules (governance) refused it, as opposed to options, the source or the record. */
     readonly denied: boolean = false,
     kind?: BatchRefusalKind,
+    /** FR-845: as `PolicyDeniedError.missingDefaultBasis`: refused only because no default legal basis is set for this kind of import. */
+    readonly missingDefaultBasis?: string,
   ) {
     super(reason);
     this.kind = kind ?? (denied ? "denied" : "invalid");
@@ -714,7 +716,7 @@ async function preflight(repo: Repo, projectId: string, kind: ImportBatch["sourc
       ),
     );
   } catch (err) {
-    if (err instanceof PolicyDeniedError) throw new BatchRefusedError(err.reason, true);
+    if (err instanceof PolicyDeniedError) throw new BatchRefusedError(err.reason, true, undefined, await missingDefaultBasis(repo, projectId, legalCategory(method), { method }));
     if (err instanceof ProjectLockedError) throw new BatchRefusedError(LOCKED_REFUSAL, false, "locked");
     throw err;
   }
@@ -3343,7 +3345,7 @@ async function dryRunPolicy(repo: Repo, projectId: string, kind: ImportBatch["so
     { ...base, action: "store" as const, store: { identifiable, hasLocation: false, ...(legalBasis ? { legalBasis } : {}) } },
   ]) {
     const d = evaluate(policy, req);
-    if (d.result === "deny") throw new BatchRefusedError(d.reason, true);
+    if (d.result === "deny") throw new BatchRefusedError(d.reason, true, undefined, await missingDefaultBasis(repo, projectId, legalCategory(method), { method }));
   }
 }
 

@@ -263,6 +263,8 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
     state.publishState(s);
     // R282 f: the project's Find and acquire entries the rules had stopped are looked at again under the new rules.
     state.resumeFind(s, projectId);
+    // FR-845: so are the files of its watched folders that the rules had refused.
+    state.askWatchesAgain(s, projectId);
     // Ordinary commits always clear approval, even for identical bytes. Only explicit edits need proof.
     const pictureCommentsApproved = pictureComments !== undefined
       && await s.repo.hasPictureCommentApproval(projectId, r.sha256) && current(s, lock);

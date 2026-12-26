@@ -6,8 +6,9 @@
 import { hashSource } from "../fs/atomic.js";
 import { nonBlank, primary, type DupKey, type PolicyDecision, type PolicyRequest, type Provenance, type SourceFile } from "@ao/core";
 import { LOOKUP_WAITING_TEXT } from "@ao/shared";
+import type { MutateRequest } from "../repo/mutate.js";
 import type { ReviewInput } from "../repo/review.js";
-import { projectPolicy, type Repo } from "../repo/repo.js";
+import { projectPolicy, wouldRefuse, type Repo } from "../repo/repo.js";
 import { isAskedToWait } from "./look-up-state.js";
 import { AUTO_ACCEPT_THRESHOLD, type Resolution } from "./resolve.js";
 
@@ -94,6 +95,43 @@ export async function storeInputs(
   // A blank basis (invisible characters only) is none: core's one `blank()` (R391 c, R415 d).
   const legalBasis = nonBlank(policy?.consent.defaultLegalBasis?.[category]);
   return { identifiable, ...(legalBasis ? { legalBasis } : {}) };
+}
+
+/** FR-845: a new file, as far as the rules are asked about it. */
+export interface NewFile {
+  method: Provenance["captureMethod"];
+  /** Whether it identifies a person (default: what the project says of its data). */
+  identifiable?: boolean;
+  hasLocation?: boolean;
+  /** Its details could not be read, so it counts as having a location (R57). */
+  locationUnread?: boolean;
+}
+
+/** What a new file asks of the rules: to come in this way, then to be stored, with the legal basis given (none: without one). */
+export function newFileRequests(file: NewFile & { identifiable: boolean }, legalBasis?: string): MutateRequest[] {
+  const { method, identifiable, hasLocation = false, locationUnread } = file;
+  return [
+    { action: "capture", capture: { method } },
+    { action: "store", store: { identifiable, hasLocation, ...(hasLocation && locationUnread ? { locationUnread } : {}), ...(legalBasis ? { legalBasis } : {}) } },
+  ];
+}
+
+/**
+ * FR-845: whether the rules refuse a new file ONLY because no default legal basis is set for its kind of import
+ * (`category`, its key in `consent.defaultLegalBasis`): no such default stands, the file is refused, and with a basis it
+ * would come in. The engine itself is asked, without a basis and with one (as Find does); no sentence is compared.
+ * Nothing is written, no audit entry either.
+ */
+export async function onlyDefaultMissing(repo: Repo, projectId: string, category: string, file: NewFile): Promise<boolean> {
+  const { identifiable, legalBasis } = await storeInputs(repo, projectId, category);
+  if (legalBasis) return false;
+  const asked = { ...file, identifiable: file.identifiable ?? identifiable };
+  return (await wouldRefuse(repo, projectId, newFileRequests(asked))) && !(await wouldRefuse(repo, projectId, newFileRequests(asked, "a recorded basis")));
+}
+
+/** The mark a refusal carries (FR-845): `category` when only its default is missing, else undefined. Never throws: the refusal it is asked for is what is said. */
+export async function missingDefaultBasis(repo: Repo, projectId: string, category: string, file: NewFile): Promise<string | undefined> {
+  return (await onlyDefaultMissing(repo, projectId, category, file).catch(() => false)) ? category : undefined;
 }
 
 /** A stored source's duplicate keys (its originals' hashes, identifiers, title, first creator, year). */
