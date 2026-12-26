@@ -14,7 +14,7 @@ from PIL import Image, UnidentifiedImageError
 from .jobs import Job, JobContext, JobError
 from .location import coarsen, decimal_to_dms, dms_to_decimal
 
-RAW_EXTS = {".dng", ".cr2", ".cr3", ".nef", ".arw", ".raf", ".orf"}
+RAW_EXTS = {".dng", ".cr2", ".cr3", ".nef", ".arw", ".raf", ".orf", ".rw2", ".pef"}
 HEIF_EXTS = {".heic", ".heif", ".hif"}
 
 IFD_EXIF = 0x8769

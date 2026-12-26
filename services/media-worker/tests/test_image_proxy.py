@@ -492,3 +492,16 @@ def test_floating_point_picture_of_one_value_gets_a_copy(worker, tmp_path, value
     src = write_grey_tiff(tmp_path / "flat.tif", 40, 30, 32, struct.pack("<1200f", *[value] * 1200), sample_format=3)
     job = worker.run("image.proxy", str(src), str(tmp_path / "o.jpg"), {})
     assert job["status"] == "done", job
+
+
+@pytest.mark.parametrize("name, made", [("P1020593.RW2", {"first_bytes": b"IIU\0"}), ("IMGP0001.PEF", {"preview_compression": 65535})])
+def test_panasonic_and_pentax_raw_photos_get_a_copy(worker, tmp_path, name, made):
+    src = write_small_raw(tmp_path / name, **made)
+    with pytest.raises(UnidentifiedImageError):
+        Image.open(src)  # like the real ones: only the raw reader opens them
+    out = tmp_path / "o.jpg"
+    job = worker.run("image.proxy", str(src), str(out), {})
+    assert job["status"] == "done", job
+    assert job["result"]["meta"]["sourceFormat"] == "RAW"
+    with Image.open(out) as im:
+        assert im.size == RAW_SIZE
