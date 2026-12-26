@@ -30,6 +30,10 @@ function lost(host) {
   return `${words} (caused by TransportError("${words}"))`;
 }
 
+if (args.includes("--cookies-from-browser") && process.env.FAKE_NO_SIGN_IN) {
+  // the Mac's password store refused: it goes on without the sign-in
+  console.error("WARNING: find-generic-password failed\nWARNING: cannot decrypt v10 cookies: no key found");
+}
 if (mode === "login") {
   console.log(`[youtube] Extracting URL`);
   console.error(`ERROR: [youtube] aoTest00001: Sign in to confirm you’re not a bot. ${PASS_COOKIES_YOUTUBE}`);

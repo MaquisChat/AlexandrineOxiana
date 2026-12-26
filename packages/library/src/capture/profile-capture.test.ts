@@ -189,6 +189,7 @@ beforeEach(async () => {
   repo = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", tz: "UTC", index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
   process.env.PATH = `${FAKE_TOOLS_DIR}${delimiter}${savedEnv.PATH ?? ""}`;
   delete process.env.FAKE_TOOL_MODE;
+  delete process.env.FAKE_NO_SIGN_IN;
   profileFile = join(tmp, "profile.json");
   process.env.FAKE_PROFILE_FILE = profileFile;
   await setProfile(synthetic());
@@ -728,6 +729,21 @@ describe("captureProfile", { timeout: 120_000 }, () => {
     expect(r).toMatchObject({ status: "failed", errorCode: "LEGAL_BASIS_REQUIRED", created: 0 });
     expect(worker.submitted).toEqual([]);
     expect(repo.listSourceIds(q.id)).toEqual([]);
+  });
+
+  it("a profile and its posts are recorded as signed in only when the browser's sign-in was used (FR-1032)", async () => {
+    const prof = synthetic("instagram");
+    prof.items = prof.items.slice(0, 1);
+    await setProfile(prof);
+    for (const [none, access] of [["", "signed-in-session"], ["1", "public"]] as const) {
+      if (none) process.env.FAKE_NO_SIGN_IN = none;
+      const p = await project();
+      await repo.acknowledge(p.id, "cookies");
+      const r = await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false, cookiesFromBrowser: "firefox" });
+      expect(r).toMatchObject({ status: "completed", created: 1 });
+      const of = await Promise.all(repo.listSourceIds(p.id).map(async (id) => (await repo.getSource(p.id, id)).source.provenance.access));
+      expect(of).toEqual([access, access]);
+    }
   });
 
   it("an Instagram profile is enumerated and captured with gallery-dl", async () => {

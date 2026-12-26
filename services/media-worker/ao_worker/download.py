@@ -173,6 +173,12 @@ _IG_400_RE = re.compile(r"\[instagram\]\[error\] HttpError: '400 Bad Request' fo
 _NOT_THE_TOOLS_RE = re.compile(r"https?://[^\s'\"]+|(?<=\] )(?<!\]\[error\] )[^\s:]+(?=: )|(?<=: )'/.*")
 
 
+# What shows that the browser's sign-in was not used, although it was asked for: the password store refused, the platform
+# does not know the sign-in any more, the browser's store could not be read, or it holds none (yt-dlp says that on stdout).
+_NO_COOKIES_RE = re.compile(r"^(?:\[cookies\]\[info\] )?Extracted 0 cookies from ", re.M)
+_NOT_SIGNED_IN_RE = re.compile(
+    r"^WARNING: (?:find-generic-password failed|cannot decrypt v10 cookies|.*account cookies are no longer valid)|"
+    r"^\[[^\]\s]+\]\[warning\] cookies: ", re.M)
 # A picture (or video) of the post that Instagram gave no address for: gallery-dl warns, saves the others and ends with 0.
 _MISSING_MEDIA_RE = re.compile(r"^\[instagram\]\[warning\] Missing media in post ", re.M)
 
@@ -541,6 +547,13 @@ def _gdl_date(d: str, plus_days: int = 0) -> str:
     return f"datetime({day.year}, {day.month}, {day.day})"
 
 
+def _browser_for_site(url: str, browser: str) -> str:
+    """gallery-dl's `BROWSER/DOMAIN`: only this site's sign-ins are read, so none is counted when only others are there."""
+    host = (urlsplit(url).hostname or "").lower()
+    site = next((s for s in ("instagram.com", "tiktok.com") if host == s or host.endswith("." + s)), None)
+    return f"{browser}/.{site}" if site else browser
+
+
 def build_gallerydl_args(url: str, out: str, params: dict) -> list[str]:
     args = ["--config-ignore", "--write-metadata", "--sleep", "3-8", "-D", out]
     if params.get("archiveFile"):
@@ -558,7 +571,7 @@ def build_gallerydl_args(url: str, out: str, params: dict) -> list[str]:
         # A profile that cannot be opened names its cause (a lost connection) only with --verbose: see map_error.
         args += ["--no-download", "--verbose"]
     if params.get("cookiesFromBrowser"):
-        args += ["--cookies-from-browser", params["cookiesFromBrowser"]]
+        args += ["--cookies-from-browser", _browser_for_site(url, params["cookiesFromBrowser"])]
     return [*args, "--", url]
 
 
@@ -714,7 +727,9 @@ def run(job: Job, ctx: JobContext) -> dict:
                          text=True, encoding="utf-8", errors="replace", bufsize=1, extra_env=extra_env)
         assert proc.stdout is not None
         item, items = 1, 1
+        no_cookies = False
         for line in proc.stdout:
+            no_cookies = no_cookies or _NO_COOKIES_RE.match(line) is not None
             m = _ITEM.search(line)
             if m:
                 item, items = int(m.group(1)), max(1, int(m.group(2)))
@@ -726,6 +741,8 @@ def run(job: Job, ctx: JobContext) -> dict:
         errf.seek(0)
         stderr = errf.read()
 
+    signed_in = bool(params.get("cookiesFromBrowser")) and not (
+        no_cookies or _NO_COOKIES_RE.search(stderr) or _NOT_SIGNED_IN_RE.search(stderr))
     comments_wanted = bool(params.get("includeComments"))
     if comments_wanted and tool == "yt-dlp":
         _split_comments(out)
@@ -733,6 +750,8 @@ def run(job: Job, ctx: JobContext) -> dict:
     meta = {"files": files, "infoJson": infos, "comments": comments, "tool": tool, "toolVersion": version, "partial": False}
     if comments_wanted and tool != "yt-dlp":
         meta["commentsUnsupported"] = True
+    if params.get("cookiesFromBrowser") and not signed_in:
+        meta["signInNotUsed"] = True  # so that the record does not say "signed in"
     enumeration = bool(params.get("flatList") or params.get("metadataOnly"))
     if tool == "yt-dlp" and rc == 0 and not enumeration and (_NOT_JOINED in stderr or any(_is_unjoined(f) for f in files)):
         # An ffmpeg that is there but cannot start: picture and sound stay two files, and yt-dlp ends with 0.
@@ -740,7 +759,7 @@ def run(job: Job, ctx: JobContext) -> dict:
     # A post that TikTok refuses ends gallery-dl with exit status 0: only its error line says so.
     refused = tool == "gallery-dl" and not files and not infos and any(_GDL_ERROR_RE.match(l) for l in stderr.splitlines())
     if rc != 0 or refused:
-        code = map_error(stderr, signed_in=bool(params.get("cookiesFromBrowser")))
+        code = map_error(stderr, signed_in=signed_in)
         if code == "EXTRACTOR_ERROR" and _DISK_PERHAPS_RE.search(stderr) and _little_space([out, Path(ctx.workdir)], files):
             code = "DISK_FULL"
         said = stderr.strip().splitlines()

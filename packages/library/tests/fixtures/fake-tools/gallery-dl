@@ -20,6 +20,10 @@ const url = args[args.length - 1];
 const mode = process.env.FAKE_TOOL_MODE || "ok";
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "..", "capture");
 
+if (args.includes("--cookies-from-browser")) {
+  // FAKE_NO_SIGN_IN: the browser's store holds no sign-in of this site; it goes on without
+  console.error(`[cookies][info] Extracted ${process.env.FAKE_NO_SIGN_IN ? 0 : 1} cookies from Firefox`);
+}
 if (mode === "login") {
   console.error("[instagram][error] HTTP redirect to login page (https://www.instagram.com/accounts/login/)");
   process.exit(4);

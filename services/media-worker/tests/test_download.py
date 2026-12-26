@@ -89,6 +89,13 @@ def test_build_ytdlp_args_params():
         "cookiesFromBrowser": "firefox", "archiveFile": "/a.txt", "flatList": True, "dateBefore": "20261231", "metadataOnly": True,
     })
     assert args[args.index("--cookies-from-browser") + 1] == "firefox"
+    # the picture tool is told the site: it then reads (and counts) no other site's sign-ins; yt-dlp does not know the form
+    for url, browser in (("https://www.instagram.com/p/XYZ/", "chrome/.instagram.com"), ("https://vm.tiktok.com/x/", "chrome/.tiktok.com"),
+                         ("https://notinstagram.com/p/", "chrome")):
+        g = download.build_gallerydl_args(url, "/out", {"cookiesFromBrowser": "chrome"})
+        assert g[g.index("--cookies-from-browser") + 1] == browser
+    y = build_ytdlp_args("https://www.instagram.com/reel/XYZ/", "/out", {"cookiesFromBrowser": "chrome"})
+    assert y[y.index("--cookies-from-browser") + 1] == "chrome"
     assert args[args.index("--download-archive") + 1] == "/a.txt"
     assert "--flat-playlist" in args and "--skip-download" in args
     assert args[args.index("--datebefore") + 1] == "20261231"
@@ -546,6 +553,45 @@ def test_an_ffmpeg_that_cannot_start_is_a_missing_tool_never_a_silent_video(work
         assert job["status"] == "failed" and (job["error"]["code"], job["error"]["tool"]) == ("TOOL_NOT_INSTALLED", "ffmpeg")
     else:
         assert job["status"] == "done"
+
+
+@pytest.mark.parametrize("line,used", [
+    ("[cookies][info] Extracted 1 cookies from Firefox", True),
+    ("[cookies][info] Extracted 0 cookies from Firefox", False),
+    ("[cookies][info] Extracted 0 cookies from Chrome (12 could not be decrypted)", False),
+    ("[instagram][warning] cookies: file is not a database", False),
+    ("[instagram][warning] cookies: Unable to find Firefox cookies database", False),
+])
+def test_a_sign_in_that_the_picture_tool_did_not_use_is_told(worker, tmp_path, monkeypatch, line, used):
+    job = picture_job(worker, monkeypatch, tmp_path / "c", line, exit_code=0, written="1.jpg,1.jpg.json", cookiesFromBrowser="firefox")
+    assert job["status"] == "done" and ("signInNotUsed" not in job["result"]["meta"]) is used
+    refused = f"{line}\n[instagram][error] HttpError: '401 Unauthorized' for 'https://www.instagram.com/api/v1/media/3700000000000000000/info/'"
+    slowed = picture_job(worker, monkeypatch, tmp_path / "d", refused, cookiesFromBrowser="firefox")
+    assert slowed["error"]["code"] == ("RATE_LIMITED" if used else "LOGIN_REQUIRED")
+
+
+@pytest.mark.parametrize("line,used", [
+    ("WARNING: find-generic-password failed", False),
+    ("WARNING: cannot decrypt v10 cookies: no key found", False),
+    ("WARNING: [Instagram] CDUMkliABpa: The provided Instagram account cookies are no longer valid", False),
+    ("WARNING: [youtube] The provided YouTube account cookies are no longer valid. They have likely been rotated in the browser as a security measure.", False),
+    ("WARNING: [youtube] No supported JavaScript runtime could be found.", True),
+])
+def test_a_sign_in_that_the_video_tool_did_not_use_is_told(worker, tmp_path, monkeypatch, line, used):
+    monkeypatch.setenv("FAKE_YTDLP_STDERR", line)
+    monkeypatch.setenv("FAKE_YTDLP_EXIT", "0")
+    monkeypatch.setenv("FAKE_YTDLP_WRITE", "abc123.info.json,abc123.mp4")
+    job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp", "cookiesFromBrowser": "chrome"})
+    assert job["status"] == "done" and ("signInNotUsed" not in job["result"]["meta"]) is used
+    # nothing is said about a sign-in that nobody asked for
+    without = worker.run("capture.download", URL, str(tmp_path / "d"), {"tool": "yt-dlp"})
+    assert "signInNotUsed" not in without["result"]["meta"]
+
+
+def test_a_browser_without_any_cookie_is_told_by_the_video_tool_on_its_output(worker, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_YTDLP_STDOUT", "Extracting cookies from firefox\nExtracted 0 cookies from firefox")
+    job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp", "cookiesFromBrowser": "firefox"})
+    assert job["status"] == "done" and job["result"]["meta"]["signInNotUsed"] is True
 
 
 def test_a_list_of_the_picture_tool_says_more_and_only_its_error_lines_are_kept(worker, tmp_path, monkeypatch, caplog):

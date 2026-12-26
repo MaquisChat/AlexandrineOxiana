@@ -78,6 +78,8 @@ const IG_401_RE = /^(?:\[instagram\]\[error\] |gallery_dl\.exception\.)HttpError
 const IG_400_RE = /^\[instagram\]\[error\] HttpError: '400 Bad Request' for 'https:\/\/www\.instagram\.com\/api\/v1\/media\/\d+\/info\/'/;
 const NOT_THE_TOOLS_RE = /https?:\/\/[^\s'"]+|(?<=\] )(?<!\]\[error\] )[^\s:]+(?=: )|(?<=: )'\/.*/g;
 
+const NO_COOKIES_RE = /^(?:\[cookies\]\[info\] )?Extracted 0 cookies from /m;
+const NOT_SIGNED_IN_RE = /^WARNING: (?:find-generic-password failed|cannot decrypt v10 cookies|.*account cookies are no longer valid)|^\[[^\]\s]+\]\[warning\] cookies: /m;
 const MISSING_MEDIA_RE = /^\[instagram\]\[warning\] Missing media in post /m;
 
 /** The worker's `map_error`: the error lines (yt-dlp `ERROR:`, gallery-dl `[x][error]`), else the whole text; for lines that name no cause, what stands before them. */
@@ -174,7 +176,10 @@ export function gallerydlArgs(url: string, out: string, p: Record<string, unknow
   if (p.dateBefore) filters.push(`date < ${gdlDate(String(p.dateBefore), 1)}`); // inclusive, like yt-dlp --datebefore
   if (filters.length) args.push("--filter", filters.join(" and "));
   if (p.metadataOnly) args.push("--no-download", "--verbose");
-  if (p.cookiesFromBrowser) args.push("--cookies-from-browser", String(p.cookiesFromBrowser));
+  if (p.cookiesFromBrowser) {
+    const site = /(?:^|\.)(instagram\.com|tiktok\.com)$/i.exec(new URL(url).hostname)?.[1];
+    args.push("--cookies-from-browser", site ? `${String(p.cookiesFromBrowser)}/.${site}` : String(p.cookiesFromBrowser));
+  }
   return [...args, "--", url];
 }
 
@@ -303,6 +308,8 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
   }
   const meta: Record<string, unknown> = { files, infoJson: infos, comments, tool, toolVersion: version, partial: false };
   if (p.includeComments && tool !== "yt-dlp") meta.commentsUnsupported = true;
+  const signedIn = !!p.cookiesFromBrowser && !(NO_COOKIES_RE.test(r.stdout) || NO_COOKIES_RE.test(r.stderr) || NOT_SIGNED_IN_RE.test(r.stderr));
+  if (p.cookiesFromBrowser && !signedIn) meta.signInNotUsed = true;
   // An ffmpeg that is there but cannot start: picture and sound stay two files, and yt-dlp ends with 0.
   const unjoined = files.some((f) => MEDIA_SUFFIXES.has(f.slice(f.lastIndexOf(".")).toLowerCase()) && UNJOINED_RE.test(basename(f)));
   if (tool === "yt-dlp" && r.code === 0 && !enumeration && (r.stderr.includes(NOT_JOINED) || unjoined)) {
@@ -310,7 +317,7 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
   }
   const refused = tool === "gallery-dl" && !files.length && !infos.length && downloaderLines(r.stderr).some((l) => GDL_ERROR_RE.test(l));
   if (r.code !== 0 || refused) {
-    const code = mapError(r.stderr, !!p.cookiesFromBrowser);
+    const code = mapError(r.stderr, signedIn);
     if (!downloadKept(tool, p, code, files, infos)) {
       // ffmpeg went away while the job ran: named as the missing tool.
       if (code === "TOOL_NOT_INSTALLED") return { status: "failed", error: { code, message: "ffmpeg is not installed", tool: "ffmpeg" } };

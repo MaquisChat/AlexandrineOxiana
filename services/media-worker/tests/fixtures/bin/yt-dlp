@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Fake yt-dlp for tests. Mode from FAKE_YTDLP_MODE: ok (default), login, ratelimit-partial, ratelimit-flat (the info JSON
-only, then 429), hang; FAKE_YTDLP_STDERR (end with that stderr and FAKE_YTDLP_EXIT, default 1); FAKE_ENV_FILE dumps the env. With --write-comments the info JSON carries `comments` (as yt-dlp's does).
+only, then 429), hang; FAKE_YTDLP_STDERR (end with that stderr and FAKE_YTDLP_EXIT, default 1); FAKE_YTDLP_STDOUT (lines before anything else); FAKE_ENV_FILE dumps the env. With --write-comments the info JSON carries `comments` (as yt-dlp's does).
 The error lines are the real program's own (yt-dlp 2026.11.23, FR-1029)."""
 import json, os, subprocess, sys, time
 from pathlib import Path
@@ -24,6 +24,8 @@ url = args[-1]
 mode = os.environ.get("FAKE_YTDLP_MODE", "ok")
 if os.environ.get("FAKE_ENV_FILE"):
     Path(os.environ["FAKE_ENV_FILE"]).write_text(json.dumps(dict(os.environ)))
+if os.environ.get("FAKE_YTDLP_STDOUT"):
+    print(os.environ["FAKE_YTDLP_STDOUT"], flush=True)
 if os.environ.get("FAKE_YTDLP_STDERR"):  # fails with exactly this stderr, after writing the FAKE_YTDLP_WRITE files (comma-separated names)
     for name in filter(None, os.environ.get("FAKE_YTDLP_WRITE", "").split(",")):
         (out / name).write_text(json.dumps({"id": "abc123"}) if name.endswith(".json") else "x")

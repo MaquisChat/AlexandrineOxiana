@@ -98,6 +98,7 @@ beforeEach(async () => {
   repo = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
   process.env.PATH = `${FAKE_TOOLS_DIR}${delimiter}${savedEnv.PATH ?? ""}`;
   delete process.env.FAKE_TOOL_MODE;
+  delete process.env.FAKE_NO_SIGN_IN;
   delete process.env.FAKE_ARGV_FILE;
   delete process.env.FAKE_FIXTURE;
   worker = await startToolWorker();
@@ -362,6 +363,20 @@ describe("captureUrl", () => {
     const out = await capture.captureUrl(p.id, YT, { transcribe: false });
     expect(out).toMatchObject({ status: "failed", errorCode: "TOOL_NOT_INSTALLED", tool: "ffmpeg", reason: toolMissingReason("ffmpeg") });
     expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
+  it("the record says 'signed in' only when the browser's sign-in was used (FR-1032)", async () => {
+    const p = await project();
+    await repo.acknowledge(p.id, "cookies");
+    const accessOf = async (url: string) => {
+      const out = await capture.captureUrl(p.id, url, { transcribe: false, cookiesFromBrowser: "chrome" });
+      expect(out.status).toBe("created");
+      return (await repo.getSource(p.id, out.sourceId!)).source.provenance.access;
+    };
+    expect(await accessOf(IG)).toBe("signed-in-session");
+    process.env.FAKE_NO_SIGN_IN = "1"; // the Mac refuses the password, or nobody is signed in there
+    expect(await accessOf(YT)).toBe("public");
+    expect(await accessOf("https://www.tiktok.com/@fake.dancer/photo/7000000000000000002")).toBe("public");
   });
 
   it("FR-665: a link whose address held a secret the app does not keep: its fetch's failure says so; the secret is kept nowhere", async () => {

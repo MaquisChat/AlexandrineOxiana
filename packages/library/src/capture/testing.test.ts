@@ -36,6 +36,8 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     expect(a.at(-1)).toBe("https://x.test/p");
     expect(after(a, "--sleep-requests")).toBe("2");
     expect(after(ytdlpArgs("https://x.test/p", "/out", { cookiesFromBrowser: "firefox" }, true), "--cookies-from-browser")).toBe("firefox");
+    // the picture tool is told the site whose sign-in it may read
+    expect(after(gallerydlArgs("https://www.instagram.com/p/x/", "/out", { cookiesFromBrowser: "chrome" }), "--cookies-from-browser")).toBe("chrome/.instagram.com");
     // gallery-dl: inclusive dates, as the worker filters them
     const g = gallerydlArgs("https://www.instagram.com/x/", "/out", { dateAfter: "20260101", dateBefore: "20261231", maxItems: 3 });
     expect(after(g, "--filter")).toBe("date >= datetime(2026, 1, 1) and date < datetime(2027, 1, 1)");
