@@ -263,3 +263,4 @@ With answer (b) T6 falls away. Text 7 is then said only for files and signed con
 1. A legal basis that carries a YAML anchor another line uses: emptying or changing the field never throws. The other line keeps its present text (the first alias takes over the text and the anchor), and the field's own line is written as asked. Repaired in the one place that both basis fields (files and web page) use, or in both writers; the shared way of writing the other rules stays as it is.
 2. A test for each rule named as missed.
 3. When the whole section is an alias, emptying changes nothing today: older, listed, not built here.
+4. For T1 and T2 (first review, 26 December): only tests are missing; one for each rule named as missed. "Policy could not be evaluated" while the rules file cannot be read is accepted: it is an existing sentence and true at that moment.
