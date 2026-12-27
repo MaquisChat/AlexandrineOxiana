@@ -26,7 +26,7 @@ import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
 import { beforePlace, copyFileAtomic, isTempNameOf, removeTempFilesOf, writeFileAtomic } from "./fs/atomic.js";
 import { checkpointTruncate, INDEX_FILE, type IndexHandle } from "./index/db.js";
-import { FINDER_FILES, MOVED_MARKER, MOVE_JOURNAL, entriesBesidesFinderFiles, holdLibrary, holdsLibrary, holdsLibraryOnceAnswered, isClosed, openForWriting, lockLost, lockSure, movedAwayKey, openLibraryInternal, projectIdIn, projectMovedAway, type Library, type LibraryJson } from "./library.js";
+import { FINDER_FILES, MOVED_MARKER, MOVE_JOURNAL, entriesBesidesFinderFiles, holdLibrary, holdsLibrary, holdsLibraryOnceAnswered, isClosed, keepLockFile, openForWriting, lockLost, lockSure, movedAwayKey, openLibraryInternal, projectIdIn, projectMovedAway, type Library, type LibraryJson } from "./library.js";
 import { classifyLocation, type Location, type LocationEnv } from "./location.js";
 import { acquireLock, lockStamp, peekLock, readLock, releaseLock, startHeartbeat } from "./lock.js";
 import {
@@ -1556,6 +1556,7 @@ async function acquireOldCopyLock(oldRoot: string, deps: Deps, inUse: () => Erro
   if (!got.acquired) throw inUse();
   let lost = false;
   const beat = startHeartbeat(oldRoot, deps, () => (lost = true), takenAt);
+  const letGo = await keepLockFile(oldRoot, deps);
   return {
     async held() {
       await beat.confirm();
@@ -1568,6 +1569,8 @@ async function acquireOldCopyLock(oldRoot: string, deps: Deps, inUse: () => Erro
     },
     async release() {
       await beat.stop();
+      letGo();
+      if (await openForWriting(oldRoot)) return; // the library there was opened here meanwhile: the lock is its own now
       await releaseLock(oldRoot, deps);
     },
   };

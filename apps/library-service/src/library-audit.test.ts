@@ -255,6 +255,12 @@ describe("N1 (R154 e): nothing is written into a library another device holds, o
     expect(second.status, second.body).toBe(200);
     expect(existsSync(join(tmp, "Lib", "Projects", "Study"))).toBe(false);
     expect((await press()).status).toBe(400);
+    // A move finished meanwhile is not replaced by the one that was stopped.
+    const move = (confirmToken: string) => svc.state.recordMove({ confirmToken, oldRoot: join(tmp, "Old") } as never);
+    const older = move("older");
+    move("newer");
+    svc.state.keepMove(older);
+    expect(svc.state.pendingMove()?.confirmToken).toBe("newer");
   }, 60_000);
 
   it("FR-1188: an old copy opened elsewhere in the middle of its deletion is not said to be a move refused, nor that nothing was changed", () => {
