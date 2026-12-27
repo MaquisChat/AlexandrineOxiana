@@ -13,7 +13,7 @@ import { giveUpLock, isClosed, lockLost, type Library } from "../library.js";
 import { acknowledge, type AcknowledgementKind } from "./acknowledge.js";
 import { createAnnotation, deleteAnnotation, listAnnotations, updateAnnotation, type AnnotationDraft, type AnnotationPatch } from "./annotations.js";
 import { addWatchedFolderRecord, recordZoteroWebVersion, removeWatchedFolderRecord, resetZoteroWebVersion, updateWatchedFolderOptions, type WatchedFolderOptionsPatch } from "./import-settings.js";
-import { addSavedPage, type SavedPage, addDerivedAsset, addDerivedAssets, addDerivedText, addOriginalAsset, currentLocationMode, updatePendingOcr, updatePendingOcrMany, updatePendingProxies, type DerivedAssetInput, type DerivedTextInput, type OriginalAssetInput } from "./assets.js";
+import { addSavedPage, completePost, type PostFiles, type SavedPage, addDerivedAsset, addDerivedAssets, addDerivedText, addOriginalAsset, currentLocationMode, updatePendingOcr, updatePendingOcrMany, updatePendingProxies, type DerivedAssetInput, type DerivedTextInput, type OriginalAssetInput } from "./assets.js";
 import { AnchorsUnreadableError, AuditStore, checkAnchor, unlessAsMoved, type AnchorProblemKind, type IntegrityWarning } from "./audit-store.js";
 import {
   createCollection,
@@ -1394,6 +1394,11 @@ export function addCapturedOriginal(
  */
 export function addLocatedDetails(repo: Repo, projectId: string, sourceId: string, input: OriginalAssetInput): Promise<Asset> {
   return addOriginalAsset(cores.get(repo)!, projectId, sourceId, input, { hasLocation: true });
+}
+
+/** Package-internal (link and profile capture, FR-1072): the missing files of a post that was saved in part (`completePost` in assets.ts). */
+export function addMissingFiles(repo: Repo, projectId: string, sourceId: string, post: PostFiles): ReturnType<typeof completePost> {
+  return completePost(cores.get(repo)!, projectId, sourceId, post);
 }
 
 /** Package-internal (R83): records a viewing proxy as a derived asset and removes its pending entry, in one governed change. */

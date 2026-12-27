@@ -1,6 +1,8 @@
 /** Derived assets: new dated files under `derived/`, never overwriting (spec 4.2). */
-import type { BigIntStats } from "node:fs";
+import { createReadStream, type BigIntStats } from "node:fs";
 import { lstat } from "node:fs/promises";
+import { pipeline } from "node:stream/promises";
+import { decryptStream } from "../crypto/format.js";
 import { olderPageParent, pageTextNeeded, PAGE_TEXT_KIND, socialIdentity } from "../capture/page-parent.js";
 import { queueUnlistedConflicts, resolveSettledCaptureEntries, type QueuedConflicts } from "./review.js";
 import { createHash } from "node:crypto";
@@ -527,4 +529,129 @@ export async function addOriginalInTx(core: RepoCore, tx: Tx, sourceId: string, 
   tx.record("asset", asset.id, null, asset);
   tx.index((sink) => sink.indexSource(written));
   return asset;
+}
+
+/** What the platform gave of a post that the project has in part (`completePost`). */
+export interface PostFiles {
+  /** The post's files as the post shows them, the thumbnails after them; `one`: a post has one of this kind, so a second is the same in another form. */
+  files: Array<{ path: string; kind: string; ext: string; encrypted?: boolean; metadata?: Asset["metadata"]; one?: boolean }>;
+  /** The post's details of today, a new dated original. */
+  details: OriginalAssetInput;
+  hasLocation: boolean;
+  /** The platform gave every file of the post. */
+  whole: boolean;
+  /** Also keep the details when no file is new and the post did not come whole. */
+  keepDetails: boolean;
+}
+
+/** The SHA-256 of a file's own bytes, also of one that is in the project's encrypted format: what an asset's `sha256` is. */
+async function ownSha256(tx: Tx, path: string, encrypted: boolean): Promise<string> {
+  const hash = createHash("sha256");
+  const add = async (chunks: AsyncIterable<Uint8Array>) => {
+    for await (const chunk of chunks) hash.update(chunk);
+  };
+  if (!encrypted) await pipeline(createReadStream(path), add);
+  else {
+    const { key, keyId } = tx.key();
+    await pipeline(createReadStream(path), decryptStream((id) => (id === keyId ? key : undefined)), add);
+  }
+  return hash.digest("hex");
+}
+
+/**
+ * FR-1072: adds to a post's source the files it does not hold, each in its place among those it holds, and the details of
+ * today: ONE governed, audited change, which reads the source itself, so what a person did meanwhile stays, and the same
+ * post asked for twice gives one set of files. The files that are there, and everything else of the source, are not touched.
+ *
+ * A file is known by its SHA-256, a destroyed one by the hash its record keeps: neither is stored again. Where the platform
+ * gives a file in other bytes than before, the hash does not tell:
+ * - of a whole post, a source that holds as many files of a kind as the post has lacks none of that kind;
+ * - else, when the source has a destroyed file that is not among those that came, one of the new files may be that one.
+ *   None of the kind is stored then, and `unsure` says that the post is still in part.
+ */
+export async function completePost(core: RepoCore, projectId: string, sourceId: string, post: PostFiles): Promise<{ added: Asset[]; unsure: boolean }> {
+  core.assertWritable();
+  const st = core.state(projectId);
+  core.assertUnlocked(st);
+  const current = await readSourceFile(core, st, sourceId);
+  const made: Asset[] = [];
+  return runMutation(
+    core,
+    projectId,
+    storeRequest(current.source.provenance, post.hasLocation),
+    async (tx) => {
+      const before = await readSourceFile(core, st, sourceId);
+      const originals = before.assets.filter((a) => a.role === "original");
+      const came: Array<PostFiles["files"][number] & { sha256: string; asset?: string }> = [];
+      for (const f of post.files) {
+        const sha256 = await ownSha256(tx, f.path, f.encrypted === true);
+        const held = originals.find((a) => a.sha256 === sha256) ?? (f.one ? originals.find((a) => a.kind === f.kind) : undefined);
+        came.push({ ...f, sha256, ...(held ? { asset: held.id } : {}) });
+      }
+      let unsure = false;
+      const wanted = came.filter((f, i) => {
+        if (f.asset || came.findIndex((x) => x.sha256 === f.sha256) < i) return false;
+        const held = originals.filter((a) => a.kind === f.kind);
+        if (post.whole && held.length >= came.filter((x) => x.kind === f.kind).length) return false;
+        if (!held.some((a) => a.status === "destroyed" && !came.some((x) => x.asset === a.id))) return true;
+        unsure = true;
+        return false;
+      });
+      if (!wanted.length && !post.keepDetails && (!post.whole || unsure)) return { added: [], unsure };
+
+      const folder = before.source.folder;
+      const folderName = folder.slice(folder.lastIndexOf("/") + 1);
+      const dir = `${folder}/original`;
+      await tx.mkdir(dir);
+      const taken = await takenNames(core.root, dir, before.assets);
+      const copy = async (from: string, name: string, ext: string, kind: string, encrypted: boolean, metadata: Asset["metadata"]): Promise<Asset> => {
+        if (encrypted && !tx.encrypted) throw new TypeError("an encrypted input file needs an encrypted project");
+        let file = originalFileName(name, ext);
+        if (tx.encrypted) file = encName(file);
+        file = withCollisionSuffix(file, (n) => taken.has(foldName(n)));
+        taken.add(foldName(file));
+        const path = `${dir}/${file}`;
+        const { sha256, bytes } = await tx.copyFile(from, path, { encrypt: tx.encrypted, mode: fileMode(core, st, before.source.provenance.identifiable), ...(encrypted ? { sourceEncrypted: true } : {}) });
+        const asset = Asset.parse({ id: newId(), sourceId, role: "original", kind, path, encrypted: tx.encrypted, sha256, bytes, mime: mimeFor(ext), ...(metadata ? { metadata } : {}) });
+        made.push(asset);
+        return asset;
+      };
+      const added: Asset[] = [];
+      for (const f of wanted) {
+        const asset = await copy(f.path, folderName.replace(/ \(\d+\)$/, ""), f.ext, f.kind, f.encrypted === true, f.metadata);
+        f.asset = asset.id;
+        added.push(asset);
+      }
+      const { details } = post;
+      const sourceName = folderName.replace(/\s*\[[^\]]*\](?: \(\d+\))?\s*$/, "");
+      const dated = await copy(details.fromPath, `${sourceName} - ${details.label}`, details.ext, details.kind, details.fromEncrypted === true, details.metadata);
+
+      // Fault 26, as in `addOriginalInTx`: a synced folder can bring a newer record while the files are copied.
+      const cur = await readSourceFile(core, st, sourceId);
+      if (cur.source.folder !== folder || cur.assets.some((a) => made.some((m) => foldName(a.path) === foldName(m.path) || (m !== dated && a.role === "original" && a.sha256 === m.sha256)))) {
+        throw new InvalidInputError(CHANGED_MEANWHILE);
+      }
+      const assets = [...cur.assets];
+      for (const asset of added) {
+        // After the file that stands before it in the post, else before the next one that is there.
+        const at = came.findIndex((f) => f.asset === asset.id);
+        const placeOf = (f: { asset?: string }) => assets.findIndex((a) => a.id === f.asset);
+        const earlier = came.slice(0, at).map(placeOf).filter((i) => i >= 0).at(-1);
+        const later = came.slice(at + 1).map(placeOf).find((i) => i >= 0);
+        assets.splice(earlier !== undefined ? earlier + 1 : (later ?? 0), 0, asset);
+      }
+      assets.push(dated);
+      const sf: SourceFile = { ...cur, source: { ...cur.source, modifiedAt: tx.at, modifiedBy: tx.actor }, assets };
+      const written = await writeSourceFile(core, tx, sf);
+      tx.entity("asset", made[0]!.id);
+      for (const a of made) tx.record("asset", a.id, null, a);
+      tx.index((sink) => sink.indexSource(written));
+      return { added, unsure };
+    },
+    {
+      op: "asset.add-original",
+      entity: { type: "source", id: sourceId },
+      auditDetails: () => (made.length > 1 ? { files: made.map((a) => ({ asset: a.id, ext: a.path.replace(/\.enc$/, "").split(".").at(-1) })) } : {}),
+    },
+  );
 }
