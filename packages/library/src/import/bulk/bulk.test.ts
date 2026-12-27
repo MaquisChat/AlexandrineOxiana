@@ -1267,6 +1267,27 @@ describe("review round 1: undo (R61)", () => {
     expect((await repo.getSource(p.id, s.source.id)).source.tagIds).toEqual([]);
   });
 
+  it("FR-1201: an import's own merge maps no collections, so it notes none, also when the source is in one of the item's name", async () => {
+    const p = await project();
+    const DOI = "10.5555/fr1201.merge.cols";
+    const s = await repo.createSource(p.id, plainDraft("Same work", { identifiers: { doi: DOI } }), [], { provenance: plainProvenance() });
+    const col = await repo.createCollection(p.id, "Field");
+    const tag = await repo.createTag(p.id, "x");
+    await repo.setMembership(p.id, s.source.id, { tagIds: [tag.id], collectionIds: [col.id] });
+    const adapter: ImportSourceAdapter = {
+      kind: "csl-json",
+      location: "synthetic-cols",
+      async *scan(): AsyncGenerator<ScanItem> {
+        yield { key: "a", files: [], tags: ["x"], folderPath: ["Field"], referenceMetadata: { type: "article-journal", title: { variants: [{ lang: "en", kind: "original", value: "Same work" }] }, identifiers: { doi: DOI } } };
+      },
+    };
+    const a = await run(p, adapter, { structure: "collections" });
+    expect(a.result.counts.merged).toBe(1);
+    const line = (await readProjectFile(p, "imports/batch-0001/journal.jsonl")).split("\n").filter(Boolean).map((l) => JSON.parse(l) as { mergedInto?: string; merge?: { found?: { tagIds: string[]; collectionIds: string[] } } }).find((e) => e.mergedInto === s.source.id)!;
+    expect(line.merge!.found).toMatchObject({ tagIds: [tag.id], collectionIds: [] });
+    expect((await repo.getSource(p.id, s.source.id)).source.collectionIds).toEqual([col.id]);
+  });
+
   it("undo after a review merge removes the files the decision copied in", async () => {
     const p = await project();
     const { handle: h } = await run(p, folderAdapter(folder));

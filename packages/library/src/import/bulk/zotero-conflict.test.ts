@@ -6,7 +6,7 @@
  * A collection an item newly belongs to in Zotero is added here; nothing is removed. Against the stand-in Zotero (Z1),
  * through the real engine.
  */
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -1392,4 +1392,121 @@ describe("FR-1201: an update notes the tags and collections it found on the sour
       expect((await repo.verifyAudit(p.id)).ok).toBe(true);
     });
   }
+
+  it("a tag Zotero writes in another case than here is the same tag: noted, and left by the undo of import 2", async () => {
+    const { p, key, id, second } = await two();
+    z.editItem(U, key, { title: "Corrected title", tags: [{ tag: "FieldWork" }] });
+    const before = await counts(p);
+    await go(p);
+    expect(await counts(p)).toEqual(before);
+    expect((await journal(p, 3)).find((e) => e.sourceId === id)!.merge.found.tagIds).toEqual((await repo.getSource(p.id, id)).source.tagIds);
+    await bulk().undoBatch(p.id, second.batchId);
+    expect(await tagNames(p, id)).toEqual(["fieldwork"]);
+  });
+
+  it("an item in two collections, one of them under another and named like one at the top: both are noted, each by its own place", async () => {
+    const p = await project();
+    const key = z.addItem(U, { itemType: "journalArticle", title: "First title" });
+    await go(p);
+    const { id } = (await sourceOf(p, key)).source;
+    const top = z.addCollection(U, "Lagos");
+    const markets = z.addCollection(U, "Markets");
+    const nested = z.addCollection(U, "Lagos", markets);
+    z.editItem(U, key, { collections: [top, nested] });
+    const second = await go(p);
+    const { collections } = await projectCollectionsAndTags(repo, p.id);
+    const here = collections.filter((c) => c.name === "Lagos").map((c) => c.id).sort();
+    expect(here).toHaveLength(2);
+    expect([...(await repo.getSource(p.id, id)).source.collectionIds].sort()).toEqual(here);
+    z.editItem(U, key, { title: "Corrected title" });
+    const third = await go(p);
+    expect([...(await journal(p, 3)).find((e) => e.sourceId === id)!.merge.found.collectionIds].sort()).toEqual(here);
+    await bulk().undoBatch(p.id, second.batchId);
+    expect([...(await repo.getSource(p.id, id)).source.collectionIds].sort()).toEqual(here);
+    await bulk().undoBatch(p.id, third.batchId);
+    expect((await repo.getSource(p.id, id)).source.collectionIds).toEqual([]);
+  });
+
+  it("a collection whose child was renamed here is not noted in the child's place", async () => {
+    const p = await project();
+    const key = z.addItem(U, { itemType: "journalArticle", title: "First title" });
+    await go(p);
+    const { id } = (await sourceOf(p, key)).source;
+    const markets = z.addCollection(U, "Markets");
+    const stalls = z.addCollection(U, "Stalls", markets);
+    z.editItem(U, key, { collections: [markets, stalls] });
+    const second = await go(p);
+    expect(await colNames(p, id)).toEqual(["Markets", "Stalls"]);
+    const { collections } = await projectCollectionsAndTags(repo, p.id);
+    await repo.updateCollection(p.id, collections.find((c) => c.name === "Stalls")!.id, { name: "Stalls, my name" });
+    // In Zotero the item leaves "Markets" and stays in "Markets / Stalls", which is not found here under that name.
+    z.editItem(U, key, { title: "Corrected title", collections: [stalls] });
+    const before = await counts(p);
+    const third = await go(p);
+    expect(third.r.counts).toMatchObject({ updated: 1, failed: 0 });
+    expect(await counts(p)).toEqual(before);
+    expect((await journal(p, 3)).find((e) => e.sourceId === id)!.merge.found).toBeUndefined();
+    await bulk().undoBatch(p.id, second.batchId);
+    expect(await colNames(p, id)).toEqual([]);
+  });
+
+  it("an unchanged item with a highlight kept as changed here and a tag found: the line has both, and the report still lists what was kept", async () => {
+    const p = await project();
+    const item = z.addItem(U, { itemType: "journalArticle", title: "Annotated", tags: [{ tag: "fieldwork" }] });
+    const att = z.addItem(U, { itemType: "attachment", contentType: "application/pdf", filename: "f.pdf" }, { parent: item, file: { bytes: await buildPdf({ extra: "Annotated" }) } });
+    const pos = JSON.stringify({ pageIndex: 0, rects: [[10, 20, 110, 40]] });
+    const h1 = z.addItem(U, { itemType: "annotation", annotationType: "highlight", annotationText: "informal markets", annotationColor: "#ffd400", annotationPosition: pos }, { parent: att });
+    await go(p);
+    const sf = await sourceOf(p, item);
+    await repo.updateAnnotation(p.id, sf.source.id, sf.annotations[0]!.id, { colorName: "blue", body: "my note" });
+    z.editItem(U, h1, { annotationText: "informal markets (Zotero's)" });
+    const second = await go(p);
+    expect(second.r.counts).toMatchObject({ unchanged: 1, updated: 0 });
+    const line = (await journal(p, 2)).find((e) => e.sourceId === sf.source.id)!;
+    expect(line).toMatchObject({ outcome: "unchanged", mergedInto: sf.source.id });
+    expect(line.merge.found.tagIds).toEqual(sf.source.tagIds);
+    expect(line.merge.kept).toHaveLength(1);
+    expect((await bulk().batchReport(p.id, second.batchId)).keptFields).toEqual([{ item: `zotero:${item}`, fields: ["highlight on page 1 (changed here, kept)"] }]);
+  });
+
+  it("only an unchanged line without a snapshot is passed over: an update's line that lost its snapshot is still undone", async () => {
+    const { p, id, third } = await three();
+    const file = join(lib.root, p.folder, "imports", "batch-0003", "journal.jsonl");
+    const lines = await journal(p, 3);
+    const mine = lines.find((e) => e.sourceId === id)!;
+    expect(mine).toMatchObject({ outcome: "updated", mergedInto: id });
+    expect(mine.snapshot).toBeDefined();
+    expect(mine.merge.addedTagIds ?? []).toEqual([]);
+    delete mine.snapshot;
+    await writeFile(file, lines.map((l) => `${JSON.stringify(l)}\n`).join(""));
+    const u = await bulk().undoBatch(p.id, third.batchId);
+    expect(u.revertedMerges).toBe(1);
+    expect(await title(p, id)).toBe("First title");
+    expect(await tagNames(p, id)).toEqual(["fieldwork"]);
+  });
+
+  it("a line that only notes, whose source was merged into another in the review queue since: its undo passes it over, says nothing and writes nothing", async () => {
+    const p = await project();
+    const first = z.addItem(U, { itemType: "journalArticle", title: "First title" });
+    await go(p);
+    const target = (await sourceOf(p, first)).source.id;
+    // The same work a second time in Zotero: it waits in the review queue.
+    const key = z.addItem(U, { itemType: "journalArticle", title: "First title", tags: [{ tag: "fieldwork" }] });
+    const h = await startZoteroWebImport(bulkDeps(), p.id, zweb, { structure: "collections", autoAcceptThreshold: 1 });
+    expect((await h.done).counts).toMatchObject({ needsReview: 1 });
+    const { id } = (await sourceOf(p, key)).source;
+    z.editItem(U, key, { extra: "touched" });
+    const third = await go(p);
+    expect((await journal(p, 3)).find((e) => e.sourceId === id)).toMatchObject({ outcome: "unchanged", mergedInto: id });
+    const entry = (await bulk().listReview(p.id, h.batchId)).find((e) => e.sourceId === id)!;
+    await bulk().decideReview(p.id, entry.id, { action: "merge", sourceId: target });
+    expect(repo.listSourceIds(p.id)).toEqual([target]);
+    const merged = await repo.getSource(p.id, target);
+    expect(merged.source.tagIds).toHaveLength(1);
+    const u = await bulk().undoBatch(p.id, third.batchId);
+    expect(u).toMatchObject({ revertedMerges: 0, kept: [] });
+    expect(await undoMerges(p)).toBe(0);
+    expect(JSON.parse(await readFile(join(lib.root, p.folder, "imports", "batch-0003", "batch.json"), "utf8")).passedOn).toBeUndefined();
+    expect(await repo.getSource(p.id, target)).toEqual(merged);
+  });
 });
