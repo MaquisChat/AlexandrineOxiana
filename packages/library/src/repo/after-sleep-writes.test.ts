@@ -14,7 +14,7 @@ import { createIndexSink } from "../index/sink.js";
 import { appendJobRecords, claimJobRecord, compactJobJournal, markLegacyJobs, upgradeLegacyJobs, type JobRecord } from "../job-journal.js";
 import { createRun, discardRun, recordRunItem, requeueFailedItems, setRunItems, setRunState, setRunTitle } from "../lists/run-journal.js";
 import { addToTranscriptionList, markTranscriptionEntry, readTranscriptionList, setTranscriptionListState, stopTranscriptionList } from "../lists/transcription-list.js";
-import { MOVE_JOURNAL, giveUpLock, holdLibrary, holdsLibrary } from "../library.js";
+import { MOVE_JOURNAL, giveUpLock, holdLibrary, holdsLibrary, openLibrary } from "../library.js";
 import { deleteOldCopy, executeMove, finishMoveAt, moveSeams } from "../move.js";
 import { reconnect } from "../reconnect.js";
 import { destroyRaw, recordOldCopyDeleted, resumeDestruction } from "../retention.js";
@@ -24,7 +24,7 @@ import { attentionSeams, markForSetAside, moveOutboxIntoProject, readOutbox, rem
 import { recordOrMark, removeProjectAttention, writeProjectAttention } from "./repo.js";
 import { openTestRepo, seams } from "./testing.js";
 import type { RepoCore } from "./state.js";
-import { FAST, OPEN_GOV, PASS, REFUSED, SOON, at, cleanUp, computer, deps, gate, holdAt, holder, lockFile, lockOfB, makeProject, openLib, root, said, silent, sleep10, soon, start, text, w, wait, type Call } from "./sleep-test-kit.js";
+import { FAST, OPEN_GOV, PASS, REFUSED, SOON, at, cleanUp, computer, deps, gate, holdAt, holder, lockFile, lockOfB, makeProject, note, openLib, root, said, silent, sleep10, soon, start, text, w, wait, type Call } from "./sleep-test-kit.js";
 
 const env = { homeDir: "/nowhere", platform: "linux", mounts: [{ path: "/", removable: false, network: false }] } as never;
 const coreOf = (r: unknown) => (r as { core: RepoCore }).core;
@@ -965,6 +965,99 @@ describe("the old copy of a move", () => {
     expect([await o, holder(), files(p.folder)]).toEqual(["old-copy-taken", "dev-B", was]);
     rmSync(lockFile());
     expect([await press(), existsSync(at(p.folder))]).toEqual([expect.objectContaining({ kept: [], leftovers: [] }), false]);
+  });
+  const there = async (h: { there: Promise<void> }, o: Promise<unknown>) => expect(await Promise.race([h.there.then(() => "there"), o])).toBe("there");
+  const lockRead = (e: Call) => e.name === "readFile" && e.path === lockFile();
+  const lockWrite = (e: Call) => e.name === "open" && e.path.startsWith(`${lockFile()}.tmp-`);
+  /** A deletion that has read the lock file to give it back, and goes no further yet. */
+  async function givingBack() {
+    const s = await split();
+    const h = holdAt((e) => lockRead(e) && !existsSync(at(s.p.folder)), "after");
+    const o = s.del();
+    await there(h, o);
+    expect(holder()).toBe("dev-A");
+    return { ...s, h, o };
+  }
+  /** An opening that has written its lock and read it again, and does not know that yet. */
+  function takingIt(open: () => Promise<unknown>) {
+    let wrote = false;
+    w.before = (e) => void (e.name === "rename" && e.path === lockFile() && (wrote = true));
+    const g = holdAt((e) => wrote && lockRead(e), "after");
+    return { g, opening: open() };
+  }
+  it("the library that stayed is opened here as the lock is given back: it keeps the lock", async () => {
+    const { q, h, o } = await givingBack();
+    const A = await computer("A");
+    h.go();
+    expect([await o, holder(), await said(note(A.repo, q, "saved"))]).toEqual([expect.objectContaining({ kept: [] }), "dev-A", "saved"]);
+    await A.lib.close();
+    expect(holder()).toBe("none");
+  });
+  it("the same while that opening is still taking the lock", async () => {
+    const { h, o } = await givingBack();
+    const { g, opening } = takingIt(() => openLib("A"));
+    await there(g, opening);
+    h.go();
+    await o;
+    expect(holder()).toBe("dev-A");
+    g.go();
+    expect([((await opening) as { mode: string }).mode, holder()]).toEqual(["read-write", "dev-A"]);
+  });
+  it("an opening that gives way beside it leaves no lock file", async () => {
+    const { h, o } = await givingBack();
+    let wanted = true;
+    const { g, opening } = takingIt(() => openLibrary(root(), deps("A"), { stillWanted: () => wanted }));
+    await there(g, opening);
+    h.go();
+    await o;
+    wanted = false;
+    g.go();
+    expect([((await opening) as { mode: string }).mode, holder()]).toEqual(["read-only", "none"]);
+  });
+  it("a second deletion takes the lock as the first gives it back: it keeps it to its end", async () => {
+    const { p, del, h, o } = await givingBack();
+    const g = holdAt((e) => e.name === "lstat" && e.path.startsWith(at(p.folder)));
+    const second = del();
+    await there(g, second);
+    h.go();
+    await o;
+    expect(holder()).toBe("dev-A");
+    g.go();
+    await second;
+    expect(holder()).toBe("none");
+  });
+  it.each([["cannot write the lock", "none"], ["finds another computer's lock", "dev-B"]])("a second deletion %s after the first has ended: %s is left there", async (_name, left) => {
+    const { p, del } = await split();
+    const h = holdAt(inOld(p));
+    const first = del();
+    await there(h, first);
+    const writing = gate(), go = gate();
+    w.before = (e) => {
+      if (!lockWrite(e)) return undefined;
+      writing.go();
+      return go.at.then(() => {
+        if (left === "none") throw Object.assign(new Error("read-only"), { code: "EACCES" });
+      });
+    };
+    const second = del();
+    await there({ there: writing.at }, second);
+    h.go();
+    await first;
+    if (left === "dev-B") lockOfB();
+    go.go();
+    expect([await second, holder()]).toEqual(["old-copy-in-use", left]);
+  });
+  it("a drive that gives no answer as the lock is given back is waited for: then the old folder goes", async () => {
+    const { press } = await split(SOON, true);
+    let end = () => {};
+    w.after = (e) => {
+      if (e.name === "unlink" && e.path === at("MOVED.json")) end = silent();
+    };
+    const o = press();
+    expect(await Promise.race([o, wait(1_000).then(() => "waits")])).toBe("waits");
+    expect(existsSync(lockFile())).toBe(true);
+    end();
+    expect([await o, existsSync(root())]).toEqual([{ kept: [], leftovers: [], warnings: [], rootRemoved: true }, false]);
   });
   it("nobody else came: it ends as always, its heartbeat with it, and the lock is given back", async () => {
     const { p, del, beats } = await split();

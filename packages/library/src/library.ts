@@ -204,14 +204,25 @@ const nearestHeld = (claim: Claim | undefined): Claim | undefined => {
   return claim;
 };
 
-/** FR-1188: folders (with this computer's id) whose lock file a step of this process holds for itself (deleting an old copy), and how often. */
+/** FR-1188: folders (with this computer's id) whose lock file a step of this process holds for itself (marking or deleting an old copy), or is about to take, and how often. */
 const lockInUse = new Map<string, number>();
-/** FR-1188, package-internal: until the returned call, no handle that closes here takes the folder's lock file away. That call says whether no other step holds it. */
-export async function keepLockFile(root: string, deps: Pick<Deps, "deviceId">): Promise<() => boolean> {
-  const key = `${deps.deviceId} ${await realpath(root).catch(() => resolve(root))}`;
-  const count = (by: number) => lockInUse.set(key, (lockInUse.get(key) ?? 0) + by).get(key);
-  count(1);
-  return () => count(-1) === 0;
+/**
+ * FR-1188, package-internal: until `letGo`, nobody else here takes the folder's lock file away. Asked for before the lock is
+ * taken, so that a step giving it back in that moment sees it. `free`, for `releaseLock` after `letGo`: no other step here
+ * counts on the lock, and no opening here has a claim on the folder, held or still being taken (that opening gives it back).
+ */
+export async function keepLockFile(root: string, deps: Pick<Deps, "deviceId">): Promise<{ letGo: () => void; free: () => boolean }> {
+  const folder = await realpath(root).catch(() => resolve(root));
+  const key = `${deps.deviceId} ${folder}`;
+  lockInUse.set(key, (lockInUse.get(key) ?? 0) + 1);
+  return {
+    letGo: () => {
+      const left = (lockInUse.get(key) ?? 1) - 1;
+      if (left > 0) lockInUse.set(key, left);
+      else lockInUse.delete(key);
+    },
+    free: () => !lockInUse.has(key) && !claims.has(folder),
+  };
 }
 
 /** FR-1188, package-internal: a handle of this process has the folder's lock (a lock file that names us can be a leftover). */

@@ -1600,12 +1600,18 @@ async function lockOfThisProcess(oldRoot: string, deps: Deps): Promise<boolean> 
 
 /** The old copy's lock with its heartbeat; `inUse`: what is thrown when another holds it, now or later. */
 async function acquireOldCopyLock(oldRoot: string, deps: Deps, inUse: () => Error): Promise<OldCopyLock> {
+  const { letGo, free } = await keepLockFile(oldRoot, deps);
   const takenAt = lockStamp(deps);
-  const got = await acquireLock(oldRoot, deps);
-  if (!got.acquired) throw inUse();
+  try {
+    if (!(await acquireLock(oldRoot, deps)).acquired) throw inUse();
+  } catch (err) {
+    // Another step here may have ended meanwhile and left its lock file to this one.
+    letGo();
+    await releaseLock(oldRoot, deps, free).catch(() => {});
+    throw err;
+  }
   let lost = false;
   const beat = startHeartbeat(oldRoot, deps, () => (lost = true), takenAt);
-  const letGo = await keepLockFile(oldRoot, deps);
   return {
     async held() {
       await beat.confirm();
@@ -1618,9 +1624,9 @@ async function acquireOldCopyLock(oldRoot: string, deps: Deps, inUse: () => Erro
     },
     async release() {
       await beat.stop();
-      // Another step here still has the folder, or the library there was opened here meanwhile: the lock is theirs now.
-      if (!letGo() || (await openForWriting(oldRoot))) return;
-      await releaseLock(oldRoot, deps);
+      letGo();
+      // Not while another step here has the folder, or the library there is open or being opened here: the lock is theirs now.
+      await releaseLock(oldRoot, deps, free);
     },
   };
 }
