@@ -2190,11 +2190,52 @@ describe("FR-755 (R583): split moves, the check before finishing, and what canno
     const f = await halfMarked(await splitFixture());
     const dir = join(f.lib.root, f.b.folder);
     await writeFile(join(dir, ".DS_Store"), "finder");
+    await writeFile(join(dir, "._.DS_Store"), "finder");
     await writeFile(join(dir, "Sources", ".DS_Store"), "finder");
     await mkdir(join(dir, "Empty"));
     await writeFile(join(dir, "MOVED.json.tmp-0123456789abcdef"), "{");
     expect((await finishMoveAt(f.dest, mkDeps()))?.verified).toBe(true);
     await assertSplitFinished(f);
+  });
+
+  for (const [what, work] of [["", false], [", with work done there first", true]] as const) {
+    it(`FR-1188 (6): another computer has split a project not marked yet out of the old library since${what}: the split ends, the later mark stays, also when the finishing is cut`, async () => {
+      const f = await halfMarked(await splitFixture());
+      const other: Deps = { ...mkDeps(), deviceId: "dev-B", hostname: "host-B", appConfigDir: join(tmp, "config-b") };
+      now = new Date(now.getTime() + 60_000);
+      const there = await openLibrary(f.lib.root, other);
+      expect(there.mode).toBe("read-write");
+      if (work) await writeFile(join(f.lib.root, f.b.folder, "by-hand.txt"), "mine");
+      const second = join(tmp, "Dest2");
+      expect((await executeMove(there, second, { deps: other, env, excludeProjectIds: [f.c.id] })).verified).toBe(true);
+      const mark = await readFile(markPath(f, f.b.folder), "utf8");
+      moveSeams.crashAfter = "mark-old";
+      await expect(finishMoveAt(f.dest, mkDeps())).rejects.toBeInstanceOf(SimulatedMoveCrash);
+      expect((await finishMoveAt(f.dest, mkDeps()))?.verified).toBe(true);
+      expect(await readFile(markPath(f, f.b.folder), "utf8")).toBe(mark);
+      if (work) expect(await readFile(join(second, f.b.folder, "by-hand.txt"), "utf8")).toBe("mine");
+      const at = await openLibrary(f.dest, mkDeps());
+      expect(at.mode).toBe("read-write");
+      await at.close();
+    });
+  }
+
+  it("FR-1188 (6): a later mark in a project that is worked in again does not hide that work", async () => {
+    const f = await halfMarked(await splitFixture());
+    await writeFile(join(f.lib.root, f.b.folder, "by-hand.txt"), "mine");
+    await earlierMark(f, f.b.folder, { movedAt: new Date(now.getTime() + 60_000).toISOString() });
+    await refusedAsChanged(f);
+  });
+
+  it("FR-1188 (6): a move of the whole library that an older version marked, by a clock set back since, still ends (green before too)", async () => {
+    const f = await fixture();
+    const dest = join(tmp, "Dest");
+    moveSeams.fail = { at: "journal", after: "mark-old" };
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env })).rejects.toMatchObject({ code: "ENOSPC" });
+    await f.lib.close();
+    const { moveId: _, ...mark } = JSON.parse(await readFile(join(f.lib.root, "MOVED.json"), "utf8"));
+    await writeFile(join(f.lib.root, "MOVED.json"), JSON.stringify({ ...mark, movedAt: new Date(Date.parse(mark.movedAt) - 2000).toISOString() }));
+    expect((await finishMoveAt(dest, mkDeps()))?.verified).toBe(true);
   });
 
   it("FR-1188 (5): the Finder's own file that was copied with the project, rewritten or taken away since, is no work: the split ends", async () => {
