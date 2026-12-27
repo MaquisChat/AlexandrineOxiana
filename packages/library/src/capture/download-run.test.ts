@@ -28,6 +28,8 @@ import { WorkerClient, WorkerJobError } from "../worker-client.js";
 import { CaptureCancelledError, plainReason } from "./errors.js";
 import { DOWNLOAD_GAP_MS, createDownloadRuns, type DownloadRuns, type RunControl, type RunOptions } from "./download-run.js";
 import { FAKE_TOOLS_DIR, startToolWorker, type ToolWorker } from "./testing.js";
+import type { LocationEnv } from "../location.js";
+import { workingCopySeams } from "../working-copies.js";
 
 const FAST = 2 ** 10;
 const GOV = `identifiability:
@@ -506,6 +508,101 @@ describe("download runs", { timeout: 120_000 }, () => {
     onDownloadOf(prof3.items[1]!.id, () => void (free = 5e9));
     const rc = await runs.start(s.id, newRunId(), TT_PROFILE, OPTS, control().ctl);
     expect(rc).toMatchObject({ state: "paused-disk", done: 1, failed: 0, notCompleted: 1 });
+  });
+
+  describe("FR-1193: the disk where the download tool works", () => {
+    const MIB = 1024 * 1024;
+    const PAUSED = "Paused: the disk is nearly full. Free some space, then press Resume downloads.";
+    /** Free on the computer's own disk (the tool's folder lies in its temporary place); `free` is the library's. */
+    let work: number | null;
+    /** The folders whose disk was asked for. */
+    let asked: string[];
+    let both: DownloadRuns;
+    beforeEach(() => {
+      work = 1e12;
+      asked = [];
+      both = createDownloadRuns({
+        repo,
+        worker: client,
+        index: handle,
+        sleep: async (ms) => void sleeps.push(ms),
+        freeBytes: async (dir) => {
+          asked.push(dir);
+          expect([lib.root, tmpdir()]).toContain(dir);
+          return dir === lib.root ? free : work;
+        },
+      });
+    });
+
+    it("nearly full while the library's has room: the run pauses before the first video, and Resume finishes once there is room", async () => {
+      work = 100 * MIB;
+      const p = await project();
+      const id = newRunId();
+      const run = await both.start(p.id, id, TT_PROFILE, OPTS, control().ctl);
+      expect(run).toMatchObject({ state: "paused-disk", done: 0, failed: 0, notCompleted: 3 });
+      expect(itemDownloads()).toEqual([]);
+      expect((await readRunItems(repo, p.id, id)).map((i) => i.status)).toEqual(["queued", "queued", "queued"]);
+      expect(runLines(run).why).toBe(PAUSED);
+      work = 1e12;
+      expect(await both.resume(p.id, id, "researcher", control().ctl)).toMatchObject({ state: "finished", done: 3, failed: 0 });
+    });
+
+    it("room for the first video and not for the next one, by its length: the first is saved, the run pauses before the second", async () => {
+      const prof = synthetic(3);
+      prof.items[1]!.duration = 3600; // 1 h at up to 720p: at most 810 MB
+      await setProfile(prof);
+      work = 900e6;
+      const p = await project();
+      const id = newRunId();
+      expect(await both.start(p.id, id, TT_PROFILE, OPTS, control().ctl)).toMatchObject({ state: "paused-disk", done: 1, failed: 0, notCompleted: 2 });
+      expect(itemDownloads()).toEqual([prof.items[0]!.id]);
+      expect((await readRunItems(repo, p.id, id)).map((i) => i.status)).toEqual(["done", "queued", "queued"]);
+    });
+
+    it("8 GB free there are enough: the 10 GB are the library's floor alone", async () => {
+      work = 8e9;
+      const p = await project();
+      expect(await both.start(p.id, newRunId(), TT_PROFILE, OPTS, control().ctl)).toMatchObject({ state: "finished", done: 3, failed: 0 });
+      expect(new Set(asked)).toEqual(new Set([lib.root, tmpdir()]));
+    });
+
+    it("a video that fails while that disk fills up stays to do, and the run pauses", async () => {
+      const prof = synthetic(3);
+      prof.items[1]!.error = "private";
+      await setProfile(prof);
+      const p = await project();
+      onDownloadOf(prof.items[1]!.id, () => void (work = 50 * MIB));
+      const id = newRunId();
+      const run = await both.start(p.id, id, TT_PROFILE, OPTS, control().ctl);
+      expect(run).toMatchObject({ state: "paused-disk", done: 1, failed: 0, notCompleted: 2 });
+      expect(runLines(run).why).toBe(PAUSED);
+      expect((await readRunItems(repo, p.id, id)).map((i) => [i.status, i.item.errorCode])).toEqual([["done", undefined], ["queued", undefined], ["queued", undefined]]);
+      expect(itemDownloads()).not.toContain(prof.items[2]!.id);
+    });
+
+    it("its free space cannot be read, or only the details are kept: never a pause", async () => {
+      work = null;
+      const p = await project();
+      expect(await both.start(p.id, newRunId(), TT_PROFILE, OPTS, control().ctl)).toMatchObject({ state: "finished", done: 3 });
+      work = 1;
+      asked = [];
+      const q = await project();
+      expect(await both.start(q.id, newRunId(), TT_PROFILE, { ...OPTS, metadataOnly: true }, control().ctl)).toMatchObject({ state: "finished", done: 3 });
+      expect(asked).toEqual([]);
+    });
+
+    it("where the tool works in the library's folder the computer's own disk is not asked for; a rule changed during the run counts from the next video", async () => {
+      workingCopySeams.locationEnv = { homeDir: "/home/person", platform: "linux", mountsKnown: true, mounts: [{ path: "/", removable: true, network: false }] } as LocationEnv;
+      onTestFinished(() => void (workingCopySeams.locationEnv = undefined));
+      work = 1;
+      const inLibrary = `${GOV}residency:\n  allowed: [removable]\n`;
+      const p = await project(inLibrary);
+      expect(await both.start(p.id, newRunId(), TT_PROFILE, OPTS, control().ctl)).toMatchObject({ state: "finished", done: 3, failed: 0 });
+      expect(new Set(asked)).toEqual(new Set([lib.root]));
+      const q = await project(inLibrary);
+      onDownloadOf(ttId(3), () => writeFile(join(lib.root, q.folder, "governance.yaml"), GOV));
+      expect(await both.start(q.id, newRunId(), TT_PROFILE, OPTS, control().ctl)).toMatchObject({ state: "paused-disk", done: 1, failed: 0 });
+    });
   });
 
   const runLinesOf = async (folder: string) =>
