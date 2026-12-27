@@ -54,11 +54,14 @@ export const PAGE_TOOLS = String.raw`(() => {
     }
     return out;
   };
+  const styleOf = el => {
+    const type = [HTMLElement, SVGElement, MathMLElement].find(type => el instanceof type);
+    return type ? Reflect.get(type.prototype, "style", el) : null;
+  };
   /** Style values that win over the page's own rules, its animations and its transitions. */
   const put = (el, values) => {
-    const type = [HTMLElement, SVGElement, MathMLElement].find(type => el instanceof type);
-    if (!type) return;
-    const style = Reflect.get(type.prototype, "style", el);
+    const style = styleOf(el);
+    if (!style) return;
     for (const [name, value] of Object.entries({ transition: "none", ...values })) style.setProperty(name, value, "important");
   };
   const inWindow = ({ left, right, top, bottom }) =>
@@ -105,7 +108,7 @@ export const PAGE_TOOLS = String.raw`(() => {
   };
   globalThis.ao = {
     getter, method, parentOf, childrenOf, typeOf, nameOf, shadowOf, slotOf, rectOf, matches, isVisible, fullHeight, innerHeightOf, attributeOf, mark, homeOf,
-    kids, up, flat, put, inWindow, fixedHolder, holdsFixed, fixedToWindow, ownText, draw,
+    kids, up, flat, styleOf, put, inWindow, fixedHolder, holdsFixed, fixedToWindow, ownText, draw,
     // A page can put another document element in place at any time.
     get root() { return Reflect.get(Document.prototype, "documentElement", document); },
     get body() { return Reflect.get(Document.prototype, "body", document); },
@@ -400,14 +403,23 @@ export const FIND_BOX = String.raw`(() => {
 
 /** Lets that box, and all around it, grow to the height of the text. Everything else keeps its size. */
 export const LIFT_BOX = String.raw`(() => {
-  const { method, box, root, body, up, flat, put, rectOf, fullHeight, innerHeightOf, fixedToWindow, fixedHolder } = ao;
+  const { box, root, body, up, flat, styleOf, put, rectOf, fullHeight, innerHeightOf } = ao;
   if (!box) return;
   const around = [];
   for (let at = box; at; at = up(at)) around.push(at);
   const small = flat(root).filter(el => !around.includes(el) && innerHeightOf(el) && fullHeight(el) > innerHeightOf(el) + 1 &&
     /^(?:auto|scroll)$/.test(getComputedStyle(el).overflowY)).map(el => [el, getComputedStyle(el).height]);
   const px = value => parseFloat(value) || 0;
-  const again = [];
+  // The outermost first: where each stands inside the next one, and in the window.
+  const inward = [...around].reverse().filter(el => el !== root && el !== body);
+  const placeOf = el => {
+    const { left, right, top } = rectOf(el);
+    return { left, right, top, inside: top - rectOf(up(el)).top };
+  };
+  const own = new Map(around.map(el => [el, styleOf(el)?.cssText ?? ""]));
+  const seen = new Map(inward.map(el => [el, placeOf(el)]));
+  const fixed = [];
+  const corrected = [];
   const changes = around.map(el => {
     const style = getComputedStyle(el);
     const outer = up(el);
@@ -417,34 +429,17 @@ export const LIFT_BOX = String.raw`(() => {
     if (style.containerType === "size") values["container-type"] = "inline-size";
     if (el === root || el === body) {
       if (style.position === "fixed") Object.assign(values, { position: "static" });
-    } else if (style.position === "fixed" || style.position === "absolute") {
+    } else if (style.position === "fixed") {
+      // From now on its place counts from the nearest element around it that has one, not from the window: its used
+      // values first, and then as far on as it is off (below).
+      fixed.push(el);
+      Object.assign(values, { position: "absolute", top: style.top, bottom: "auto", left: style.left, right: "auto",
+        width: style.width, "min-width": "0", "max-width": "none",
+        "margin-top": style.marginTop, "margin-left": style.marginLeft, "margin-right": style.marginRight });
+    } else if (style.position === "absolute") {
       Object.assign(values, { position: "absolute", top: style.top, bottom: "auto", "margin-top": style.marginTop }); // its margin can be worked out
-      // From now on its place counts from the nearest element around it that has one, not from the window (or from the
-      // element that held it).
-      const holder = style.position !== "fixed" || fixedToWindow(el) ? null : fixedHolder(outer);
-      const base = style.position === "fixed" && around.slice(around.indexOf(el) + 1).find(each => each === holder ||
-        !/^(?:static|fixed)$/.test(getComputedStyle(each).position) || each !== root && each !== body && getComputedStyle(each).position === "fixed");
-      if (base && base !== holder) {
-        const inside = each => {
-          const [rect, edge] = [rectOf(each), getComputedStyle(each)];
-          return { left: rect.left + px(edge.borderLeftWidth), top: rect.top + px(edge.borderTopWidth) };
-        };
-        // Where the page itself puts it in the window, whichever of its sides the page gave.
-        const from = holder ? inside(holder) : { left: 0, top: 0 };
-        Object.assign(values, { top: from.top + px(style.top) - inside(base).top + "px", left: from.left + px(style.left) - inside(base).left + "px",
-          right: "auto", width: style.width, "min-width": "0", "max-width": "none",
-          "margin-left": style.marginLeft, "margin-right": style.marginRight });
-        const used = [px(style.left), px(style.width)];
-        // Placed once more while the window is as wide as the sheet: what is around it can stand elsewhere there.
-        again.push(() => {
-          put(el, { left: from.left + used[0] - inside(base).left + "px" });
-          // No line may stand off the sheet.
-          const { left, right } = rectOf(el);
-          if (left >= -1 && right <= innerWidth + 1) return;
-          const width = Math.min(right - left, Math.max(innerWidth / 2, innerWidth - Math.max(0, left)));
-          put(el, { left: px(style.left) + Math.max(0, Math.min(left, innerWidth - width)) - left + "px", width: used[1] + width - (right - left) + "px" });
-        });
-      }
+      // A shift by a part of its height would grow with it.
+      if (style.transform !== "none" || style.translate !== "none") corrected.push([el, "top"]);
     } else if (/layout|paint|strict|content/.test(style.contain) && style.position === "static") {
       // It holds what is placed in it, and must go on doing so without that.
       Object.assign(values, { position: "relative", top: "auto", right: "auto", bottom: "auto", left: "auto" });
@@ -452,6 +447,8 @@ export const LIFT_BOX = String.raw`(() => {
     // Wide things stay cut at the box's sides, as they were.
     if (el !== root && style.overflowY !== "visible") Object.assign(values, { "overflow-x": "clip", "overflow-y": "visible" });
     if (row && /flex$/.test(row.display) && row.flexDirection.startsWith("column")) values.flex = "0 0 auto";
+    // One that stood in the middle of a higher element, and now fills it.
+    else if (row && /(?:flex|grid)$/.test(row.display) && !/^(?:absolute|fixed)$/.test(style.position)) corrected.push([el, "margin-top"]);
     if (/grid$/.test(style.display)) values["grid-template-rows"] = style.gridTemplateRows.replace(/[\d.]+px/g, "minmax($&, auto)");
     return [el, values];
   });
@@ -467,6 +464,22 @@ export const LIFT_BOX = String.raw`(() => {
   for (const [el, height] of small) put(el, { height, "min-height": height, "max-height": height });
   for (const [el, values] of changes) put(el, values);
   if (placed.some(([, base]) => base === root) && getComputedStyle(root).position === "static") put(root, { position: "relative" });
+  const move = (el, name, by) => { if (Math.abs(by) > 0.5) put(el, { [name]: px(getComputedStyle(el).getPropertyValue(name)) + by + "px" }); };
+  for (const el of inward) {
+    const [was, is] = [seen.get(el), placeOf(el)];
+    if (fixed.includes(el)) {
+      move(el, "top", was.top - is.top);
+      move(el, "left", was.left - is.left);
+      continue;
+    }
+    const [, name] = corrected.find(([each]) => each === el) ?? [];
+    const by = was.inside - is.inside;
+    if (name === "top") move(el, name, by);
+    else if (name && by > 0.5) {
+      put(el, { "align-self": "start" });
+      move(el, name, was.inside - placeOf(el).inside);
+    }
+  }
   ao.stretch = room => { for (const [el, base, below] of placed) {
     const needed = (rectOf(el).bottom - rectOf(base).top) * room + below;
     if (rectOf(base).height >= needed) continue;
@@ -476,7 +489,28 @@ export const LIFT_BOX = String.raw`(() => {
     put(base, { "min-height": needed - edges + "px" });
   } };
   ao.stretch(1);
-  ao.placeAgain = () => { for (const place of again.reverse()) place(); }; // the outermost first
+  // While the window is as wide as the sheet: each fixed one goes where the page itself puts it in such a window, beside
+  // what else stands there. Only a line that would stand off the sheet makes it narrower.
+  ao.placeAgain = () => {
+    if (!fixed.length) return;
+    const lifted = around.map(el => [styleOf(el), styleOf(el)?.cssText]);
+    for (const el of around) if (styleOf(el)) styleOf(el).cssText = own.get(el) + ";transition:none!important";
+    const there = new Map(fixed.map(el => [el, rectOf(el)]));
+    for (const [style, text] of lifted) if (style) style.cssText = text;
+    for (const el of inward) {
+      const at = there.get(el);
+      if (!at || !at.width && !at.height) continue;
+      let [left, right] = [Math.max(0, at.left), Math.min(innerWidth, at.right)];
+      const least = innerWidth / 4;
+      if (right - left < least) {
+        left = Math.max(0, Math.min(left, innerWidth - least));
+        right = left + least;
+      }
+      const is = rectOf(el);
+      move(el, "width", right - left - (is.right - is.left));
+      move(el, "left", left - rectOf(el).left);
+    }
+  };
 })()`;
 
 /**
