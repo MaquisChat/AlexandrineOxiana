@@ -541,20 +541,23 @@ button:disabled,
   margin: 0 0 var(--space-1);
 }
 
-/* FR-846 C: the small menu a right click opens on a destroyed file's line (the annotation colour menu's look). */
+/* FR-846 C: the small menu a right click opens on a destroyed file's line (the annotation colour menu's look). It opens
+   where the click was (FR-883 b): its `left` and `top` are set on the element. */
 .ao-file-line--destroyed {
   position: relative;
 }
 
 .ao-file-menu {
   position: absolute;
-  top: 100%;
-  left: 0;
   z-index: 3;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  /* As wide as its words wherever it opens, so that its place can be held inside the line. */
+  box-sizing: border-box;
+  width: max-content;
   min-width: 9rem;
+  max-width: 100%;
   padding: var(--space-1);
   background: var(--surface);
   border: 1px solid var(--line-strong);

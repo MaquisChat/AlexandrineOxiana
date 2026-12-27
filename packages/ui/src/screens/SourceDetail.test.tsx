@@ -1567,6 +1567,126 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     CHANGES[0]!.shown(region);
   });
 
+  // ---- FR-883 (a), (b): where the focus and the menu are after a real right click ----
+  describe("FR-883: a right click as a browser makes it, inside the library's main part", () => {
+    /** The panel inside the screen's main part, which a press on anything else in it gives the focus to. */
+    async function inMain(ctrlClick = false) {
+      const asked = serve([live, gone("gone", "talk.m4a")]);
+      render(
+        <main tabIndex={-1}>
+          <SourceDetail api={testApi()} projectId="p1" sourceId="s1" readOnly={false} onClose={vi.fn()} />
+        </main>,
+      );
+      const region = await screen.findByRole("region", { name: "Source details" });
+      await within(region).findByRole("heading", { name: "Files" });
+      const user = userEvent.setup();
+      const line = lineOf(region, "talk.m4a")!;
+      const recheck = within(region).getByRole("button", { name: "Recheck" });
+      const open = async () => {
+        if (ctrlClick) {
+          await user.keyboard("{Control>}");
+          await user.pointer({ target: line, keys: "[MouseLeft>]" });
+          fireEvent.contextMenu(line, { ctrlKey: true });
+          await user.pointer({ target: line, keys: "[/MouseLeft]" });
+          await user.keyboard("{/Control}");
+        } else await user.pointer({ target: line, keys: "[MouseRight]" });
+        expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: HIDE }));
+      };
+      recheck.focus();
+      return { asked, region, user, line, recheck, open };
+    }
+
+    for (const ctrlClick of [false, true]) {
+      it(`${ctrlClick ? "a Control-click" : "the right button"}: Escape, Tab and a press on empty space each give the focus back to the control that had it`, async () => {
+        const { asked, region, user, recheck, open } = await inMain(ctrlClick);
+        for (const close of [() => user.keyboard("{Escape}"), () => user.keyboard("{Tab}"), () => user.click(within(region).getByRole("heading", { name: "Ethnography at Work" }))]) {
+          await open();
+          await close();
+          expect(screen.queryByRole("menu")).toBeNull();
+          expect(document.activeElement).toBe(recheck);
+        }
+        expect(asked.hides).toEqual([]);
+      });
+    }
+
+    it("a press on another button leaves the focus on that button", async () => {
+      const { region, user, open } = await inMain();
+      await open();
+      const edit = within(region).getByRole("button", { name: "Edit details" });
+      await user.pointer({ target: edit, keys: "[MouseLeft>]" });
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(document.activeElement).toBe(edit);
+    });
+
+    it("a press of the left button alone, and any press on a file that is not destroyed, is the browser's", async () => {
+      const { region, line } = await inMain();
+      expect(fireEvent.mouseDown(line, { button: 0 })).toBe(true);
+      expect(fireEvent.mouseDown(lineOf(region, "live.pdf")!, { button: 2 })).toBe(true);
+      expect(fireEvent.mouseDown(line, { button: 2 })).toBe(false);
+    });
+
+    /** The line stands at 100, 50 and is 300 wide; the menu is `menu` wide. */
+    function laidOut(menu: number) {
+      const spy = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+        if (this.matches(".ao-file-line--destroyed")) return new DOMRect(100, 50, 300, 20);
+        if (this.matches(".ao-file-menu")) return new DOMRect(0, 0, menu, 30);
+        return new DOMRect();
+      });
+      onTestFinished(() => spy.mockRestore());
+    }
+    const place = () => {
+      const { left, top } = screen.getByRole("menu").style;
+      return { left, top };
+    };
+
+    it("the menu opens where the click was, moved left where it would pass the line's right edge, never past its left edge", async () => {
+      serve([gone("gone", "talk.m4a")]);
+      const { region } = await panel();
+      const line = lineOf(region, "talk.m4a")!;
+      laidOut(150);
+      fireEvent.contextMenu(line, { clientX: 120, clientY: 60 });
+      expect(place()).toEqual({ left: "20px", top: "10px" });
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+      fireEvent.contextMenu(line, { clientX: 390, clientY: 55 });
+      expect(place()).toEqual({ left: "150px", top: "5px" });
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+      laidOut(400);
+      fireEvent.contextMenu(line, { clientX: 390, clientY: 55 });
+      expect(place()).toEqual({ left: "0px", top: "5px" });
+    });
+
+    it("a right click on the open menu itself moves nothing, and the browser's own menu does not come", async () => {
+      const { user, recheck, line } = await inMain();
+      laidOut(150);
+      fireEvent.contextMenu(line, { clientX: 120, clientY: 60 });
+      const menu = screen.getByRole("menu");
+      const item = screen.getByRole("menuitem", { name: HIDE });
+      expect(fireEvent.mouseDown(item, { button: 2, clientX: 160, clientY: 70 })).toBe(false);
+      expect(fireEvent.contextMenu(item, { clientX: 160, clientY: 70 })).toBe(false);
+      expect(screen.getByRole("menu")).toBe(menu);
+      expect(place()).toEqual({ left: "20px", top: "10px" });
+      expect(document.activeElement).toBe(item);
+      await user.keyboard("{Escape}");
+      expect(document.activeElement).toBe(recheck);
+    });
+
+    it("a read of the record that still draws the line leaves the menu in its place", async () => {
+      serveMany({ s1: [gone("g1", "one.m4a")] });
+      const { api, settled } = countedApi();
+      const view = render(<SourceDetail {...props(api)} sourceId="s1" refreshKey={0} />);
+      const region = await screen.findByRole("region", { name: "Source details" });
+      await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+      laidOut(150);
+      fireEvent.contextMenu(lineOf(region, "one.m4a")!, { clientX: 120, clientY: 60 });
+      const menu = screen.getByRole("menu");
+      const reads = settled.get;
+      view.rerender(<SourceDetail {...props(api)} sourceId="s1" refreshKey={1} />);
+      await settledTo(settled, "get", reads + 1);
+      expect(screen.getByRole("menu")).toBe(menu);
+      expect(place()).toEqual({ left: "20px", top: "10px" });
+    });
+  });
+
   // ---- R29-H fixes: the open menu does not outlive the record it was opened on (H-2) ----
   // R29-H M2 (replaces H-2's "closed when the panel reads its record again"): a read that still draws the line keeps it.
   it("R29-H M2: a re-read the person did not start (refreshKey) that still draws the line leaves the menu open: the same element, the focus still on its item", async () => {
