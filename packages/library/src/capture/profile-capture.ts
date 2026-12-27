@@ -18,7 +18,9 @@
  *      `imports/batch-<NNNN>/{batch.json, journal.jsonl}`) and the collection; after each stored
  *      post the journal, `profile.json` (`knownPostIds`) and `archive.txt` are updated in one change,
  *      so a re-run (after a pause or crash) resumes where it stopped. A rate-limited post waits
- *      60/120/240 s like the enumeration, then the run pauses;
+ *      60/120/240 s like the enumeration, then the run pauses. A known post that was saved in part is asked for
+ *      again among them, and completed in its own source (FR-1072): it is no new post, neither in the counts nor in
+ *      the batch, so undoing the run leaves its source;
  *   5. posts already known: an edited caption adds a new dated platform-metadata snapshot (an
  *      original; the first snapshot is never modified) and a title variant, rechecked; a post that
  *      is listed again after being missing has its `unavailable-on-platform` flag cleared;
@@ -153,7 +155,7 @@ export type RunWaitWhy = "rate-limited" | "connection";
 export interface RunHooks {
   /**
    * The posts the run will take, with their lengths, before any download: those not yet in the
-   * project, or with `onlyIds` those of its ids that are listed (known ones too). `unread`: the post's own date could not be
+   * project or saved only in part (FR-1072), or with `onlyIds` those of its ids that are listed (known ones too). `unread`: the post's own date could not be
    * read. `outside`: those of `undatedIds` that lie outside the date limits or beyond the maximum. `free`: how many posts
    * the maximum left free beside those taken (not with `onlyIds`).
    */
@@ -164,6 +166,8 @@ export interface RunHooks {
   beforeItem?(e: ProfileEntry): Promise<"go" | "pause" | "stop" | "pause-disk">;
   /** Told each final outcome, never a post put back. */
   afterItem?(e: ListedEntry, out: CaptureOutcome): Promise<void>;
+  /** Told of a post the project knew whose source is gone when its turn comes: it is no longer the run's to take (FR-1072). `asked`: something was asked of the platform for it. */
+  leftOut?(e: ListedEntry, asked: boolean): Promise<void>;
   /** Does one wait of the growing schedule; "pause" or "stop" ends the run, the post in hand not reported. */
   wait?(ms: number, why: RunWaitWhy): Promise<"go" | "pause" | "stop">;
 }
@@ -1025,6 +1029,8 @@ export function createProfileCapture(core: CaptureCore) {
     const createdCollectionIds: string[] = [];
     const mode = anyIdentifiable ? 0o600 : undefined;
     let needsReview = 0;
+    /** Of `report.incomplete`: posts that were here in part before this run, and still are (FR-1072). */
+    let stillInPart = 0;
     const importsAbs = join(root, ...projectRel.split("/"), "imports");
     const numbers = [...(await namesIn(importsAbs))].map((n) => /^batch-(\d+)$/.exec(n)?.[1]).filter((n): n is string => !!n).map(Number);
     const number = Math.max(0, ...numbers) + 1;
@@ -1073,10 +1079,10 @@ export function createProfileCapture(core: CaptureCore) {
             startedAt: at,
             ...(finishedAt ? { finishedAt } : {}),
             // A post saved only in part is a created source (counted again in countsDetail), not a failure.
-            counts: { created: report.created + report.incomplete, merged: 0, skipped: report.duplicates, failed: report.failed, needsReview },
+            counts: { created: report.created + report.incomplete - stillInPart, merged: 0, skipped: report.duplicates, failed: report.failed, needsReview },
           }),
           state,
-          countsDetail: { createdIncomplete: report.incomplete },
+          countsDetail: { createdIncomplete: report.incomplete - stillInPart },
           createdSourceIds,
           createdCollectionIds,
         },
@@ -1135,7 +1141,8 @@ export function createProfileCapture(core: CaptureCore) {
       { rel: `${dirRel}/archive.txt`, data: [...archive].map((l) => `${l}\n`).join("") },
     ];
     const remember = (e: ListedEntry) => {
-      knownPosts[e.id] ??= { listing: e.listing };
+      const k = (knownPosts[e.id] ??= { listing: e.listing });
+      if (k.listing === NOT_LISTED) k.listing = e.listing; // listed now
       archive.add(archiveLine(platform, e.id));
     };
 
@@ -1162,7 +1169,14 @@ export function createProfileCapture(core: CaptureCore) {
     // list (or a login wall) than half the profile deleted.
     // (A playlist's maker may exchange all of it.)
     const plausible = isPlaylist || checked.length === 0 || overlap * 2 >= checked.length;
-    let fresh = entries.filter((e) => !isKnown(e.id));
+    /** FR-1072: this post's source, when only a part of the post was saved and this run may complete it. */
+    const inPart = async (e: ListedEntry): Promise<string | undefined> => {
+      const sid = e.unread || e.gone ? undefined : await core.findExisting(projectId, platform, e.id);
+      return sid && (await core.savedInPart(projectId, sid, classifyUrl(e.url), opts, opts.metadataOnly === true)) ? sid : undefined;
+    };
+    let fresh: ListedEntry[] = [];
+    // A post marked as gone that is listed again gets its mark back first (step 5); the next run completes it.
+    for (const e of entries) if (!isKnown(e.id) || (!knownPosts[e.id]!.previousAvailability && (await inPart(e)))) fresh.push(e);
     /** `onlyIds` a whole listing no longer has: each is told as failed (removed), after the listed ones (R674 A, R678). */
     let unlisted: ListedEntry[] = [];
     if (opts.onlyIds) {
@@ -1204,7 +1218,7 @@ export function createProfileCapture(core: CaptureCore) {
     let stopped = false;
     /** The last post ended with a lost connection (a second one in a row waits instead, with hooks). */
     let lastLost = false;
-    const total = fresh.length + unlisted.length;
+    let total = fresh.length + unlisted.length;
     const told = async (e: ListedEntry, out: CaptureOutcome) => {
       report.items.push(out);
       await hooks?.afterItem?.(e, out);
@@ -1214,6 +1228,20 @@ export function createProfileCapture(core: CaptureCore) {
       } catch {
         // a progress callback must not stop the run
       }
+    };
+    /** FR-1072: a known post whose source the person deleted since: it does not come back, as in any later run. */
+    const leaveOut = async (e: ListedEntry, asked: boolean) => {
+      total--;
+      await hooks?.leftOut?.(e, asked);
+    };
+    const countEdit = async (sid: string, e: ListedEntry) => {
+      const edit = await recordEdit(projectId, sid, e, platform, tool, opts, check, signal).catch((err: unknown) => {
+        if (repo.listSourceIds(projectId).includes(sid)) throw err;
+        return "deleted" as const; // by the person, while the platform was asked: the run goes on
+      });
+      if (edit === "edited") report.edited++;
+      if (edit === "not-checked") report.editsNotChecked++;
+      return edit;
     };
     for (const e of fresh) {
       check();
@@ -1228,8 +1256,28 @@ export function createProfileCapture(core: CaptureCore) {
         }
       }
       const existing = await core.findExisting(projectId, platform, e.id);
+      const knownPost = Object.hasOwn(knownBefore, e.id);
+      if (knownPost && !existing) {
+        await leaveOut(e, false);
+        continue;
+      }
+      const part = existing ? await inPart(e) : undefined;
+      if (part) {
+        // The person's edit is looked at first, as for every known post: the new details hold the new words already.
+        const edit = await countEdit(part, e);
+        if (edit === "policy-changed") {
+          policyChanged();
+          stopped = true;
+          break;
+        }
+        if (edit === "deleted") {
+          await leaveOut(e, true);
+          resetWaits();
+          continue;
+        }
+      }
       let out: CaptureOutcome;
-      if (existing) {
+      if (existing && !part) {
         // Already in the project (captured on its own before, or stored just before an interruption).
         remember(e);
         out = { url: e.url, status: "duplicate", sourceId: existing };
@@ -1241,7 +1289,7 @@ export function createProfileCapture(core: CaptureCore) {
         report.failed++;
         await save([], { key: e.id, outcome: out.status, errorCode: e.unread });
       } else {
-        const got = await captureWithBackoff(projectId, platform, e, opts, item, backOff, () => hooked && lastLost);
+        const got = await captureWithBackoff(projectId, platform, e, opts, { ...item, knownPost }, backOff, () => hooked && lastLost);
         if ("ended" in got) {
           // The post in hand is put back: not reported, tried again by the next run.
           if (got.ended === "give-up") gaveUp(got.why);
@@ -1260,18 +1308,29 @@ export function createProfileCapture(core: CaptureCore) {
           stopped = true;
           break;
         }
+        if (knownPost && out.status === "failed" && !(await core.findExisting(projectId, platform, e.id))) {
+          await leaveOut(e, true); // deleted while it was asked for
+          resetWaits();
+          continue;
+        }
+        // Whether this run made the source is what its own record says: an undo deletes what the batch names as created.
+        const older =
+          out.status === "duplicate" || out.status === "refreshed" ||
+          (out.status === "incomplete" && (await repo.getSource(projectId, out.sourceId!).catch(() => undefined))?.source.provenance.importBatchId !== batchId); // deleted at once: not this run's
         if (out.status === "failed") report.failed++;
-        else if (out.status === "incomplete") report.incomplete++;
-        else if (out.status === "duplicate") report.duplicates++;
+        else if (out.status === "incomplete") {
+          report.incomplete++;
+          if (older) stillInPart++;
+        } else if (older) report.duplicates++;
         else {
           report.created++;
           if (out.status === "needs-review") needsReview++;
         }
         if (out.sourceId) {
           remember(e);
-          if (out.status !== "duplicate") createdSourceIds.push(out.sourceId);
+          if (!older) createdSourceIds.push(out.sourceId);
         }
-        await save(out.sourceId ? recordFiles() : [], { key: e.id, outcome: out.status, ...(out.sourceId ? { sourceId: out.sourceId } : {}), ...(out.errorCode ? { errorCode: out.errorCode } : {}) });
+        await save(out.sourceId ? recordFiles() : [], { key: e.id, outcome: older ? "duplicate" : out.status, ...(out.sourceId ? { sourceId: out.sourceId } : {}), ...(out.errorCode ? { errorCode: out.errorCode } : {}) });
         resetWaits();
       }
       lastLost = out.status === "failed" && out.errorCode === "NETWORK_LOST";
@@ -1311,13 +1370,10 @@ export function createProfileCapture(core: CaptureCore) {
           await save(recordFiles());
           report.reappeared++;
         }
-        const edit = await recordEdit(projectId, sid, e, platform, tool, opts, check, signal);
-        if (edit === "policy-changed") {
+        if ((await countEdit(sid, e)) === "policy-changed") {
           policyChanged();
           break;
         }
-        if (edit === "edited") report.edited++;
-        if (edit === "not-checked") report.editsNotChecked++;
       }
       if (!filtered && plausible && report.status === "completed") {
         beyondEnd = false;

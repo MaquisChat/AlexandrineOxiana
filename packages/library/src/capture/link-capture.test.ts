@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { HELD_SECRET_NOTE, REQUIRED_FIELDS, recheckSourceFile, type AuditEvent, type SourceFile } from "@ao/core";
+import { HELD_SECRET_NOTE, REQUIRED_FIELDS, newId, recheckSourceFile, type AuditEvent, type SourceFile } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
@@ -11,9 +11,11 @@ import { IndexHandle } from "../index/db.js";
 import { rebuildIndex } from "../index/rebuild.js";
 import { createIndexSink } from "../index/sink.js";
 import { appendJobRecords } from "../job-journal.js";
+import { createAttach } from "../import/attach.js";
 import { createLibrary, type Library } from "../library.js";
+import { HttpClient } from "../lookup/index.js";
 import { PolicyDeniedError, type Repo } from "../repo/index.js";
-import { setProjectTimeZone, updateSourceRechecked } from "../repo/repo.js";
+import { addMissingFiles, setProjectTimeZone, updateSourceRechecked } from "../repo/repo.js";
 import { decryptBytes } from "../repo/io.js";
 import { openTestRepo } from "../repo/testing.js";
 import { destroyRaw, retentionDue } from "../retention.js";
@@ -1816,5 +1818,461 @@ describe("FR-1034: the signed-in person and the place of a post", () => {
     expect(hasPlace({ user: { posts: [{ contentLocation: { address: "x" } }] } })).toBe(true);
     expect(withoutPlace({ id: 1, location_id: 5, user: { username: "a", latitude: 0, longitude: 1.5 }, list: [{ locationCreated: "GB", ok: true }], description: "At the location of the market" }))
       .toEqual({ id: 1, user: { username: "a" }, list: [{ ok: true }], description: "At the location of the market" });
+  });
+});
+
+describe("FR-1072, FR-1120: a post that was saved in part is completed when it is asked for again", () => {
+  const MARK = { status: "incomplete", reason: "Only part of this post was saved." };
+  const [AS_VIDEO, AS_PHOTO] = ["video", "photo"].map((x) => `https://www.tiktok.com/@fake.dancer/${x}/7000000000000000002`) as [string, string];
+  const downloads = () => worker.submitted.filter((j) => j.type === "capture.download").map((j) => [j.params.tool, j.input]);
+  const textOf = async (a: SourceFile["assets"][number]) => {
+    const raw = await readFile(join(lib.root, a.path));
+    return (a.encrypted ? await decryptBytes((id) => ring.get(id), raw) : raw).toString("latin1");
+  };
+  /** What stands in the source, in its order: the pictures and sounds by their words, anything else by its kind. */
+  const held = async (sf: SourceFile) =>
+    Promise.all(sf.assets.map(async (a) => (a.status === "destroyed" ? `destroyed ${a.kind}` : ["image", "audio", "video"].includes(a.kind) ? (await textOf(a)).replace(/^.*?(fake|ID3 )/s, "$1") : a.kind)));
+  /** An Instagram post of three pictures of which the second did not come. */
+  async function inPart(gov = GOV, encrypted = false) {
+    const p = await project(gov, encrypted);
+    process.env.FAKE_TOOL_MODE = "missingmedia";
+    const out = await capture.captureUrl(p.id, IG, { transcribe: false });
+    delete process.env.FAKE_TOOL_MODE;
+    expect(out).toMatchObject({ status: "incomplete" });
+    const sf = await repo.getSource(p.id, out.sourceId!);
+    expect(await held(sf)).toEqual(["fake jpeg 1", "fake jpeg 3", "platform-metadata"]);
+    worker.submitted.length = 0;
+    return { p, id: out.sourceId!, sf };
+  }
+  /** A capture whose download is preceded by `meanwhile`. */
+  async function during(meanwhile: () => Promise<unknown>) {
+    const w = await startToolWorker({ beforeCapture: async () => void (await meanwhile()) });
+    closers.push(() => w.close());
+    return createLinkCapture({ repo, worker: new WorkerClient({ repo, worker: w, index: { db: handle.db }, pollMs: 5 }), index: handle });
+  }
+
+  it.each([["an open project", false, false], ["an encrypted one", true, false], ["asked as a refresh", false, true]] as const)(
+    "the missing picture comes into the same source, in its place, with the details of today; the mark goes; the whole post is then not downloaded again (%s)",
+    async (_what, encrypted, refreshIfExists) => {
+      const { p, id, sf } = await inPart(encrypted ? ENC_GOV : GOV, encrypted);
+      expect(await capture.captureUrl(p.id, IG, { transcribe: false, refreshIfExists })).toEqual({ url: IG, status: "refreshed", sourceId: id });
+      expect(repo.listSourceIds(p.id)).toEqual([id]);
+      const now = await repo.getSource(p.id, id);
+      expect(await held(now)).toEqual(["fake jpeg 1", "fake jpeg 2", "fake jpeg 3", "platform-metadata", "platform-metadata"]);
+      expect(now.source.availability).toEqual({ status: "available" });
+      // The files that were there are the same ones, and each new file is where its record says, sealed as the project asks.
+      for (const a of sf.assets) expect(now.assets).toContainEqual(a);
+      expect(now.assets.every((a) => a.role === "original" && a.encrypted === encrypted && existsSync(join(lib.root, a.path)))).toBe(true);
+      expect(new Set(now.assets.map((a) => a.path)).size).toBe(5);
+      expect(base(now.assets[4]!.path)).toMatch(/platform-metadata \d{4}-\d{2}-\d{2} \d{4} UTC\.json(\.enc)?$/);
+      expect(now.source.provenance).toEqual(sf.source.provenance);
+      expect(downloads()).toHaveLength(1);
+      expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: id });
+      expect(downloads()).toHaveLength(1);
+      // One decision for each time it was asked for, and the files in one audited change.
+      const events = await auditEvents(p.folder);
+      expect(events.filter((e) => e.action === "capture")).toHaveLength(3);
+      expect(events.filter((e) => e.details?.op === "asset.add-original")).toHaveLength(1);
+      expect((await repo.verifyAudit(p.id)).ok).toBe(true);
+      expect((await readdir(join(lib.root, ".tmp"))).filter((n) => n.startsWith("capture-"))).toEqual([]);
+    },
+  );
+
+  it("still in part: nothing is stored twice, the mark stays as it was, and it is asked for again next time", async () => {
+    const { p, id, sf } = await inPart();
+    process.env.FAKE_TOOL_MODE = "missingmedia";
+    for (const n of [1, 2]) {
+      expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "incomplete", sourceId: id, reason: MARK.reason });
+      expect(downloads()).toHaveLength(n);
+      const now = await repo.getSource(p.id, id);
+      expect((await held(now)).filter((k) => k !== "platform-metadata")).toEqual(["fake jpeg 1", "fake jpeg 3"]);
+      expect(now.source.availability).toEqual(sf.source.availability);
+    }
+  });
+
+  it("a part of what is missing comes: it is kept, and the mark stays until the rest is there", async () => {
+    const p = await project();
+    process.env.FAKE_TOOL_MODE = "partial"; // the second of two videos is refused, then the first
+    const first = await capture.captureUrl(p.id, IG_TWO, { transcribe: false });
+    const [one] = await held(await repo.getSource(p.id, first.sourceId!));
+    process.env.FAKE_TOOL_MODE = "partial-first";
+    expect(await capture.captureUrl(p.id, IG_TWO, { transcribe: false })).toMatchObject({ status: "incomplete", errorCode: "RATE_LIMITED", sourceId: first.sourceId });
+    const sf = await repo.getSource(p.id, first.sourceId!);
+    expect(sf.source.availability.status).toBe("incomplete");
+    const both = await held(sf);
+    expect(both.filter((k) => k.startsWith("fake"))).toEqual([one, expect.not.stringMatching(new RegExp(`^${one}$`))]);
+    delete process.env.FAKE_TOOL_MODE;
+    // Asked with another quality now: the parts that are there are not fetched in a second form.
+    expect(await capture.captureUrl(p.id, IG_TWO, { transcribe: false, quality: "audio" })).toMatchObject({ status: "refreshed" });
+    const whole = await repo.getSource(p.id, first.sourceId!);
+    expect((await held(whole)).filter((k) => k.startsWith("fake"))).toEqual(both.filter((k) => k.startsWith("fake")));
+    expect(whole.source.availability).toEqual({ status: "available" });
+  });
+
+  it.each([
+    ["RATE_LIMITED", "partial"],
+    ["NETWORK_LOST", "partialnetwork"],
+    ["LOGIN_REQUIRED", "login"],
+    ["NOT_FOUND_OR_REMOVED", "notfound"],
+  ])("refused with %s: the source stays exactly as it was, and is completed later", async (code, mode) => {
+    const { p, id, sf } = await inPart();
+    process.env.FAKE_TOOL_MODE = mode;
+    expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toEqual({ url: IG, status: "failed", errorCode: code, reason: plainReason(code) });
+    expect(await repo.getSource(p.id, id)).toEqual(sf);
+    delete process.env.FAKE_TOOL_MODE;
+    expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "refreshed", sourceId: id });
+  });
+
+  it("what a person did with the source stays, also what they did while it downloaded", async () => {
+    const { p, id } = await inPart();
+    const col = await repo.createCollection(p.id, "Rivers");
+    await repo.updateSource(p.id, id, { title: { variants: [{ lang: "en", kind: "original", value: "My own title" }] }, issued: "2019-05-04" });
+    const c = await during(() => repo.setMembership(p.id, id, { collectionIds: [col.id] }));
+    const before = await repo.getSource(p.id, id);
+    expect(await c.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "refreshed", sourceId: id });
+    const { source, ...rest } = await repo.getSource(p.id, id);
+    expect(source).toEqual({ ...before.source, collectionIds: [col.id], availability: { status: "available" }, modifiedAt: source.modifiedAt });
+    expect(rest).toMatchObject({ fieldEvidence: before.fieldEvidence, verification: before.verification });
+    expect(rest.assets).toHaveLength(5);
+  });
+
+  it("deleted while it downloaded: it does not come back", async () => {
+    const { p, id } = await inPart();
+    const c = await during(() => repo.deleteSource(p.id, id));
+    expect(await c.captureUrl(p.id, IG, { transcribe: false })).toEqual({ url: IG, status: "failed", errorCode: "CAPTURE_FAILED", reason: plainReason("CAPTURE_FAILED") });
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
+  it("the rules changed, or the capture ended, while it downloaded: nothing is stored", async () => {
+    const { p, id, sf } = await inPart();
+    let ended = false;
+    const c = await during(async () => (ended = true));
+    expect(await c.captureUrls(p.id, [IG], { transcribe: false }, undefined, { cancelled: () => ended })).toMatchObject([{ status: "failed", errorCode: "CANCELLED" }]);
+    const strict = await during(() => writeFile(join(lib.root, p.folder, "governance.yaml"), NO_DOWNLOADER_GOV));
+    expect(await strict.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "failed", errorCode: "POLICY_CHANGED" });
+    expect(await repo.getSource(p.id, id)).toEqual(sf);
+  });
+
+  it("a file that was destroyed does not come back; the others are completed, and the post is then whole", async () => {
+    const { p, id, sf } = await inPart();
+    await destroyRaw(repo, p.id, [sf.assets[0]!.id], "tester");
+    expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "refreshed", sourceId: id });
+    const now = await repo.getSource(p.id, id);
+    expect(await held(now)).toEqual(["destroyed image", "fake jpeg 2", "fake jpeg 3", "platform-metadata", "platform-metadata"]);
+    // A whole post of which one file is destroyed is not asked for again.
+    await destroyRaw(repo, p.id, [now.assets[1]!.id], "tester");
+    worker.submitted.length = 0;
+    expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "duplicate" });
+    expect(downloads()).toEqual([]);
+  });
+
+  it("a destroyed file that the platform now gives in other bytes cannot be told from the missing one: neither is stored", async () => {
+    const { p, id, sf } = await inPart();
+    await destroyRaw(repo, p.id, [sf.assets[0]!.id], "tester");
+    const file = join(lib.root, sf.source.folder, "source.json");
+    // As if the platform had given the first picture in another form when it was saved.
+    const record = JSON.parse(await readFile(file, "utf8")) as { assets: Array<{ sha256: string }>; source: { provenance: { fileHashes: Record<string, string> } } };
+    record.assets[0]!.sha256 = record.source.provenance.fileHashes[sf.assets[0]!.id] = "0".repeat(64);
+    await writeFile(file, JSON.stringify(record));
+    expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "incomplete", reason: MARK.reason, sourceId: id });
+    const now = await repo.getSource(p.id, id);
+    expect((await held(now)).filter((k) => k !== "platform-metadata")).toEqual(["destroyed image", "fake jpeg 3"]);
+    expect(now.source.availability).toMatchObject(MARK);
+  });
+
+  it("every saved file was destroyed: nothing of the post is fetched again", async () => {
+    const { p, id, sf } = await inPart();
+    await destroyRaw(repo, p.id, sf.assets.map((a) => a.id), "tester");
+    expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: id });
+    expect(downloads()).toEqual([]);
+  });
+
+  it("asked for twice at once, by two queues: one set of files", async () => {
+    const { p, id } = await inPart();
+    const other = createLinkCapture({ repo, worker: client, index: handle });
+    const got = await Promise.all([capture.captureUrl(p.id, IG, { transcribe: false }), other.captureUrl(p.id, IG, { transcribe: false })]);
+    expect(got.map((o) => [o.status, o.sourceId])).toEqual([["refreshed", id], ["duplicate", id]]);
+    expect(await held(await repo.getSource(p.id, id))).toEqual(["fake jpeg 1", "fake jpeg 2", "fake jpeg 3", "platform-metadata", "platform-metadata"]);
+  });
+
+  it("completed meanwhile by another way: the change reads the source itself and adds no file twice", async () => {
+    const { p, id } = await inPart();
+    // Another repository's lane is not this one's: here the same capture is made inside the download.
+    let once = true;
+    const c = await during(async () => {
+      if (!once) return;
+      once = false;
+      const { work, file } = { work: await mkdtemp(join(tmp, "side-")), file: "two.jpg" };
+      await writeFile(join(work, file), Buffer.from("\xff\xd8\xff\xe0 fake jpeg 2", "latin1"));
+      await repo.addOriginalAsset(p.id, id, { fromPath: join(work, file), kind: "image", ext: "jpg", label: "two" });
+    });
+    expect(await c.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "refreshed" });
+    expect((await held(await repo.getSource(p.id, id))).filter((k) => k !== "platform-metadata").sort()).toEqual(["fake jpeg 1", "fake jpeg 2", "fake jpeg 3"]);
+  });
+
+  it.each([["none of them there yet", false], ["one of them there already", true]])("the video of a post of which only the details came is added with its subtitles (%s), and transcribed when that is asked", async (_what, subtitle) => {
+    const p = await project();
+    process.env.FAKE_TOOL_MODE = "infoonly";
+    const w = await startToolWorker({
+      beforeCapture: async (job) => {
+        await mkdir(job.output, { recursive: true });
+        if (subtitle) await writeFile(join(job.output, "aoTest00001.en.vtt"), "WEBVTT\n\n00:00.000 --> 00:01.000\nplatform caption words\n");
+      },
+    });
+    closers.push(() => w.close());
+    const c = createLinkCapture({ repo, worker: new WorkerClient({ repo, worker: w, index: { db: handle.db }, pollMs: 5 }), index: handle });
+    const out = await c.captureUrl(p.id, YT, { transcribe: false });
+    expect(out).toMatchObject({ status: "incomplete", errorCode: "NO_MEDIA" });
+    expect(fileOf(await repo.getSource(p.id, out.sourceId!), "platform-captions")).toHaveLength(subtitle ? 1 : 0);
+    delete process.env.FAKE_TOOL_MODE;
+    expect(await capture.captureUrl(p.id, YT, { transcribe: true, transcribeModel: "tiny" })).toEqual({ url: YT, status: "refreshed", sourceId: out.sourceId });
+    const sf = await repo.getSource(p.id, out.sourceId!);
+    expect(sf.assets.filter((a) => a.role === "original").map((a) => a.kind)).toEqual(["video", "thumbnail", "platform-metadata", "platform-metadata"]);
+    expect(fileOf(sf, "platform-captions").map((a) => a.derivation?.params.track).sort()).toEqual(["en", "en-orig"]); // each once
+    expect(fileOf(sf, "transcript").map((a) => a.derivation?.parents)).toEqual([[sf.assets[0]!.id], [sf.assets[0]!.id]]);
+    expect(sf.source.availability).toEqual({ status: "available" });
+  });
+
+  it("the place of the post follows the project's rule in the new details too", async () => {
+    const { p, id } = await inPart(`${GOV}sharing:\n  locationMetadata: strip\n`);
+    expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "refreshed" });
+    for (const a of fileOf(await repo.getSource(p.id, id), "platform-metadata")) expect(await textOf(a)).not.toMatch(/location_(id|name|slug)/);
+  });
+
+  /** The person drops files of their own on the source, as the app does it. */
+  async function drop(pid: string, id: string, files: Record<string, string>) {
+    const dir = await mkdtemp(join(tmp, "desk-"));
+    const paths = await Promise.all(Object.entries(files).map(async ([name, text]) => (await writeFile(join(dir, name), Buffer.from(text, "latin1")), join(dir, name))));
+    const got = await createAttach({ repo, http: new HttpClient({ libraryRoot: lib.root }) }).attachFiles(pid, paths, { toSourceId: id });
+    expect(got.map((o) => o.outcome)).toEqual(paths.map(() => "attached"));
+  }
+  /** As if the platform had given these files in other bytes when they were saved: the record holds another hash. */
+  async function otherBytes(sf: SourceFile, which: (a: SourceFile["assets"][number], i: number) => boolean) {
+    const file = join(lib.root, sf.source.folder, "source.json");
+    const record = JSON.parse(await readFile(file, "utf8")) as SourceFile;
+    for (const [i, a] of record.assets.entries()) {
+      if (!which(a, i)) continue;
+      a.sha256 = createHash("sha256").update(`${a.sha256} before`).digest("hex");
+      if (record.source.provenance.fileHashes[a.id]) record.source.provenance.fileHashes[a.id] = a.sha256;
+    }
+    await writeFile(file, JSON.stringify(record));
+  }
+  const mediaOf = async (sf: SourceFile) => (await held(sf)).filter((k) => !/^(thumbnail|platform-metadata)$/.test(k));
+
+  it.each([1, 2])("pictures that the person dropped on the source (%s) stand in for none of the post's: the missing one comes, then the mark goes", async (n) => {
+    const { p, id } = await inPart();
+    const mine = Array.from({ length: n }, (_, i) => `fake my photo ${i}`);
+    await drop(p.id, id, Object.fromEntries(mine.map((t, i) => [`mine ${i}.jpg`, `\xff\xd8\xff\xe0 ${t}`])));
+    expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "refreshed", sourceId: id });
+    const now = await repo.getSource(p.id, id);
+    expect(await mediaOf(now)).toEqual(["fake jpeg 1", "fake jpeg 2", "fake jpeg 3", ...mine]);
+    expect(now.source.availability).toEqual({ status: "available" });
+  });
+
+  it("a dropped picture that was destroyed since says nothing of the post either", async () => {
+    const { p, id } = await inPart();
+    await drop(p.id, id, { "mine.jpg": "\xff\xd8\xff\xe0 fake my photo" });
+    await destroyRaw(repo, p.id, [(await repo.getSource(p.id, id)).assets.at(-1)!.id], "tester");
+    expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "refreshed", sourceId: id });
+    expect(await mediaOf(await repo.getSource(p.id, id))).toEqual(["fake jpeg 1", "fake jpeg 2", "fake jpeg 3", "destroyed image"]);
+  });
+
+  it("a recording that the person dropped on a picture post is not its song: the song comes too", async () => {
+    const p = await project();
+    process.env.FAKE_TOOL_MODE = "partialrefused"; // the second picture and the song do not come
+    const out = await capture.captureUrl(p.id, TT_PHOTO, { transcribe: false });
+    expect(out.status).toBe("incomplete");
+    await drop(p.id, out.sourceId!, { "mine.mp3": `ID3\x04\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x00${"\x00".repeat(400)} my own words` });
+    delete process.env.FAKE_TOOL_MODE;
+    expect(await capture.captureUrl(p.id, TT_PHOTO, { transcribe: false })).toMatchObject({ status: "refreshed" });
+    const sf = await repo.getSource(p.id, out.sourceId!);
+    expect(fileOf(sf, "image")).toHaveLength(3);
+    expect((await Promise.all(fileOf(sf, "audio").map(textOf))).map((t) => (t.includes("my own words") ? "mine" : t))).toEqual(["ID3 fake song", "mine"]);
+  });
+
+  it("a source that holds as many pictures as came, of which one is not among them: the platform's new one is stored, once", async () => {
+    const p = await project();
+    const out = await capture.captureUrl(p.id, IG, { transcribe: false });
+    await repo.updateSource(p.id, out.sourceId!, { availability: { status: "incomplete" } });
+    await otherBytes(await repo.getSource(p.id, out.sourceId!), (a, i) => a.kind === "image" && i === 1);
+    expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "refreshed" });
+    expect(await mediaOf(await repo.getSource(p.id, out.sourceId!))).toEqual(["fake jpeg 1", "fake jpeg 2", "fake jpeg 2", "fake jpeg 3"]);
+    expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "duplicate" });
+  });
+
+  it("every file of the post was destroyed and only a dropped picture is left: nothing of the post is fetched again", async () => {
+    const { p, id, sf } = await inPart();
+    await drop(p.id, id, { "mine.jpg": "\xff\xd8\xff\xe0 fake my photo" });
+    await destroyRaw(repo, p.id, sf.assets.map((a) => a.id), "tester");
+    expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: id });
+    expect(downloads()).toEqual([]);
+  });
+
+  it("the only video of a post that comes whole is the one that is there, also in other bytes: not stored a second time", async () => {
+    const p = await project();
+    const out = await capture.captureUrl(p.id, YT, { transcribe: false });
+    await repo.updateSource(p.id, out.sourceId!, { availability: { status: "incomplete" } });
+    await otherBytes(await repo.getSource(p.id, out.sourceId!), () => true);
+    expect(await capture.captureUrl(p.id, YT, { transcribe: false })).toMatchObject({ status: "refreshed" });
+    const sf = await repo.getSource(p.id, out.sourceId!);
+    expect(sf.assets.filter((a) => a.role === "original").map((a) => a.kind).sort()).toEqual(["platform-metadata", "platform-metadata", "thumbnail", "video"]);
+    expect(sf.source.availability).toEqual({ status: "available" });
+  });
+
+  it("a post that never comes whole and whose pictures come in other bytes each time does not grow without end", async () => {
+    const { p, id } = await inPart();
+    process.env.FAKE_TOOL_MODE = "missingmedia";
+    const counts: number[] = [];
+    for (let n = 0; n < 4; n++) {
+      await otherBytes(await repo.getSource(p.id, id), (a) => a.kind === "image");
+      expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "incomplete", sourceId: id });
+      counts.push(fileOf(await repo.getSource(p.id, id), "image").length);
+    }
+    expect(counts).toEqual([4, 4, 4, 4]);
+    delete process.env.FAKE_TOOL_MODE;
+    // Nothing is lost by it: when the post comes whole, the missing one is stored.
+    expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "refreshed" });
+    expect(await mediaOf(await repo.getSource(p.id, id))).toContain("fake jpeg 2");
+  });
+
+  it("another computer's record that arrives while the files are copied and holds the very file already: refused, and that record stays", async () => {
+    const { p, id, sf } = await inPart();
+    const record = join(lib.root, sf.source.folder, "source.json");
+    const work = await mkdtemp(join(tmp, "side-"));
+    await writeFile(join(work, "two.jpg"), "fake jpeg 2");
+    await writeFile(join(work, "details.json"), "{}");
+    let laid = "";
+    const file = Object.defineProperty({ path: join(work, "two.jpg"), kind: "image" } as { path: string; kind: string; ext: string }, "ext", {
+      enumerable: true,
+      get: () => {
+        const j = JSON.parse(readFileSync(record, "utf8")) as SourceFile;
+        j.assets.push({ ...sf.assets[0]!, id: newId(), path: `${sf.source.folder}/original/theirs.jpg`, sha256: createHash("sha256").update("fake jpeg 2").digest("hex") });
+        writeFileSync(record, (laid ||= JSON.stringify(j, null, 2)));
+        return "jpg";
+      },
+    });
+    const adding = addMissingFiles(repo, p.id, id, { files: [file], details: { fromPath: join(work, "details.json"), kind: "platform-metadata", ext: "json", label: "x" }, hasLocation: false, whole: true, keepDetails: false });
+    await expect(adding).rejects.toThrow("This record changed while it was being saved; nothing was changed. Try again");
+    expect(await readFile(record, "utf8")).toBe(laid);
+    expect(await readdir(join(lib.root, sf.source.folder, "original"))).toHaveLength(3);
+  });
+
+  it.skipIf(process.platform === "win32")("files of people who can be identified are added readable for this user only, as the first ones", async () => {
+    const { p, id } = await inPart(RAW_DUE_GOV.replace("rawDataDestroyAfter: 2026-01-01", "rawDataDestroyAfter: null"));
+    expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "refreshed" });
+    const { source, assets } = await repo.getSource(p.id, id);
+    expect(source.provenance.identifiable).toBe(true);
+    expect(assets).toHaveLength(5);
+    for (const a of assets) expect([a.kind, ((await stat(join(lib.root, a.path))).mode & 0o777).toString(8)]).toEqual([a.kind, "600"]);
+  });
+
+  it("the place of a post is stored by the decision that a photo with a place gets, asked with the rule of that moment", async () => {
+    const PLACED = /location_(id|name|slug)/;
+    const located = async (folder: string) => (await auditEvents(folder)).filter((e) => e.action === "store" && e.decision?.conditions?.some((c) => (c as { type?: string }).type === "location")).length;
+    const sealed = await inPart(ENC_GOV, true);
+    const before = await located(sealed.p.folder);
+    expect(await capture.captureUrl(sealed.p.id, IG, { transcribe: false })).toMatchObject({ status: "refreshed" });
+    expect((await located(sealed.p.folder)) - before).toBe(1);
+    expect(await textOf(fileOf(await repo.getSource(sealed.p.id, sealed.id), "platform-metadata")[1]!)).toMatch(PLACED);
+
+    // The rule changes after the download was read, just before the files are stored.
+    const { p, id } = await inPart(`${GOV}sharing:\n  locationMetadata: keep\n`);
+    let came = false;
+    const c = await during(async () => (came = true));
+    const read = repo.getSource.bind(repo);
+    vi.spyOn(repo, "getSource").mockImplementation(async (...args) => {
+      const sf = await read(...args);
+      if (came) await writeFile(join(lib.root, p.folder, "governance.yaml"), `${GOV}sharing:\n  locationMetadata: strip\n`);
+      return sf;
+    });
+    onTestFinished(() => void vi.restoreAllMocks());
+    expect(await c.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "refreshed" });
+    const [then, now] = await Promise.all(fileOf(await read(p.id, id), "platform-metadata").map(textOf));
+    expect([PLACED.test(then!), PLACED.test(now!)]).toEqual([true, false]);
+  });
+
+  it("a short link, whose post is known only after the download, completes it too", async () => {
+    const { p, id } = await inPart();
+    process.env.FAKE_FIXTURE = "instagram-carousel.json";
+    const url = "https://www.instagram.com/share/p/BACfake12QV/";
+    expect(await capture.captureUrl(p.id, url, { transcribe: false })).toEqual({ url, status: "refreshed", sourceId: id });
+    expect(repo.listSourceIds(p.id)).toEqual([id]);
+    expect(await mediaOf(await repo.getSource(p.id, id))).toEqual(["fake jpeg 1", "fake jpeg 2", "fake jpeg 3"]);
+    expect(downloads()).toHaveLength(1);
+  });
+
+  describe("FR-1120: a TikTok picture post of which only the sound was saved", () => {
+    /** As an earlier version stored it: the song under the post's /video/ address, no mark, and nobody asked for the sound alone. */
+    async function songOnly(asked?: "audio") {
+      const p = await project();
+      const out = await capture.captureUrl(p.id, AS_VIDEO, { transcribe: false, quality: "audio" });
+      const sf = await repo.getSource(p.id, out.sourceId!);
+      if (!asked) {
+        const file = join(lib.root, sf.source.folder, "source.json");
+        const record = JSON.parse(await readFile(file, "utf8")) as SourceFile;
+        for (const a of record.assets) if (a.metadata) delete a.metadata.requestedQuality;
+        await writeFile(file, JSON.stringify(record));
+      }
+      expect(sf.source.availability).toEqual({ status: "available" });
+      worker.submitted.length = 0;
+      return { p, id: out.sourceId! };
+    }
+
+    it.each([[AS_VIDEO], [AS_PHOTO]])("its pictures come into the same source, before the song, which is not stored twice (%s)", async (url) => {
+      const { p, id } = await songOnly();
+      expect(await capture.captureUrl(p.id, url, { transcribe: false })).toEqual({ url, status: "refreshed", sourceId: id });
+      expect(downloads()).toEqual([["gallery-dl", AS_PHOTO]]);
+      const sf = await repo.getSource(p.id, id);
+      expect((await held(sf)).filter((k) => !/^(thumbnail|platform-metadata)$/.test(k))).toEqual(["fake jpeg 1", "fake jpeg 2", "fake jpeg 3", expect.stringMatching(/ with the song$/)]);
+      expect(sf.source.availability).toEqual({ status: "available" });
+      expect(await capture.captureUrl(p.id, url, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: id });
+      expect(downloads()).toHaveLength(1);
+    });
+
+    it("a picture that the person dropped on it is none of the post's: its pictures come", async () => {
+      const { p, id } = await songOnly();
+      await drop(p.id, id, { "mine.jpg": "\xff\xd8\xff\xe0 fake my photo" });
+      expect(await capture.captureUrl(p.id, AS_PHOTO, { transcribe: false })).toMatchObject({ status: "refreshed", sourceId: id });
+      expect(fileOf(await repo.getSource(p.id, id), "image")).toHaveLength(4);
+    });
+
+    it("one picture is still missing: the source is marked as saved in part from then on", async () => {
+      const { p, id } = await songOnly();
+      process.env.FAKE_TOOL_MODE = "partialrefused";
+      expect(await capture.captureUrl(p.id, AS_PHOTO, { transcribe: false })).toMatchObject({ status: "incomplete", errorCode: "EXTRACTOR_ERROR", sourceId: id });
+      expect((await repo.getSource(p.id, id)).source.availability).toMatchObject({ status: "incomplete", reason: `Only part of this post was saved. ${plainReason("EXTRACTOR_ERROR")}` });
+      delete process.env.FAKE_TOOL_MODE;
+      // Also by the address that the video tool reads: the pictures are asked of the tool that brought the others.
+      expect(await capture.captureUrl(p.id, AS_VIDEO, { transcribe: false, quality: "audio" })).toMatchObject({ status: "refreshed", sourceId: id });
+      const sf = await repo.getSource(p.id, id);
+      expect(fileOf(sf, "image")).toHaveLength(3);
+      expect(fileOf(sf, "audio")).toHaveLength(1);
+      expect(sf.source.availability).toEqual({ status: "available" });
+    });
+
+    it("whoever asked for the sound alone has it: the post is there, by either address; so is a video's own sound", async () => {
+      const { p, id } = await songOnly("audio");
+      for (const url of [AS_VIDEO, AS_PHOTO]) expect(await capture.captureUrl(p.id, url, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: id });
+      const sound = await capture.captureUrl(p.id, TT, { transcribe: false, quality: "audio" });
+      expect(sound.status).toBe("created");
+      worker.submitted.length = 0;
+      expect(await capture.captureUrl(p.id, TT, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: sound.sourceId });
+      expect(downloads()).toEqual([]);
+    });
+
+    it("asked for the sound alone now: it is there", async () => {
+      const { p, id } = await songOnly();
+      expect(await capture.captureUrl(p.id, AS_VIDEO, { transcribe: false, quality: "audio" })).toMatchObject({ status: "duplicate", sourceId: id });
+    });
+
+    it("the picture tool is missing: said so, and the song stays as it is", async () => {
+      const { p, id } = await songOnly();
+      const before = await repo.getSource(p.id, id);
+      const w = await startToolWorker({ missing: ["image-downloader"] });
+      closers.push(() => w.close());
+      const c = createLinkCapture({ repo, worker: new WorkerClient({ repo, worker: w, index: { db: handle.db }, pollMs: 5 }), index: handle });
+      expect(await c.captureUrl(p.id, AS_VIDEO, { transcribe: false })).toMatchObject({ status: "failed", errorCode: "TOOL_NOT_INSTALLED", tool: "image-downloader" });
+      expect(await repo.getSource(p.id, id)).toEqual(before);
+    });
   });
 });

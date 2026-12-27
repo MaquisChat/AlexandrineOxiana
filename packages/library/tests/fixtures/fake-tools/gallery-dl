@@ -212,7 +212,11 @@ function profileRun(prof) {
     if (pos < 0) return;
     if (mode === "ratelimit" && pos >= (prof.rateLimitAfter ?? 3)) slowDown("https://www.instagram.com/api/v1/media/3700000000000000000/info/");
     const it = prof.items[pos];
-    for (let n = 1; n <= (it.count ?? 1); n++) put(fileOf(it, n), { ...meta(it), num: n }, args.includes("--no-download") ? undefined : `\xff\xd8\xff\xe0 fake jpeg ${it.id} ${n}`);
+    for (let n = 1; n <= (it.count ?? 1); n++) {
+      // `missing`: the numbers of the pictures the platform gives no address for: the others are saved, exit status 0
+      if (it.missing?.includes(n)) console.error(`[instagram][warning] Missing media in post ${it.id}`);
+      else put(fileOf(it, n), { ...meta(it), num: n }, args.includes("--no-download") ? undefined : `\xff\xd8\xff\xe0 fake jpeg ${it.id} ${n}`);
+    }
     process.exit(0);
   }
   if (!url.includes(`instagram.com/${prof.handle}/`)) return;

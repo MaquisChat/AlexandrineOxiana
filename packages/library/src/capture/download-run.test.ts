@@ -654,6 +654,55 @@ describe("download runs", { timeout: 120_000 }, () => {
     expect(told).toEqual([]);
   });
 
+  it("FR-1072: a video that an earlier run saved only in part is on the transcription list once this run completed it", async () => {
+    const prof = synthetic(2);
+    await setProfile({ ...prof, items: prof.items.map((it, i) => (i ? it : { ...it, noMedia: true })) });
+    const p = await project();
+    expect(await runs.start(p.id, newRunId(), TT_PROFILE, OPTS, control().ctl)).toMatchObject({ state: "finished", total: 2 });
+    const part = (await posts(p.id)).find((sf) => sf.source.identifiers.platformPostId === prof.items[0]!.id)!;
+    expect(part.source.availability.status).toBe("incomplete");
+    await setProfile(prof);
+    const id = newRunId();
+    const TR: RunOptions = { transcribe: true, quality: "720p" };
+    expect(await runs.start(p.id, id, TT_PROFILE, TR, control().ctl)).toMatchObject({ state: "finished", total: 1, done: 1, failed: 0 });
+    expect((await readRunItems(repo, p.id, id)).map((i) => [i.item.postId, i.item.sourceId])).toEqual([[prof.items[0]!.id, part.source.id]]);
+    expect((await repo.getSource(p.id, part.source.id)).source.availability).toEqual({ status: "available" });
+    const [entry] = (await readTranscriptionList(repo, p.id)).pending;
+    expect(entry!.entry.sourceId).toBe(part.source.id);
+    expect(await posts(p.id)).toHaveLength(2);
+
+    // One that has its transcript, and is completed only then, is not put on it.
+    const out = join(tmp, "transcript-out");
+    await mkdir(out, { recursive: true });
+    await writeFile(join(out, "transcript.vtt"), "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nWelcome.\n");
+    await writeFile(join(out, "segments.json"), JSON.stringify([{ start: 0, end: 2, text: "Welcome.", lang: "en", flags: [] }]));
+    await storeTranscript(repo, p.id, part.source.id, recordingOf(await repo.getSource(p.id, part.source.id))!, { id: randomUUID(), type: "audio.transcribe", output: out, files: [join(out, "transcript.vtt"), join(out, "segments.json")], meta: { model: "small", detectedLanguages: ["en"], flaggedCount: 0 }, encrypted: false }, { model: "small" }, "tester");
+    expect(await markTranscriptionEntry(repo, p.id, entry!.entryId, { status: "done" })).toBe(true);
+    await repo.updateSource(p.id, part.source.id, { availability: part.source.availability });
+    expect(await runs.start(p.id, newRunId(), TT_PROFILE, TR, control().ctl)).toMatchObject({ state: "finished", total: 1, done: 1 });
+    expect((await repo.getSource(p.id, part.source.id)).source.availability).toEqual({ status: "available" });
+    expect((await readTranscriptionList(repo, p.id)).pending).toEqual([]);
+  });
+
+  it("FR-1072: a video saved in part whose source is deleted while the run is paused does not come back at the Resume, and the run finishes", async () => {
+    const prof = synthetic(3);
+    await setProfile({ ...prof, items: prof.items.slice(1).map((it, i) => (i ? it : { ...it, noMedia: true })) });
+    const p = await project();
+    expect(await runs.start(p.id, newRunId(), TT_PROFILE, OPTS, control().ctl)).toMatchObject({ state: "finished", total: 2 });
+    const part = (await posts(p.id)).find((sf) => sf.source.identifiers.platformPostId === prof.items[1]!.id)!;
+    expect(part.source.availability.status).toBe("incomplete");
+    await setProfile(prof);
+    const id = newRunId();
+    const c = control();
+    onDownloadOf(prof.items[0]!.id, () => c.ask("pause"));
+    expect(await runs.start(p.id, id, TT_PROFILE, OPTS, c.ctl)).toMatchObject({ state: "paused", total: 2, done: 1 });
+    await repo.deleteSource(p.id, part.source.id);
+    worker.submitted.length = 0;
+    expect(await runs.resume(p.id, id, "researcher", control().ctl)).toMatchObject({ state: "finished", total: 1, done: 1, failed: 0, notCompleted: 0 });
+    expect(itemDownloads()).toEqual([]);
+    expect((await posts(p.id)).map((sf) => sf.source.identifiers.platformPostId).sort()).toEqual([prof.items[2]!.id, prof.items[0]!.id].sort());
+  });
+
   it("a refused transcription keeps the run going", async () => {
     const p = await project(`${GOV}processing:\n  transcription: []\n`);
     const id = newRunId();

@@ -15,6 +15,7 @@ import { IndexHandle } from "../index/db.js";
 import { createIndexSink } from "../index/sink.js";
 import { search } from "../index/search.js";
 import { createLibrary, type Library } from "../library.js";
+import { undoBatch } from "../import/bulk/undo.js";
 import { PolicyDeniedError, type Repo } from "../repo/index.js";
 import { decryptBytes } from "../repo/io.js";
 import { setProjectTimeZone } from "../repo/repo.js";
@@ -86,6 +87,11 @@ interface Item {
   spoken?: boolean;
   /** TikTok: a picture post, of which the video tool gets only the music. */
   pictures?: boolean;
+  /** Instagram: how many pictures it has, and the numbers of those that do not come. */
+  count?: number;
+  missing?: number[];
+  /** Its video does not come, only its details. */
+  noMedia?: boolean;
   /** The disk is full when the post's details file is to be written: only its thumbnail is there. */
   noDetails?: boolean;
   /** The fake downloader fails this item with the matching error line (any other text: `ERROR: [x] id: <text>`). */
@@ -2257,5 +2263,176 @@ describe("run hooks (whole channels, Task 3)", { timeout: 120_000 }, () => {
     process.env.FAKE_TOOL_MODE = "enumratelimit";
     expect(await capture.listProfile(p.id, TT_PROFILE, { transcribe: false })).toMatchObject({ status: "rate-limited", entries: [] });
     expect(waits).toEqual([]);
+  });
+});
+
+describe("FR-1072: a post that was saved in part is completed by a later run of its profile", { timeout: 120_000 }, () => {
+  /** Three posts of three pictures each; of the second, these do not come. */
+  const three = (missing: number[] = []): Profile => ({ ...synthetic("instagram"), items: [12, 11, 10].map((n) => ({ ...item(n, "instagram"), count: 3, ...(n === 11 && missing.length ? { missing } : {}) })) });
+  const PART = igId(11);
+  const withNew = (prof: Profile): Profile => ({ ...prof, items: [item(13, "instagram"), ...prof.items] });
+  const pictures = async (sf: SourceFile) =>
+    Promise.all(sf.assets.filter((a) => a.kind === "image").map(async (a) => {
+      const raw = await readFile(join(lib.root, a.path));
+      return (a.encrypted ? await decryptBytes((id) => ring.get(id), raw) : raw).toString("latin1").slice(-1);
+    }));
+  const asked = () => worker.submitted.filter((j) => !j.params.flatList).map((j) => /\/(?:p|video)\/([\w-]+)/.exec(j.input)?.[1]);
+  const batchFile = async (folder: string, n: number, name: string) => readFile(join(lib.root, folder, "imports", `batch-000${n}`, name), "utf8");
+  /** The first run: the post is saved in part. */
+  async function first(missing = [2]) {
+    await setProfile(three(missing));
+    const p = await project();
+    const r = await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false });
+    expect(r).toMatchObject({ status: "completed", created: 2, incomplete: 1 });
+    const sf = await byPost(p.id, PART);
+    expect(sf.source.availability.status).toBe("incomplete");
+    worker.submitted.length = 0;
+    return { p, r, sf };
+  }
+
+  it("the missing picture comes into its source, in its place; it is no new post, and undoing that run leaves it", async () => {
+    const { p, r: before, sf } = await first();
+    await setProfile(withNew(three()));
+    const r = await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false });
+    expect(r).toMatchObject({ status: "completed", created: 1, duplicates: 1, incomplete: 0, failed: 0, edited: 0 });
+    expect(asked()).toEqual([igId(13), PART]);
+    expect(r.items.map((o) => [o.status, o.sourceId])).toEqual([["created", expect.any(String)], ["refreshed", sf.source.id]]);
+    const whole = await byPost(p.id, PART);
+    expect(whole.source.id).toBe(sf.source.id);
+    expect(whole.source.availability).toEqual({ status: "available" });
+    expect(await pictures(whole)).toEqual(["1", "2", "3"]);
+    expect(whole.source.provenance.importBatchId).toBe(before.batchId);
+    const batch = JSON.parse(await batchFile(p.folder, 2, "batch.json")) as { counts: Record<string, number>; countsDetail: unknown; createdSourceIds: string[] };
+    expect(batch).toMatchObject({ counts: { created: 1, skipped: 1, failed: 0 }, countsDetail: { createdIncomplete: 0 }, createdSourceIds: [r.items[0]!.sourceId] });
+
+    const u = await undoBatch(repo, p.id, r.batchId!);
+    expect(u.removedSources).toBe(1);
+    expect(await byPost(p.id, igId(13))).toBeUndefined();
+    expect(await byPost(p.id, PART)).toEqual(whole);
+    // Whole now: a later run asks for the undone post only.
+    worker.submitted.length = 0;
+    expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ created: 1, incomplete: 0 });
+    expect(asked()).toEqual([igId(13)]);
+  });
+
+  it("still in part: told as such, not as a new post; what came is kept; undoing that run leaves the source", async () => {
+    const { p, sf } = await first([2, 3]);
+    await setProfile(three([2]));
+    const r = await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false });
+    expect(r).toMatchObject({ status: "completed", created: 0, duplicates: 0, incomplete: 1, failed: 0 });
+    expect(r.items).toMatchObject([{ status: "incomplete", sourceId: sf.source.id }]);
+    const now = await byPost(p.id, PART);
+    expect(await pictures(now)).toEqual(["1", "3"]);
+    expect(now.source.availability).toEqual(sf.source.availability);
+    expect(JSON.parse(await batchFile(p.folder, 2, "batch.json"))).toMatchObject({ counts: { created: 0 }, countsDetail: { createdIncomplete: 0 }, createdSourceIds: [] });
+    expect((await undoBatch(repo, p.id, r.batchId!)).removedSources).toBe(0);
+    expect(await byPost(p.id, PART)).toEqual(now);
+  });
+
+  it("a picture that the person put on the source stands in for none of the post's: the missing one comes", async () => {
+    const { p, sf } = await first();
+    const mine = join(tmp, "mine.jpg");
+    await writeFile(mine, "fake my photo M");
+    await repo.addOriginalAsset(p.id, sf.source.id, { fromPath: mine, kind: "image", ext: "jpg", label: "image added" });
+    await setProfile(three());
+    expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ duplicates: 1, incomplete: 0 });
+    expect(await pictures(await byPost(p.id, PART))).toEqual(["1", "2", "3", "M"]);
+  });
+
+  it.each([
+    ["before its turn", igId(13), 0],
+    ["while it downloads", PART, 0],
+    ["while the run waits after a slow-down", PART, 1],
+  ])("the person deletes its source %s: it does not come back, and is no failure", async (_when, at, slow) => {
+    const { p, sf } = await first();
+    await setProfile(withNew(three()));
+    if (slow) await setProfile({ ...withNew(three()), rateLimitAfter: 1 });
+    const w = await startToolWorker({ beforeCapture: async (j) => void (!slow && j.input.includes(at) && (await repo.deleteSource(p.id, sf.source.id))) });
+    closers.push(() => w.close());
+    if (slow) process.env.FAKE_TOOL_MODE = "ratelimit";
+    const c = createLinkCapture({
+      repo, worker: new WorkerClient({ repo, worker: w, index: { db: handle.db }, pollMs: 5 }), index: handle,
+      sleep: async () => {
+        if (!repo.listSourceIds(p.id).includes(sf.source.id)) return;
+        delete process.env.FAKE_TOOL_MODE;
+        await repo.deleteSource(p.id, sf.source.id);
+      },
+    });
+    const progress: Array<[number, number]> = [];
+    const r = await c.captureProfile(p.id, IG_PROFILE, { transcribe: false }, (done, total) => progress.push([done, total]));
+    expect(r).toMatchObject({ status: "completed", created: 1, duplicates: 0, incomplete: 0, failed: 0 });
+    expect(r.items.map((o) => o.status)).toEqual(["created"]);
+    expect(progress).toEqual([[1, 2]]);
+    expect(await byPost(p.id, PART)).toBeUndefined();
+    // Nor by a later run, as for every post that was deleted.
+    expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ created: 0 });
+    expect(await byPost(p.id, PART)).toBeUndefined();
+  });
+
+  it("the person deletes a source while its edited caption is asked for: the run goes on, for a post in part and for a whole one", async () => {
+    for (const id of [PART, igId(12)]) {
+      const { p } = await first();
+      const sid = (await byPost(p.id, id)).source.id;
+      const prof = withNew(three());
+      await setProfile({ ...prof, items: prof.items.map((it) => (it.id === id ? { ...it, caption: "Now at the river" } : it)) });
+      let deleted = 0;
+      const w = await startToolWorker({ beforeCapture: async (j) => void (j.input.includes(id) && !deleted++ && (await repo.deleteSource(p.id, sid))) });
+      closers.push(() => w.close());
+      const c = createLinkCapture({ repo, worker: new WorkerClient({ repo, worker: w, index: { db: handle.db }, pollMs: 5 }), index: handle, sleep: async () => {} });
+      expect(await c.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ status: "completed", created: 1, incomplete: 0, failed: 0, edited: 0 });
+      expect(deleted).toBeGreaterThan(0);
+      expect(await byPost(p.id, id)).toBeUndefined();
+    }
+  });
+
+  it("slowed down before it comes: the run pauses, the source stays as it was, and the next run completes it", async () => {
+    const { p, sf } = await first();
+    await setProfile({ ...three(), rateLimitAfter: 0 });
+    process.env.FAKE_TOOL_MODE = "ratelimit";
+    const r = await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false });
+    expect(r).toMatchObject({ status: "paused-rate-limited", created: 0, incomplete: 0 });
+    expect(waits).toEqual([60_000, 120_000, 240_000]);
+    expect(await byPost(p.id, PART)).toEqual(sf);
+    delete process.env.FAKE_TOOL_MODE;
+    expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ status: "completed", created: 0, duplicates: 1 });
+    expect(await pictures(await byPost(p.id, PART))).toEqual(["1", "2", "3"]);
+  });
+
+  it("a run that keeps only the details asks for no missing file; so does one whose post is gone", async () => {
+    const { p, sf } = await first();
+    await setProfile(three());
+    expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false, metadataOnly: true })).toMatchObject({ status: "completed", created: 0, duplicates: 0, incomplete: 0 });
+    expect(await byPost(p.id, PART)).toEqual(sf);
+    await setProfile({ ...three(), items: three().items.filter((it) => it.id !== PART) });
+    expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ newlyUnavailable: 1 });
+    expect(asked()).toEqual([]);
+    // Listed again: first its mark comes back, and the run after that completes it.
+    await setProfile(three());
+    expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ reappeared: 1 });
+    expect((await byPost(p.id, PART)).source.availability).toEqual(sf.source.availability);
+    await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false });
+    expect(await pictures(await byPost(p.id, PART))).toEqual(["1", "2", "3"]);
+  });
+
+  it("a caption edited since is recorded as for every known post, and the post is completed", async () => {
+    const { p } = await first();
+    const prof = three();
+    await setProfile({ ...prof, items: prof.items.map((it) => (it.id === PART ? { ...it, caption: "Now at the river" } : it)) });
+    expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ edited: 1, duplicates: 1, created: 0 });
+    const sf = await byPost(p.id, PART);
+    expect(sf.source.title.variants.map((v) => v.value)).toEqual([expect.stringContaining("Dance number 11"), "Now at the river"]);
+    expect(await pictures(sf)).toEqual(["1", "2", "3"]);
+  });
+
+  it("saved in part by its own link before: completed by the profile's first run, and not part of its batch", async () => {
+    await setProfile(three([2]));
+    const p = await project();
+    const single = await capture.captureUrl(p.id, `https://www.instagram.com/p/${PART}/`, { transcribe: false });
+    expect(single.status).toBe("incomplete");
+    await setProfile(three());
+    const r = await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false });
+    expect(r).toMatchObject({ created: 2, duplicates: 1, incomplete: 0 });
+    expect((await undoBatch(repo, p.id, r.batchId!)).removedSources).toBe(3); // the profile and the two new posts
+    expect(await pictures(await repo.getSource(p.id, single.sourceId!))).toEqual(["1", "2", "3"]);
   });
 });

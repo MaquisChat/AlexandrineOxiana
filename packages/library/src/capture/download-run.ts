@@ -363,8 +363,9 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
         const sourceId = out.sourceId;
         let offer = opts.transcribe && sourceId !== undefined && !transcribeRefused && (out.status !== "duplicate" || wasRunning.has(e.id));
         // The video in hand at the last cut may have reached the list then, and been transcribed since
-        // (R682 S1): a source that already has a transcript is not offered again (a pending one the add skips).
-        if (offer && out.status === "duplicate") offer = transcriptVersions(await repo.getSource(projectId, sourceId!)).length === 0;
+        // (R682 S1): a source that already has a transcript is not offered again (a pending one the add skips). Nor is
+        // one that this run completed (FR-1072).
+        if (offer && out.status !== "created") offer = transcriptVersions(await repo.getSource(projectId, sourceId!)).length === 0;
         let queued: string | undefined;
         if (offer) {
           guard();
@@ -382,6 +383,12 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
         }
         await write(() => recordRunItem(repo, projectId, runId, e.id, { status: "done", ...(out.sourceId ? { sourceId: out.sourceId } : {}) }));
         if (queued !== undefined) ctl.onQueuedForTranscription?.(queued);
+      },
+      leftOut: async (e, asked) => {
+        inHand = undefined;
+        told.add(e.id);
+        lastNoDownload = !asked;
+        await write(() => recordRunItem(repo, projectId, runId, e.id, { status: "cancelled" }));
       },
       wait: async (ms, why) => {
         await write(() => setRunState(repo, projectId, runId, "waiting", { wait: { ms, why } }));

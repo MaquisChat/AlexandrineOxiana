@@ -782,6 +782,30 @@ describe("a library move during a scheduled check (Ruling R837 (3))", () => {
     expect(sch!.lastOutcome).toMatchObject({ kind: "completed", created: 4, removed: 0, back: 0, edited: 0, notSaved: 2, runId: run!.runId });
   });
 
+  it("FR-1072: a video that was here in part and that the check completed before the move is not counted as a new one", async () => {
+    await start();
+    await openLibrary();
+    const pid = await project();
+    const three = profile(HANDLES[0]!, idOf(1));
+    const part = three.items[0]!;
+    profiles[HANDLES[0]!] = { ...three, items: [{ ...part, noMedia: true } as typeof part] };
+    expect((await call({ method: "POST", url: `/projects/${pid}/capture`, body: { urls: [`${urlOf(HANDLES[0])}/video/${part.id}`] } })).status).toBe(200);
+    await svc.state.idle();
+    const [sid] = repo().listSourceIds(pid);
+    expect((await repo().getSource(pid, sid!)).source.availability.status).toBe("incomplete");
+    // Its video comes now, and one of the two that are new here is in hand when the library moves.
+    profiles[HANDLES[0]!] = three;
+    await schedule(pid, HANDLES[0]);
+    const held = hold(video(1, 2));
+    shift += 2 * DAY;
+    await held.reached;
+    expect((await repo().getSource(pid, sid!)).source.availability.status).toBe("available");
+    await moveWhileHeld(held.release);
+    await afterEnds(1);
+    await svc.state.idle();
+    expect((await listSchedules(repo(), pid))[0]!.lastOutcome).toMatchObject({ kind: "completed", created: 2, notSaved: 0 });
+  });
+
   it("FR-1177: a video saved only in part is counted also when it is all that came before the move", async () => {
     await start();
     await openLibrary();
