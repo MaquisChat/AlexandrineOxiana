@@ -4,7 +4,7 @@
  * governed and audited change of the video's record (the mark `commentsSearchable`), and the index's own answer.
  * The comments file is never rewritten, and nothing is written when anything is doubtful.
  */
-import { copyFile, link, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, link, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Asset, Project, SourceFile } from "@ao/core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -12,7 +12,7 @@ import { tinyPng } from "../../../../tests/fixtures/generate.mjs";
 import { backupProject, restoreBackup } from "../export/backup.js";
 import { DEID_GOV, PASS, PSEUDO_GOV, auditEvents, makeKit, makeProject, scratchFile, walk, type Kit } from "../export/test-kit.js";
 import { sourceTest, type SourceClock } from "../fs/source-stop.js";
-import { commentsIndexed, createIndexSink, getMeta, INDEX_FILE, IndexHandle, rebuildIndex, search, setMeta } from "../index/index.js";
+import { commentsIndexed, createIndexSink, getMeta, INDEX_FILE, IndexHandle, rebuildIndex, removeSource, search, setMeta } from "../index/index.js";
 import * as load from "../index/load.js";
 import { giveUpLock } from "../library.js";
 import { PolicyDeniedError, ProjectLockedError, ReadOnlyLibraryError } from "../repo/errors.js";
@@ -20,7 +20,7 @@ import * as io from "../repo/io.js";
 import { freshComments, pauseBetweenSourceFilesForTests, type SourceInputFile } from "../repo/sources.js";
 import { openTestRepo, seams, SimulatedCrash } from "../repo/testing.js";
 import { destroyRaw } from "../retention.js";
-import { makeCommentsSearchable } from "../index.js";
+import { earlierComments, makeCommentsSearchable } from "../index.js";
 import { COMMENTS_READ_MS } from "./comment-backfill.js";
 import { pageTextIdle } from "./page-text.js";
 import { readSavedComments } from "./saved-comments.js";
@@ -720,4 +720,140 @@ it.each([false, true])("13: the audit entry names the operation and the file's e
   expect(["allow", "allow_with_conditions"]).toContain(entry!.decision?.result);
   const text = JSON.stringify(entry);
   for (const word of ["Reeltitleqz", "Oldword", "Replyword", ...NEVER, "comments.json", sf.source.folder]) expect(text.includes(word), word).toBe(false);
+});
+
+/** Every file of the project's folder with its size, its times and its inode. */
+async function stamps(p: Project) {
+  const out: Record<string, string> = {};
+  for (const rel of (await walk(kit.lib.root)).sort()) {
+    if (!rel.startsWith(p.folder + "/")) continue;
+    const s = await stat(join(kit.lib.root, rel), { bigint: true });
+    out[rel] = `${s.size}:${s.mtimeNs}:${s.ctimeNs}:${s.ino}`;
+  }
+  return out;
+}
+const list = (p: Project, indexSettled = true, stop?: AbortSignal) => earlierComments(kit.repo, handle, p.id, indexSettled, stop);
+const dropWords = (id: string) => handle.withLiveDb((db) => removeSource(db, id));
+
+it("13: the list tells the earlier videos a press can help from those it cannot, in the order of their folders, and names nothing else", async () => {
+  const p = await project();
+  const named = async (name: string, files?: SourceInputFile[], tool?: string) => {
+    const sf = await kit.repo.createSource(p.id, {
+      projectIds: [p.id], type: "video", title: title(name), creators: [], identifiers: { platform: "instagram" },
+      caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [],
+    }, files ?? [await thread()], { provenance: {
+      captureMethod: "downloader", capturedAt: first, tool: { name: tool ?? "yt-dlp", version: "1" }, fileHashes: {},
+      legal: { status: "consented", basis: "test" }, identifiable: true,
+    } });
+    return sf;
+  };
+  // Made out of folder order on purpose.
+  const late = await named("Zz earlier");
+  const early = await named("Aa earlier");
+  const fresh = await named("Bb fresh", [await thread(first, ROWS, true)]);
+  expect(entryOf(fresh).commentsSearchable).toBe(true);
+  expect(commentsIndexed(handle.db, fresh.source.id)).toBe(true);
+  const empty = await named("Cc empty", [await thread(first, [])]);
+  expect(entryOf(empty).bytes).toBe(2);
+  const picture = await named("Dd picture", [{ path: await scratchFile(kit, "picture.png", tinyPng()), role: "original", handling: "copy" }, await thread()], "gallery-dl");
+  const destroyed = await named("Ee destroyed");
+  await destroyRaw(kit.repo, p.id, [entryOf(destroyed).id], "tester");
+  const huge = await named("Ff huge", [await thread(first, [{ text: "Oldword " + "x".repeat(8 * 1024 * 1024) }])]);
+  const hugeFresh = await named("Fg huge fresh", [await thread(first, [{ text: "Oldword " + "x".repeat(8 * 1024 * 1024) }], true)]);
+  const tied = await named("Gg tied", [await thread(first), await thread(first)]);
+  const tiedPicture = await named("Gh tied picture", [await thread(first), await thread(first)], "gallery-dl");
+  const lost = await named("Hh lost", [await thread(first, ROWS, true)]);
+  await dropWords(lost.source.id);
+  expect(commentsIndexed(handle.db, lost.source.id)).toBe(false);
+  const wordless = await named("Ii wordless", [await thread(first, [{ id: "Neverkey", author: "Nevername" }, { text: 34 }], true)]);
+  expect(entryOf(wordless).commentsSearchable).toBe(true);
+  expect(commentsIndexed(handle.db, wordless.source.id)).toBe(false);
+  const uploaded = await reel(p, undefined, "yt-dlp", "manual_upload");
+  const all = [late, early, fresh, empty, picture, destroyed, huge, hugeFresh, tied, tiedPicture, lost, wordless, uploaded];
+  expect(all.map((sf) => sf.source.folder)).not.toEqual(all.map((sf) => sf.source.folder).sort());
+
+  // Only a marked file whose words the index lacks is opened.
+  const opened: string[] = [];
+  sourceTest.before = async (step, file) => { if (step === "open") opened.push(file); };
+  expect(await list(p)).toEqual({
+    pending: [early.source.id, lost.source.id, late.source.id],
+    beyondHelp: [huge.source.id, hugeFresh.source.id, tied.source.id],
+  });
+  expect(opened.sort()).toEqual([fileOf(lost), fileOf(wordless)].sort());
+
+  // While the index is not settled its missing words say nothing.
+  opened.length = 0;
+  expect(await list(p, false)).toEqual({
+    pending: [early.source.id, late.source.id],
+    beyondHelp: [huge.source.id, hugeFresh.source.id, tied.source.id],
+  });
+  expect(opened).toEqual([]);
+  delete sourceTest.before;
+
+  // A press on each pending video, and the list has none left; the ones beyond help stay.
+  for (const sf of [early, lost, late]) expect(await press(p, sf)).toBe("searchable");
+  expect(await list(p)).toEqual({ pending: [], beyondHelp: [huge.source.id, hugeFresh.source.id, tied.source.id] });
+  expect(await list(await project())).toEqual({ pending: [], beyondHelp: [] });
+});
+
+it("13: a damaged or missing file of an earlier video stays in the list, and a video another project holds first is not in it", async () => {
+  const p = await project();
+  const other = await project();
+  const damaged = await reel(p);
+  await writeFile(fileOf(damaged), "not the saved bytes");
+  const missing = await reel(p);
+  await rm(fileOf(missing));
+  const elsewhere = await reel(p);
+  await writeFile(recordOf(p, elsewhere), JSON.stringify({ ...elsewhere, source: { ...elsewhere.source, projectIds: [other.id, p.id] } }, null, 2));
+  const broken = await reel(p);
+  await writeFile(recordOf(p, broken), "{");
+  const want = [damaged, missing].sort((a, b) => a.source.folder.localeCompare(b.source.folder)).map((sf) => sf.source.id);
+  expect(await list(p)).toEqual({ pending: want, beyondHelp: [] });
+});
+
+it.each([false, true])("14: listing writes nothing: no audit entry, no stamp of any file moves, and a read-only library lists too (encrypted %s)", async (encrypted) => {
+  const p = await project(encrypted);
+  const earlier = await reel(p);
+  const lost = await reel(p, [await thread(first, ROWS, true)]);
+  await dropWords(lost.source.id);
+  await reel(p, [await thread(first), await thread(first)]);
+  const before = await stamps(p);
+  const audit = (await auditEvents(kit, p)).length;
+  const want = [earlier, lost].sort((a, b) => a.source.folder.localeCompare(b.source.folder)).map((sf) => sf.source.id);
+
+  const got = await list(p);
+  expect(got.pending).toEqual(want);
+  expect(got.beyondHelp).toHaveLength(1);
+  expect(await stamps(p)).toEqual(before);
+  expect((await auditEvents(kit, p)).length).toBe(audit);
+  expect(hits("Oldword", p.id)).toEqual([]);
+  expect(kit.repo.indexErrors).toEqual([]);
+
+  giveUpLock(kit.lib);
+  expect((await list(p)).pending).toEqual(want);
+  expect(await stamps(p)).toEqual(before);
+});
+
+it("15: a lock during the walk ends the list as locked; no partial list is returned", async () => {
+  const p = await project(true);
+  const a = await reel(p);
+  await reel(p);
+  const read = kit.repo.getSourceRecordWithAssets.bind(kit.repo);
+  let reads = 0;
+  vi.spyOn(kit.repo, "getSourceRecordWithAssets").mockImplementation(async (projectId, id) => {
+    const sf = await read(projectId, id);
+    if (++reads === 1) await kit.repo.lockProject(p.id);
+    return sf;
+  });
+  await expect(list(p)).rejects.toBeInstanceOf(ProjectLockedError);
+  expect(reads).toBe(1);
+  await expect(list(p)).rejects.toBeInstanceOf(ProjectLockedError);
+  vi.restoreAllMocks();
+  await kit.repo.unlockProject(p.id, PASS);
+  expect((await list(p)).pending).toContain(a.source.id);
+
+  // The caller's own stop ends it too.
+  const stop = new AbortController();
+  stop.abort(new Error("stopped"));
+  await expect(list(p, true, stop.signal)).rejects.toThrow("stopped");
 });

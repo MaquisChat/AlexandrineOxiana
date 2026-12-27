@@ -2,8 +2,9 @@
 import { sourceClock } from "../fs/source-stop.js";
 import { commentsIndexed, type IndexHandle } from "../index/db.js";
 import { isLockedRefusal } from "../repo/errors.js";
-import { commentsToMarkOf, pageFolders, projectDataKey, repoLibrary, rereadMarkedComments, type Repo } from "../repo/repo.js";
-import { readCommentsToMark } from "./comment-original.js";
+import type { Asset, Source } from "@ao/core";
+import { commentsToMarkOf, pageFolders, projectDataKey, projectEncrypted, repoLibrary, rereadMarkedComments, type Repo } from "../repo/repo.js";
+import { COMMENTS_MAX_BYTES, markableComments, readCommentsToMark, videoDownloaderOwn } from "./comment-original.js";
 import { runPageTextJob } from "./page-text.js";
 
 /** "searchable": the index holds its words, or the file has none. "gone": the record names no such comments any more. */
@@ -64,4 +65,78 @@ async function one(repo: Repo, index: IndexHandle, projectId: string, sourceId: 
 export function makeCommentsSearchable(repo: Repo, index: IndexHandle, projectId: string, sourceId: string, stop?: AbortSignal): Promise<CommentsBackfillOne> {
   const lock = repo.lockStopOf(projectId);
   return runPageTextJob(repo, stop ? AbortSignal.any([lock, stop]) : lock, (signal) => one(repo, index, projectId, sourceId, signal));
+}
+
+/** The earlier videos of a project: those a press can make searchable, and those no press can help. Source ids. */
+export interface EarlierComments {
+  pending: string[];
+  beyondHelp: string[];
+}
+
+/** An empty list as the downloader writes it. */
+const EMPTY_LIST_BYTES = 2;
+
+/**
+ * Where one source belongs in the list, from its record alone; undefined when it is no such video or needs nothing.
+ * A comments file is opened only for a marked one whose words the index lacks, and only when `indexSettled`.
+ */
+export async function earlierCommentsOf(
+  repo: Repo, index: IndexHandle | undefined, projectId: string, sourceId: string, indexSettled: boolean, signal: AbortSignal,
+  record: () => Promise<{ source: Source; assets: Asset[] }>,
+): Promise<keyof EarlierComments | undefined> {
+  let sf: { source: Source; assets: Asset[] };
+  try {
+    sf = await record();
+  } catch (err) {
+    signal.throwIfAborted();
+    if (isLockedRefusal(err)) throw err;
+    return;
+  }
+  signal.throwIfAborted();
+  let entry: Asset | undefined;
+  try {
+    entry = markableComments(sf, projectId, projectEncrypted(repo, projectId));
+  } catch {
+    // Two comments files of one capture time: no reader takes either.
+    return videoDownloaderOwn(sf.source, projectId) ? "beyondHelp" : undefined;
+  }
+  if (!entry) return;
+  if (entry.bytes > COMMENTS_MAX_BYTES) return "beyondHelp";
+  if (entry.bytes <= EMPTY_LIST_BYTES) return;
+  if (!entry.commentsSearchable) return "pending";
+  if (!indexSettled || !index) return;
+  // A marked video whose words the index lost. Whether the index cannot be asked is not for a press to mend.
+  const held = await index.withLiveDb((db) => commentsIndexed(db, sourceId)).catch(() => true);
+  signal.throwIfAborted();
+  if (held) return;
+  const read = await checkedRead(repo, projectId, sourceId, signal);
+  signal.throwIfAborted();
+  if (read?.hasText && read.asset.id === entry.id && read.asset.sha256 === entry.sha256 && read.asset.path === entry.path) return "pending";
+}
+
+/** Package-internal. The list from what one walk of the project found, in the order of the sources' folders. */
+export function earlierCommentsList(found: Array<{ id: string; folder: string; group: keyof EarlierComments }>): EarlierComments {
+  const out: EarlierComments = { pending: [], beyondHelp: [] };
+  for (const f of [...found].sort((a, b) => a.folder.localeCompare(b.folder))) out[f.group].push(f.id);
+  return out;
+}
+
+/**
+ * Which videos of the project were saved before comments were searchable and still wait for the opt-in (`pending`), and
+ * which no opt-in can help (`beyondHelp`: a file over the size limit, or two files of one capture time). It writes
+ * nothing. `indexSettled`: the index is not being rebuilt, does not wait for a rebuild and is not being filled after an
+ * unlock; only then, and with an index (a read-only library has none), do a marked video's missing words count. A lock ends it as locked. Shares the saved-page job lifetime.
+ */
+export function earlierComments(repo: Repo, index: IndexHandle | undefined, projectId: string, indexSettled: boolean, stop?: AbortSignal): Promise<EarlierComments> {
+  const lock = repo.lockStopOf(projectId);
+  return runPageTextJob(repo, stop ? AbortSignal.any([lock, stop]) : lock, async (signal) => {
+    const found: Array<{ id: string; folder: string; group: keyof EarlierComments }> = [];
+    for (const id of repo.listSourceIds(projectId)) {
+      const group = await earlierCommentsOf(repo, index, projectId, id, indexSettled, signal, () => repo.getSourceRecordWithAssets(projectId, id));
+      signal.throwIfAborted();
+      const folder = pageFolders(repo, projectId, id)?.folder;
+      if (group && folder) found.push({ id, folder, group });
+    }
+    return earlierCommentsList(found);
+  });
 }

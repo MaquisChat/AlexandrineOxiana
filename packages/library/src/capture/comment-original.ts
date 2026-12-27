@@ -78,6 +78,8 @@ export function parseSavedComments(raw: unknown): SavedComment[] {
 
 // Bound each file before allocation. Dense JSON can cost far more than its byte size in objects.
 const MAX_BYTES = 8 * 1024 * 1024;
+/** The largest comments file any reader takes. */
+export const COMMENTS_MAX_BYTES = MAX_BYTES;
 function decode(bytes: Buffer, limit: number): unknown {
   const json = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   let quoted = false, depth = 0, tokens = 0;
@@ -197,11 +199,15 @@ function storedComments(source: Source, assets: Asset[], asset: Asset, encrypted
  * sets for a marked one, from the video downloader. A picture post's tool records the same capture method, so the tool's
  * name decides. Undefined when there is none. Throws when the newest cannot be told (`newestComments`).
  */
-export function markableComments({ source, assets }: SourceFile, projectId: string, encrypted: boolean): Asset | undefined {
+export function markableComments({ source, assets }: Pick<SourceFile, "source" | "assets">, projectId: string, encrypted: boolean): Asset | undefined {
   const asset = newestComments(assets);
-  if (!asset || !storedComments(source, assets, asset, encrypted) || source.projectIds[0] !== projectId ||
-      source.provenance.captureMethod !== "downloader" || source.provenance.tool?.name !== "yt-dlp") return;
+  if (!asset || !storedComments(source, assets, asset, encrypted) || !videoDownloaderOwn(source, projectId)) return;
   return asset;
+}
+
+/** The source is this project's own (its first project) and was captured by the video downloader. */
+export function videoDownloaderOwn(source: Source, projectId: string): boolean {
+  return source.projectIds[0] === projectId && source.provenance.captureMethod === "downloader" && source.provenance.tool?.name === "yt-dlp";
 }
 
 // A later disclosure check retains only the stamps, paths and original lifetime, never decrypted data.
