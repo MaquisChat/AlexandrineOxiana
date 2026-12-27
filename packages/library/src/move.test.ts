@@ -1333,6 +1333,129 @@ describe("deleteOldCopy", () => {
     const r = await openTestRepo(rest, ring, { clock: () => now, tz: "UTC", scryptN: FAST });
     expect(r.listProjects().map((p) => p.id)).toEqual([f.b.id]);
   });
+
+  // FR-1208 (3): the Finder's own files, copied with the folder they lie in, are in the move's list; macOS rewrites them
+  // whenever the folder is opened, and one of them kept would keep the whole old folder. As the finishing of a move
+  // (FR-1143), the deletion takes such a file of the list that is a plain file now for what the move verified.
+  /** A finished move of the whole library, with `names` laid into its root, project A and A's Sources before it. */
+  async function movedWithFinderFiles(names: string[] = [".DS_Store"]) {
+    const f = await fixture();
+    const dirs = ["", f.a.folder, `${f.a.folder}/Sources`];
+    for (const d of dirs) for (const n of names) await writeFile(join(f.lib.root, d, n), "one");
+    const dest = join(tmp, "Dest");
+    const res = await executeMove(f.lib, dest, { deps: mkDeps(), env });
+    for (const d of dirs) for (const n of names) expect(await readFile(join(dest, d, n), "utf8")).toBe("one");
+    return { ...f, dest, res, dirs };
+  }
+  /** The old copy is gone whole, the entry says so, and `names` at the new place are as they were moved. */
+  async function assertAllGone(m: Awaited<ReturnType<typeof movedWithFinderFiles>>, out: Awaited<ReturnType<typeof deleteOldCopy>>, names: string[]) {
+    expect({ kept: out.kept, leftovers: out.leftovers, warnings: out.warnings, rootRemoved: out.rootRemoved }).toEqual({ kept: [], leftovers: [], warnings: [], rootRemoved: true });
+    await expect(stat(m.lib.root)).rejects.toThrow();
+    expect((await auditOf(m.dest, m.a.folder)).at(-1)).toMatchObject({ action: "library.old-copy-deleted", details: { filesKept: 0, leftovers: 0, rootRemoved: true } });
+    for (const d of m.dirs) for (const n of names) expect(await readFile(join(m.dest, d, n), "utf8")).toBe("one");
+  }
+
+  it("FR-1208 (3): a .DS_Store of the move rewritten at the old place, one emptied and one taken away: the old copy goes whole", async () => {
+    const m = await movedWithFinderFiles();
+    await writeFile(join(m.lib.root, ".DS_Store"), "two");
+    await writeFile(join(m.lib.root, m.a.folder, ".DS_Store"), "");
+    await rm(join(m.lib.root, m.a.folder, "Sources", ".DS_Store"));
+    await assertAllGone(m, await deleteOldCopy(m.lib.root, m.res.confirmToken), [".DS_Store"]);
+  });
+
+  it("FR-1208 (3): the same with the companion ._.DS_Store and with .localized and its companion", async () => {
+    const names = ["._.DS_Store", ".localized", "._.localized"];
+    const m = await movedWithFinderFiles(names);
+    await writeFile(join(m.lib.root, "._.DS_Store"), "two");
+    await writeFile(join(m.lib.root, ".localized"), "");
+    await rm(join(m.lib.root, "._.localized"));
+    await writeFile(join(m.lib.root, m.a.folder, "._.DS_Store"), "");
+    await rm(join(m.lib.root, m.a.folder, ".localized"));
+    await writeFile(join(m.lib.root, m.a.folder, "._.localized"), "two");
+    await rm(join(m.lib.root, m.a.folder, "Sources", "._.DS_Store"));
+    await writeFile(join(m.lib.root, m.a.folder, "Sources", ".localized"), "two");
+    await writeFile(join(m.lib.root, m.a.folder, "Sources", "._.localized"), "");
+    await assertAllGone(m, await deleteOldCopy(m.lib.root, m.res.confirmToken), names);
+  });
+
+  it("FR-1208 (3): split library: a .DS_Store rewritten under a moved project goes with its folder; one in the project that stayed is untouched", async () => {
+    const f = await fixture(HIPAA_GOV, true);
+    for (const folder of [f.a.folder, f.b.folder]) await writeFile(join(f.lib.root, folder, ".DS_Store"), "one");
+    const dest = join(tmp, "Dest");
+    const res = await executeMove(f.lib, dest, { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    expect(await readFile(join(dest, f.a.folder, ".DS_Store"), "utf8")).toBe("one");
+    for (const folder of [f.a.folder, f.b.folder]) await writeFile(join(f.lib.root, folder, ".DS_Store"), "two");
+    const keepB = await hashes(join(f.lib.root, f.b.folder));
+    const out = await deleteOldCopy(f.lib.root, res.confirmToken);
+    expect({ kept: out.kept, leftovers: out.leftovers, rootRemoved: out.rootRemoved }).toEqual({ kept: [], leftovers: [], rootRemoved: false });
+    await expect(stat(join(f.lib.root, f.a.folder))).rejects.toThrow();
+    expect(await hashes(join(f.lib.root, f.b.folder))).toEqual(keepB);
+    expect(await readFile(join(f.lib.root, f.b.folder, ".DS_Store"), "utf8")).toBe("two");
+    expect(await readFile(join(dest, f.a.folder, ".DS_Store"), "utf8")).toBe("one");
+    const rest = await openLibrary(f.lib.root, mkDeps());
+    open.push(rest);
+    expect(rest.mode).toBe("read-write");
+  });
+
+  it("FR-1208 (3): a .DS_Store rewritten and a project's file changed: only the project's file is kept, and the old copy stays a library", async () => {
+    const m = await movedWithFinderFiles();
+    for (const d of m.dirs) await writeFile(join(m.lib.root, d, ".DS_Store"), "two");
+    const changed = `${m.a.folder}/project.json`;
+    await writeFile(join(m.lib.root, changed), "edited after the move");
+    const out = await deleteOldCopy(m.lib.root, m.res.confirmToken);
+    expect(out.kept).toEqual([changed]);
+    expect(out.rootRemoved).toBe(false);
+    expect((await walkFiles(m.lib.root)).sort()).toEqual(["MOVED.json", changed, "library.json"].sort());
+    expect(await readFile(join(m.lib.root, changed), "utf8")).toBe("edited after the move");
+    expect((await auditOf(m.dest, m.a.folder)).at(-1)).toMatchObject({ action: "library.old-copy-deleted", details: { filesKept: 1, rootRemoved: false } });
+    expect((await openLibrary(m.lib.root, mkDeps())).readOnlyReason).toBe("moved");
+  });
+
+  it("FR-1208 (3): a link named .DS_Store to a file outside the old copy, and a folder of that name, are kept (green before too)", async () => {
+    const m = await movedWithFinderFiles();
+    const outside = join(tmp, "outside.txt");
+    await writeFile(outside, "keep me");
+    const linked = `${m.a.folder}/.DS_Store`;
+    await rm(join(m.lib.root, linked));
+    await symlink(outside, join(m.lib.root, linked));
+    const folder = `${m.a.folder}/Sources/.DS_Store`;
+    await rm(join(m.lib.root, folder));
+    await mkdir(join(m.lib.root, folder));
+    const out = await deleteOldCopy(m.lib.root, m.res.confirmToken);
+    expect(out.kept.sort()).toEqual([linked, folder].sort());
+    expect(out.rootRemoved).toBe(false);
+    expect(await readFile(outside, "utf8")).toBe("keep me");
+    expect((await fsp.lstat(join(m.lib.root, linked))).isSymbolicLink()).toBe(true);
+    expect((await stat(join(m.lib.root, folder))).isDirectory()).toBe(true);
+    expect((await walkFiles(m.lib.root)).sort()).toEqual(["MOVED.json", "library.json", linked].sort());
+  });
+
+  it("FR-1208 (3): a file whose name only ends in .DS_Store, and one named .ds_store, changed since the move, are kept (green before too)", async () => {
+    const f = await fixture();
+    const near = [`${f.a.folder}/x.DS_Store`, `${f.b.folder}/.ds_store`];
+    for (const rel of near) await writeFile(join(f.lib.root, rel), "one");
+    const dest = join(tmp, "Dest");
+    const res = await executeMove(f.lib, dest, { deps: mkDeps(), env });
+    for (const rel of near) expect(await readFile(join(dest, rel), "utf8")).toBe("one");
+    for (const rel of near) await writeFile(join(f.lib.root, rel), "two");
+    const out = await deleteOldCopy(f.lib.root, res.confirmToken);
+    expect(out.kept.sort()).toEqual([...near].sort());
+    expect(out.rootRemoved).toBe(false);
+    for (const rel of near) expect(await readFile(join(f.lib.root, rel), "utf8")).toBe("two");
+  });
+
+  it("FR-1208 (3): a .DS_Store that came after the move is no part of it: left in place and said, as any such file (green before too)", async () => {
+    const { lib, b, res } = await moved();
+    const came = `${b.folder}/.DS_Store`;
+    await writeFile(join(lib.root, came), "new");
+    const out = await deleteOldCopy(lib.root, res.confirmToken);
+    expect(out.kept).toEqual([]);
+    expect(out.leftovers).toEqual([came]);
+    expect(out.warnings).toEqual(["1 file(s) in the old copy were not part of the move and were left in place; the old copy stays read-only until you remove them"]);
+    expect(out.rootRemoved).toBe(false);
+    expect(await readFile(join(lib.root, came), "utf8")).toBe("new");
+    expect((await walkFiles(lib.root)).sort()).toEqual(["MOVED.json", came, "library.json"].sort());
+  });
 });
 
 

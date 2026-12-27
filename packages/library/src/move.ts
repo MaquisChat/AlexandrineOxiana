@@ -2098,7 +2098,11 @@ export interface DeleteOldCopyResult {
   filesDeleted: number;
   /** Up to 50 library-relative paths in the old copy that were not part of the verified move; they and the library's identity files were kept. */
   leftovers: string[];
-  /** Library-relative files of the old copy that were kept: changed since the move, or not safely inside it. */
+  /**
+   * Library-relative files of the old copy that were kept: changed since the move, or not safely inside it. FR-1208 (3):
+   * never the Finder's own file (`.DS_Store`, `.localized`, their `._` companions) that the move verified and that is a
+   * plain file now: changed or emptied since, it is deleted with the rest.
+   */
   kept: string[];
   /** `Projects/<n>` folders moved away by an earlier move: not part of this one, left untouched. */
   movedAwayKept: string[];
@@ -2114,6 +2118,10 @@ export interface DeleteOldCopyResult {
  * hours of the move. Holds the old folder's lock while deleting (refused if
  * another device holds it). Only files verified at the destination and still
  * identical are deleted, never through a symbolic link or outside `oldRoot`.
+ * FR-1208 (3): the Finder's own files among them (`.DS_Store`, `.localized`,
+ * their `._` companions) need not be identical, only plain files still: macOS
+ * rewrites them whenever a folder is opened, and one kept would keep the folder.
+ * One that was not there at the move is, as any such file, left in place.
  * When the old folder kept excluded projects (a separate library now), only the
  * moved projects' folders are deleted there. Recorded as
  * `library.old-copy-deleted` in the destination; pass `destRepo` if it is open.
@@ -2287,7 +2295,10 @@ export async function deleteOldCopy(
         kept.push(rel);
         return;
       }
-      if (!st.isFile() || (await sha256File(p)) !== hash) {
+      // FR-1208 (3): the Finder's own file of the move's list, a plain file now, is taken for what the move verified
+      // whatever it holds (macOS rewrites it whenever its folder is opened), as the finishing of a move takes it
+      // (FR-1143). It is read all the same: one that cannot be read stops the deletion as any other file does.
+      if (!st.isFile() || ((await sha256File(p)) !== hash && !finderOwn(rel))) {
         kept.push(rel);
         return;
       }
