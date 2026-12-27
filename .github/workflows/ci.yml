@@ -24,9 +24,10 @@ jobs:
     runs-on: ubuntu-24.04
     # A healthy run takes about 82 minutes on GitHub's machines (measured on 2026-12-16, runs #529 to #531: the unit
     # tests about 28 minutes, the steps before and after them about 12, the app's end-to-end scenarios about 42); on a
-    # slow machine run #532 needed 38 minutes for the unit tests and was cut off at 100 with no test failed. A stuck run
-    # must still not run for hours.
-    timeout-minutes: 130
+    # slow machine run #532 needed 38 minutes for the unit tests and was cut off at 100 with no test failed. By
+    # 2026-12-27 the unit tests took 52 to 56 minutes and the app's scenarios 49: one run passed in 125 minutes, the
+    # next was cut off at 130 in the scenarios' last minutes with no test failed. A stuck run must still not run for hours.
+    timeout-minutes: 170
     strategy:
       fail-fast: false
       matrix:
