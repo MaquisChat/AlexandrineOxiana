@@ -8,8 +8,9 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest";
-import { LIBRARY_CLOSED_TEXT, LIBRARY_HEADER, PAGE_CAPTURE_TEXT, SCHEDULED_CHECK_TEXT, type CaptureQueueDetail, type ScheduledCheckView } from "@ao/shared";
+import { LIBRARY_CLOSED_TEXT, LIBRARY_HEADER, PAGE_CAPTURE_TEXT, RUN_BUTTONS, SCHEDULED_CHECK_TEXT, type CaptureQueueDetail, type ScheduledCheckView } from "@ao/shared";
 import { ANON_RULES, BASE, errorResponse, mockCapture, OPEN_RULES, P1, server, STRICT_RULES, type CaptureSetup } from "../test/captureService";
+import { exampleRun } from "../test/backgroundService";
 import { catalogue } from "../test/msw-tools";
 import { Capture } from "./Capture";
 
@@ -28,6 +29,8 @@ const A_PAGE = "https://example.test/a-page-for-library-a";
 const LINKS = `/projects/${P1}/capture`;
 const PAGE_RULES = OPEN_RULES.replace("[downloader]", "[downloader, page_fetch]");
 const pageBrowser = { ...catalogue()[0]!, id: "page-browser", group: "capture", installed: true, managed: true, usable: true, components: [] };
+const RUN = exampleRun({ projectId: P1, state: "paused" });
+const CUT_ACK = `/projects/${P1}/captures/cut-by-lock/acknowledge`;
 const CHECK: ScheduledCheckView = { id: "019a6f00-0000-7000-8000-000000000011", url: A_PROFILE, platform: "youtube", title: "An invented channel", every: "weekly", paused: false, running: false, nextDueAt: "2027-12-06T23:30:00Z" };
 
 const links = () => screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Links, one per line" });
@@ -46,18 +49,21 @@ interface Sent {
 /**
  * The screen on project P1 of library A, with A stated by the stream. `serve(B)` puts library B behind the service
  * without a word on the stream: its project has the same id, another name and its own rules. `sent` is every request as
- * the service received it; a refused one never reaches the mock's own handlers (`m.calls`, `m.bodies`).
+ * the service received it; a refused one never reaches the mock's own handlers (`m.calls`, `m.bodies`). `holdRefusals`
+ * keeps the refusals from then on unanswered until the promise settles.
  */
 async function setup(more: CaptureSetup = {}, rules: { a: string; b: string } = { a: STRICT_RULES, b: STRICT_RULES }) {
   let open = A;
+  let holding: Promise<void> | undefined;
   const sent: Sent[] = [];
   const governance = { [P1]: rules.a };
-  const door = http.all(`${BASE}/*`, ({ request }) => {
+  const door = http.all(`${BASE}/*`, async ({ request }) => {
     const named = request.headers.get(LIBRARY_HEADER);
     const refused = named !== null && named !== open;
     sent.push({ method: request.method, path: new URL(request.url).pathname, named, refused });
-    if (refused) return errorResponse(409, "LIBRARY_CLOSED", LIBRARY_CLOSED_TEXT, "other-library");
-    return undefined;
+    if (!refused) return undefined;
+    await holding;
+    return errorResponse(409, "LIBRARY_CLOSED", LIBRARY_CLOSED_TEXT, "other-library");
   });
   const projects = http.get(`${BASE}/projects`, () => HttpResponse.json({ projects: [{ id: P1, name: open === A ? A_PROJECT : B_PROJECT, encrypted: false, unlocked: true }] }));
   const m = mockCapture({ ...more, governance, extra: [door, projects, ...(more.extra ?? [])] });
@@ -88,7 +94,10 @@ async function setup(more: CaptureSetup = {}, rules: { a: string; b: string } = 
   await waitFor(() => expect(m.settled("GET /projects")).toBeGreaterThanOrEqual(2));
   await waitFor(() => expect(m.settled(`GET /projects/${P1}/governance`)).toBeGreaterThanOrEqual(2));
   await act(async () => {});
-  return { m, user, sent, serve, opened, of, reopened };
+  const holdRefusals = (until: Promise<void>) => {
+    holding = until;
+  };
+  return { m, user, sent, serve, opened, of, reopened, holdRefusals };
 }
 
 async function paste(user: ReturnType<typeof userEvent.setup>, link: string) {
@@ -205,6 +214,16 @@ describe("Capture screen — a request names the library on screen (FR-1198)", (
         await user.click(remove);
       },
     },
+    {
+      what: "discarding a download run",
+      more: { extra: [http.get(`${BASE}/projects/${P1}/downloads`, () => HttpResponse.json({ runs: [RUN] }))] },
+      path: `/projects/${P1}/downloads/${RUN.runId}/discard`,
+      press: async (user, serve) => {
+        const discard = await screen.findByRole("button", { name: (n) => n.startsWith(RUN_BUTTONS.discard) && n.includes(RUN.title!) });
+        serve(B);
+        await user.click(discard);
+      },
+    },
   ];
   it.each(others)("$what, after another library took the open one's place unheard: named for the library on screen, refused, and the stream is opened again", async ({ more, rules, path, press }) => {
     const { m, user, serve, opened, of, reopened } = await setup(more, { a: rules ?? STRICT_RULES, b: rules ?? STRICT_RULES });
@@ -235,6 +254,18 @@ describe("Capture screen — a request names the library on screen (FR-1198)", (
     expect(m.bodies(`POST ${SCHEDULE}`)).toEqual([]);
     await reopened(streams);
     expect(m.bodies(`POST ${SCHEDULE}`)).toEqual([]);
+  });
+
+  it("a closing seen on the stream does not take the name away: Got it, pressed after it with another library opened unheard, still names the library on screen and is refused", async () => {
+    const { m, user, serve, of } = await setup({ cutByLock: { [P1]: 2 } });
+    const got = await screen.findByRole("button", { name: "Got it" });
+    // The library closes, and this window hears it; that another is then opened it does not hear.
+    await act(async () => m.emit("library.state", { open: false }));
+    await waitFor(() => expect(captureLinks().disabled).toBe(true));
+    serve(B);
+    await user.click(got);
+    await waitFor(() => expect(of("POST", CUT_ACK)).toEqual([{ method: "POST", path: CUT_ACK, named: A, refused: true }]));
+    expect(m.calls.filter((c) => c.method === "POST" && c.path === CUT_ACK)).toEqual([]);
   });
 
   it("the stream's word of another library, and a press before the screen has shown it: the press still names the library whose links are on screen", async () => {
@@ -312,6 +343,68 @@ describe("Capture screen — a request names the library on screen (FR-1198)", (
     expect(opened()).toBeGreaterThan(streams);
     expect(opened()).toBeLessThanOrEqual(streams + 2);
     expect(links().value).toBe("");
+  });
+
+  it("a refusal that arrives when the other library is already on screen opens no further stream", async () => {
+    const hold = gate();
+    const { m, user, serve, opened, of, holdRefusals } = await setup();
+    await paste(user, A_LINK);
+    await user.type(legalBasis(), A_BASIS);
+    serve(B);
+    holdRefusals(hold.held);
+    await user.click(captureLinks());
+    await waitFor(() => expect(of("POST", LINKS)).toEqual([{ method: "POST", path: LINKS, named: A, refused: true }]));
+    // The stream tells of the other library before the refusal is answered.
+    await act(async () => m.emit("library.state", { open: true, libraryId: B }));
+    await screen.findByText(B_PROJECT);
+    await waitFor(() => expect(links().value).toBe(""));
+    const streams = opened();
+    hold.release();
+    await new Promise((r) => setTimeout(r, 400));
+    expect(opened()).toBe(streams);
+    expect(m.streams()).toBe(1);
+    expect(screen.queryByText(LIBRARY_CLOSED_TEXT)).toBeNull();
+  });
+
+  it("the client that names the library stays one and the same when the library on screen changes: the stream is not opened again for it", async () => {
+    const { m, serve, opened } = await setup();
+    // Through the first state of the stream (library A) there was one opening.
+    expect(opened()).toBe(1);
+    serve(B);
+    await act(async () => m.emit("library.state", { open: true, libraryId: B }));
+    await screen.findByText(B_PROJECT);
+    await waitFor(() => expect(captureLinks().disabled).toBe(false));
+    await new Promise((r) => setTimeout(r, 200));
+    expect(opened()).toBe(1);
+    expect(m.streams()).toBe(1);
+  });
+
+  it("Got it refused for a library that went: once the open library's project is on screen with its own reminder, the refusal's sentence is not beside it", async () => {
+    const { user, serve, opened, of, reopened } = await setup({ cutByLock: { [P1]: 2 } });
+    const got = await screen.findByRole("button", { name: "Got it" });
+    serve(B);
+    const streams = opened();
+    await user.click(got);
+    await waitFor(() => expect(of("POST", CUT_ACK)).toEqual([{ method: "POST", path: CUT_ACK, named: A, refused: true }]));
+    await reopened(streams);
+    // The mock tells the same count for the open library: its reminder and its button are there.
+    await screen.findByRole("button", { name: "Got it" });
+    expect(screen.queryByText(LIBRARY_CLOSED_TEXT)).toBeNull();
+    expect(screen.queryAllByRole("alert").map((a) => a.textContent)).toEqual([]);
+  });
+
+  it("Got it refused because the library closed under it (no other library named): the sentence stays beside the reminder when a library is opened afterwards, as before", async () => {
+    const { m, user, serve, of } = await setup({ cutByLock: { [P1]: 2 }, cutAckAnswer: () => errorResponse(409, "LIBRARY_CLOSED", LIBRARY_CLOSED_TEXT) });
+    await user.click(await screen.findByRole("button", { name: "Got it" }));
+    await waitFor(() => expect(of("POST", CUT_ACK)).toEqual([{ method: "POST", path: CUT_ACK, named: A, refused: false }]));
+    expect((await screen.findAllByRole("alert")).map((a) => a.textContent)).toEqual([LIBRARY_CLOSED_TEXT]);
+    serve(B);
+    await act(async () => m.emit("library.state", { open: false }));
+    await act(async () => m.emit("library.state", { open: true, libraryId: B }));
+    await screen.findByText(B_PROJECT);
+    await screen.findByRole("button", { name: "Got it" });
+    await waitFor(() => expect(captureLinks().disabled).toBe(false));
+    expect(screen.queryAllByRole("alert").map((a) => a.textContent)).toEqual([LIBRARY_CLOSED_TEXT]);
   });
 
   it("no read carries a library's name; after a lost stream comes back on another library, that library's queues are listed", async () => {

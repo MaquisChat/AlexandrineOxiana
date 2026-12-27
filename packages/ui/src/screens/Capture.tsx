@@ -547,12 +547,19 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
   const [cutByLock, setCutByLock] = useState(0);
   const [cutAckError, setCutAckError] = useState<string | null>(null);
   const cutAcking = useRef(false);
+  /**
+   * FR-1198: "Got it" was refused because another library than the one on screen is open. That refusal goes when the
+   * open library takes the screen (clearDraft), so it is never shown beside the other library's reminder; any other
+   * refusal stays until the next press, as before.
+   */
+  const cutAckOther = useRef(false);
   const linksRef = useRef<HTMLTextAreaElement>(null);
 
   /** "Got it": one request; the reminder goes once the service has forgotten the count. */
   const acknowledgeCut = async () => {
     if (cutAcking.current) return;
     cutAcking.current = true;
+    cutAckOther.current = false;
     setCutAckError(null);
     try {
       await api.acknowledgeCutByLock(projectId);
@@ -560,7 +567,9 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
       setCutByLock(0);
       linksRef.current?.focus(); // where the links are added again
     } catch (err) {
-      if (live.current) setCutAckError(plainError(err, "This could not be recorded."));
+      if (!live.current) return;
+      cutAckOther.current = err instanceof ApiClientError && err.code === "LIBRARY_CLOSED" && err.reason === "other-library";
+      setCutAckError(plainError(err, "This could not be recorded."));
     } finally {
       cutAcking.current = false;
     }
@@ -793,6 +802,11 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
     setAckBusy(false);
     // The earlier library's outcomes are not shown under the later one's name (as at a lock).
     setNotice(null); setFormError(null); setFormErrorFrom(undefined);
+    // FR-1198: nor "Got it"'s refusal for the library that went (only that one; see `cutAckOther`).
+    if (cutAckOther.current) {
+      cutAckOther.current = false;
+      setCutAckError(null);
+    }
   }, []);
 
   /**

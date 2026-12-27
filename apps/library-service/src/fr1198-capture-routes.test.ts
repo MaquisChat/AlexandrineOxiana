@@ -298,6 +298,64 @@ it("Capture links accepted for one library, whose rules' decision is still out w
   expect(await contents(otherPath)).toEqual(before);
 }, 60_000);
 
+/** One library with a project, and "Capture links" asked of it with the rules' decision held back. */
+async function heldAtTheDecision() {
+  const made = await call("POST", "/projects", { name: "Study", governanceYaml: rules, encryption: { enabled: false } });
+  expect(made.statusCode, made.body).toBe(200);
+  const pid: string = made.json().project.id;
+  await svc.state.idle();
+  const session = svc.state.requireSession();
+  const hold = gate();
+  let deciding = false;
+  decision.then = async () => {
+    deciding = true;
+    await hold.held;
+  };
+  const asked = call("POST", `/projects/${pid}/capture`, { urls: [YT] }, session.lib.id);
+  await until(() => deciding);
+  return { pid, session, asked, letDecide: hold.open };
+}
+
+it("Capture links whose rules' decision is still out when its library is closed and opened again at its place: the same library, so the links are accepted and captured there", async () => {
+  const worker = standIn();
+  await start(worker);
+  const { pid, session, asked, letDecide } = await heldAtTheDecision();
+  expect((await call("POST", "/libraries/close")).statusCode).toBe(200);
+  await open(path);
+  // Another session of the same library.
+  expect(svc.state.requireSession()).not.toBe(session);
+  expect(svc.state.requireSession().lib.id).toBe(session.lib.id);
+  letDecide();
+  const res = await asked;
+  expect(res.statusCode, res.body).toBe(200);
+  const queueId: string = res.json().queueId;
+  await until(() => worker.calls.length === 1);
+  worker.release();
+  await svc.state.idle();
+  expect(worker.calls.map((j) => JSON.stringify(j)).filter((j) => j.includes("aoTest00001"))).toHaveLength(1);
+  const d = (await call("GET", `/projects/${pid}/captures/${queueId}`)).json();
+  expect(d).toMatchObject({ finished: true, done: 1 });
+  expect(d.items).toMatchObject([{ status: "failed", errorCode: "TOOL_NOT_INSTALLED" }]);
+}, 60_000);
+
+it("Capture links whose rules' decision is still out when its library is closed and none is opened: refused as before (no library is open), and nothing is queued", async () => {
+  const worker = standIn();
+  await start(worker);
+  const { asked, letDecide } = await heldAtTheDecision();
+  expect((await call("POST", "/libraries/close")).statusCode).toBe(200);
+  expect(svc.state.session).toBeUndefined();
+  const events: string[] = [];
+  const off = svc.state.events.subscribe((e: { type: string }) => events.push(e.type));
+  onTestFinished(off);
+  letDecide();
+  const res = await asked;
+  expect(res.statusCode, res.body).toBe(503);
+  expect(res.json().error.code).toBe("LIBRARY_OFFLINE");
+  await svc.state.idle();
+  expect(events.filter((t) => t === "capture.progress")).toEqual([]);
+  expect(worker.calls).toEqual([]);
+}, 60_000);
+
 it("Capture links still waiting for the media helper to start when another library is opened: refused as before (the library it began with has no helper), nothing is queued or captured in the other", async () => {
   const worker = standIn({ holdStart: true });
   await start(worker);
