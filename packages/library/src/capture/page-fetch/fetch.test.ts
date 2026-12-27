@@ -31,6 +31,8 @@ describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN || process.env.AO_TEST_PAGE_LOO
     if (path === "/stuck") return res.end(article + '<img src="/slow">');
     if (path === "/replacement") return res.end(article + '<script>setTimeout(()=>location="/article",50)</script>');
     if (path === "/blank") return res.end(article + '<script>setTimeout(()=>location="about:blank",50)</script>');
+    if (path === "/window") return res.end(article + '<script>open("/next")</script>');
+    if (path === "/late-window") return res.end(article + '<script>addEventListener("load",()=>setTimeout(()=>open("/next"),50))</script>');
     if (path === "/401") res.setHeader("WWW-Authenticate", 'Basic realm="origin"');
     if (/^\/\d+$/.test(path)) res.statusCode = Number(path.slice(1));
     res.setHeader("Content-Type", "text/html");
@@ -104,6 +106,11 @@ describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN || process.env.AO_TEST_PAGE_LOO
     expect(await run(path)).toMatchObject({ finalUrl: base + final, title: "Article", status: 200, redirects, notes: [] });
   });
 
+  // FR-1182: the browser asks for the window's address before Playwright knows the window's page.
+  it.each(["/window", "/late-window"])("saves %s, which opens a second window with an address", async path => {
+    expect(await run(path)).toMatchObject({ finalUrl: base + path, title: "Article", status: 200, redirects: 0, notes: [] });
+  });
+
   // "/reload" loads itself again without end.
   it.each([["/port", "port"], ["/reload", "no-answer"],
     ["/download", "download"], ["/disconnect", "no-answer"],
@@ -119,7 +126,10 @@ describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN || process.env.AO_TEST_PAGE_LOO
     expect(result.title).toBe("Article");
   });
 
-  it("counts requests within tunnels independently of the proxy's CONNECT count", async () => {
+  it.each<[string, object]>([
+    ["parts", { isNavigationRequest: () => false }],
+    ["windows that have no page yet", { isNavigationRequest: () => true, frame() { throw Error("Frame is not available"); } }],
+  ])("counts requests within tunnels independently of the proxy's CONNECT count: %s", async (_, kind) => {
     const start = owner.startOwnedBrowser;
     const close = vi.fn();
     vi.spyOn(owner, "startOwnedBrowser").mockImplementation(async options => {
@@ -131,7 +141,7 @@ describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN || process.env.AO_TEST_PAGE_LOO
         expect(opts?.timeout).toBe(5000);
         await wait(state, opts);
         const context = browser.page.context() as unknown as EventEmitter;
-        const request = { isNavigationRequest: () => false, url: () => "https://example.invalid/" };
+        const request = { ...kind, url: () => "https://example.invalid/" };
         for (let i = 0; i < 1999; i++) context.emit("request", request);
         expect(close).not.toHaveBeenCalled();
         context.emit("request", request);

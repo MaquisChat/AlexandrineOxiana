@@ -80,6 +80,8 @@ const CODE = /^E[A-Z0-9][A-Z0-9_]{1,46}$/;
 /** One run's work folder, as work.ts names it: page-work/<service pid>-<uuid>. */
 const RUN = "[\\\\/]page-work[\\\\/][1-9]\\d{0,9}-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
 const RUN_FOLDER = new RegExp(RUN + "$");
+/** The folder, or an entry right inside it: work.ts takes these one by one before the folder (FR-999). */
+const RUN_PART = new RegExp(RUN + "(?:[\\\\/][^\\\\/]+)?$");
 const RUN_PROFILE = new RegExp("^--user-data-dir=.*" + RUN + "[\\\\/]profile$");
 /** The step of the measure of how long the service's thread was held. */
 const STEP_MS = 20;
@@ -273,10 +275,10 @@ export function makeTrace({
     });
   }
 
-  /** The launcher's removal of a run's work folder (work.ts). Any other removal goes straight through. */
+  /** The launcher's removal of a run's work folder (work.ts); of an entry in it, only a refusal is told. Any other goes straight through. */
   function wrapRmSync(real) {
     return like(real, function rmSync(...args) {
-      const from = safely(() => typeof args[0] === "string" && RUN_FOLDER.test(args[0]) ? now() : undefined);
+      const from = safely(() => typeof args[0] === "string" && RUN_PART.test(args[0]) ? now() : undefined);
       if (from === undefined) return Reflect.apply(real, this, args);
       let result;
       try {
@@ -288,7 +290,7 @@ export function makeTrace({
         });
         throw error;
       }
-      safely(() => say("work-removal", [["end", "ok"], ["ms", since(from)]]));
+      if (RUN_FOLDER.test(args[0])) safely(() => say("work-removal", [["end", "ok"], ["ms", since(from)]]));
       return result;
     });
   }

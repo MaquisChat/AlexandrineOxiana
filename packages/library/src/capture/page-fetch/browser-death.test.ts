@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { expect, it } from "vitest";
+import { momentOf } from "../../working-copies.js";
 import { pageWorkRoot, sweepPageWork } from "./work.js";
 
 // Renderers may lack the profile argument. Include the whole detached group,
@@ -51,6 +52,9 @@ it.runIf(process.env.AO_PAGE_BROWSER_BIN && process.env.AO_TEST_PAGE_LOOPBACK ==
       expect(names[0]).toMatch(new RegExp("^" + service.pid + "-"));
       const work = join(root, names[0]!);
       expect(readFileSync(join(work, "browser.pid"), "utf8")).toBe(String(leader));
+      // What a sweep knows as the app's own, also without the marker (FR-999): Chromium adds nothing beside it.
+      expect(readdirSync(work).sort()).toEqual([".ao-page-work", "browser.pid", "home", "profile", "started", "tmp"]);
+      expect(readFileSync(join(work, "started"), "utf8")).toBe(await momentOf(service.pid!));
       const unmarked = join(root, service.pid + "-" + randomUUID());
       mkdirSync(unmarked, { mode: 0o700 });
       const keep = join(unmarked, "keep");

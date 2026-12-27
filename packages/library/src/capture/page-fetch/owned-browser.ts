@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ConnectOverCDPTransport, Page } from "playwright-core";
+import { myMoment } from "../../working-copies.js";
 import { checkMac, launchArgs, TrialError, type BrowserStartFailure } from "./browser.js";
 import type { BrowserFound } from "./locate.js";
 import { installProxyAuth } from "./proxy-auth.js";
@@ -137,8 +138,9 @@ export async function startOwnedBrowser({ found, workRoot, proxy, stop, onSpawn 
   try {
     stop.throwIfAborted();
     if (process.platform === "darwin") await checkMac(found.executable, stop);
+    const moment = await myMoment();
     stop.throwIfAborted();
-    work = makeWorkFolderSync(workRoot);
+    work = makeWorkFolderSync(workRoot, moment);
     const { args, env } = switches(work, proxy);
     child = spawn(found.executable, args, {
       env, cwd: work.path, detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],

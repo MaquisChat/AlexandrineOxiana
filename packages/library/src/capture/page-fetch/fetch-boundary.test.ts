@@ -49,7 +49,7 @@ it("counts a direct connection even when no HTTP request is sent", async () => {
   expect(target.connections()).toBe(1);
 });
 
-async function fixture(part: "redirect" | "image" | "fetch" | "frame" | "WebSocket", privateAddress: boolean) {
+async function fixture(part: "redirect" | "image" | "fetch" | "frame" | "WebSocket" | "window", privateAddress: boolean) {
   const dir = mkdtempSync(join(tmpdir(), "ao-boundary-"));
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
   const check = await checkBrowserBeforeStart(dir, process.env);
@@ -60,6 +60,7 @@ async function fixture(part: "redirect" | "image" | "fetch" | "frame" | "WebSock
     image: `<img src="${url}">`,
     fetch: `<script>fetch("${url}").catch(() => {})</script>`,
     frame: `<iframe src="${url}"></iframe>`,
+    window: `<script>open("${url}")</script>`,
     WebSocket: `<script>window.socket = new WebSocket("${url.replace("http:", "ws:")}")</script>`,
   };
   const site = await origin((_req, res) => {
@@ -104,7 +105,7 @@ describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN || process.env.AO_TEST_PAGE_LOO
       .not.toMatch(/127\.0\.0\.1|source-secret|canary-secret/);
   });
 
-  it.each(["image", "fetch", "frame", "WebSocket"] as const)("refuses a private %s and keeps the article", async (part) => {
+  it.each(["image", "fetch", "frame", "WebSocket", "window"] as const)("refuses a private %s and keeps the article", async (part) => {
     const f = await fixture(part, true);
     const page = await f.run();
     await expectNoBrowserConnections(f.target);
