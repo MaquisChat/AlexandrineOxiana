@@ -38,6 +38,7 @@ import type { ServiceEvent } from "./events.js";
 import { inboxOf, inputLineHandler } from "./file-grants.js";
 import { libraryFileHandler } from "./routes/your-library.js";
 import { onInputLines, readStartupToken } from "./startup-token.js";
+import { ownTempPlace, type OwnTempPlace } from "../../../packages/library/src/working-copies-testing.js";
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
 const PASS = "correct horse battery staple";
@@ -64,6 +65,8 @@ const LINK = `https://${LIB_HOST}/login?ticket=${SESSION}&url=https://www.jstor.
 const SECRETS = [LIB_HOST, SESSION, DOI, "zorblatt-univ", "vexmoorquill"];
 
 let tmp: string;
+/** The test's own temporary place, with the app's private folder in it (decision 38 b). */
+let temp: OwnTempPlace;
 let deps: Deps;
 let logs: string;
 let svc: LibraryService | undefined;
@@ -77,6 +80,7 @@ const tickets: string[] = [];
 
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-your-library-"));
+  temp = ownTempPlace(tmp);
   deps = { ...deviceDeps(join(tmp, "config")), settleMs: 0 };
   events = [];
   requests = [];
@@ -104,6 +108,7 @@ afterEach(async () => {
   errorBodies.length = 0;
   tickets.length = 0;
   vi.useRealTimers();
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 

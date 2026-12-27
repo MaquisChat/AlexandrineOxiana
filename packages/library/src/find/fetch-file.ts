@@ -15,7 +15,8 @@
  *    `accept-encoding: identity` is asked for and an answer with any other `content-encoding` is refused: nothing
  *    is decompressed here. Only a 200 is a file.
  *  - **The file:** `<into>.part` (0600, created exclusively) in the folder of `into`, which must be
- *    `<…>/.tmp/find-<id>/` (made 0700 if missing); the SHA-256 is computed while streaming; the type is decided by
+ *    `<…>/.tmp/find-<id>/`, or (FR-826, an encrypted project) `find-<id>/` in the private folder of this computer that this
+ *    process made (working-copies.ts) (made 0700 if missing); the SHA-256 is computed while streaming; the type is decided by
  *    the complete file's bytes alone — a PDF when its first 1,024 bytes hold `%PDF-` AND `file-type` says
  *    `application/pdf`; an EPUB when `file-type` says `application/epub+zip` AND the archive opens under the R50
  *    zip limits (`openZip`) with `mimetype` as its first entry holding exactly `application/epub+zip`. Only then is
@@ -25,7 +26,8 @@
  *  - **Nothing is left behind:** on every ending that is not success (a refusal, an abort through `signal`, a time
  *    limit, the size limit, the wrong type, a write error, a throw from anything) the part file this call created is
  *    removed before the promise settles. The folder's name is in `activeTemp` while any call into it runs (counted per call); `.tmp/find-*`
- *    left by a crash is swept when the library is opened (`isStaleWorkDir`, R59's sweep).
+ *    left by a crash is swept when the library is opened (`isStaleWorkDir`, R59's sweep), and what a crash left in a
+ *    private folder at the next start (`clearWorkingCopies`).
  *  - **Politeness, across every caller in the process:** at most one download at a time per host and two in all
  *    (`slots` below, module-wide: the runner works on two entries at once and each may download).
  *
@@ -53,6 +55,7 @@ import { openZip } from "../extract/zip.js";
 import { USER_AGENT } from "../lookup/http.js";
 import { RecordedFiles } from "../lookup/recorded.js";
 import { activeTemp } from "../tmp-registry.js";
+import { privateFolders } from "../working-copies.js";
 import { FREE_COPY_MAX_BYTES, fileHostAllowed, parseFreeCopyAddress } from "./free-copy.js";
 
 /** The headers of each request must come within this. */
@@ -113,7 +116,7 @@ const DOWNLOAD_FAILURE: Record<FetchFileErrorCode, "passing" | "final"> = {
   "headers-timeout": "passing",
   deadline: "passing",
   unreachable: "passing", // the network, a connection reset
-  "write-failed": "passing", // the library's temporary folder, not the copy
+  "write-failed": "passing", // the work's temporary folder, not the copy
 };
 /** Answers that say "later": request time-out, too early, too many requests, and every 5xx. */
 const PASSING_STATUS = (s: number) => s === 408 || s === 425 || s === 429 || (s >= 500 && s <= 599);
@@ -205,18 +208,21 @@ function place(host: string, signal: AbortSignal): Promise<() => void> {
 
 // ---------------------------------------------------------------------------------------------------------------
 
-/** The folder of `into` must be `<…>/.tmp/find-<id>` and its name a plain file name (so a crash's leftover is swept). */
+/**
+ * The folder of `into` must be `find-<id>` directly in a library's `.tmp` or in a private folder THIS process made (never
+ * one that only has such a name), and its name a plain file name (so a crash's leftover is swept).
+ */
 function checkTarget(into: string): void {
   const folder = dirname(into);
   const name = basename(into);
   const ok =
     typeof into === "string" &&
     isAbsolute(into) &&
-    basename(dirname(folder)) === ".tmp" &&
+    (basename(dirname(folder)) === ".tmp" || privateFolders().includes(dirname(folder))) &&
     /^find-[A-Za-z0-9_-]{1,100}$/u.test(basename(folder)) &&
     /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$/u.test(name) &&
     !name.endsWith(".part");
-  if (!ok) throw new TypeError("fetchFile: `into` must be a plain file name directly inside a <library>/.tmp/find-<id> folder");
+  if (!ok) throw new TypeError("fetchFile: `into` must be a plain file name directly inside a find-<id> folder in <library>/.tmp or in this app's private folder");
 }
 
 async function exists(p: string): Promise<boolean> {
@@ -317,7 +323,8 @@ export const fileTypeByBytes = typeOf;
 /**
  * Downloads one free copy to `into` under the limits above. Resolves only with a complete PDF or EPUB at `into`;
  * otherwise rejects with a FetchFileError (or the signal's reason when aborted) and leaves no part file.
- * Throws TypeError (before anything is sent) when `into` is not a file name directly inside `<…>/.tmp/find-<id>/`.
+ * Throws TypeError (before anything is sent) when `into` is not a file name directly inside a `find-<id>/` folder in
+ * one of the two places (`checkTarget`).
  */
 export async function fetchFile(
   url: string,
