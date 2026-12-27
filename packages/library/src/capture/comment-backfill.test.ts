@@ -12,8 +12,9 @@ import { tinyPng } from "../../../../tests/fixtures/generate.mjs";
 import { backupProject, restoreBackup } from "../export/backup.js";
 import { DEID_GOV, PASS, PSEUDO_GOV, auditEvents, makeKit, makeProject, scratchFile, walk, type Kit } from "../export/test-kit.js";
 import { sourceTest, type SourceClock } from "../fs/source-stop.js";
-import { commentsIndexed, createIndexSink, INDEX_FILE, IndexHandle, rebuildIndex, search } from "../index/index.js";
+import { commentsIndexed, createIndexSink, getMeta, INDEX_FILE, IndexHandle, rebuildIndex, search, setMeta } from "../index/index.js";
 import * as load from "../index/load.js";
+import { giveUpLock } from "../library.js";
 import { PolicyDeniedError, ProjectLockedError, ReadOnlyLibraryError } from "../repo/errors.js";
 import * as io from "../repo/io.js";
 import { freshComments, pauseBetweenSourceFilesForTests, type SourceInputFile } from "../repo/sources.js";
@@ -71,13 +72,13 @@ async function thread(capturedAt = first, rows: unknown = ROWS, fresh = false): 
 }
 
 /** An Instagram reel as the video downloader saved it before comments were searchable: its comments entry has no mark. */
-async function reel(p: Project, files?: SourceInputFile[], tool = "yt-dlp") {
+async function reel(p: Project, files?: SourceInputFile[], tool = "yt-dlp", captureMethod: "downloader" | "manual_upload" = "downloader") {
   const sf = await kit.repo.createSource(p.id, {
     projectIds: [p.id], type: "video", title: title("Reeltitleqz"),
     creators: [], identifiers: { platform: "instagram" }, caseAttributes: {}, availability: { status: "available" },
     collectionIds: [], tagIds: [], participantIds: [],
   }, files ?? [await thread()], { provenance: {
-    captureMethod: "downloader", capturedAt: first, tool: { name: tool, version: "1" }, fileHashes: {},
+    captureMethod, capturedAt: first, tool: { name: tool, version: "1" }, fileHashes: {},
     legal: { status: "consented", basis: "test" }, identifiable: true,
   } });
   expect(kit.repo.indexErrors).toEqual([]);
@@ -106,13 +107,14 @@ async function untouched(p: Project, sf: SourceFile, audit = 0) {
 /**
  * Runs `between` after the call's verified read and before its change: the record read that precedes the change (the
  * second read of the record in a call) answers with the record as it was, and `between` happens before it returns.
+ * The third read (`nth` 3) is the one inside the change.
  */
-function afterTheRead(p: Project, sf: SourceFile, between: () => Promise<unknown>) {
+function afterTheRead(p: Project, sf: SourceFile, between: () => Promise<unknown>, nth = 2) {
   const record = recordOf(p, sf);
   const read = io.readMaybe;
   let seen = 0;
   vi.spyOn(io, "readMaybe").mockImplementation(async (path, signal) => {
-    if (path !== record || ++seen !== 2) return read(path, signal);
+    if (path !== record || ++seen !== nth) return read(path, signal);
     const old = await read(path, signal);
     await between();
     return old;
@@ -128,6 +130,7 @@ it.each([false, true])("1: one call makes the comment words of an earlier reel s
   expect(hits("Oldword")).toEqual([]);
   const bytes = await readFile(fileOf(sf));
   const listing = await walk(join(kit.lib.root, sf.source.folder));
+  kit.clock.now = new Date(kit.clock.now.getTime() + 90_000);
 
   expect(await press(p, sf)).toBe("searchable");
 
@@ -139,13 +142,20 @@ it.each([false, true])("1: one call makes the comment words of an earlier reel s
   expect(kit.repo.indexErrors).toEqual([]);
   // Only the mark and the record's last change differ.
   const after = await stored(p, sf);
+  expect(after.source.modifiedAt).not.toBe(sf.source.modifiedAt);
+  expect(new Date(after.source.modifiedAt).getTime()).toBe(kit.clock.now.getTime());
+  expect(after.source.modifiedBy).toBe("tester");
   expect({ ...after, source: { ...after.source, modifiedAt: sf.source.modifiedAt, modifiedBy: sf.source.modifiedBy },
     assets: after.assets.map(({ commentsSearchable: _m, ...a }) => a) }).toEqual(sf);
 
   // A second call changes nothing and writes no second audit entry.
   const log = await changeLog(p);
   const record = await readFile(recordOf(p, sf));
+  // The index's reading of a marked record vouches for nothing: the stamp it holds for the project stays as it is.
+  const stamps = JSON.stringify({ ...JSON.parse(getMeta(handle.db, "projectStamps")!), [p.id]: "kept as it was" });
+  setMeta(handle.db, "projectStamps", stamps);
   expect(await press(p, sf)).toBe("searchable");
+  expect(getMeta(handle.db, "projectStamps")).toBe(stamps);
   expect(await entries(p)).toHaveLength(1);
   expect(await changeLog(p)).toEqual(log);
   expect((await readFile(recordOf(p, sf))).equals(record)).toBe(true);
@@ -227,6 +237,8 @@ it("3: what is no earlier video with saved comments is \"gone\": nothing written
   expect(picture.source.provenance.captureMethod).toBe("downloader");
   expect(entryOf(picture)).toMatchObject({ kind: "platform-comments" });
 
+  // The video downloader's name on a record that was not captured by a downloader.
+  const uploaded = await reel(p, undefined, "yt-dlp", "manual_upload");
   const destroyed = await reel(p);
   await destroyRaw(kit.repo, p.id, [entryOf(destroyed).id], "tester");
   const linked = await reel(p, [{ ...(await thread()), handling: "link" }]);
@@ -237,7 +249,7 @@ it("3: what is no earlier video with saved comments is \"gone\": nothing written
   const record = recordOf(p, elsewhere);
   await writeFile(record, JSON.stringify({ ...elsewhere, source: { ...elsewhere.source, projectIds: [other.id, p.id] } }, null, 2));
 
-  for (const sf of [picture, destroyed, linked, bare, elsewhere]) {
+  for (const sf of [picture, uploaded, destroyed, linked, bare, elsewhere]) {
     const before = await stored(p, sf);
     const bytes = await readFile(recordOf(p, sf));
     const count = await events();
@@ -338,6 +350,58 @@ it.each(["same bytes", "other bytes"] as const)("5: the file is replaced between
   expect(hits("Swappedword")).toEqual([]);
   // The same bytes under a new name are the file the record means: the next call reads them anew.
   expect(await press(p, sf)).toBe(how === "same bytes" ? "searchable" : "not-searchable");
+});
+
+it("5: the file is written again in place between the read and the change (same bytes, same inode): nothing written", async () => {
+  const p = await project();
+  const sf = await reel(p);
+  const path = fileOf(sf);
+  const bytes = await readFile(path);
+  const reads = afterTheRead(p, sf, async () => {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await writeFile(path, bytes);
+  });
+  expect(await press(p, sf)).toBe("not-searchable");
+  expect(reads()).toBeGreaterThanOrEqual(2);
+  vi.restoreAllMocks();
+  await untouched(p, sf);
+  expect(await press(p, sf)).toBe("searchable");
+});
+
+it.each([
+  ["the entry has another id (same checksum, same path)", "gone"],
+  ["the record asks the project's rules another store", "not-searchable"],
+] as const)("5: inside the change %s: \"%s\", nothing written", async (what, answer) => {
+  const p = await project();
+  const sf = await reel(p);
+  const old = entryOf(sf);
+  const record = recordOf(p, sf);
+  const on = await readFile(record);
+  // The change's own read of the record answers with another record; the reads before it saw the one on disk.
+  const other = JSON.parse(on.toString("utf8")) as SourceFile;
+  if (answer === "gone") {
+    const id = old.id.slice(0, -1) + (old.id.endsWith("a") ? "b" : "a");
+    other.assets = other.assets.map((a) => (a.id === old.id ? { ...a, id } : a));
+    const { [old.id]: hash, ...rest } = other.source.provenance.fileHashes;
+    other.source.provenance.fileHashes = { ...rest, [id]: hash! };
+  } else other.source.provenance.identifiable = false;
+  const read = io.readMaybe;
+  let seen = 0;
+  vi.spyOn(io, "readMaybe").mockImplementation(async (path, signal) => {
+    if (path !== record || ++seen !== 3) return read(path, signal);
+    await read(path, signal);
+    return Buffer.from(JSON.stringify(other));
+  });
+  const log = await changeLog(p);
+  const indexed = vi.spyOn(sink, "indexSource");
+  expect(await press(p, sf)).toBe(answer);
+  expect(seen).toBe(3);
+  expect(indexed).not.toHaveBeenCalled();
+  vi.restoreAllMocks();
+  expect((await readFile(record)).equals(on)).toBe(true);
+  await untouched(p, sf);
+  expect(await changeLog(p)).toEqual(log);
+  expect(await press(p, sf)).toBe("searchable");
 });
 
 it("5: the file is replaced while the record is being written: the mark is rolled back with it", async () => {
@@ -546,6 +610,31 @@ it("10: a lock during the write ends the call as locked; the change is undone an
   expect(await entries(p)).toHaveLength(1);
 });
 
+it.each(["unmarked", "marked"] as const)("10: a lock while the index reads the comments of a video that is %s ends the call as locked, not as a video the search cannot take", async (state) => {
+  const p = await project(true);
+  const sf = await reel(p);
+  if (state === "marked") expect(await press(p, sf)).toBe("searchable");
+  const real = load.readIndexTexts;
+  let lock: Promise<void> | undefined;
+  vi.spyOn(load, "readIndexTexts").mockImplementationOnce(async (...args) => {
+    lock = kit.repo.lockProject(p.id);
+    return real(...args);
+  });
+  const job = press(p, sf).catch((e: unknown) => e);
+  expect(await job).toBeInstanceOf(ProjectLockedError);
+  expect(lock).toBeDefined();
+  await lock;
+  vi.restoreAllMocks();
+  await nothingReadable(p);
+  await kit.repo.unlockProject(p.id, PASS);
+  // The change had committed before the lock: the mark is set, once, and the words are found again.
+  expect(await marked(p, sf)).toBe(true);
+  expect(await press(p, sf)).toBe("searchable");
+  expect(await entries(p)).toHaveLength(1);
+  expect(hits("Oldword", p.id)).toHaveLength(1);
+  expect((await kit.repo.verifyAudit(p.id)).ok).toBe(true);
+});
+
 it("10: the caller's own stop ends the call before anything is written", async () => {
   const p = await project();
   const sf = await reel(p);
@@ -596,6 +685,28 @@ it("12: a read-only library is refused and nothing is written", async () => {
   const ro = await openTestRepo({ ...kit.lib, mode: "read-only", readOnlyReason: "locked-by-other-device" }, kit.ring, { clock: () => kit.clock.now, tz: "UTC", actor: "tester", scryptN: 2 ** 10 });
   await expect(makeCommentsSearchable(ro, handle, p.id, sf.source.id)).rejects.toBeInstanceOf(ReadOnlyLibraryError);
   await untouched(p, sf);
+});
+
+it.each(["opened read-only", "that lost its lock"] as const)("12: a library %s refuses a video that is marked already: the index is not written", async (how) => {
+  const p = await project();
+  const sf = await reel(p);
+  expect(await press(p, sf)).toBe("searchable");
+  const record = await readFile(recordOf(p, sf));
+  let repo = kit.repo;
+  if (how === "opened read-only") {
+    repo = await openTestRepo({ ...kit.lib, mode: "read-only", readOnlyReason: "locked-by-other-device" }, kit.ring, { clock: () => kit.clock.now, tz: "UTC", actor: "tester", scryptN: 2 ** 10, index: sink });
+  } else {
+    giveUpLock(kit.lib);
+    await expect(kit.repo.updateSource(p.id, sf.source.id, { title: title("Refusedqz") })).rejects.toBeInstanceOf(ReadOnlyLibraryError);
+  }
+  const indexed = vi.spyOn(sink, "indexSource");
+  const steps = vi.spyOn(handle, "withLiveDb");
+  await expect(makeCommentsSearchable(repo, handle, p.id, sf.source.id)).rejects.toBeInstanceOf(ReadOnlyLibraryError);
+  expect(indexed).not.toHaveBeenCalled();
+  expect(steps).not.toHaveBeenCalled();
+  vi.restoreAllMocks();
+  expect((await readFile(recordOf(p, sf))).equals(record)).toBe(true);
+  expect(await entries(p)).toHaveLength(1);
 });
 
 it.each([false, true])("13: the audit entry names the operation and the file's entry, and holds no title, name or comment word (encrypted %s)", async (encrypted) => {

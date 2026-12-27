@@ -45,6 +45,8 @@ async function one(repo: Repo, index: IndexHandle, projectId: string, sourceId: 
   const done = entry.commentsSearchable
     ? await rereadMarkedComments(repo, projectId, sourceId, signal)
     : await repo.markCommentsSearchable(projectId, sourceId, { id: entry.id, sha256: entry.sha256, path: entry.path, seen: read.seen, signal });
+  // A lock that came while the index read the record: the call ends as locked, not as a video the search cannot take.
+  signal.throwIfAborted();
   if (done === "gone") return "gone";
   if (done === "unreadable") return "not-searchable";
   if (!read.hasText) return "searchable";

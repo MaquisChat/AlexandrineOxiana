@@ -1245,8 +1245,12 @@ async function checkCommentsFile(core: RepoCore, checked: CheckedComments): Prom
       now.ctimeNs !== checked.seen.ctimeNs || now.size !== checked.seen.size) throw new CommentsChanged();
 }
 
-/** The record's comments original that an opt-in would mark, read now. No write, no audit entry. */
+/**
+ * The record's comments original that an opt-in would mark, read now. No write, no audit entry. It is the opt-in's first
+ * step, so a library that may not be written refuses here, before any file is opened.
+ */
 export async function commentsEntryToMark(core: RepoCore, projectId: string, sourceId: string): Promise<Asset | "gone" | "unreadable"> {
+  core.assertWritable();
   const st = core.state(projectId);
   core.assertUnlocked(st);
   try {
@@ -1321,9 +1325,11 @@ export async function markCommentsSearchable(
 /**
  * The index reads a marked record again, in a turn of its own: no change, no audit entry, and no stamp moves (the view
  * of a change, never finished, as a restore's). Nothing is asked of the index when the record names no marked original.
+ * The index lies in the library's folder: a library that may not be written (opened so, or its lock lost meanwhile) refuses.
  */
 export function reindexMarkedComments(core: RepoCore, projectId: string, sourceId: string, signal: AbortSignal): Promise<"read" | "gone" | "unreadable"> {
   return core.serial(async () => {
+    core.assertWritable();
     const st = core.state(projectId);
     core.assertUnlocked(st);
     signal.throwIfAborted();
