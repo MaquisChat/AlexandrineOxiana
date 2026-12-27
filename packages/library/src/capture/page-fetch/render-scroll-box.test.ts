@@ -169,6 +169,11 @@ describe.skipIf(noBrowser)("a page whose text scrolls in a box of its own", () =
     ["in the middle of a layer", `<div style="position:fixed;inset:0;display:flex;align-items:center;justify-content:center"><div role="dialog" style="width:800px;height:640px;overflow:auto;TINT">TEXT</div></div>`],
     ["in the middle of a grid", `<div style="position:fixed;inset:0;display:grid;place-items:center"><div role="dialog" style="width:800px;height:640px;overflow:auto;TINT">TEXT</div></div>`],
     ["in the middle of a grid as high as the window", `<div style="position:fixed;inset:0;overflow:auto"><div style="display:grid;place-items:center;height:800px"><div role="dialog" style="width:800px;height:640px;overflow:auto;TINT">TEXT</div></div></div>`],
+    ["in the middle of a column", `<div style="position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center"><div role="dialog" style="width:800px;height:640px;overflow:auto;TINT">TEXT</div></div>`],
+    ["half-way down, back by half its height", `<div style="position:fixed;inset:0"><div role="dialog" style="position:relative;top:50%;transform:translateY(-50%);margin:0 auto;width:800px;height:640px;overflow:auto;TINT">TEXT</div></div>`],
+    ["shifted back by half its size, the text placed below a head", `<div role="dialog" style="position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);width:800px;height:640px;TINT"><div style="height:50px;text-align:right">Title</div><div style="position:absolute;top:50px;bottom:0;left:0;right:0;overflow:auto">TEXT</div></div>`],
+    ["shifted by a property of its own, the text placed below a head", `<div role="dialog" style="position:fixed;top:50%;left:50%;translate:-50% -50%;width:800px;height:640px;TINT"><div style="height:50px;text-align:right">Title</div><div style="position:absolute;top:50px;bottom:0;left:0;right:0;overflow:auto">TEXT</div></div>`],
+    ["on an enlarged page", `<style>html{zoom:1.25}</style><div role="dialog" style="position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);width:640px;height:512px;overflow:auto;TINT">TEXT</div>`],
     ["in the middle by its margins", `<div style="position:fixed;inset:0;display:flex"><div role="dialog" style="margin:auto;width:800px;height:640px;overflow:auto;TINT">TEXT</div></div>`],
   ])("keeps a dialog in its place: %s", async (_, page) => {
     const words = Array.from({ length: 60 }, (_, i) => `<p>line-${i} ${"water ".repeat(14)}</p>`).join("");
@@ -177,6 +182,26 @@ describe.skipIf(noBrowser)("a page whose text scrolls in a box of its own", () =
     const text = (await pdfPages(pdf)).map((p) => p.items.map((item) => item.text).join(" ")).join(" ");
     expect(text.match(/water/g)).toHaveLength(840);
     expect(text).toContain("line-0 ");
+  });
+
+  it("keeps a dialog at its height when its text ends within the window", async () => {
+    const words = Array.from({ length: 20 }, (_, i) => `<p>line-${i} ${"water ".repeat(14)}</p>`).join("");
+    const { png } = await see(`<style>html,body{margin:0;height:100%}</style><div style="position:fixed;inset:0;overflow:auto"><div style="display:grid;place-items:center;height:800px"><div role="dialog" style="width:800px;height:640px;overflow:auto;background:rgb(200,220,240)">${words}</div></div></div>`);
+    expect(await colours(png!, [[300, 77], [300, 83]])).toEqual(["255,255,255", "200,220,240"]);
+  });
+
+  // What cannot be broken is not cut off by the narrower sheet: the page is printed smaller.
+  it.each([
+    ["a pane of a fixed width", "left:160px;width:960px", `<div style="width:940px">TEXT</div>`],
+    ["a table in a wide dialog shifted back by half its width", "left:50%;transform:translateX(-50%);width:900px", `<table><tr>${Array.from({ length: 9 }, (_, i) => `<td style="min-width:95px">cell-${i}</td>`).join("")}</tr></table>TEXT`],
+    ["a table in a wide dialog", "left:0;right:0;margin:0 auto;width:1000px", `<table><tr>${Array.from({ length: 9 }, (_, i) => `<td style="min-width:100px">cell-${i}</td>`).join("")}</tr></table>TEXT`],
+  ])("shows on the sheet every word of %s", async (_, pane, inner) => {
+    const words = Array.from({ length: 60 }, (_, i) => `<p>line-${i} ${"water ".repeat(13)}end-${i}</p>`).join("");
+    const { pdf } = await see(`<style>html,body{margin:0;height:100%}main{position:fixed;top:0;bottom:0;overflow:auto;${pane}}</style><main>${inner.replace("TEXT", words)}</main>`);
+    const text = (await pdfPages(pdf)).map((p) => p.items.map((item) => item.text).join(" ")).join(" ");
+    expect(text.match(/water/g)).toHaveLength(780);
+    expect(text.match(/end-\d+/g)).toHaveLength(60);
+    if (inner.includes("cell")) expect(text.match(/cell-\d/g)).toHaveLength(9);
   });
 
   it("keeps a dialog in the middle of the window at its height", async () => {
