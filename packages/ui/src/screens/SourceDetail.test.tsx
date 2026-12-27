@@ -1385,6 +1385,8 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     return {
       asked,
       change,
+      /** The record as the stand-in holds it now. */
+      record: () => rec,
       holdNextRead() {
         const g = gate();
         hold = g.held;
@@ -1615,6 +1617,119 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     expect(within(region).queryByText("Harbour Press")).not.toBeNull();
     expect(commentsOf(region)).not.toBeNull();
     expect(called.get).toBe(5);
+  });
+
+  // ---- FR-1149 (3): two changes of a source are out together, and the older one's answer can come last ----
+  /**
+   * `serveChanges`, with the answers of "Recheck" and of a confirmation held. Each change is made when its request
+   * arrives, as the service does, and its answer is the record as it was just then; the answer waits until `open()`.
+   */
+  function serveHeldChanges(hold: { confirm?: boolean } = {}) {
+    const service = serveChanges();
+    const recheck = gate();
+    const confirm = gate();
+    const asked = { rechecks: 0, confirms: 0 };
+    onTestFinished(() => {
+      recheck.open();
+      confirm.open();
+    });
+    server.use(
+      http.post(url("/projects/:id/sources/:sid/recheck"), async () => {
+        asked.rechecks++;
+        const answer = service.change({ fields: service.record().fields.map((f) => (f.field === "/title" ? { ...f, status: "conflict", reason: "The DOI resolves to a different work." } : f)) });
+        await recheck.held;
+        return answer;
+      }),
+      http.patch(url("/projects/:id/sources/:sid/fields"), async ({ request }) => {
+        asked.confirms++;
+        const { field, value } = (await request.json()) as { field: string; value: unknown };
+        const rec = service.record();
+        const answer = service.change({ source: { ...rec.source, [field.slice(1)]: value }, fields: rec.fields.map((f) => (f.field === field ? { ...f, status: "user-confirmed", checks: ["user"] } : f)) });
+        if (hold.confirm) await confirm.held;
+        return answer;
+      }),
+    );
+    return { service, recheck, confirm, asked };
+  }
+  const RECHECK = CHANGES[3]!;
+  const CONFIRM = CHANGES[4]!;
+  /** The panel on s1, read once; then "Recheck" is pressed (its answer is held) and a value is confirmed. */
+  async function recheckThenConfirm(hold: { confirm?: boolean } = {}) {
+    const held = serveHeldChanges(hold);
+    const counted = countedApi();
+    const onChanged = vi.fn();
+    const view = render(<SourceDetail {...props(counted.api)} sourceId="s1" onChanged={onChanged} />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+    await readsEnded(counted.called, counted.settled);
+    expect(counted.called.get).toBe(1);
+    RECHECK.make(region);
+    await waitFor(() => expect(held.asked.rechecks).toBe(1));
+    CONFIRM.make(region);
+    await waitFor(() => expect(held.asked.confirms).toBe(1));
+    return { ...held, ...counted, view, region, onChanged };
+  }
+
+  it("FR-1149 (3): a recheck's answer that comes after the answer of a confirmation sent later is not drawn: the value stays confirmed, and one further read brings what is shown", async () => {
+    const { service, recheck, region, called, settled, onChanged } = await recheckThenConfirm();
+    await waitFor(() => CONFIRM.shown(region));
+    expect(within(region).queryByText(/Rechecked\./), "the recheck's answer is still held").toBeNull();
+    // Something else changes in the library meanwhile: only a read made from now on can show it.
+    service.change({ source: { ...service.record().source, publisher: "Harbour Press" } });
+    recheck.open();
+    await within(region).findByText(/Rechecked\./);
+    CONFIRM.shown(region);
+    await waitFor(() => expect(called.get).toBe(2));
+    await readsEnded(called, settled);
+    CONFIRM.shown(region);
+    RECHECK.shown(region);
+    expect(within(region).queryByText("Harbour Press"), "what the further read answered is shown").not.toBeNull();
+    expect(called.get, "exactly one further read").toBe(2);
+    // The rest of the recheck's end is as ever: its note, its button, the list told.
+    expect(within(region).getByText(/Rechecked\./)).toBeTruthy();
+    expect((within(region).getByRole("button", { name: "Recheck" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(onChanged).toHaveBeenCalledTimes(2);
+  });
+
+  it("FR-1149 (3): the same two changes, answered in the order they were sent: both are drawn, and nothing is read again", async () => {
+    const { recheck, confirm, region, called, settled } = await recheckThenConfirm({ confirm: true });
+    recheck.open();
+    await waitFor(() => RECHECK.shown(region));
+    expect(within(region).queryByRole("button", { name: "Publication date: Conflict" })).not.toBeNull();
+    confirm.open();
+    await waitFor(() => CONFIRM.shown(region));
+    RECHECK.shown(region);
+    await readsEnded(called, settled);
+    expect(called.get, "no further read").toBe(1);
+  });
+
+  it("FR-1149 (3): the older answer comes after another source was opened: nothing of it is drawn and nothing is read for it", async () => {
+    const { recheck, region, called, settled, view, api, service } = await recheckThenConfirm();
+    await waitFor(() => CONFIRM.shown(region));
+    view.rerender(<SourceDetail {...props(api)} sourceId="s2" />);
+    await waitFor(() => expect(called.get).toBe(2));
+    await readsEnded(called, settled);
+    CONFIRM.shown(region);
+    const reads = service.asked.reads;
+    recheck.open();
+    await act(() => new Promise<void>((r) => setTimeout(r, 60)));
+    await readsEnded(called, settled);
+    CONFIRM.shown(region);
+    expect(within(region).queryByText(/Rechecked\./)).toBeNull();
+    expect(service.asked.reads, "nothing is read for the source left behind").toBe(reads);
+    expect(called.get).toBe(2);
+  });
+
+  it("FR-1149 (3): the older answer comes while 'Edit details' is open with a word typed: the word stays in the form", async () => {
+    const { recheck, region, called, settled } = await recheckThenConfirm();
+    await waitFor(() => CONFIRM.shown(region));
+    fireEvent.click(within(region).getByRole("button", { name: "Edit details" }));
+    fireEvent.change(within(region).getByLabelText("Title"), { target: { value: "Ethnography at Work, tides" } });
+    recheck.open();
+    await waitFor(() => expect(called.get).toBe(2));
+    await readsEnded(called, settled);
+    expect((within(region).getByLabelText("Title") as HTMLInputElement).value).toBe("Ethnography at Work, tides");
+    expect(within(region).queryByRole("button", { name: "Save" })).not.toBeNull();
   });
 
   // ---- FR-883 (a), (b): where the focus and the menu are after a real right click ----
