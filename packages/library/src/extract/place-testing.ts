@@ -107,6 +107,47 @@ export function placePhoto(place?: PlaceBlock, word = "photo"): Buffer {
   return Buffer.concat([Buffer.from("II*\0", "latin1"), u32(mainAt), pixels, block, main]);
 }
 
+/** Where the entry of `tag` stands in the directory at `at` of a built photo. */
+function entryAt(photo: Buffer, at: number, tag: number): number {
+  for (let i = at + 2; i < at + 2 + photo.readUInt16LE(at) * 12; i += 12) if (photo.readUInt16LE(i) === tag) return i;
+  throw new Error(`no entry ${tag}`);
+}
+
+/** How a file's place block can be damaged. The tool then gives a warning, and no coordinate or only one. */
+export const DAMAGES = {
+  "the count of its entries": (b: Buffer, gps: number) => b.writeUInt16LE(0xfff0, gps),
+  "the kind of its first entry": (b: Buffer, gps: number) => b.writeUInt16LE(99, gps + 2 + 2),
+  "the kind of both coordinates": (b: Buffer, gps: number) => [2, 4].forEach((tag) => b.writeUInt16LE(99, entryAt(b, gps, tag) + 2)),
+  "the size of both coordinates": (b: Buffer, gps: number) => [2, 4].forEach((tag) => b.writeUInt32LE(0x7fffffff, entryAt(b, gps, tag) + 4)),
+  "where the latitude stands, past the end": (b: Buffer, gps: number) => b.writeUInt32LE(0xffff00, entryAt(b, gps, 2) + 8),
+  "where both coordinates stand, inside the block": (b: Buffer, gps: number) => [2, 4].forEach((tag) => b.writeUInt32LE(gps + 2, entryAt(b, gps, tag) + 8)),
+  "where the block stands, past the end": (b: Buffer, _gps: number, main: number) => b.writeUInt32LE(0xffffff, entryAt(b, main, 0x8825) + 8),
+  "where the block stands, at another one": (b: Buffer, _gps: number, main: number) => b.writeUInt32LE(main, entryAt(b, main, 0x8825) + 8),
+  "the kind of the entry that names the block": (b: Buffer, _gps: number, main: number) => b.writeUInt16LE(2, entryAt(b, main, 0x8825) + 2),
+} satisfies Record<string, (photo: Buffer, gps: number, main: number) => void>;
+
+/** A photo of `placePhoto` with its place block damaged in one way. */
+export function damagedPhoto(photo: Buffer, damage: keyof typeof DAMAGES): Buffer {
+  const b = Buffer.from(photo);
+  const main = b.readUInt32LE(4);
+  DAMAGES[damage](b, b.readUInt32LE(entryAt(b, main, 0x8825) + 8), main);
+  return b;
+}
+
+/** The same photo with a fault that has nothing to do with a place: the kind of the entry of the date (it stands before the place block's). */
+export function photoWithOtherFault(photo: Buffer): Buffer {
+  const b = Buffer.from(photo);
+  b.writeUInt16LE(99, entryAt(b, b.readUInt32LE(4), 306) + 2);
+  return b;
+}
+
+/** The details of a built photo in a JPEG (with no picture in it). */
+export function asJpeg(photo: Buffer): Buffer {
+  const head = Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0, 0]);
+  head.writeUInt16BE(photo.length + 8, 4);
+  return Buffer.concat([head, Buffer.from("Exif\0\0", "latin1"), photo, Buffer.from([0xff, 0xda, 0, 2, 0xff, 0xd9])]);
+}
+
 const box = (type: string, ...parts: Buffer[]) => {
   const body = Buffer.concat(parts);
   const head = Buffer.alloc(8);

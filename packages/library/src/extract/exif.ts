@@ -202,6 +202,26 @@ async function placeUnreadIn(path: string, tags: Record<string, unknown>, placeU
   return states.has("place") || (states.has("zero") && !dropped);
 }
 
+/**
+ * The tool's warnings that say that the EXIF place block, or an entry in it, is damaged (FR-1136), such as "Bad GPS directory",
+ * "Bad GPSInfo SubDirectory start", "Suspicious GPS offset for GPSLatitude", "Error reading value for GPS entry 2, ID 0x0002
+ * GPSLatitude" and "Wrong format (string) for IFD0 0x8825 GPSInfo". A block that is named twice was read the first time.
+ */
+const PLACE_BLOCK_DAMAGED =
+  /^(?:\[minor\] )?(?:(?:Bad|Illegal|Suspicious|Ignoring) GPS(?:Info)? |(?:Bad|Error|Invalid|Wrong) .*\bfor (?:GPS |.*\bGPSInfo$)|GPS pointer references previous (?!GPS ))/iu;
+
+/**
+ * Whether the file's place block is damaged (asked when no coordinate was read): the tool then leaves out what it cannot read
+ * and only warns. A first answer has just the first of the file's warnings, so a file with another one is asked for all of
+ * them; a second reading that fails counts as damaged (fail closed).
+ */
+async function placeBlockDamaged(path: string, tags: Record<string, unknown>): Promise<boolean> {
+  if (Array.isArray(tags.warnings) && tags.warnings.some((w) => PLACE_BLOCK_DAMAGED.test(String(w)))) return true;
+  if (tags.Warning === undefined) return false;
+  const all = await readWarnings(path);
+  return !all || all.some((w) => PLACE_BLOCK_DAMAGED.test(w));
+}
+
 type ExifReader = (path: string) => Promise<unknown>;
 let readerOverride: ExifReader | undefined;
 
@@ -224,7 +244,8 @@ export async function extractExif(path: string, opts: { embedded?: boolean } = {
     if ((tags.Error != null && String(tags.Error).trim() !== "") || (Array.isArray(errors) && errors.length > 0)) return { media: { readFailed: true } };
     const media = mediaFromTags(tags);
     const { placeUnread, ...rest } = media;
-    return { media: (await placeUnreadIn(path, tags, placeUnread === true)) ? { ...rest, placeUnread: true } : rest };
+    const unread = (await placeUnreadIn(path, tags, placeUnread === true)) || (!rest.gps && !rest.locationText && (await placeBlockDamaged(path, tags)));
+    return { media: unread ? { ...rest, placeUnread: true } : rest };
   } catch {
     return { media: { readFailed: true } };
   }
@@ -273,6 +294,17 @@ async function readCoordinates(path: string): Promise<Record<string, { val?: unk
     const tags = (await exiftool().readRaw(path, { readArgs })) as unknown as Record<string, unknown>;
     if ((Array.isArray(tags.errors) && tags.errors.length > 0) || Object.keys(tags).some((k) => /(?:^|:)Error$/u.test(k))) return null;
     return Object.fromEntries(Object.entries(tags).filter(([k]) => COORDINATE_TAGS.some((t) => k.endsWith(`:${t}`)))) as Record<string, { val?: unknown; rat?: unknown }>;
+  } catch {
+    return null;
+  }
+}
+
+/** Every warning of the tool about a file, or null when it cannot be read. */
+async function readWarnings(path: string): Promise<string[] | null> {
+  try {
+    const tags = (await exiftool().readRaw(path, { readArgs: ["-G1:3:4", "-a", "-ee", "-Warning", "-Error"] })) as unknown as Record<string, unknown>;
+    if ((Array.isArray(tags.errors) && tags.errors.length > 0) || Object.keys(tags).some((k) => /(?:^|:)Error$/u.test(k))) return null;
+    return Object.entries(tags).filter(([k]) => k.endsWith(":Warning")).map(([, v]) => String(v));
   } catch {
     return null;
   }

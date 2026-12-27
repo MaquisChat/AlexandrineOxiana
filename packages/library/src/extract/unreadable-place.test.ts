@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { locationUnread, mayHaveLocation } from "../import/resolve.js";
 import { setExifReaderForTests } from "./exif.js";
 import { extractMetadata, mediaFromTags, shutdownExtractors } from "./index.js";
-import { HALF_LAT, HALF_LON, HALF_PLACE, NOTHING, placeFilm, placePhoto, type Dms, type PlaceBlock } from "./place-testing.js";
+import { DAMAGES, HALF_LAT, HALF_LON, HALF_PLACE, NOTHING, asJpeg, damagedPhoto, photoWithOtherFault, placeFilm, placePhoto, type Dms, type PlaceBlock } from "./place-testing.js";
 
 let tmp: string;
 beforeAll(async () => {
@@ -227,6 +227,77 @@ describe("files read by the real tool", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  // FR-1136 (2): of a damaged place block only a warning is left, and the tool gives only the first warning of a file.
+  describe("a damaged place block", () => {
+    const GOOD: PlaceBlock = { lat: GOOD_LAT, latRef: "N", lon: GOOD_LON, lonRef: "E" };
+    const readBytes = async (name: string, bytes: Buffer, jpeg = false) => {
+      const path = join(tmp, `${name.replace(/\W+/gu, "-")}.${jpeg ? "jpg" : "tif"}`);
+      await writeFile(path, jpeg ? asJpeg(bytes) : bytes);
+      return (await extractMetadata(path, jpeg ? "image/jpeg" : "image/tiff")).media!;
+    };
+    const kinds = Object.keys(DAMAGES) as Array<keyof typeof DAMAGES>;
+
+    it.each(kinds.flatMap((k) => [[k, false], [k, true]] as const))("%s (as a JPEG: %s): may have a place, and it could not be read", async (damage, jpeg) => {
+      const media = await readBytes(`damaged ${damage}`, damagedPhoto(placePhoto(GOOD), damage), jpeg);
+      expect(said(media)).toEqual(UNREAD);
+      expect(media.gps).toBeUndefined();
+      expect(media.device).toBe("Canon EOS-1D Mark IV"); // the other details stay
+    });
+
+    it("another warning stands before it", async () => {
+      expect(said(await readBytes("two warnings", photoWithOtherFault(damagedPhoto(placePhoto(GOOD), "the count of its entries"))))).toEqual(UNREAD);
+    });
+
+    it("a place block of nothing beside a damaged coordinate", async () => {
+      const half = Buffer.from(placePhoto({ ...GOOD, lat: NOTHING }));
+      expect(said(await readBytes("nothing and damaged", damagedPhoto(half, "where both coordinates stand, inside the block")))).toEqual(UNREAD);
+    });
+
+    it("a warning about something else: no place stays none, a good place stays one", async () => {
+      for (const [i, block] of [undefined, {}, { timeAndAltitude: true }].entries()) {
+        const bytes = photoWithOtherFault(placePhoto(block));
+        expect(said(await readBytes(`other fault ${i}`, bytes))).toEqual(NO_PLACE);
+        expect(said(await readBytes(`other fault ${i}`, bytes, true))).toEqual(NO_PLACE);
+      }
+      const media = await readBytes("other fault, good place", photoWithOtherFault(placePhoto(GOOD)));
+      expect(said(media)).toEqual(LOCATED);
+      expect(media.gps).toEqual({ lat: 51.5, lon: 13.4 });
+    });
+
+    it("a place that was read well is not marked, whatever else of the block is damaged", async () => {
+      const bytes = placePhoto({ ...GOOD, timeAndAltitude: true });
+      const at = bytes.indexOf(Buffer.from([7, 0, 5, 0])); // the entry of the time stamp
+      bytes.writeUInt16LE(99, at + 2);
+      const media = await readBytes("damaged time stamp", bytes);
+      expect(media.gps).toEqual({ lat: 51.5, lon: 13.4, alt: 120 });
+      expect(media.placeUnread).toBeUndefined();
+    });
+
+    it.each<[string, string[], object]>([
+      ["a minor warning about large lists", ["[Minor] Not decoding some large array(s). Ignore minor errors to decode"], NO_PLACE],
+      ["a minor warning about timed positions", ["[minor] Use the ExtractEmbedded option to decode timed GPS"], NO_PLACE],
+      ["the block named a second time", ["GPS pointer references previous GPS directory"], NO_PLACE],
+      ["a block of a size that cannot be", ["Illegal GPS directory size (20 entries)"], UNREAD],
+      ["a value that cannot be reached", ["Invalid offset for GPS entry 2"], UNREAD],
+    ])("%s", async (_name, warnings, expected) => {
+      setExifReaderForTests(async () => ({ Make: "Canon", errors: [], warnings }));
+      try {
+        expect(said((await extractMetadata(join(tmp, "gone.tif"), "image/tiff")).media!)).toEqual(expected);
+      } finally {
+        setExifReaderForTests(undefined);
+      }
+    });
+
+    it("the warnings of the file cannot be read again: the place counts as unread", async () => {
+      setExifReaderForTests(async () => ({ Make: "Canon", errors: [], Warning: "Bad IFD1 directory", warnings: ["Bad IFD1 directory"] }));
+      try {
+        expect(said((await extractMetadata(join(tmp, "gone.tif"), "image/tiff")).media!)).toEqual(UNREAD);
+      } finally {
+        setExifReaderForTests(undefined);
+      }
+    });
   });
 
   it("a readable place stays one", async () => {
