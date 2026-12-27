@@ -1173,6 +1173,17 @@ describe("the old copy of a move", () => {
     await second;
     expect(holder()).toBe("none");
   });
+  it("the same while that deletion is still taking the lock", async () => {
+    const { del, h, o } = await givingBack();
+    const { g, opening } = takingIt(() => del());
+    await there(g, opening);
+    h.go();
+    await o;
+    expect(holder()).toBe("dev-A");
+    g.go();
+    await opening;
+    expect(holder()).toBe("none");
+  });
   it.each([["cannot write the lock", "none"], ["finds another computer's lock", "dev-B"]])("a second deletion %s after the first has ended: %s is left there", async (_name, left) => {
     const { p, del } = await split();
     const h = holdAt(inOld(p));
@@ -1193,6 +1204,13 @@ describe("the old copy of a move", () => {
     if (left === "dev-B") lockOfB();
     go.go();
     expect([await second, holder()]).toEqual(["old-copy-in-use", left]);
+    // The refused one no longer counts: the library that stayed gives its lock back as ever.
+    w.before = undefined;
+    rmSync(lockFile(), { force: true });
+    const lib = await openLib("A");
+    expect([lib.mode, holder()]).toEqual(["read-write", "dev-A"]);
+    await lib.close();
+    expect(holder()).toBe("none");
   });
   it("a drive that gives no answer as the lock is given back is waited for: then the old folder goes", async () => {
     const { press } = await split(SOON, true);
