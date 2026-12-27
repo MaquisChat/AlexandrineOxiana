@@ -141,6 +141,44 @@ describe.skipIf(noBrowser)("a page whose text scrolls in a box of its own", () =
     if (!pane || pane.startsWith("left:250px;right")) expect(Math.round(Math.min(...pages.flatMap((p) => p.items.map((item) => item.left))))).toBe(250);
   });
 
+  // On the sheet a fixed box stands where the page puts it in a window of that width: [the page, its text from, to].
+  it.each([
+    ["beside a panel at the right", `<div style="position:relative;height:100%"><main style="position:fixed;top:0;bottom:0;left:0;right:300px">TEXT</main><aside style="position:fixed;top:0;right:0;width:300px;height:100%">panel</aside></div>`, 0, 494],
+    ["beside two lists", `<div style="position:relative;height:100%"><main style="position:fixed;top:0;bottom:0;left:580px;right:0">TEXT</main><nav style="position:fixed;top:0;left:0;width:580px;height:100%">panel</nav></div>`, 580, 794],
+    ["in the middle, narrower than the sheet", `<div style="position:relative;height:100%"><main style="position:fixed;top:0;bottom:0;left:50%;width:640px;transform:translateX(-50%)">TEXT</main></div>`, 77, 717],
+    ["where a narrow window has no list", `<style>@media(max-width:900px){nav{display:none}main{left:0!important}}</style><nav style="position:fixed;top:0;left:0;width:250px;height:100%">list</nav><div style="position:relative;height:100%"><main style="position:fixed;top:0;bottom:0;left:250px;right:0">TEXT</main></div>`, 0, 794],
+    ["wider than the sheet, in the middle by a margin", `<main style="position:fixed;top:0;bottom:0;left:50%;width:1000px;margin-left:-500px">TEXT</main>`, 0, 794],
+    ["over its right edge", `<div style="position:relative;height:100%"><main style="position:fixed;top:0;bottom:0;left:300px;width:700px">TEXT</main></div>`, 300, 794],
+    ["where a narrow window has no list, and the change slides", `<style>main{left:250px;transition:left 5s}@media(max-width:900px){nav{display:none}main{left:0}}</style><nav style="position:fixed;top:0;left:0;width:250px;height:100%">list</nav><div style="position:relative;height:100%"><main style="position:fixed;top:0;bottom:0;right:0">TEXT</main></div>`, 0, 794],
+    ["beyond the sheet", `<div style="position:relative;height:100%"><main style="position:fixed;top:0;bottom:0;left:850px;right:0">TEXT</main></div>`, 595, 794],
+  ])("puts a fixed box on the sheet as a window of that width does: %s", async (_, page, from, to) => {
+    const words = Array.from({ length: 21 }, (_, i) => `<p>line-${i} ${"water ".repeat(40)}</p>`).join("");
+    const items = (await pdfPages((await see(`<style>html,body{margin:0;height:100%}main{overflow:auto}</style>${page.replace("TEXT", words)}`)).pdf)).flatMap((p) => p.items);
+    const lines = items.filter((item) => /line|water/.test(item.text));
+    expect(lines.map((item) => item.text).join(" ").match(/water/g)).toHaveLength(840);
+    expect(Math.round(Math.min(...lines.map((item) => item.left)))).toBe(from);
+    const end = Math.max(...lines.map((item) => item.left + item.width));
+    expect(end).toBeLessThan(to + 1);
+    expect(end).toBeGreaterThan(to - 60);
+  });
+
+  // The usual dialogs over a short page: the first line stands where the window shows it, and none is lost.
+  it.each([
+    ["shifted back by half its size", `<div role="dialog" style="position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);width:800px;height:640px;overflow:auto;TINT">TEXT</div>`],
+    ["shifted by a property of its own, placed absolutely", `<div role="dialog" style="position:absolute;top:50%;left:50%;translate:-50% -50%;width:800px;height:640px;overflow:auto;TINT">TEXT</div>`],
+    ["in the middle of a layer", `<div style="position:fixed;inset:0;display:flex;align-items:center;justify-content:center"><div role="dialog" style="width:800px;height:640px;overflow:auto;TINT">TEXT</div></div>`],
+    ["in the middle of a grid", `<div style="position:fixed;inset:0;display:grid;place-items:center"><div role="dialog" style="width:800px;height:640px;overflow:auto;TINT">TEXT</div></div>`],
+    ["in the middle of a grid as high as the window", `<div style="position:fixed;inset:0;overflow:auto"><div style="display:grid;place-items:center;height:800px"><div role="dialog" style="width:800px;height:640px;overflow:auto;TINT">TEXT</div></div></div>`],
+    ["in the middle by its margins", `<div style="position:fixed;inset:0;display:flex"><div role="dialog" style="margin:auto;width:800px;height:640px;overflow:auto;TINT">TEXT</div></div>`],
+  ])("keeps a dialog in its place: %s", async (_, page) => {
+    const words = Array.from({ length: 60 }, (_, i) => `<p>line-${i} ${"water ".repeat(14)}</p>`).join("");
+    const { png, pdf } = await see(`<style>html,body{margin:0;height:100%}</style>${page.replace("TINT", "background:rgb(200,220,240)").replace("TEXT", words)}`);
+    expect(await colours(png!, [[300, 77], [300, 83], [237, 83], [243, 83]])).toEqual(["255,255,255", "200,220,240", "255,255,255", "200,220,240"]);
+    const text = (await pdfPages(pdf)).map((p) => p.items.map((item) => item.text).join(" ")).join(" ");
+    expect(text.match(/water/g)).toHaveLength(840);
+    expect(text).toContain("line-0 ");
+  });
+
   it("keeps a dialog in the middle of the window at its height", async () => {
     const { png } = await see(`<dialog style="width:600px;height:600px;padding:0;border:0;overflow:auto;background:rgb(200,220,240)">${text}</dialog><script>document.querySelector("dialog").showModal()</script>`);
     const [above, begins] = await colours(png!, [[400, 90], [400, 110]]);
