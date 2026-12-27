@@ -993,19 +993,29 @@ export function createProfileCapture(core: CaptureCore) {
       if (!isPlaylist) return code ? folderOf(code, true) : undefined;
       return sourceId ? `${code ? folderOf(code, true) : platform}-${sourceId}` : undefined;
     };
-    let profileSourceId = pseudonymize && isPlaylist ? await findProfileSource(projectId, c) : undefined;
-    // A playlist that is here already keeps its folder and its maker's code, whatever YouTube says of the maker now (another
-    // handle, or nobody).
+    /** The folders of profiles of this platform that are there, by name. */
+    const foldersThere = async () =>
+      (
+        await fsp.readdir(join(root, ...projectRel.split("/"), "profiles")).catch((err: NodeJS.ErrnoException) => {
+          if (err.code === "ENOENT") return [] as string[];
+          throw err;
+        })
+      )
+        .filter((n) => n.startsWith(`${platform}-`))
+        .sort();
+    // FR-1161: a channel's address that holds no handle (`/channel/<id>`, `/c/<name>`, `/user/<name>`) names the channel
+    // whatever its handle is today, so its own source is looked up by the address first, with and without codes; a playlist's
+    // only with codes, as before (FR-1006: without codes its folder is named after its own id).
+    let profileSourceId = (isPlaylist ? pseudonymize : c.handle === undefined) ? await findProfileSource(projectId, c) : undefined;
+    // A playlist or such a channel that is here already keeps its folder and its code (a playlist: its maker's), whatever
+    // YouTube says of the handle now (another one, another participant's, or nobody).
     let ownFolder: string | undefined;
-    if (profileSourceId) {
+    if (profileSourceId && pseudonymize) {
       const id = profileSourceId;
       const key = (await repo.getSource(projectId, id)).source.creators.map(creatorKey).find(Boolean);
       if (key) names.splice(0, 1, key);
-      const there = await fsp.readdir(join(root, ...projectRel.split("/"), "profiles")).catch((err: NodeJS.ErrnoException) => {
-        if (err.code === "ENOENT") return [];
-        throw err;
-      });
-      ownFolder = there.find((n) => n.startsWith(`${platform}-`) && n.endsWith(`-${id}`));
+      // A playlist's folder ends in the id of its source; a channel's is its code alone (`codedFolder`).
+      if (isPlaylist) ownFolder = (await foldersThere()).find((n) => n.endsWith(`-${id}`));
     }
     let code = pseudonymize ? await pseudonymCodeFor(repo, projectId, names) : undefined;
     let folderName = pseudonymize ? (ownFolder ?? codedFolder(code, profileSourceId)) : folderOf(handle ?? linkKey(c), false);
@@ -1022,6 +1032,31 @@ export function createProfileCapture(core: CaptureCore) {
       return (was.kind === "playlist") === isPlaylist && (!isPlaylist || was.canonicalUrl === c.canonicalUrl) ? r : undefined;
     };
     let record = folderName ? await readRecord(folderName) : undefined;
+    // FR-1161, without codes: the folder is named after the handle of the day it was made. When the folder under today's
+    // handle does not hold this source's record (there is none, or it is another channel's), the folder whose record names
+    // this source is the channel's: of several (a library already doubled) the one captured last, then the first by name.
+    // Nothing is renamed, joined or deleted. A run that finds its record under today's handle reads no other folder's.
+    if (profileSourceId && !pseudonymize && record?.profileSourceId !== profileSourceId) {
+      let own: { folder: string; at: string } | undefined;
+      for (const folder of await foldersThere()) {
+        if (folder === folderName) continue;
+        let r: Partial<ProfileRecord> | undefined;
+        try {
+          const text = await readProjectFile(projectId, `${projectRel}/profiles/${folder}/profile.json`);
+          r = text ? (JSON.parse(text) as Partial<ProfileRecord> | null) ?? undefined : undefined;
+        } catch {
+          continue; // not a record that can be read: it names nobody
+        }
+        if (r?.profileSourceId !== profileSourceId) continue;
+        const at = typeof r.lastCapturedAt === "string" ? r.lastCapturedAt : "";
+        if (!own || at > own.at) own = { folder, at };
+      }
+      const kept = own && (await readRecord(own.folder));
+      if (own && kept) {
+        folderName = own.folder;
+        record = kept;
+      }
+    }
     const at = new Date().toISOString();
     const batchId = newId();
     report.batchId = batchId;

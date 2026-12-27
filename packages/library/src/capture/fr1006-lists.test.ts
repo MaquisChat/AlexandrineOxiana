@@ -2,11 +2,11 @@
  * The list of a channel or profile as the real yt-dlp gives it (FR-1006), with the stand-in tools; real-downloader.test.ts
  * runs the tool itself. What a list can prove, and what it cannot (R1168, ruling 4).
  */
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import type { SourceFile } from "@ao/core";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import { IndexHandle } from "../index/db.js";
 import { createIndexSink } from "../index/sink.js";
@@ -18,6 +18,19 @@ import { WorkerClient } from "../worker-client.js";
 import { createLinkCapture, type LinkCapture } from "./link-capture.js";
 import type { ProfileCaptureOptions } from "./profile-capture.js";
 import { FAKE_TOOLS_DIR, startToolWorker, type ToolWorker } from "./testing.js";
+
+/** Every file the library read through its one reader of a file that may be missing (FR-1161: which records a run opens). */
+const reads = vi.hoisted(() => [] as string[]);
+vi.mock("../repo/io.js", async (orig) => {
+  const real = await orig<typeof import("../repo/io.js")>();
+  return {
+    ...real,
+    readMaybe: (...a: Parameters<typeof real.readMaybe>) => {
+      reads.push(a[0]);
+      return real.readMaybe(...a);
+    },
+  };
+});
 
 const GOV = "identifiability:\n  containsIdentifiable: false\nencryption:\n  atRest: optional\ncaptureMethods: [downloader]\n";
 /** Names of people never stand in a file name here (and so the project is encrypted). */
@@ -418,6 +431,161 @@ describe("the names of collections, and folders that are there already", { timeo
     const second = await run("https://www.youtube.com/channel/UCfakeProfile0000000001");
     expect([second.said, second.duplicates, second.profileSourceId]).toEqual([done, 0, first.profileSourceId]);
     expect(await collections()).toEqual(["Profile: @fakechannel"]);
+  });
+});
+
+describe("a channel saved by its lasting address keeps its folder when its handle changes (FR-1161)", { timeout: 60_000 }, () => {
+  const BY_ID = "https://www.youtube.com/channel/UCfakeProfile0000000001";
+  const collections = async () => (await repo.listCollectionsAndTags(project)).collections.map((c) => c.name).sort();
+  const coded = async () => (project = (await repo.createProject({ name: "Coded", governanceYaml: CODED_GOV, encryption: { enabled: true, passphrase: "pw" } })).project.id);
+  const dir = () => join(lib.root, repo.getProject(project).folder, "profiles");
+  const folders = async () => (await readdir(dir())).sort();
+  const inside = async (folder: string, kind: "snapshots" | "reports") => (await readdir(join(dir(), folder, kind))).length;
+  /** The folder's record, as it lies there (sealed in an encrypted project). */
+  const recordOf = async (folder: string) => {
+    const name = (await readdir(join(dir(), folder))).find((n) => n.startsWith("profile.json"))!;
+    const raw = await readFile(join(dir(), folder, name));
+    return JSON.parse((name.endsWith(".enc") ? await decryptBytes((id) => ring.get(id), raw) : raw).toString("utf8")) as { handle: string; profileSourceId: string; collectionId: string; lastCapturedAt: string; knownPosts: Record<string, unknown> };
+  };
+  const renamed = { handle: "newname" };
+
+  it("without codes: the next run goes into the first folder, the first collection and the first record", async () => {
+    await site(channel(videos(3, 2, 1)));
+    const first = await run(BY_ID);
+    expect(first.said).toEqual({ ...done, created: 3 });
+    const title = (await repo.getSource(project, first.profileSourceId!)).source.title;
+    await site(channel(videos(4, 3, 2, 1), renamed));
+    const second = await run(BY_ID);
+    expect([second.said, second.duplicates, second.profileSourceId]).toEqual([{ ...done, created: 1 }, 0, first.profileSourceId]);
+    expect([await folders(), await collections()]).toEqual([["youtube-fakechannel"], ["Profile: @fakechannel"]]);
+    const record = await recordOf("youtube-fakechannel");
+    expect([Object.keys(record.knownPosts).sort(), record.profileSourceId, record.handle]).toEqual([videos(1, 2, 3, 4).map((v) => v.id), first.profileSourceId, "@newname"]);
+    expect([await inside("youtube-fakechannel", "snapshots"), await inside("youtube-fakechannel", "reports")]).toEqual([2, 2]);
+    expect((await repo.getSource(project, first.profileSourceId!)).source.title).toEqual(title); // nothing is renamed
+  });
+
+  it("without codes: a known video that the list no longer has is marked as gone, as in any run", async () => {
+    await site(channel(videos(3, 2, 1)));
+    expect((await run(BY_ID)).said).toEqual({ ...done, created: 3 });
+    await site(channel(videos(4, 3, 1), renamed));
+    expect((await run(BY_ID)).said).toEqual({ ...done, created: 1, newlyUnavailable: 1 });
+    expect(await marked()).toEqual([video(2).id]);
+  });
+
+  it("with codes in place of names: the channel keeps its code, its folder, its collection and its record, and the run does not end for want of a code", async () => {
+    await coded();
+    await site(channel(videos(3, 2, 1)));
+    const first = await run(BY_ID);
+    expect(first.said).toEqual({ ...done, created: 3 });
+    await site(channel(videos(4, 3, 2, 1), renamed));
+    const second = await run(BY_ID);
+    expect([second.said, second.duplicates, second.profileSourceId]).toEqual([{ ...done, created: 1 }, 0, first.profileSourceId]);
+    expect([await folders(), await collections()]).toEqual([["youtube-P-001"], ["Profile: P-001"]]);
+    const record = await recordOf("youtube-P-001");
+    expect([Object.keys(record.knownPosts).sort(), record.profileSourceId]).toEqual([videos(1, 2, 3, 4).map((v) => v.id), first.profileSourceId]);
+    expect(await inside("youtube-P-001", "reports")).toBe(2);
+    const report = await newest("youtube-P-001", "reports");
+    expect(report).toContain("P-001");
+    expect(report).not.toMatch(/P-00[2-9]|newname|fakechannel/);
+  });
+
+  it.each([false, true])("the new handle is one that another channel of the project has (codes: %s): each channel keeps its own source, folder and collection, and no post of either is taken for gone", async (withCodes) => {
+    if (withCodes) await coded();
+    const [own, others] = withCodes ? ["youtube-P-001", "youtube-P-002"] : ["youtube-fakechannel", "youtube-othermaker"];
+    const other = { handle: "othermaker", displayName: "Other Maker" };
+    await site(channel(videos(3, 2, 1))); // the stand-in answers the lasting address with any channel: one at a time
+    const first = await run(BY_ID);
+    expect(first.said).toEqual({ ...done, created: 3 });
+    await site(channel(videos(13, 12, 11), other));
+    const second = await run("https://www.youtube.com/@othermaker");
+    expect(second.said).toEqual({ ...done, created: 3 });
+    expect(second.profileSourceId).not.toBe(first.profileSourceId);
+    const before = [await inside(others, "snapshots"), await inside(others, "reports"), await recordOf(others)];
+    await site(channel(videos(3, 2, 1), { handle: "othermaker" }));
+    const again = await run(BY_ID);
+    expect([again.said, again.duplicates, again.profileSourceId]).toEqual([done, 0, first.profileSourceId]);
+    expect(await folders()).toEqual([own, others]);
+    expect(await collections()).toEqual(withCodes ? ["Profile: P-001", "Profile: P-002"] : ["Profile: @fakechannel", "Profile: @othermaker"]);
+    expect([await inside(others, "snapshots"), await inside(others, "reports"), await recordOf(others)]).toEqual(before);
+    expect([await inside(own, "snapshots"), await inside(own, "reports")]).toEqual([2, 2]);
+    expect(await marked()).toEqual([]);
+  });
+
+  /** A second folder whose record names the same source, as a library doubled by this fault has it. */
+  const double = async (folder: string, from: string, lastCapturedAt: string) => {
+    const record = { ...(await recordOf(from)), lastCapturedAt };
+    const rel = `${repo.getProject(project).folder}/profiles/${folder}`;
+    await repo.mutate(project, { action: "store", store: { identifiable: false, hasLocation: false, legalBasis: "public task" } }, async (tx) => {
+      await tx.mkdir(rel);
+      await tx.writeFile(`${rel}/profile.json`, JSON.stringify(record));
+    }, { op: "test.doubled-record" });
+  };
+
+  it("without codes, several folders that name the channel (a library already doubled): the one captured last is used, on a tie the first by name, and none is joined or deleted", async () => {
+    await site(channel(videos(3, 2, 1)));
+    const first = await run(BY_ID);
+    await double("youtube-middlename", "youtube-fakechannel", "2999-01-01T00:00:00.000Z");
+    await double("youtube-aaa", "youtube-fakechannel", "2000-01-01T00:00:00.000Z");
+    await site(channel(videos(4, 3, 2, 1), renamed));
+    const second = await run(BY_ID);
+    expect([second.said, second.profileSourceId]).toEqual([{ ...done, created: 1 }, first.profileSourceId]);
+    expect(await folders()).toEqual(["youtube-aaa", "youtube-fakechannel", "youtube-middlename"]);
+    expect(await inside("youtube-middlename", "reports")).toBe(1);
+    expect(await inside("youtube-fakechannel", "reports")).toBe(1);
+    // A tie: both captured at the same moment.
+    const at = (await recordOf("youtube-middlename")).lastCapturedAt;
+    await double("youtube-aaa", "youtube-middlename", at);
+    await site(channel(videos(4, 3, 2, 1), { handle: "thirdname" }));
+    expect((await run(BY_ID)).said).toEqual(done);
+    expect(await folders()).toEqual(["youtube-aaa", "youtube-fakechannel", "youtube-middlename"]);
+    expect(await inside("youtube-aaa", "reports")).toBe(1);
+    expect(await inside("youtube-middlename", "reports")).toBe(1);
+  });
+
+  it("a record that cannot be read in another folder names nobody: the run goes on as if it were not there", async () => {
+    await site(channel(videos(3, 2, 1)));
+    const first = await run(BY_ID);
+    await mkdir(join(dir(), "youtube-broken"));
+    await writeFile(join(dir(), "youtube-broken", "profile.json"), "{ not a record");
+    await writeFile(join(dir(), "youtube-a-file"), "x");
+    await site(channel(videos(3, 2, 1), renamed));
+    const second = await run(BY_ID);
+    expect([second.said, second.profileSourceId]).toEqual([done, first.profileSourceId]);
+    expect(await inside("youtube-fakechannel", "reports")).toBe(2);
+  });
+
+  it("unchanged by FR-1161: when no folder names the channel and the folder under its new handle is another channel's, that folder's record is still taken, as before", async () => {
+    await site(channel(videos(3, 2, 1)));
+    const first = await run(BY_ID);
+    await rm(join(dir(), "youtube-fakechannel"), { recursive: true });
+    await site(channel(videos(13, 12, 11), { handle: "othermaker", displayName: "Other Maker" }));
+    const second = await run("https://www.youtube.com/@othermaker");
+    await site(channel(videos(3, 2, 1), { handle: "othermaker" }));
+    const again = await run(BY_ID);
+    expect(again.profileSourceId).toBe(second.profileSourceId);
+    expect(again.profileSourceId).not.toBe(first.profileSourceId);
+    expect(await folders()).toEqual(["youtube-othermaker"]);
+  });
+
+  it("a first run by the lasting address, and a run that finds its folder by the handle, open no other profile's record", async () => {
+    const others = ["https://www.youtube.com/@othermaker", list("PLfakeCooking01"), list("PLfakeWalks0001")];
+    const records = () => reads.filter((p) => /[\\/]profiles[\\/]/.test(p) && /profile\.json/.test(p)).map((p) => p.slice(dir().length + 1).split(/[\\/]/)[0]);
+    await site(channel(videos(13, 12, 11), { handle: "othermaker", displayName: "Other Maker" }), playlist("PLfakeCooking01", "Cooking", videos(1, 2)), playlist("PLfakeWalks0001", "Walks", videos(4, 3)));
+    for (const url of others) expect((await run(url)).said.status).toBe("completed");
+    expect(await folders()).toHaveLength(3);
+    await site(channel(videos(7, 6, 5)));
+    reads.length = 0;
+    expect((await run(BY_ID)).said).toEqual({ ...done, created: 3 });
+    expect([...new Set(records())]).toEqual(["youtube-fakechannel"]);
+    reads.length = 0;
+    expect((await run(BY_ID)).said).toEqual(done);
+    expect([...new Set(records())]).toEqual(["youtube-fakechannel"]);
+    // Only a run that does not find its folder by the handle looks through the others.
+    await site(channel(videos(7, 6, 5), renamed));
+    reads.length = 0;
+    expect((await run(BY_ID)).said).toEqual(done);
+    expect(new Set(records()).size).toBeGreaterThan(1);
+    expect(await folders()).toHaveLength(4);
   });
 });
 
