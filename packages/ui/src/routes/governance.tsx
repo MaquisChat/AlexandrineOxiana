@@ -98,7 +98,7 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
   // FR-1198: the library the list last taken came from (as its answer said), and how often that has become another one.
   const [listOf, setListOf] = useState<{ from: string | undefined; turn: number }>({ from: undefined, turn: 0 });
   /** The same library, and the page shown, as of the last render: read when a refusal arrives. */
-  const shown = useRef<{ listFrom: string | undefined; path: string }>({ listFrom: undefined, path: "" });
+  const shown = useRef<{ listFrom: string | undefined; path: string; listed: boolean }>({ listFrom: undefined, path: "", listed: false });
   // The last explicit identity, null while closed, undefined before the service identifies it.
   const libraryId = useRef<string | null | undefined>(undefined);
   const [libraryIdentityPending, setLibraryIdentityPending] = useState(true);
@@ -156,7 +156,12 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
             const locked = libraryFolderOf((e.data as { libraryFolder?: unknown } | null)?.libraryFolder)?.projectsLocked;
             const state = e.type === "library.state" ? (e.data as LibraryState | null) : null;
             const changed = typeof state?.libraryId === "string" && libraryId.current !== undefined && libraryId.current !== state.libraryId;
-            const reset = state?.open === false || changed;
+            // FR-1198: on Fieldwork, a list that is shown and already came from the library this state names (a refusal or
+            // a reread brought it before the stream said so) has made the screen that library's fresh one: the identity is
+            // taken, and nothing is reset a second time (what was typed since stays). Fieldwork only: the Governance form
+            // is not made anew by a list, so there every change of identity resets as before.
+            const already = changed && shown.current.path === PATHS.fieldwork && shown.current.listed && shown.current.listFrom === state.libraryId;
+            const reset = state?.open === false || (changed && !already);
             const apply = () => {
               if (reset) {
                 setLibraryIdentityPending(true);
@@ -364,7 +369,7 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
     return mine.unchanged;
   }, [client, firstReadMs]);
 
-  shown.current = { listFrom: listOf.from, path };
+  shown.current = { listFrom: listOf.from, path, listed: !!projects };
   /**
    * FR-1198: the service refused a request of Fieldwork or the Audit log that named `named`, because another library is
    * open. When that is the library whose list is still shown, and one of those two pages is the one shown, the page

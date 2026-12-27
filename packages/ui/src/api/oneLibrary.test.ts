@@ -139,6 +139,17 @@ describe("namingLibrary (FR-1198)", () => {
     expect(sent.map((s) => s.library)).toEqual([null, "lib-a", null, "lib-b"]);
   });
 
+  it("a library the caller names itself is sent as given, and its refusal is the caller's own", async () => {
+    const refused = vi.fn();
+    const { sent, client } = service((s) => (s.library === "lib-z" ? refusal() : undefined));
+    const api = namingLibrary(client, { library: () => "lib-a", refused });
+    await expect(api.request("GET", "/projects/p1/participants", { library: "lib-z" })).rejects.toMatchObject(CLOSED);
+    await expect(drain(api.ndjson("POST", "/libraries/rebuild-index", { library: "lib-z" }))).rejects.toMatchObject(CLOSED);
+    await expect(api.bytes("/projects/p1/x", { library: "lib-z" })).rejects.toMatchObject(CLOSED);
+    expect(sent.map((s) => s.library)).toEqual(["lib-z", "lib-z", "lib-z"]);
+    expect(refused).not.toHaveBeenCalled();
+  });
+
   it("`reads: false` leaves GET requests and file reads unnamed; changes are named", async () => {
     const { sent, client } = service();
     const named = namingLibrary(client, { library: () => "lib-a", reads: false });

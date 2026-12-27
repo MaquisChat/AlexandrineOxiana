@@ -46,6 +46,8 @@ interface Options {
   afterList?: (n: number) => void;
   /** Holds the withdrawal until released. */
   withdrawal?: Promise<void>;
+  /** The reads of the list, by their number, that are answered without the library's name (as an older service answers). */
+  unnamedLists?: number[];
 }
 
 function openPage(o: Options) {
@@ -82,7 +84,7 @@ function openPage(o: Options) {
       if (refused) return refused;
       // The list and the refusals follow the same library, as in the service (one session answers both).
       const from = svc.open;
-      const answer = HttpResponse.json({ projects: [{ id: "p1", name: HOLDS[from].project, encrypted: false, unlocked: true }], ...(o.older ? {} : { libraryId: from }) });
+      const answer = HttpResponse.json({ projects: [{ id: "p1", name: HOLDS[from].project, encrypted: false, unlocked: true }], ...(o.older || o.unnamedLists?.includes(n) ? {} : { libraryId: from }) });
       o.afterList?.(n);
       return answer;
     }),
@@ -236,6 +238,74 @@ describe("Fieldwork names the library its list of projects came from (FR-1198)",
     expect(screen.queryByText(closedText)).toBeNull();
   });
 
+  it("after a refusal has put the page on the open library, the stream's late word of that library takes nothing typed away and reads no record again", async () => {
+    const { svc, named, push } = openPage({ at: "/fieldwork?project=p1" });
+    await withdrawButton("lib-a");
+    svc.open = "lib-b";
+    await askToWithdraw("A reason typed for library A");
+    await showsB("fieldwork");
+    fireEvent.change(screen.getByLabelText("Place"), { target: { value: "A place typed for library B" } });
+    fireEvent.click(await withdrawButton("lib-b"));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: "A reason typed for library B" } });
+    const reads = named("/projects/p1/participants").length;
+    // The stream only now says what the page already shows.
+    push({ open: true, libraryId: "lib-b", mode: "read-write" });
+    await settle(300);
+    expect((screen.getByLabelText("Place") as HTMLInputElement).value).toBe("A place typed for library B");
+    expect(within(screen.getByRole("dialog")).getByRole("textbox")).toBe(within(dialog).getByRole("textbox"));
+    expect((within(dialog).getByRole("textbox") as HTMLTextAreaElement).value).toBe("A reason typed for library B");
+    expect(named("/projects/p1/participants")).toHaveLength(reads);
+    expect(pickerNames()).toEqual([HOLDS["lib-b"].project]);
+    // The screen goes on working in the open library, and a later change of library is still followed.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw consent" }));
+    await waitFor(() => expect(svc.withdrawn.map((w) => w.library)).toEqual(["lib-a", "lib-b"]));
+    svc.open = "lib-a";
+    push({ open: true, libraryId: "lib-a", mode: "read-write" });
+    await waitFor(() => expect(pickerNames()).toEqual([HOLDS["lib-a"].project]));
+    await withdrawButton("lib-a");
+    expect((screen.getByLabelText("Place") as HTMLInputElement).value).toBe("");
+    expect(named("/projects/p1/participants").at(-1)).toBe("lib-a");
+  });
+
+  it("a list read again while the screen stays (no refusal, no word of a change) that comes from another library gives a fresh screen that names that library", async () => {
+    const { svc, named, push } = openPage({ at: "/fieldwork?project=p1" });
+    await withdrawButton("lib-a");
+    await waitFor(() => expect(named("/projects")).toEqual([null]));
+    fireEvent.change(screen.getByLabelText("Place"), { target: { value: "A place typed for library A" } });
+    svc.open = "lib-b";
+    // The stream's opening state, then a state of the same library (as when its mode is told again): the list is read again.
+    push({ open: true, libraryId: "lib-a", mode: "read-write" });
+    push({ open: true, libraryId: "lib-a", mode: "read-write" });
+    await showsB("fieldwork");
+    expect((screen.getByLabelText("Place") as HTMLInputElement).value).toBe("");
+    await settle();
+    expect(svc.listReads).toBe(2);
+    expect(named("/projects/p1/participants").at(-1)).toBe("lib-b");
+    expect(screen.queryByText(closedText)).toBeNull();
+  });
+
+  it("a list that names no library, after one that did, leaves the screen and its library as they are", async () => {
+    const { svc, named, push } = openPage({ at: "/fieldwork?project=p1", unnamedLists: [2] });
+    await withdrawButton("lib-a");
+    await waitFor(() => expect(named("/projects")).toEqual([null]));
+    fireEvent.change(screen.getByLabelText("Place"), { target: { value: "A place typed for library A" } });
+    const reads = named("/projects/p1/participants").length;
+    push({ open: true, libraryId: "lib-a", mode: "read-write" });
+    push({ open: true, libraryId: "lib-a", mode: "read-write" });
+    await waitFor(() => expect(svc.listReads).toBe(2));
+    await settle();
+    expect((screen.getByLabelText("Place") as HTMLInputElement).value).toBe("A place typed for library A");
+    expect(named("/projects/p1/participants")).toHaveLength(reads);
+    await askToWithdraw("An invented reason");
+    await waitFor(() => expect(svc.withdrawn.map((w) => w.library)).toEqual(["lib-a"]));
+    // The page still knows whose list it shows: a refusal for that library starts it again.
+    svc.open = "lib-b";
+    fireEvent.click(await withdrawButton("lib-a"));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Withdraw consent" }));
+    await showsB("fieldwork");
+  });
+
   it("the page was changed to Governance before the refusal came: that screen is not reset", async () => {
     const held = gate();
     const { svc } = openPage({ at: "/fieldwork?project=p1", withdrawal: held.promise });
@@ -251,6 +321,21 @@ describe("Fieldwork names the library its list of projects came from (FR-1198)",
     expect(svc.listReads).toBe(lists);
     expect(screen.getByRole("button", { name: "Save changes" })).toBe(save);
     expect(pickerNames()).toEqual([HOLDS["lib-a"].project]);
+  });
+
+  it("the Governance form is still made anew by the stream's word of another library, also when the list shown already came from it", async () => {
+    const { svc, push } = openPage({ at: "/governance?project=p1" });
+    const save = await screen.findByRole("button", { name: "Save changes" });
+    svc.open = "lib-b";
+    push({ open: true, libraryId: "lib-a", mode: "read-write" });
+    push({ open: true, libraryId: "lib-a", mode: "read-write" });
+    // The list read again is the other library's; the form is not made anew by a list.
+    await waitFor(() => expect(pickerNames()).toEqual([HOLDS["lib-b"].project]));
+    expect(screen.getByRole("button", { name: "Save changes" })).toBe(save);
+    const lists = svc.listReads;
+    push({ open: true, libraryId: "lib-b", mode: "read-write" });
+    await waitFor(() => expect(svc.listReads).toBeGreaterThan(lists));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save changes" })).not.toBe(save));
   });
 
   it("an older service, whose list names no library: no request names one, and everything is as before", async () => {
