@@ -16,7 +16,7 @@
  * Typed methods exist for what the UI uses so far (appearance); later screens add theirs on top of
  * `request()` (Tasks 33+).
  */
-import { DOCUMENT_RANGE_MAX_BYTES, isCredentialQueryKey, isMediaTicketPath, type ServiceErrorCode } from "@ao/shared";
+import { DOCUMENT_RANGE_MAX_BYTES, LIBRARY_HEADER, isCredentialQueryKey, isMediaTicketPath, type ServiceErrorCode } from "@ao/shared";
 import type { AppearancePatch, AppearanceSettings } from "../theme/appearance";
 
 /** The codes the service answers with: its own list, declared once in @ao/shared (Task 47). */
@@ -55,7 +55,26 @@ export interface RequestOptions {
   query?: Record<string, string | number | boolean | undefined>;
   body?: unknown;
   signal?: AbortSignal;
+  /**
+   * FR-1198: the id of the library the request was made for, sent in the header LIBRARY_HEADER; the service refuses the
+   * request when another library is open (409 LIBRARY_CLOSED, reason `other-library`). Sent only when `libraryToName`
+   * accepts it; anything else counts as none.
+   */
+  library?: string;
 }
+
+/**
+ * FR-1198: the library's id as it may be sent in a header, or undefined: a text of 1 to 64 visible ASCII characters.
+ * (A header with other characters makes `fetch` fail, which would be told as "could not be reached".)
+ */
+export function libraryToName(library: unknown): string | undefined {
+  return typeof library === "string" && /^[\x21-\x7e]{1,64}$/.test(library) ? library : undefined;
+}
+/** The header that names `library`, when it may be sent. */
+const naming = (library: unknown): Record<string, string> => {
+  const id = libraryToName(library);
+  return id === undefined ? {} : { [LIBRARY_HEADER]: id };
+};
 
 export interface ApiClient {
   /** Any route; `path` starts with "/". Prefer the typed methods. */
@@ -89,9 +108,9 @@ export interface ApiClient {
    * A file's content (GET), e.g. a picture for a `blob:` address (R135 1) or a font file (R100):
    * the token in the Authorization header as always, the body as a Blob of the type the service
    * sent. An answer larger than `maxBytes` is refused (PAYLOAD_TOO_LARGE). Same path rules as
-   * request(); a bad path throws before anything is sent.
+   * request(); a bad path throws before anything is sent. `library` (FR-1198): as RequestOptions'.
    */
-  bytes(path: string, opts?: { signal?: AbortSignal; maxBytes?: number }): Promise<Blob>;
+  bytes(path: string, opts?: { signal?: AbortSignal; maxBytes?: number; library?: string }): Promise<Blob>;
   /**
    * Bytes `start` to `end` (inclusive) of a stored file, e.g. a PDF for the reader (Task R5): one
    * GET with `Range: bytes=start-end` and the token in the Authorization header (never a media
@@ -318,7 +337,7 @@ export function createClient(baseUrl: string, token: string, opts: ClientOptions
   }
 
   async function send<T>(method: Method, url: string, o: RequestOptions): Promise<T> {
-    const headers: Record<string, string> = { ...auth, Accept: "application/json" };
+    const headers: Record<string, string> = { ...auth, Accept: "application/json", ...naming(o.library) };
     const init: RequestInit = { method, headers };
     if (o.body !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -353,7 +372,7 @@ export function createClient(baseUrl: string, token: string, opts: ClientOptions
    */
   async function* ndjson<T>(method: Method, path: string, o: NdjsonOptions = {}): AsyncGenerator<T, void, undefined> {
     const url = urlFor(path, o.query);
-    const headers: Record<string, string> = { ...auth, Accept: "application/x-ndjson" };
+    const headers: Record<string, string> = { ...auth, Accept: "application/x-ndjson", ...naming(o.library) };
     const init: RequestInit = { method, headers };
     if (o.body !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -512,11 +531,11 @@ export function createClient(baseUrl: string, token: string, opts: ClientOptions
     return `${base}${ticketPath}`;
   }
 
-  function bytes(path: string, o: { signal?: AbortSignal; maxBytes?: number } = {}): Promise<Blob> {
+  function bytes(path: string, o: { signal?: AbortSignal; maxBytes?: number; library?: string } = {}): Promise<Blob> {
     const url = urlFor(path); // throws synchronously on a bad path or a credential in the URL
     const tooLarge = () => new ApiClientError(0, { code: "PAYLOAD_TOO_LARGE", message: "The file is too large to show here." });
     return (async () => {
-      const init: RequestInit = { method: "GET", headers: { ...auth, Accept: "*/*" } };
+      const init: RequestInit = { method: "GET", headers: { ...auth, Accept: "*/*", ...naming(o.library) } };
       if (o.signal) init.signal = o.signal;
       let res: Response;
       try {

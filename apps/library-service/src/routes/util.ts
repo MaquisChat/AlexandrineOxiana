@@ -96,7 +96,9 @@ export function intParam(v: string | undefined, name: string, min: number, max: 
 /**
  * The library a request of the Governance page was made for: of the rules (R1088), a destruction (FR-839), or the time
  * zone, the approval documents, a backup and the certificates (FR-1013). The open one may since have become another
- * library holding a copy of the same project. Absent only when the key is not there at all; given, it must be one
+ * library holding a copy of the same project. Any request may also name its library in the header LIBRARY_HEADER
+ * (FR-1198): server.ts compares that one here, before the handler runs (Fieldwork, the attention marks and the audit
+ * logs name theirs so). Absent only when the key is not there at all; given, it must be one
  * non-empty text, so that a `null`, an empty or a repeated query value never passes as "no library named" (so a read
  * passes the raw query, never `queryOf`). Compared with the session the handler goes on to use, taken in the same step,
  * before anything of that library is read.

@@ -131,7 +131,9 @@ export function registerProjects(app: FastifyInstance, ctx: Ctx): void {
         ),
       };
     }
-    return { projects: await Promise.all(projects.map((p) => projectView(s.repo, p))) };
+    // FR-1198: the desktop app's list says whose it is (the session taken at the handler's start), so that a screen
+    // opened from it can name that library in its requests.
+    return { projects: await Promise.all(projects.map((p) => projectView(s.repo, p))), libraryId: s.lib.id };
   });
 
   app.post("/projects", async (req, reply) => {
