@@ -48,7 +48,7 @@ import { addKnownPath, registerLibrary } from "./registry.js";
 import { PathEscapeError } from "./repo/errors.js";
 import { assertContained } from "./repo/io.js";
 import { AnchorStore } from "./repo/audit-store.js";
-import { holdsLock, newAttentionId, projectFolderOf, reasonOf, writeAttention, writeOutbox, type UnrecordedAudit } from "./repo/attention.js";
+import { carryOutbox, holdsLock, newAttentionId, outboxTakes, projectFolderOf, projectFolders, reasonOf, writeAttention, writeOutbox, type UnrecordedAudit } from "./repo/attention.js";
 import { KEPT_WARNINGS_FILE, readKeptWarnings } from "./repo/kept-warnings.js";
 import { openRepo, openRepoForMove, recordOrMark, recoveryPendingProjects, repoLibrary, type Repo } from "./repo/repo.js";
 import { parseProjectJson } from "./repo/state.js";
@@ -1749,10 +1749,16 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
     // that one file (it fails closed).
     if (ctx.source && resolve(ctx.source.root) === oldRoot) await ctx.source.close({ beforeRelease: () => ctx.index?.close() });
   });
+  const stayed = rec.split ? await whereStayed(oldRoot, j) : [];
   await step("audit-split", async () => {
     const details = { moveId: sw.moveId, fromHint: sw.details.fromHint, toHint: sw.details.toHint, projectsMoved: sw.movedProjectIds, projectsRemaining: sw.excludedProjectIds };
-    await auditIn(oldRoot, deps, ctx, sw.excludedProjectIds, "library.split", details, warnings, { expectId: sw.remainingLibraryId! });
+    for (const at of stayed) await auditIn(oldRoot, deps, ctx, at.projectIds, "library.split", details, warnings, { expectId: at.libraryId });
   });
+  // FR-1105 (4): what waits on this computer for the projects that stayed goes to the number of the library they are in now.
+  // After the step above, whose opening of the old library would record it and tell nobody; and while the journal is here:
+  // until it is gone no opening of the new place writes such an entry off as a missing project's. No step of its own: it
+  // runs again whenever the switch does, and finds nothing more to do.
+  for (const at of stayed) await carryOutbox(deps.appConfigDir, j.libraryId, at.libraryId, at.projectIds);
   await step("audit-move", () =>
     auditIn(dest, deps, { ...ctx, repo: ctx.destRepo }, sw.movedProjectIds, "library.move", sw.details, warnings, { expectId: j.libraryId, ignoreMoveJournal: true }),
   );
@@ -1777,6 +1783,51 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
     projectsMovedAway: sw.projectsMovedAway ?? [],
     warnings,
   };
+}
+
+/**
+ * FR-1150: which library holds each project that stayed in this split now, as groups by the library's number: the old
+ * place's new number, unless the old place was split again before this split was finished. Then the number this split
+ * gave went to that later split's new place, with the projects it took, and what stayed goes by the number the old place
+ * has now. A project taken by a split after that one is under the number its mark names.
+ *
+ * What the old folder says (it may be shared) only chooses the address an entry waits under. A library there that does
+ * not come from this split counts for nothing: all go by the number this split gave.
+ */
+async function whereStayed(oldRoot: string, j: Journal): Promise<Array<{ libraryId: string; projectIds: string[] }>> {
+  const sw = j.switch!;
+  const given = sw.remainingLibraryId!;
+  const all = [{ libraryId: given, projectIds: sw.excludedProjectIds }];
+  let meta: Partial<LibraryJson> | null;
+  try {
+    meta = JSON.parse(await fsp.readFile(join(oldRoot, "library.json"), "utf8")) as Partial<LibraryJson> | null;
+  } catch {
+    return all;
+  }
+  const present = meta?.libraryId;
+  if (typeof present !== "string" || present === given || !outboxTakes(present)) return all;
+  // `splitFrom` names the split before only; `movedAway` keeps what every earlier one took (FR-1138), this one's too.
+  const listed = Array.isArray(meta!.movedAway) ? meta!.movedAway : [];
+  const ours = [...sw.movedFolders.map((f) => ({ folder: f.slice("Projects/".length) })), ...sw.movedProjectIds.map((project) => ({ project }))];
+  if (meta!.splitFrom !== given && !ours.some((by) => listed.includes(movedAwayKey(j.libraryId, by)))) return all;
+  const folders = await projectFolders(oldRoot);
+  const groups = new Map<string, string[]>();
+  for (const id of sw.excludedProjectIds) {
+    const folder = folders.get(id);
+    let at = given;
+    if (folder !== undefined && !(await projectMovedAway(oldRoot, basename(folder)))) at = present;
+    else if (folder !== undefined) {
+      // Left behind by a later split: never put with the present library, or a note could be written into that outdated copy.
+      const mark = await fsp
+        .readFile(join(oldRoot, ...folder.split("/"), MOVED_MARKER), "utf8")
+        .then((t) => JSON.parse(t) as { libraryId?: unknown } | null)
+        .catch(() => null);
+      const named = mark?.libraryId;
+      if (typeof named === "string" && named !== present && named !== j.libraryId && outboxTakes(named)) at = named;
+    }
+    groups.set(at, [...(groups.get(at) ?? []), id]);
+  }
+  return [...groups].map(([libraryId, projectIds]) => ({ libraryId, projectIds }));
 }
 
 /**

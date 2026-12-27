@@ -34,7 +34,8 @@
  * for (or whose project folder cannot take it) is written to
  * `<appConfigDir>/attention-outbox/<libraryId>/<id>.json`, shown on this device (`audit-waiting`), and
  * delivered on this device's next writable open of that library: settled directly when the project
- * can be settled, else moved into the project's folder; the outbox file goes only after that.
+ * can be settled, else moved into the project's folder; the outbox file goes only after that. A split
+ * carries the entries of the projects that stay to their library's new number (`carryOutbox`, FR-1105).
  */
 import { createHash, randomBytes } from "node:crypto";
 import * as fsp from "node:fs/promises";
@@ -309,6 +310,25 @@ async function removeOutbox(appConfigDir: string, libraryId: string, id: string)
   await fsp.unlink(join(outboxDir(appConfigDir, libraryId), `${id}.json`)).catch((err: NodeJS.ErrnoException) => {
     if (err.code !== "ENOENT") throw err;
   });
+}
+
+/** Whether entries can be kept under this library number at all. */
+export const outboxTakes = (libraryId: string): boolean => ID.test(libraryId);
+
+/**
+ * Package-internal (library move, FR-1105 (4)): this device's waiting marks for the projects `projectIds` go from the
+ * library `from` to the library `to`, which holds those projects now. The record stays as it is, its id too, so it is
+ * recorded once however often this runs. Each is written at its new address before it goes from the old one; a write
+ * that fails throws and removes nothing. An unreadable entry stays where it is.
+ */
+export async function carryOutbox(appConfigDir: string, from: string, to: string, projectIds: string[]): Promise<void> {
+  if (from === to || projectIds.length === 0) return;
+  for (const e of await readOutbox(appConfigDir, from)) {
+    if (!projectIds.includes(e.projectId)) continue;
+    await writeOutbox(appConfigDir, to, e.projectId, e.record);
+    crashPoint("outbox-moved");
+    await removeOutbox(appConfigDir, from, e.record.id);
+  }
 }
 
 // ---- library helpers ------------------------------------------------------------------------------

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { createLibrary, openLibrary, type Library } from "../library.js";
-import { attentionSeams, newAttentionId, readOutbox, reasonOf, writeAttention, writeOutbox, type UnrecordedAudit } from "./attention.js";
+import { attentionSeams, carryOutbox, newAttentionId, readOutbox, reasonOf, writeAttention, writeOutbox, type UnrecordedAudit } from "./attention.js";
 import { NotFoundError, PolicyDeniedError } from "./errors.js";
 import { openRepo, projectWarnings, recordOrMark, type Repo } from "./repo.js";
 import { SimulatedCrash, openTestRepo, seams } from "./testing.js";
@@ -390,6 +390,45 @@ describe("R154 e: the device-local outbox", () => {
     await writeOutbox(join(tmp, "config"), lib.id, pid, { ...unrecorded(), action: "key.unlock" });
     await reopen();
     expect((await events()).some((e) => e.action === "key.unlock" && e.device === "dev-B")).toBe(false);
+  });
+});
+
+describe("FR-1105 (4): entries carried to another library's number", () => {
+  const config = () => join(tmp, "config");
+  const kept = async (id: string) => (await readOutbox(config(), id)).map((e) => [e.projectId, e.record]);
+
+  it("takes the named projects' entries only, unchanged, and leaves a file it cannot read where it is", async () => {
+    const [one, two, other] = [unrecorded(), unrecorded({ state: "intent" }), unrecorded()];
+    await writeOutbox(config(), "L", "p1", one);
+    await writeOutbox(config(), "L", "p2", two);
+    await writeOutbox(config(), "L", "p3", other);
+    const torn = `${newAttentionId()}.json`;
+    await writeFile(join(config(), "attention-outbox", "L", torn), "{ torn");
+    await carryOutbox(config(), "L", "R", ["p1", "p2"]);
+    expect(await kept("L")).toEqual([["p3", other]]);
+    expect(await kept("R")).toEqual([["p1", one], ["p2", two]].sort((a, b) => ((a[1] as UnrecordedAudit).id < (b[1] as UnrecordedAudit).id ? -1 : 1)));
+    expect(await readdir(join(config(), "attention-outbox", "L"))).toContain(torn);
+    // Again: nothing more to do.
+    await carryOutbox(config(), "L", "R", ["p1", "p2"]);
+    expect(await kept("R")).toHaveLength(2);
+  });
+
+  it("does nothing between one number and itself, for no project, or when nothing waits", async () => {
+    const rec = unrecorded();
+    await writeOutbox(config(), "L", "p1", rec);
+    await carryOutbox(config(), "L", "L", ["p1"]);
+    await carryOutbox(config(), "L", "R", []);
+    await carryOutbox(config(), "none", "R", ["p1"]);
+    expect(await kept("L")).toEqual([["p1", rec]]);
+    expect(await readdir(join(config(), "attention-outbox"))).toEqual(["L"]);
+  });
+
+  it("an entry that cannot be written at its new address stays at the old one, and the failure is told", async () => {
+    const rec = unrecorded();
+    await writeOutbox(config(), "L", "p1", rec);
+    await writeFile(join(config(), "attention-outbox", "R"), "in the way");
+    await expect(carryOutbox(config(), "L", "R", ["p1"])).rejects.toThrow();
+    expect(await kept("L")).toEqual([["p1", rec]]);
   });
 });
 
