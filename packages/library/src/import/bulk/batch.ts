@@ -225,10 +225,14 @@ export interface BatchRecord extends ImportBatch {
   outsideApprovals?: string[];
   /** Zotero item keys whose deletion records this batch cleared (includeDeleted); undo puts them back (R74 I3). */
   clearedDeletions?: string[];
+  /** FR-1185: how many deletions had recorded each of those (key, number). A key without one: not known, from before this was kept. */
+  clearedCounts?: Array<[key: string, times: number]>;
   /** FR-1169: how many of the journal's lines with `tombstoned` an undo has taken back or noted in `heldDeletions` (it put `clearedDeletions` back in the same change, and removed them here). */
   releasedDeletions?: number;
   /** FR-1185: of those, the Zotero item keys not taken back yet, per line, because another source still had them; a later undo of any import takes them back once none has. Absent when there are none. */
   heldDeletions?: string[][];
+  /** FR-1185: the mark of the list of deletions that `heldDeletions` are in: they are nothing to a list begun anew since. */
+  heldFrom?: string;
   /** FR-1169: sources this batch's merges went into that were merged on into others before its undo, which left what they had brought where it was. */
   passedOn?: string[];
   /** Profile capture (Task 18): counts detail. */
@@ -287,6 +291,13 @@ export async function readBatchAt(repo: Repo, projectId: string, dirName: string
     notes: raw.notes ?? [],
     state: (raw.state ?? "finished") as BatchState,
   };
+}
+
+/** FR-1185: how many deletions had recorded each key this batch cleared, as far as its record says so (anything else in its place counts as not known). */
+export function clearedTimes(rec: BatchRecord): Map<string, number> {
+  const list: unknown = rec.clearedCounts;
+  const known = (Array.isArray(list) ? list : []).filter((c): c is [string, number] => Array.isArray(c) && typeof c[0] === "string" && Number.isSafeInteger(c[1]) && c[1] >= 1);
+  return new Map(known.map(([k, n]) => [k, n]));
 }
 
 /** Finds a batch by id among the project's batch folders. */

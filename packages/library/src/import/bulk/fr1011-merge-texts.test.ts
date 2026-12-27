@@ -12,7 +12,7 @@ import { DEID_GOV, FAST, OPEN_GOV, PASS, makeKit, makeProject, plainOf, scratchF
 import { deletedHere, importChange, projectReviewEntries } from "../../repo/repo.js";
 import { NotFoundError, ProjectLockedError } from "../../repo/errors.js";
 import { openLibrary } from "../../library.js";
-import { tombstoneHash } from "../../repo/tombstones.js";
+import { listMark, tombstoneHash } from "../../repo/tombstones.js";
 import { SimulatedCrash, openTestRepo, seams, type CrashPoint } from "../../repo/testing.js";
 import { destroyRaw } from "../../retention.js";
 import { readAssetText, transcriptVersions } from "../../source-actions.js";
@@ -890,6 +890,110 @@ describe("a deletion that an undo left recorded because another source still has
     await kit.repo.deleteSource(p.id, s.source.id);
   };
 
+  /** An import of what was deleted here, as it leaves the project: the item's records cleared and noted with it (`old`: as before their number was). */
+  async function clearing(p: Project, key: string, id: string, old = false): Promise<void> {
+    const r = await waiting(p, [[`${id}.pdf`, `%PDF-1.4 ${id}`]], {}, { zoteroKey: key, batch: id });
+    let cleared: Array<[string, number]> = [];
+    await importChange(kit.repo, p.id, STORE, async (ops) => void (cleared = await ops.clearDeletions([key])), { op: "import.clear-deleted" });
+    await batchOf(p, r.source.id, id, { clearedDeletions: cleared.map(([k]) => k), ...(old ? {} : { clearedCounts: cleared }) });
+    expect(await counted(p, key)).toBe(0);
+  }
+  /** An import with one item, skipped in the review. */
+  async function skippedOnly(p: Project, key: string, id = BATCH): Promise<void> {
+    const r = await waiting(p, [["a.pdf", `%PDF-1.4 a${id}`]], {}, { zoteroKey: key, batch: id });
+    await batchOf(p, r.source.id, id);
+    await decideReview(kit.repo, p.id, (await projectReviewEntries(kit.repo, p.id)).find((e) => e.sourceId === r.source.id)!.id, { action: "skip" });
+  }
+
+  it.each([false, true])("a deletion by hand before a later import cleared both stays, with that import undone last (number not known: %s)", async (old) => {
+    const { p, carrier } = await skipped();
+    await undoBatch(kit.repo, p.id, BATCH);
+    await kit.repo.deleteSource(p.id, carrier.source.id); // the person's own
+    expect(await counted(p, "K1")).toBe(2);
+    await clearing(p, "K1", BATCH3, old);
+    await undoBatch(kit.repo, p.id, BATCH3);
+    expect(await counted(p, "K1")).toBe(1);
+    expect((await deletedHere(kit.repo, p.id))!("K1")).toBe(true);
+    expect(await held(p, BATCH)).toBeUndefined();
+  });
+
+  it.each([[[BATCH, BATCH2]], [[BATCH2, BATCH]]])("the same when both imports are undone after it, in the order %j", async (order) => {
+    const p = await makeProject(kit, OPEN_GOV);
+    await skippedOnly(p, "K1");
+    await byHand(p, "K1");
+    await clearing(p, "K1", BATCH2);
+    for (const id of order) await undoBatch(kit.repo, p.id, id);
+    expect(await counted(p, "K1")).toBe(1);
+  });
+
+  it.each([[[BATCH, BATCH2]], [[BATCH2, BATCH]]])("without a deletion by hand nothing stays recorded, in the order %j", async (order) => {
+    const p = await makeProject(kit, OPEN_GOV);
+    await skippedOnly(p, "K1");
+    await clearing(p, "K1", BATCH2);
+    for (const id of order) await undoBatch(kit.repo, p.id, id);
+    expect(await counted(p, "K1")).toBe(0);
+    expect(await held(p, BATCH)).toBeUndefined();
+  });
+
+  it("what an earlier import had cleared does not keep a later one's own from being taken back", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    await byHand(p, "K1");
+    await clearing(p, "K1", BATCH);
+    await skippedOnly(p, "K1", BATCH2);
+    expect(await counted(p, "K1")).toBe(1);
+    await undoBatch(kit.repo, p.id, BATCH2);
+    // The first import's source has it still.
+    expect(await held(p, BATCH2)).toEqual([["K1"]]);
+    await kit.repo.deleteSource(p.id, kit.repo.listSourceIds(p.id)[0]!); // the person's
+    await skippedOnly(p, "K9", BATCH3);
+    await undoBatch(kit.repo, p.id, BATCH3);
+    expect(await held(p, BATCH2)).toBeUndefined();
+    expect(await counted(p, "K1")).toBe(1);
+  });
+
+  it("of two that wait for two imports, each is taken back when its own source goes", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    await skippedOnly(p, "K1");
+    const other = await waiting(p, [["b.pdf", "%PDF-1.4 b"]], {}, { zoteroKey: "K2" });
+    await kit.repo.mutate(p.id, STORE, (tx) => appendJournal(tx, p.folder, "imports/batch-0001", [{ key: "b.pdf", outcome: "needs-review", sourceId: other.source.id }]));
+    await decideReview(kit.repo, p.id, (await projectReviewEntries(kit.repo, p.id)).find((e) => e.sourceId === other.source.id)!.id, { action: "skip" });
+    for (const [key, id] of [["K1", BATCH2], ["K2", BATCH3]] as const) {
+      const r = await waiting(p, [["c.pdf", `%PDF-1.4 ${key}`]], {}, { zoteroKey: key, batch: id });
+      await batchOf(p, r.source.id, id);
+    }
+    await undoBatch(kit.repo, p.id, BATCH);
+    expect(await held(p, BATCH)).toEqual([["K1"], ["K2"]]);
+    await undoBatch(kit.repo, p.id, BATCH2);
+    expect(await held(p, BATCH)).toEqual([["K2"]]);
+    expect([await counted(p, "K1"), await counted(p, "K2")]).toEqual([0, 1]);
+    await undoBatch(kit.repo, p.id, BATCH3);
+    expect(await held(p, BATCH)).toBeUndefined();
+    expect([await counted(p, "K1"), await counted(p, "K2")]).toEqual([0, 0]);
+  });
+
+  it("another import's record that could not be written again does not stop this one's undo", async () => {
+    const { p } = await skipped();
+    await undoBatch(kit.repo, p.id, BATCH);
+    const f = join(kit.lib.root, p.folder, "imports/batch-0001/batch.json");
+    const { counts: _c, ...rest } = JSON.parse(await readFile(f, "utf8")) as Record<string, unknown>;
+    await writeFile(f, JSON.stringify(rest));
+    await undoBatch(kit.repo, p.id, BATCH2);
+    expect((await findBatch(kit.repo, p.id, BATCH2))!.state).toBe("undone");
+    expect(JSON.parse(await readFile(f, "utf8"))).toEqual(rest);
+    expect(await counted(p, "K1")).toBe(1);
+  });
+
+  it("one from a list begun anew since is not taken back from the person's own", async () => {
+    const { p, carrier } = await skipped();
+    await undoBatch(kit.repo, p.id, BATCH);
+    await writeFile(join(kit.lib.root, p.folder, "imports/deleted-items.json"), "{ torn");
+    await importChange(kit.repo, p.id, STORE, (ops) => ops.resetDeletions(), { op: "import.reset-deleted-records" });
+    await kit.repo.deleteSource(p.id, carrier.source.id);
+    expect(await counted(p, "K1")).toBe(1);
+    await undoBatch(kit.repo, p.id, BATCH2);
+    expect(await counted(p, "K1")).toBe(1);
+  });
+
   for (const encrypted of [false, true])
     it.each([[[BATCH, BATCH2]], [[BATCH2, BATCH]]])(`${encrypted ? "encrypted" : "open"}: a chain undone in the order %j: each is taken back, after the second undo`, async (order) => {
       const { p } = await chain(encrypted);
@@ -993,9 +1097,7 @@ describe("a deletion that an undo left recorded because another source still has
     const { p, carrier } = await skipped();
     await undoBatch(kit.repo, p.id, BATCH);
     // As an import of what was deleted here leaves it: the record cleared, and noted with the import.
-    const third = await waiting(p, [["c.pdf", "%PDF-1.4 c"]], {}, { batch: BATCH3 });
-    await batchOf(p, third.source.id, BATCH3, { clearedDeletions: ["K1"] });
-    await importChange(kit.repo, p.id, STORE, async (ops) => void (await ops.clearDeletions(["K1"])), { op: "import.clear-deleted" });
+    await clearing(p, "K1", BATCH3);
     await kit.repo.deleteSource(p.id, carrier.source.id); // the person's own
     await undoBatch(kit.repo, p.id, BATCH2);
     expect(await counted(p, "K1")).toBe(1);
@@ -1006,11 +1108,14 @@ describe("a deletion that an undo left recorded because another source still has
   });
 
   it("a record without the list, or with something else in its place, is read as before", async () => {
-    for (const more of [{}, { heldDeletions: "K1" }, { heldDeletions: [["K1", 7], "K1", null] }]) {
+    for (const more of [{}, { heldDeletions: "K1" }, { heldDeletions: [["K1", 7], "K1", null] }, { heldDeletions: [["K1"]] }]) {
       const p = await makeProject(kit, OPEN_GOV);
       await byHand(p, "K1");
       const r = await waiting(p, [["a.pdf", "%PDF-1.4 a"]]);
-      await batchOf(p, r.source.id, BATCH, { state: "undone", releasedDeletions: 1, ...more });
+      // The last one stands without the mark of its list; the others have it.
+      const { secret } = JSON.parse(await readFile(join(kit.lib.root, p.folder, "imports/deleted-items.json"), "utf8")) as { secret: string };
+      const marked = JSON.stringify(more) === JSON.stringify({ heldDeletions: [["K1"]] }) ? {} : { heldFrom: listMark(secret) };
+      await batchOf(p, r.source.id, BATCH, { state: "undone", releasedDeletions: 1, ...more, ...marked });
       const s = await waiting(p, [["b.pdf", "%PDF-1.4 b"]], {}, { batch: BATCH2 });
       await batchOf(p, s.source.id, BATCH2);
       await undoBatch(kit.repo, p.id, BATCH2);

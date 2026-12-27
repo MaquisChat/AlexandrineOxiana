@@ -23,10 +23,10 @@
  * folders (trashed through the repository) and the copies a merge added. Linked originals and the
  * user's files outside the library are never touched.
  */
-import { appendLibraryEvent, clearZoteroWebVersion, hasSource, holdsUnknownSource, importChange, mendFindQueue, projectCollectionsAndTags, projectReviewEntries, repoLibrary, type Repo } from "../../repo/repo.js";
+import { appendLibraryEvent, clearZoteroWebVersion, deletionsMark, hasSource, holdsUnknownSource, importChange, mendFindQueue, projectCollectionsAndTags, projectReviewEntries, repoLibrary, type Repo } from "../../repo/repo.js";
 import { AnnotationsUnreadableError, LibraryClosedError, NotFoundError, isLockedRefusal } from "../../repo/errors.js";
 import { onClose } from "../../library.js";
-import { encName, type Change, type SourceFile } from "@ao/core";
+import { ImportBatch, encName, type Change, type SourceFile } from "@ao/core";
 import { decryptBytes, openLine, readMaybe } from "../../repo/io.js";
 import { projectDataKey } from "../../repo/repo.js";
 import { readFile, readdir } from "node:fs/promises";
@@ -35,7 +35,7 @@ import { zoteroKeysOf } from "../../repo/tombstones.js";
 import type { ImportOps } from "../../repo/import-ops.js";
 import { reviewCauseOf } from "../../repo/review.js";
 import { linkedParticipants } from "../../repo/withdrawn.js";
-import { BOOKKEEPING, PRIVATE_MODE, activeBatches, appendJournal, batchDirs, findBatch, mergesOfOthers, readBatchAt, readJournal, undoneBatchIds, unsavedStops, writeBatchRecord, type BatchRecord } from "./batch.js";
+import { BOOKKEEPING, PRIVATE_MODE, activeBatches, appendJournal, batchDirs, clearedTimes, findBatch, mergesOfOthers, readBatchAt, readJournal, undoneBatchIds, unsavedStops, writeBatchRecord, type BatchRecord } from "./batch.js";
 import { getAt, partsAdded, revertMerge, shareOut, type MergeRecord, type SharedParts } from "./merge.js";
 import { asEvidence } from "./update.js";
 import { isDeepStrictEqual } from "node:util";
@@ -352,23 +352,27 @@ async function holderNow(repo: Repo, projectId: string, sourceId: string, rec: M
   return at;
 }
 
-/** FR-1185: the deletions an undo of this import could not take back yet (anything else in the record's place for them counts as none). */
-function heldOf(rec: BatchRecord): string[][] {
+/**
+ * FR-1185: the deletions an undo of this import could not take back yet (anything else in the record's place for them
+ * counts as none), if they are in the list with this mark: one begun anew since has only later deletions.
+ */
+function heldOf(rec: BatchRecord, mark: string | undefined): string[][] {
+  if (mark === undefined || rec.heldFrom !== mark) return [];
   const lists: unknown = rec.heldDeletions;
   return Array.isArray(lists) ? lists.filter((l): l is string[] => Array.isArray(l) && l.length > 0 && l.every((k) => typeof k === "string")) : [];
 }
 
-function withHeld(rec: BatchRecord, held: string[][]): BatchRecord {
-  const { heldDeletions: _h, ...rest } = rec;
-  return held.length ? { ...rest, heldDeletions: held } : rest;
+function withHeld(rec: BatchRecord, held: string[][], mark: string | undefined): BatchRecord {
+  const { heldDeletions: _h, heldFrom: _f, ...rest } = rec;
+  return held.length && mark !== undefined ? { ...rest, heldDeletions: held, heldFrom: mark } : rest;
 }
 
 /**
  * FR-1185: the undone imports that left deletions behind, and the keys that imports after a given one cleared and have
  * not put back (by the batches' numbers): what an earlier import's decision had recorded of those is gone already, and a
- * record there now is someone else's deletion. A record that cannot be read is left as it is.
+ * record there now is someone else's deletion. A record that cannot be read, or not be written again as it is, is left.
  */
-async function deletionsOfOthers(repo: Repo, projectId: string, rec: BatchRecord): Promise<{ left: BatchRecord[]; clearedAfter: (number: number) => Set<string> }> {
+async function deletionsOfOthers(repo: Repo, projectId: string, rec: BatchRecord, mark: string | undefined): Promise<{ left: BatchRecord[]; clearedAfter: (number: number) => Set<string> }> {
   const left: BatchRecord[] = [];
   const cleared: Array<{ number: number; keys: string[] }> = [];
   for (const d of await batchDirs(repo, projectId)) {
@@ -377,7 +381,7 @@ async function deletionsOfOthers(repo: Repo, projectId: string, rec: BatchRecord
       return undefined;
     });
     if (!r || r.id === rec.id) continue;
-    if (r.state === "undone" && heldOf(r).length) left.push(r);
+    if (r.state === "undone" && heldOf(r, mark).length && ImportBatch.safeParse(r).success) left.push(r);
     if (r.clearedDeletions?.length) cleared.push({ number: r.number, keys: r.clearedDeletions });
   }
   return { left, clearedAfter: (number) => new Set(cleared.flatMap((c) => (c.number > number ? c.keys : []))) };
@@ -637,9 +641,11 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
   //     Once: the same change notes it in the records, so an undo that stops after it and is run again takes back
   //     only what decisions recorded since (FR-1169).
   const decided = journal.flatMap((e) => (e.tombstoned?.length ? [e.tombstoned] : []));
-  const written = [...heldOf(rec), ...decided.slice(rec.releasedDeletions ?? 0)];
+  const mark = await deletionsMark(repo, projectId);
+  const written = [...heldOf(rec, mark), ...decided.slice(rec.releasedDeletions ?? 0)];
   const cleared = rec.clearedDeletions ?? [];
-  const elsewhere = await deletionsOfOthers(repo, projectId, rec);
+  const times = clearedTimes(rec);
+  const elsewhere = await deletionsOfOthers(repo, projectId, rec, mark);
   if (written.length || cleared.length || elsewhere.left.length) {
     const carried = await carriedKeys(repo, projectId);
     /** What can be taken back now of an import's deletions, and what must wait (`since`: cleared by a later import: nothing is there to take back). */
@@ -648,19 +654,27 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
       return { go: lists.map((l) => l.filter((k) => !waits(k))), stay: lists.map((l) => l.filter(waits)).filter((l) => l.length) };
     };
     const own = share(written, elsewhere.clearedAfter(rec.number));
-    const left = elsewhere.left.map((r) => ({ rec: r, ...share(heldOf(r), elsewhere.clearedAfter(r.number)) })).filter((r) => r.go.some((l) => l.length));
+    // Of a key cleared before its number was kept only one deletion goes back, and it may be the person's own: what
+    // earlier imports still hold of it is let go without taking it back.
+    const unsure = new Set(cleared.filter((k) => !times.has(k)));
+    const left = elsewhere.left.flatMap((r) => {
+      const held = heldOf(r, mark);
+      const sure = r.number < rec.number ? held.map((l) => l.filter((k) => !unsure.has(k))) : held;
+      const o = { rec: r, ...share(sure, elsewhere.clearedAfter(r.number)) };
+      return o.go.some((l) => l.length) || !isDeepStrictEqual(sure, held) ? [o] : [];
+    });
     if (written.length || cleared.length || left.length) {
-      const { clearedDeletions: _c, ...noted } = withHeld({ ...rec, releasedDeletions: decided.length }, own.stay);
+      const { clearedDeletions: _c, clearedCounts: _n, ...noted } = withHeld({ ...rec, releasedDeletions: decided.length }, own.stay, mark);
       await importChange(
         repo,
         projectId,
         BOOKKEEPING,
         async (ops) => {
           for (const keys of own.go) await ops.releaseDeletions(keys, new Set());
-          if (cleared.length) await ops.addDeletions(cleared);
+          if (cleared.length) await ops.addDeletions(cleared, times);
           for (const o of left) {
             for (const keys of o.go) await ops.releaseDeletions(keys, new Set());
-            await writeBatchRecord(ops.tx, projectRel, withHeld(o.rec, o.stay));
+            await writeBatchRecord(ops.tx, projectRel, withHeld(o.rec, o.stay, mark));
           }
           await writeBatchRecord(ops.tx, projectRel, noted);
         },

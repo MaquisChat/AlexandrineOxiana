@@ -127,6 +127,7 @@ import {
   rememberUnsavedStop,
   unsavedStops,
   batchDirs,
+  clearedTimes,
   countOutcomes,
   isUnderContainer,
   fileCounts,
@@ -1870,10 +1871,16 @@ class Run {
       this.projectId,
       BOOKKEEPING,
       async (ops) => {
+        // Recorded with the batch, so undo puts them back (R74 I3), each as often as it was recorded (FR-1185).
+        // One the record names without a number, from before there was one, stays so. The record in memory
+        // follows only when the change is made: after one that failed, nothing is counted twice.
+        const before = this.rec.clearedDeletions ?? [];
+        const times = clearedTimes(this.rec);
         const cleared = await ops.clearDeletions(keys);
-        // Recorded with the batch, so undo puts them back (R74 I3).
-        this.rec.clearedDeletions = [...new Set([...(this.rec.clearedDeletions ?? []), ...cleared])];
-        await writeBatchRecord(ops.tx, this.projectRel, this.rec);
+        for (const [k, n] of cleared) if (times.has(k) || !before.includes(k)) times.set(k, (times.get(k) ?? 0) + n);
+        const noted = { clearedDeletions: [...new Set([...before, ...cleared.map(([k]) => k)])], clearedCounts: [...times] };
+        await writeBatchRecord(ops.tx, this.projectRel, { ...this.rec, ...noted });
+        ops.tx.onCommit(() => void Object.assign(this.rec, noted));
       },
       { op: "import.clear-deleted" },
     );

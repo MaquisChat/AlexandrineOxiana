@@ -45,6 +45,9 @@ const rel = (st: ProjectState, encrypted: boolean) => `${dir(st)}/${encrypted ? 
 
 export const tombstoneHash = (secret: string, key: string) => createHmac("sha256", Buffer.from(secret, "hex")).update(`zotero:${key}`, "utf8").digest("hex");
 
+/** FR-1185: a mark that tells this list from one begun anew after it. */
+export const listMark = (secret: string) => createHmac("sha256", Buffer.from(secret, "hex")).update("list", "utf8").digest("hex").slice(0, 16);
+
 /** The Zotero item keys a source stands for: its own (provenance) and those merged into it (R74 M5, kept outside provenance, R76). */
 export function zoteroKeysOf(sf: SourceFile): string[] {
   const keys = [sf.source.provenance.externalKeys?.zoteroKey ?? "", ...(sf.mergedExternalKeys?.zotero ?? [])].map((x) => x.trim()).filter(Boolean);
@@ -124,18 +127,19 @@ export async function recordDeletion(core: RepoCore, tx: Tx, sf: SourceFile): Pr
   return addDeletions(core, tx, zoteroKeysOf(sf));
 }
 
-/** Records these Zotero item keys as deleted here (one more deletion each); returns them. */
-export async function addDeletions(core: RepoCore, tx: Tx, keys: string[]): Promise<string[]> {
+/** Records these Zotero item keys as deleted here (one more deletion each, or as many as `times` says, FR-1185); returns them. */
+export async function addDeletions(core: RepoCore, tx: Tx, keys: string[], times?: ReadonlyMap<string, number>): Promise<string[]> {
   const unique = [...new Set(keys)];
   if (!unique.length) return [];
   const t = await load(core, tx, true);
   const counts = { ...(t.counts ?? {}) };
   for (const key of unique) {
     const h = tombstoneHash(t.secret, key);
-    if (t.zotero.includes(h)) counts[h] = (counts[h] ?? 1) + 1;
+    const n = times?.get(key) ?? 1;
+    if (t.zotero.includes(h)) counts[h] = (counts[h] ?? 1) + n;
     else {
       t.zotero.push(h);
-      counts[h] = 1;
+      counts[h] = n;
     }
   }
   await write(tx, { ...t, counts });
@@ -168,14 +172,17 @@ export async function releaseDeletions(core: RepoCore, tx: Tx, keys: string[], k
   if (changed) await write(tx, { ...t, zotero, counts });
 }
 
-/** Clears the records of these Zotero item keys; returns those that were recorded. */
-export async function clearDeletions(core: RepoCore, tx: Tx, keys: string[]): Promise<string[]> {
+/** Clears the records of these Zotero item keys; returns those that were recorded, each with how many deletions had recorded it (FR-1185). */
+export async function clearDeletions(core: RepoCore, tx: Tx, keys: string[]): Promise<Array<[key: string, times: number]>> {
   const r = await readTombstones(core, tx.state);
   if (r.status !== "ok" || !keys.length) return [];
   const t = r.t;
-  const cleared = keys.filter((k) => t.zotero.includes(tombstoneHash(t.secret, k)));
+  const cleared = [...new Set(keys)].flatMap((k): Array<[string, number]> => {
+    const h = tombstoneHash(t.secret, k);
+    return t.zotero.includes(h) ? [[k, t.counts?.[h] ?? 1]] : [];
+  });
   if (!cleared.length) return [];
-  const drop = new Set(cleared.map((k) => tombstoneHash(t.secret, k)));
+  const drop = new Set(cleared.map(([k]) => tombstoneHash(t.secret, k)));
   const counts = Object.fromEntries(Object.entries(t.counts ?? {}).filter(([h]) => !drop.has(h)));
   await write(tx, { ...t, zotero: t.zotero.filter((h) => !drop.has(h)), counts });
   return cleared;
