@@ -2166,6 +2166,8 @@ Found with FR-1065. Faults 25, 27, 28, 31, 33, 34, 36, 37, 39, 40 and 41 of the 
 
 ### FR-1071 — On a Mac a long list ends with "The library service could not be reached."
 
+**27 December 2026 UTC (R1180):** the proof is written and reviewed (`wip/fr1071-mac-proof`, a small workflow of its own on GitHub's Macs); it is pushed when GitHub gives Macs, after 01:00 UTC. The late form (plan g2) waits for its result.
+
 Found 25 December 2026 UTC in the source of the Mac's web view, not tried on a Mac. A request that gets no byte for 60 seconds is given up. The list that is read before "Start" is one such request (`apps/library-service/src/routes/downloads.ts:53-85`). A large profile, channel or playlist can then never be captured. All requests of this kind are being looked up; one repair in the middle is being planned.
 
 **Corrected and planned, 25 December 2026 UTC (R1171 (3)).** The limit is real by the source of the Mac's web view on macOS 15 and older: a request that gets no byte for 60 seconds is given up, and the page says "The library service could not be reached." while the service goes on with the work. The makers took the limit out in July 2025 (WebKit change 297128@main), so it is most probably gone from macOS 26. Nobody has tried either; macOS 15 is the app's stated minimum (`apps/desktop/src-tauri/tauri.macos.conf.json:7`). 27 requests can take that long. Three are ordinary: the list before "Start" of an Instagram profile with more than about ten pictures, "Scan" of a larger import, and a drop of some dozen files. The others need a large library, large files or a slow disk; among them "Back up now", "Undo import", unlocking, opening a library on an external drive, and "Destroy raw data", which goes on while the screen still shows the files as due. No file is lost; a second press can repeat the scan, the backup or the rebuild. Plan: `docs/handoff/briefs/long-requests-on-a-mac-r1171.md`. One piece between the page and the service sends a sign of life every 20 seconds while an answer is late, and then the true status and body. No word changes. A test on GitHub's macOS 15 machine comes first. Not repaired.
@@ -2496,6 +2498,8 @@ Found 25 December 2026 UTC, run with the real speech library. The app names the 
 
 ### FR-1129 — Tests: the stand-ins of the download tools promise things that TikTok does not give, and no ordinary test runs the real tools
 
+**The rest of (3), Instagram, repaired 27 December 2026 UTC (R1180)**, `wip/fr1129-real-gallerydl-instagram`: the real gallery-dl runs offline against an Instagram stand-in in the tests.
+
 **(3) for TikTok picture posts repaired 27 December 2026 UTC (R1179)**, `wip/fr1179-steady-tests-real-picture-tool`: the real gallery-dl runs offline in the tests. Left: Instagram.
 
 Found 25 December 2026 UTC. (1) The made-up TikTok details say that a post is "public" (`packages/library/tests/fixtures/capture/tiktok-video.info.json`; `packages/library/tests/fixtures/fake-tools/yt-dlp:77`). The real tool says nothing about it, so the app stores "unknown" while the tests expect "public". (2) The stand-in gives two comments for a TikTok post (`fake-tools/yt-dlp:81-87`); the real tool gives none (FR-1015 (4)). (3) No test that runs by itself compares the app with the real yt-dlp or gallery-dl, and none does it offline with made-up answers. Three checks that a person must start do touch them: `packages/library/src/capture/live.smoke.test.ts` and `services/media-worker/scripts/live_check.py` (real yt-dlp, over the network), and `services/media-worker/packaging/smoke_test.py:1440-1458` (gallery-dl: its version and its list of sites only). That helped FR-1025 to FR-1036 stay hidden [think]. (The owner's D5 point 10 already asks about TikTok's "unknown".) Nothing in the product changes. Listed. Not repaired.
@@ -2535,6 +2539,8 @@ Found 25 December 2026 UTC. The repair of FR-1111 carries over the records of th
 **Checked in the code, 27 December 2026 UTC.** A checked plan ruled against building it from the mark in the shared folder (`docs/handoff/briefs/plans-r1173/split-records.md:133`).
 
 ### FR-1134 — A split does not take three settings to the library that stays
+
+**Repaired 27 December 2026 UTC (R1180)**, `wip/fr1134-split-folders` and `wip/fr1134-split-zotero`: after a split, the watched folders with their choices, the approved import folders, the Zotero links and the sync records of the projects that stay go to their library's new number. Limits: FR-1207.
 
 Found 25 December 2026 UTC. By reading. Watched folders, approved import folders and the settings of the Zotero sync are kept under the library's number on this computer and are not carried over. Not repaired.
 
@@ -2586,6 +2592,8 @@ Found 25 December 2026 UTC. By the planner of FR-1113. When the entry for remove
 
 ### FR-1143 — A Finder file in the new place can stop the finishing of a cut move
 
+**Repaired 27 December 2026 UTC (R1180)**, `wip/fr1143-finder-files-cut-move`: the Finder's own files, rewritten or gone, are no difference when a cut move is finished. Limits: FR-1212.
+
 Found 25 December 2026 UTC. By the same planner. If a `.DS_Store` file changes inside the new place, the two places differ and the finishing is refused. Not repaired.
 
 ### FR-1144 — A move never answers when this computer's record of the logs cannot be read
@@ -2617,6 +2625,8 @@ Found 25 December 2026 UTC. By the same planner. It removes the project's main f
 Found 25 December 2026 UTC. By the reviewers of FR-980. (1) A start that is stopped can leave its working folder for good, because its mark is gone and the clean-up passes it by (`packages/library/src/capture/page-fetch/owned-browser.ts`, `work.ts`). (2) When the app is held up for more than a tenth of a second, a browser that was ended is called "stopped unexpectedly". (3) Nothing holds the rule that no other step may come between the last look at an opening and its session (`apps/library-service/src/state.ts`). Not repaired.
 
 ### FR-1149 — Four older faults on the project list and on a source's page
+
+**(3) repaired 27 December 2026 UTC (R1180)**, `wip/fr1149-library-rows-and-locks`: an answer overtaken by a later change's is not drawn; the record is read again.
 
 **(1), (2) and (4) repaired 27 December 2026 UTC (R1179)**, `wip/fr0852-small-screen-repairs`. (3) is open. Leftovers: FR-1204.
 
@@ -2685,6 +2695,8 @@ Found 25 and 26 December 2026 UTC. By the builder and the reviewers of FR-1011; 
 **Checked in the code, 27 December 2026 UTC.** Only the lost collections are met by a person and can be repaired without a question. Case attributes: no screen sets one, and the only one the app writes must not go along. Comments and the signed consent form: no ordinary path reaches a merge with them. The result of a transcription that is running is lost; the recording goes along and can be transcribed again.
 
 ### FR-1161 — A channel saved by its /channel/ address is lost to the app when its handle changes
+
+**Repaired 27 December 2026 UTC (R1180)**, `wip/fr1161-channel-keeps-folder`: a channel saved by an address without a handle keeps its folder, and with codes its code, after its handle changes. Limits: FR-1213.
 
 Found 25 and 26 December 2026 UTC. By the second reader of FR-1006; older. `packages/library/src/capture/profile-capture.ts:678` and `:775`. The folder is found by today's handle. With codes in place of names the capture breaks off with an error; without them it makes a second folder and a second collection, and the known posts are not checked in that run. Not repaired.
 
@@ -2761,6 +2773,8 @@ Found 26 December 2026 UTC. (1) Speech under one overlong word is lost (seen: an
 Found 26 December 2026 UTC. (1) Bulk Import can wait up to three minutes when OpenAlex asks for a long wait. (2) Skipped titles are not looked up again by themselves. (3) Two works with one title and neither DOI nor ISBN count as one suggestion in an import. (4) A resolver's address without its question is refused. (5) Crossref dates with a month 0 or 13 are passed on. (6) The answer form of the open-books service is still unconfirmed (FR-480).
 
 ### FR-1175 — Captures: what stays after FR-1025 to FR-1036
+
+**27 December 2026 UTC (R1180):** (1) is built (commit `5ad96ad6b` on `wip/fr1161-channel-keeps-folder`) and taken back on the same branch (`cbf82e6da`), because existing sentences would appear in three places nobody approved: question G20 (12).
 
 Found 26 December 2026 UTC. (1) `/embed/videoseries` and `/embed/live_stream` are read as one video. (2) A Resume after a cut list does not fetch what lay beyond the cut. (3) TikTok's author captions in `.json` are not read, and the parts before a failed one keep no captions. (4) A browser that is signed out but keeps other cookies is recorded as signed in. (5) An estimate with dates can take minutes, and leaving it does not stop the questions; a move or a close is not looked at between two of them. (6) A missing highlight is never marked as gone (accepted).
 
@@ -2844,6 +2858,8 @@ Left, small:
 4. An empty entry in a list, which the service refuses, stays unseen when a name is added beside it. Emptying the field first clears it.
 
 ### FR-1188 — What is left of a computer that sleeps during a move
+
+**(5), middle part, repaired 27 December 2026 UTC (R1180)**, `wip/fr1188-stopped-deletion-entry`: a deletion of the old copy that is stopped after it removed a file writes its audit entry, with what that run removed. What is left: FR-1208.
 
 **(1), (8) and (9) repaired in part 27 December 2026 UTC (R1179)**, `wip/fr1188-lock-giveback`: once the old place is marked, a silent old drive does not hold up the answer of a move; a job whose outcome is stored is not run again in the same run of the app; the old copy's lock is not taken from another step that takes it in the same moment. What is left: FR-1199.
 
@@ -2942,6 +2958,8 @@ Found 27 December 2026 UTC by reading (`apps/library-service/src/state.ts:1206, 
 
 ### FR-1198 — Other pages do not say which library they mean
 
+**Repaired for Fieldwork, the Audit log, Capture and the Library page 27 December 2026 UTC (R1180)**, `wip/fr1198-name-the-library`, `wip/fr1198-capture-library`, `wip/fr1198-library-page`: each request names its library in a header, and the service refuses one made for another library before anything is read or written. Capture links and "Transcribe" no longer cross into a library opened during their waits. What is left: FR-1209.
+
 Found 27 December 2026 UTC with FR-1013 (R1088, point 5). Fieldwork records, attention marks, the audit log, Capture and the Library page send a project and no library. Each has its own form and its own way back; larger than FR-1013.
 
 ### FR-0852 and others — Small screen repairs of 27 December
@@ -2962,17 +2980,73 @@ Listed 27 December 2026 UTC (R1179), by the reviewers of FR-1105 (4). (1) Split 
 
 ### FR-1201 — A Zotero update records nothing for a tag or collection that is already there
 
+**Repaired 27 December 2026 UTC (R1180)**, `wip/fr1011-update-records-found`: a Zotero update and an import's own merge record the tags and collections they found already there, so the undo of an earlier import leaves them. Limits: FR-1211.
+
 Listed 27 December 2026 UTC (R1179), by the reviewers of FR-1160. A review merge of import 1 adds a collection (or a tag). A later Zotero update finds the source in it already and records nothing. Undoing import 1 then takes it off, although Zotero has it there. Not repaired.
 
 ### FR-1202 — Limits of the search index that rebuilds itself
+
+**(1) repaired 27 December 2026 UTC (R1180)**, `wip/fr1149-library-rows-and-locks`: a reload keeps as many rows as were on screen. (3) has its test (FR-1203). (2) is open.
 
 Listed 27 December 2026 UTC (R1179), by the reviewers of FR-898. (1) After any rebuild the list of sources returns to its first 100 rows, now also after one the service starts by itself while a person reads. (2) A follow-up rebuild that fails is not tried again until the next opening or a rebuild by hand; where it failed before it changed anything, nothing is said. (3) No test holds that an opening without an index, whose rebuild a refused move stopped and whose follow-up then fails, says "failed". Not repaired.
 
 ### FR-1203 — Tests the second looks of 27 December found missing
 
+**Two of the gaps closed 27 December 2026 UTC (R1180)**, `wip/fr1203-two-test-gaps`: undo of imports out of order, and an opening without an index whose follow-up rebuild fails. The others stay.
+
 Listed 27 December 2026 UTC (R1179). Find's private copies: several second guards are untested (the checks after a file was taken and after its type was read, the browser route's check after the last piece, the sign-in window's file when the lock came first), and the ten tries of the place holder were not tried on Windows or a slow network drive. Undo: an import undone earlier that left a collection to a later merge. Scheduled checks: three of the four paused states are written into the journal by the test itself. Tests only.
 
 ### FR-1204 — Two leftovers on the Library screen
 
+**(1) repaired 27 December 2026 UTC (R1180)**, `wip/fr1149-library-rows-and-locks`. (2) is open.
+
 Listed 27 December 2026 UTC (R1179), by the builder of FR-1149's repair. (1) A project unlocked on this screen and then locked in another window is not shown locked by a new project list alone; the next refused read corrects it. (2) An older list can still bring back older names, or leave out a project that a newer list named. Older than the repair. Not repaired.
+
+### FR-826, FR-807, FR-879 — state after R1180
+
+FR-826 (3) repaired 27 December 2026 UTC (R1180), `wip/fr826-import-private-copies`: the work folder of an import, its trial scan and a Zotero sync of an encrypted project lies in the private folder of this computer, with the copy of the Zotero or Calibre database. Limits: FR-1206. FR-807 (1) and the word of FR-847 (6) repaired 27 December 2026 UTC (R1180), `wip/fr807-utc-on-screens`: the audit log and a destruction certificate say "UTC" after each time (decision 37 (c)); a text that is not a real instant ending in "Z" is shown as written, also one that names a day or hour the calendar lacks. FR-879 repaired 27 December 2026 UTC (R1180), `wip/fr879-copy-at-its-turn`: a queued transcription takes its turn before its recording is decrypted. Limits: FR-1210.
+
+### FR-1205 — An installed ffmpeg of the app's own version is always reported as outdated
+
+Listed 27 December 2026 UTC (R1180), found while the plan for FR-1064 (2) was written; read in the code, not run. The button reads "Update (a newer version is available)" for an ffmpeg that is the current one. The media helper's report also gives its version with the download address in it. A repair is planned (`docs/handoff/briefs/batch80/e1.md`) together with a test of the real ffmpeg on GitHub; it waits for question G20 (1).
+
+### FR-1206 — Limits of the private folder for imports
+
+Listed 27 December 2026 UTC (R1180), by the reviewers of FR-826 (3). (1) Existing sentences show in rare new situations: when no private folder can be made (the temporary place lies inside the library), an import stops with the general note that names `NoPrivateFolderError`, and a trial scan fails with "the job failed" or the service's general sentence, where it worked before. When the system clears the temporary place under an import, the run stops with the note of a file that was not found and can be resumed; a trial scan says what it said before of an archive that could not be read. Question G20 (14). (2) The run of a project that is not encrypted now also stops when an unpacked entry vanished. (3) Several guards have no test (a vanished folder at a lock; the link condition). (4) No notice stands beside such an import until G19 (8) is answered, and a full disk of this computer is told with a sentence that does not say which disk (B3). (5) Not looked at: whether a link capture's own folder in the library's `.tmp` holds a readable copy of an encrypted project.
+
+### FR-1207 — Limits of carrying this computer's settings over a split
+
+Listed 27 December 2026 UTC (R1180), by the reviewers of FR-1134. (1) A watch removed after the split and before the carry has its leftover folder carried; nothing reads it, but it counts as taken for a later split. (2) Two old watches with one folder are both carried, as before the split. (3) A sync record with a back-off still running is listed in both libraries; with a full history the oldest other records give way to it. (4) Not examined: other files of this computer kept by the library's number (`find-screen.json`, `extension-pairings.json`, `last-library.json`). (5) Older: the three files of folders have no lock between processes, and the command line can write one. (6) A split given up before its mark leaves a copy of the approved folders under a number no library has. Not repaired.
+
+### FR-1208 — What is left of FR-1188 (5) and of FR-1153
+
+Listed 27 December 2026 UTC (R1180). (1) A deletion of the old copy that is killed, or loses power, leaves no entry for the files already gone: question G20 (2). (2) One file that cannot be read or removed stops the whole deletion: G20 (3). (3) A `.DS_Store` rewritten at the old place is kept as a changed file, and with it the old folder (the rule of FR-1143 is not used there yet). (4) FR-1153 has a checked plan (`docs/handoff/briefs/batch80/c2.md`) and is not built: no screen reaches it. (5) For a whole library whose folder is gone, a second run is refused before it could record anything.
+
+### FR-1209 — What is left of FR-1198
+
+Listed 27 December 2026 UTC (R1180). (1) The pages reached from the Library page still name no library: Reader, Transcript, Review queue, Bulk import, Find, Watched folders, Zotero sync, Search sources. (2) A Fieldwork or Audit log screen opened from an address sends its first reads unnamed, before the list of projects has answered. (3) After a refusal, the Audit log can stay at "Choose a project first." when the list cannot be read again: G20 (6). (4) The capture queues are kept by project, not by library; the recheck of a project goes on in the next library. (5) Sentences: at "Transcribe" a person can now read "That library has been closed, so nothing was changed." where "This recording is already being transcribed…" stood; with a recovery code on screen the dialog says the person returns to choosing a library and they land on a library page; on Fieldwork and the Audit log the refusal's sentence is hardly seen: G20 (4). (6) Several guards have no test.
+
+### FR-1210 — Limits of the transcription copy made at its turn
+
+Listed 27 December 2026 UTC (R1180), by the reviewers of FR-879. (1) A recording that is missing fails only when its turn comes, with the same words. (2) A destruction that arrives after the transcription's process has ended and before the job's last step finds the copy removed, not overwritten. (3) The caller's stop does not end a copy in progress. (4) Two guards for a destruction's folder have no test. (5) The media helper's own two places for a copy (the other half of task 3 of decision 38 (b)) are not built.
+
+### FR-1211 — Limits of recording what a Zotero update found
+
+Listed 27 December 2026 UTC (R1180), by the reviewers of FR-1201. (1) The undo of a later import now lists, with existing sentences, a tag and a parent collection it kept because another import stands on them; they could not be removed without loss. (2) After an undo, a later line that says an item's version is known keeps the item from being read again, so what the undone import brought stays away until the item changes in Zotero. (3) One planted fault passes all tests. (4) The undo reads the import folders once for each such line.
+
+### FR-1212 — A Sources folder replaced by a plain file makes finishing a move fail with a raw error
+
+Listed 27 December 2026 UTC (R1180), by the reviewers of FR-1143. Older. What a person sees then was not looked at. Also: two new tests make links without a guard for Windows.
+
+### FR-1213 — Limits of a channel that keeps its folder
+
+Listed 27 December 2026 UTC (R1180), by the reviewers of FR-1161. (1) With codes, new videos of a channel whose handle changed get a second participant code; the profile keeps the first. Joining them is a question for the owner. (2) When the creator of the channel's source was changed by hand to another participant's name, the run takes that participant's code and folder, as before. (3) A record in another folder that cannot be read is passed over without a word. (4) Each run of such an address reads every source once.
+
+### FR-1214 — Small points of the tests and of the Mac proof
+
+Listed 27 December 2026 UTC (R1180). The real gallery-dl's waited-out slow-down is not compared with the stand-in. Two new tests of the Library screen over 500 rows add about 35 seconds, and their limits are generous. The proof's small Mac program has never been compiled; a compile that runs into its limit is reported as "could not be started".
+
+### FR-1215 — Waits that nothing ends, found while FR-1071 was planned
+
+Listed 27 December 2026 UTC (R1180); read in the code. The listing before Start is not stopped when its asker leaves or the project is locked. A second Scan, backup or rebuild is not joined to the one running. Work is counted by connection, not by the work. Not repaired.
 

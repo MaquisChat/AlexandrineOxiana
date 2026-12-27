@@ -4,7 +4,7 @@
 
 This is one list of everything that waits for your answer, from November until this morning. What you have answered already, and what became pointless because the app changed, is left out. The app is still being compared with the real tools and services it works with. The new questions from that are not ready yet; the end of part E names them.
 
-**Since this list was written:** you answered part A on 25 December (“Approve all nine”). All of it is built now, but not in a build you have. Part G, at the end, holds nineteen new questions.
+**Since this list was written:** you answered part A on 25 December (“Approve all nine”). All of it is built now, but not in a build you have. Part G, at the end, holds twenty new questions.
 
 ## Read this first: until a newer build
 
@@ -1366,6 +1366,29 @@ For each one I recommend yes, except where I say otherwise. You read every new s
 8. **The approved notice about an unencrypted copy** stands beside captures today. May the same sentence stand beside an import, a Zotero sync and Find in an encrypted project, where the same kind of copy is made?
 
 Each small. Since 27 December. (FR-1160, FR-1194, FR-1073, FR-1097, FR-902, FR-1150, FR-1188, FR-1014)
+
+### G20. Fourteen short questions from the repairs of 27 December, evening
+
+For each one I recommend yes, except where I say otherwise. You read every new sentence before it is built.
+
+1. **A test with the real ffmpeg on GitHub.** The Linux build the app installs says it may not be handed on, and the repository is public. May GitHub's test machines download it and keep it in the repository's cache? I recommend no for now: the test then runs only on the development machine.
+2. **"Delete the old copy" that is killed part-way** leaves no audit entry for the files already deleted. May the app write a note on this computer before it deletes the first file, so that the next opening records the deletion late, with the existing words?
+3. **One file of the old copy that cannot be removed** stops the whole deletion today. May the app keep that file, go on, and name what it kept? (Goes with G19, point 6.)
+4. **A press made for a library that another window has replaced** is refused, and the page changes to the open library at once, so the sentence "That library has been closed, so nothing was changed." is hardly seen on Fieldwork and the Audit log. Keep it so (recommended), or show the sentence on the new page?
+5. **The "Save page" form** then shows its sentence for an outcome it cannot tell. May it show "That library has been closed, so nothing was changed." instead?
+6. **The Audit log page** does not notice a change of library while it is only open. May it change over by itself, as Governance and Fieldwork do, and offer the existing "Try again" when it cannot read the new list?
+7. **Times in the audit log and on certificates** now read "2026-12-03T08:43:12.123Z UTC", which is your decision of 3 December word for word. Would you rather read "2026-12-03 08:43:12 UTC"? I recommend yes; nothing stored changes.
+8. **After 20 seconds of waiting,** may the app show "Still working. This can take a few minutes." beside acts that say nothing while they wait?
+9. **When an answer was really lost,** may the app say "The app could not confirm whether this was done. Check before trying again." in place of sentences that say nothing was changed?
+10. **A scanned document whose text recognition was stored empty** by an older version stays without text. May its page get a button that reads it again?
+11. **A channel whose handle changed, in a project with participant codes:** its new videos get a second code. Should the two codes be joined? I recommend leaving it until you meet it.
+12. **A pasted address of an embedded playlist** fails today as a video that does not exist. May it be refused like other list addresses, with the existing sentences, in the preview under the links box, under the profile field and for the extension?
+13. **Two things I recommend leaving as they are:** a typed, unsaved time zone on the retention card looks saved (FR-852); a destruction also overwrites same-named leftovers of other projects in the app's waste folder and lists them (FR-655).
+14. **Rare import failures say existing general sentences,** for example when this computer's temporary place lies inside the library. Keep them (recommended), or write their own sentences?
+
+Also asked before and still open: have you ever saved an Instagram profile with "Include comments" in Build 30 or older (B4)?
+
+Each small. Since 27 December. (FR-1064, FR-1205, FR-1208, FR-1209, FR-847, FR-1071, FR-1176, FR-1213, FR-1175, FR-852, FR-655, FR-1206)
 
 ---
 
