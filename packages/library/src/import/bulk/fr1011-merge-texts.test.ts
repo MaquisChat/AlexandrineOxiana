@@ -1588,6 +1588,55 @@ describe("undoing a merge into a source that was itself merged into another (FR-
     expect((await undoBatch(kit.repo, p.id, BATCH)).kept).toEqual(undone ? keptIn(own) : []);
   });
 
+  /**
+   * FR-1203: `own` got a part (a collection or a tag) from the import BATCH3; a source of BATCH, with the same part, went
+   * into one of BATCH2, and that one into `own`, where it found the part. No source brings a file of its own.
+   */
+  async function foundAtTheLast(what: "collection" | "tag"): Promise<{ p: Project; own: SourceFile; key: "collectionIds" | "tagIds"; id: string }> {
+    const p = await makeProject(kit, OPEN_GOV);
+    const [key, id] = what === "tag" ? (["tagIds", (await kit.repo.createTag(p.id, "field")).id] as const) : (["collectionIds", (await kit.repo.createCollection(p.id, "Markets")).id] as const);
+    const own = await plain(p, PAGE);
+    const e = await waiting(p, PAGE, { [key]: [id] }, { batch: BATCH3 });
+    const a = await waiting(p, PAGE, { [key]: [id] });
+    const c = await waiting(p, PAGE, {}, { batch: BATCH2 });
+    await batchOf(p, e.source.id, BATCH3);
+    await batchOf(p, a.source.id);
+    await batchOf(p, c.source.id, BATCH2);
+    expect((await mergeInto(p, e.source.id, own.source.id)).source[key]).toEqual([id]);
+    expect((await mergeInto(p, a.source.id, c.source.id)).source[key]).toEqual([id]);
+    await mergeInto(p, c.source.id, own.source.id);
+    // The last merge added nothing of it: it found the part there, and its record says so.
+    const last = (await journalOf(p, BATCH2)).find((x) => x.decision === "merge")!.merge!;
+    expect(last.found?.[key]).toEqual([id]);
+    expect((what === "tag" ? last.addedTagIds : last.addedCollectionIds) ?? []).toEqual([]);
+    expect(last.addedAssetIds).toEqual([]);
+    return { p, own, key, id };
+  }
+  const partsNow = async (p: Project, own: SourceFile, key: "collectionIds" | "tagIds") => (await kit.repo.getSource(p.id, own.source.id)).source[key];
+
+  it.each(["collection", "tag"] as const)("a %s left to a later merge by an import undone earlier is taken back by that merge's undo, and only then", async (what) => {
+    const { p, own, key, id } = await foundAtTheLast(what);
+    expect((await undoBatch(kit.repo, p.id, BATCH3)).kept).toEqual([]);
+    expect(await partsNow(p, own, key)).toEqual([id]);
+    expect((await undoBatch(kit.repo, p.id, BATCH)).kept).toEqual(keptIn(own));
+    expect(await partsNow(p, own, key)).toEqual([id]);
+    expect((await undoBatch(kit.repo, p.id, BATCH2)).kept).toEqual([]);
+    expect(settled(await kit.repo.getSource(p.id, own.source.id))).toEqual(settled(own));
+  });
+
+  it.each(["collection", "tag"] as const)("...but not when the researcher took the source out of that %s in between", async (what) => {
+    const { p, own, key, id } = await foundAtTheLast(what);
+    expect((await undoBatch(kit.repo, p.id, BATCH3)).kept).toEqual([]);
+    expect(await partsNow(p, own, key)).toEqual([id]);
+    await kit.repo.updateSource(p.id, own.source.id, { [key]: [] });
+    expect(await partsNow(p, own, key)).toEqual([]);
+    expect((await undoBatch(kit.repo, p.id, BATCH)).kept).toEqual([]);
+    // Not put back by the undo in between either.
+    expect(await partsNow(p, own, key)).toEqual([]);
+    expect((await undoBatch(kit.repo, p.id, BATCH2)).kept).toEqual([]);
+    expect(settled(await kit.repo.getSource(p.id, own.source.id))).toEqual(settled(own));
+  });
+
   it("a field kept in a source and a film that came to it on another way are both said", async () => {
     const p = await makeProject(kit, OPEN_GOV);
     const own = await plain(p, PAGE);
