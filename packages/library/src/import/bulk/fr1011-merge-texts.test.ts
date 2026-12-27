@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { newId, type Annotation, type Asset, type Project, type SourceDraft, type SourceFile } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { DEID_GOV, FAST, OPEN_GOV, PASS, makeKit, makeProject, plainOf, scratchFile, walk, type Kit } from "../../export/test-kit.js";
-import { deletedHere, importChange, projectReviewEntries } from "../../repo/repo.js";
+import { deletedHere, importChange, projectCollectionsAndTags, projectReviewEntries } from "../../repo/repo.js";
 import { NotFoundError, ProjectLockedError } from "../../repo/errors.js";
 import { openLibrary } from "../../library.js";
 import { listMark, tombstoneHash } from "../../repo/tombstones.js";
@@ -849,6 +849,124 @@ async function twoOnOne(p: Project): Promise<SourceFile> {
   return own;
 }
 
+describe("the collections of the reviewed source go along (FR-1160)", () => {
+  const PAGE: Array<[string, string]> = [["o.pdf", "%PDF-1.4 o"]];
+  const collection = async (p: Project, name: string) => (await kit.repo.createCollection(p.id, name)).id;
+  const inNow = async (p: Project, id: string) => (await kit.repo.getSource(p.id, id)).source.collectionIds;
+  /** An import with one item in `collectionIds`, merged into `target`. */
+  async function mergedFrom(p: Project, batch: string, target: string, collectionIds: string[], more: Record<string, unknown> = {}): Promise<void> {
+    const r = await waiting(p, PAGE, { collectionIds }, { batch });
+    await batchOf(p, r.source.id, batch, more);
+    await mergeInto(p, r.source.id, target);
+  }
+  /** Changes the merges written in an import's journal. */
+  async function rewrite(p: Project, batch: string, change: (m: Record<string, unknown>) => void): Promise<void> {
+    const path = join(kit.lib.root, p.folder, "imports", `batch-000${[BATCH, BATCH2, BATCH3].indexOf(batch) + 1}`, "journal.jsonl");
+    const lines = (await readFile(path, "utf8")).trim().split("\n").map((l) => JSON.parse(l) as { merge?: Record<string, unknown> });
+    for (const l of lines) if (l.merge) change(l.merge);
+    await writeFile(path, lines.map((l) => `${JSON.stringify(l)}\n`).join(""));
+  }
+  /** As an older build wrote it: nothing of collections in what the merge found, or left for others. */
+  const older = (m: Record<string, unknown>) => {
+    for (const k of ["found", "left"]) if (m[k]) delete (m[k] as Record<string, unknown>).collectionIds;
+  };
+
+  it.each([false, true])("after its own, the target is in those it was not in; the undo takes off exactly these (encrypted: %s)", async (encrypted) => {
+    const p = await makeProject(kit, OPEN_GOV, encrypted);
+    const [a, b, c] = [await collection(p, "A"), await collection(p, "B"), await collection(p, "C")];
+    const own = await plain(p, PAGE, { collectionIds: [b, c] });
+    await mergedFrom(p, BATCH, own.source.id, [a, b]);
+    expect(await inNow(p, own.source.id)).toEqual([b, c, a]);
+    expect(await undoBatch(kit.repo, p.id, BATCH)).toMatchObject({ revertedMerges: 1, kept: [] });
+    expect(settled(await kit.repo.getSource(p.id, own.source.id))).toEqual(settled(own));
+    expect((await kit.repo.verifyAudit(p.id)).ok).toBe(true);
+  });
+
+  it.each([[[BATCH, BATCH2]], [[BATCH2, BATCH]]])("a collection of two imports merged into one source stays until both are undone, in the order %j", async (order) => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const a = await collection(p, "A");
+    const own = await plain(p, PAGE);
+    for (const batch of [BATCH, BATCH2]) await mergedFrom(p, batch, own.source.id, [a]);
+    expect(await inNow(p, own.source.id)).toEqual([a]);
+    await undoBatch(kit.repo, p.id, order[0]!);
+    expect(await inNow(p, own.source.id)).toEqual([a]);
+    await undoBatch(kit.repo, p.id, order[1]!);
+    expect(settled(await kit.repo.getSource(p.id, own.source.id))).toEqual(settled(own));
+  });
+
+  it("a collection the target was in before stays after both undos", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const a = await collection(p, "A");
+    const own = await plain(p, PAGE, { collectionIds: [a] });
+    for (const batch of [BATCH, BATCH2]) await mergedFrom(p, batch, own.source.id, [a]);
+    for (const batch of [BATCH, BATCH2]) await undoBatch(kit.repo, p.id, batch);
+    expect(await inNow(p, own.source.id)).toEqual([a]);
+  });
+
+  it("a collection the import made, with only the merged item in it, is still removed by the undo", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const made = await collection(p, "Made by the import");
+    const own = await plain(p, PAGE);
+    await mergedFrom(p, BATCH, own.source.id, [made], { createdCollectionIds: [made] });
+    expect(await inNow(p, own.source.id)).toEqual([made]);
+    expect((await undoBatch(kit.repo, p.id, BATCH)).kept).toEqual([]);
+    expect(await inNow(p, own.source.id)).toEqual([]);
+    expect((await projectCollectionsAndTags(kit.repo, p.id)).collections).toEqual([]);
+  });
+
+  it("a collection that is no longer in the project is not written on the target", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const [a, gone] = [await collection(p, "A"), newId()];
+    const own = await plain(p, PAGE);
+    const r = await waiting(p, PAGE);
+    await batchOf(p, r.source.id);
+    await importChange(kit.repo, p.id, { action: "store", store: { identifiable: false, hasLocation: false } }, async (ops) => {
+      const now = await ops.readSource(r.source.id);
+      await ops.writeSource(now, { ...now, source: { ...now.source, collectionIds: [gone, a, a] } });
+    }, { op: "source.update", entity: { type: "source", id: r.source.id } });
+    await mergeInto(p, r.source.id, own.source.id);
+    expect(await inNow(p, own.source.id)).toEqual([a]);
+  });
+
+  it.each([[[BATCH, BATCH2]], [[BATCH2, BATCH]]])("the records of two merges an older build wrote are undone as before, in the order %j", async (order) => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const [a, tag] = [await collection(p, "A"), (await kit.repo.createTag(p.id, "field")).id];
+    const own = await plain(p, PAGE, { collectionIds: [a] });
+    for (const batch of [BATCH, BATCH2]) {
+      const r = await waiting(p, PAGE, { collectionIds: [a], tagIds: [tag] }, { batch });
+      await batchOf(p, r.source.id, batch);
+      await mergeInto(p, r.source.id, own.source.id);
+    }
+    const tags = async () => (await kit.repo.getSource(p.id, own.source.id)).source.tagIds;
+    for (const batch of [BATCH, BATCH2]) await rewrite(p, batch, older);
+    await undoBatch(kit.repo, p.id, order[0]!);
+    expect(await tags()).toEqual([tag]);
+    await rewrite(p, order[0]!, older);
+    await undoBatch(kit.repo, p.id, order[1]!);
+    expect(settled(await kit.repo.getSource(p.id, own.source.id))).toEqual(settled(own));
+  });
+
+  it("what an older build found or left, without collections, is shared out with a record that has them", () => {
+    const parts = { assetIds: [], annotationIds: [], deletedKeys: [], participantIds: [], sessionIds: [], tagIds: ["t"], jobIds: [], reviewIds: [] };
+    const none = { addedAssetIds: [], filled: [], addedEvidence: [] };
+    const others = [
+      { batchId: BATCH2, undone: true, merge: { ...none, addedTagIds: ["t"], left: { ...parts, forBatches: [BATCH] } } },
+      { batchId: BATCH3, undone: false, merge: { ...none, found: parts } },
+    ];
+    // An update of Zotero's: its own membership is handed back to be taken off.
+    const r = shareOut({ ...none, addedCollectionIds: ["a"], found: parts }, BATCH, others);
+    expect(r.rec).toMatchObject({ addedCollectionIds: ["a"], addedTagIds: [] });
+    expect(r.left).toMatchObject({ tagIds: ["t"], collectionIds: [], forBatches: [BATCH3] });
+    expect(shareOut({ ...none, addedCollectionIds: ["a", "b"] }, BATCH, [{ batchId: BATCH3, undone: false, merge: { ...none, found: { ...parts, collectionIds: ["b"] } } }])).toMatchObject({
+      rec: { addedCollectionIds: ["a"] },
+      left: { collectionIds: ["b"], forBatches: [BATCH3] },
+    });
+    // Left by an import undone here, for a merge an older build wrote, which does not say that it found it.
+    const leftHere = { batchId: BATCH2, undone: true, merge: { ...none, left: { ...parts, collectionIds: ["c"], forBatches: [BATCH] } } };
+    expect(shareOut({ ...none, found: parts }, BATCH, [leftHere]).rec).toMatchObject({ addedCollectionIds: [], addedTagIds: ["t"] });
+  });
+});
+
 describe("a deletion that an undo left recorded because another source still has the item (FR-1185)", () => {
   const STORE = { action: "store" as const, store: { identifiable: false, hasLocation: false } };
   /** How often the item is recorded as deleted here. */
@@ -1353,13 +1471,14 @@ describe("undoing a merge into a source that was itself merged into another (FR-
     expect((await undoBatch(kit.repo, p.id, BATCH)).kept).toEqual(says);
   });
 
-  it.each(["highlight", "deleted highlight", "tag", "person", "session", "person of a session", "field", "Zotero key"] as const)("it says so also when only a %s was carried on", async (what) => {
+  it.each(["highlight", "deleted highlight", "tag", "collection", "person", "session", "person of a session", "field", "Zotero key"] as const)("it says so also when only a %s was carried on", async (what) => {
     const p = await makeProject(kit, OPEN_GOV);
     const person = (await kit.repo.createParticipant(p.id, {})).id;
     const session = async (participantIds: string[]) => (await kit.repo.createSession(p.id, { date: "2026-03-14", participantIds, legalBasis: "consent" })).id;
     const own = await plain(p, PAGE, what === "person of a session" ? { sessionId: await session([]) } : {});
     const extra: Partial<SourceDraft> =
       what === "tag" ? { tagIds: [(await kit.repo.createTag(p.id, "field")).id] }
+      : what === "collection" ? { collectionIds: [(await kit.repo.createCollection(p.id, "Markets")).id] }
       : what === "person" ? { participantIds: [person] }
       : what === "session" || what === "person of a session" ? { sessionId: await session(what === "session" ? [] : [person]) }
       : what === "field" ? { publisher: "Market Press" }
@@ -1469,11 +1588,12 @@ describe("undoing a merge into a source that was itself merged into another (FR-
     expect((await undoBatch(kit.repo, p.id, BATCH)).kept.map((k) => k.id).sort()).toEqual(["", "/publisher"]);
   });
 
-  it.each(["tag", "person", "session", "field", "author", "highlight", "film"] as const)("nothing is said of a %s that the last source no longer has", async (what) => {
+  it.each(["tag", "collection", "person", "session", "field", "author", "highlight", "film"] as const)("nothing is said of a %s that the last source no longer has", async (what) => {
     const p = await makeProject(kit, OPEN_GOV);
     const own = await plain(p, PAGE);
     const extra: Partial<SourceDraft> =
       what === "tag" ? { tagIds: [(await kit.repo.createTag(p.id, "field")).id] }
+      : what === "collection" ? { collectionIds: [(await kit.repo.createCollection(p.id, "Markets")).id] }
       : what === "person" ? { participantIds: [(await kit.repo.createParticipant(p.id, {})).id] }
       : what === "session" ? { sessionId: (await kit.repo.createSession(p.id, { date: "2026-03-14", participantIds: [], legalBasis: "consent" })).id }
       : what === "field" ? { publisher: "Market Press" }
@@ -1490,7 +1610,7 @@ describe("undoing a merge into a source that was itself merged into another (FR-
       await importChange(kit.repo, p.id, { action: "store", store: { identifiable: false, hasLocation: false } }, async (ops) => {
         const now = await ops.readSource(own.source.id);
         const { publisher: _p, sessionId: _s, ...source } = now.source;
-        await ops.writeSource(now, { ...now, source: { ...source, tagIds: [], participantIds: [], creators: [] }, assets: now.assets.filter((x) => own.assets.some((o) => o.id === x.id)) });
+        await ops.writeSource(now, { ...now, source: { ...source, tagIds: [], collectionIds: [], participantIds: [], creators: [] }, assets: now.assets.filter((x) => own.assets.some((o) => o.id === x.id)) });
       }, { op: "source.update", entity: { type: "source", id: own.source.id } });
     }
     expect((await undoBatch(kit.repo, p.id, BATCH)).kept).toEqual([]);

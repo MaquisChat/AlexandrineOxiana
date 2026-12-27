@@ -706,6 +706,20 @@ describe("collections (Accept 4)", () => {
     expect(await names(p, await repo.getSource(p.id, sf.source.id))).toEqual(["Theory"]);
   });
 
+  it("the undo of a run takes off the membership that run added, and no other (FR-1160)", async () => {
+    const p = await project();
+    const a = z.addCollection(U, "Fieldwork");
+    const key = z.addItem(U, { itemType: "journalArticle", title: "Put in a second one", collections: [a] });
+    await run(p);
+    const { id } = (await sourceOf(p, key)).source;
+    const b = z.addCollection(U, "Theory");
+    z.editItem(U, key, { collections: [a, b] });
+    const { batchId } = await run(p);
+    expect(await names(p, await repo.getSource(p.id, id))).toEqual(["Fieldwork", "Theory"]);
+    await bulk().undoBatch(p.id, batchId);
+    expect(await names(p, await repo.getSource(p.id, id))).toEqual(["Fieldwork"]);
+  });
+
   it("a renamed collection arrives as new and is counted; the old one is kept", async () => {
     const p = await project();
     const a = z.addCollection(U, "Fieldwork");
