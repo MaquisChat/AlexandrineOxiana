@@ -2161,15 +2161,17 @@ describe("FR-1072, FR-1120: a post that was saved in part is completed when it i
     delete process.env.FAKE_TOOL_MODE;
     const work = await mkdtemp(join(tmp, "side-"));
     await writeFile(join(work, "details.json"), "{}");
-    const come = async (...ns: number[]) => {
+    const come = async (ns: number[], whole = false) => {
       const files = await Promise.all(ns.map(async (n) => (await writeFile(join(work, `${n}.jpg`), `fake picture ${n}`), { path: join(work, `${n}.jpg`), kind: "image", ext: "jpg" })));
-      const { added } = await addMissingFiles(repo, p.id, sourceId!, { files, details: { fromPath: join(work, "details.json"), kind: "platform-metadata", ext: "json", label: "x" }, hasLocation: false, whole: false, keepDetails: false });
+      const { added } = await addMissingFiles(repo, p.id, sourceId!, { files, details: { fromPath: join(work, "details.json"), kind: "platform-metadata", ext: "json", label: "x" }, hasLocation: false, whole, keepDetails: false });
       return added.length;
     };
-    const got = [await come(1), await come(1, 2), await come(1, 2, 3), await come(2, 3, 4), await come(2, 3, 4)];
+    const got = [await come([1]), await come([1, 2]), await come([1, 2, 3]), await come([2, 3, 4]), await come([2, 3, 4])];
     expect(got).toEqual([1, 1, 1, 1, 0]);
+    // Alone, a fifth counts against the four that did not come; of a post that comes whole everything new is stored.
+    expect([await come([5]), await come([5], true), await come([5], true)]).toEqual([0, 1, 0]);
     const pictures = await Promise.all(fileOf(await repo.getSource(p.id, sourceId!), "image").map(textOf));
-    expect(pictures.sort()).toEqual(["fake picture 1", "fake picture 2", "fake picture 3", "fake picture 4"]);
+    expect(pictures.sort()).toEqual(["fake picture 1", "fake picture 2", "fake picture 3", "fake picture 4", "fake picture 5"]);
   });
 
   it("another computer's record that arrives while the files are copied and holds the very file already: refused, and that record stays", async () => {
