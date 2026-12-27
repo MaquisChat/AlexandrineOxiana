@@ -454,9 +454,9 @@ describe("the jobs' journal", () => {
     expect(text(journal(p)).trim().split("\n").map((l) => (JSON.parse(l) as JobRecord).status)).toEqual(["queued", "running"]);
   });
   /** A job of an encrypted project whose outcome is stored, waiting for an answer about the lock. */
-  async function waitsForAnswer() {
+  async function waitsForAnswer(over = SOON) {
     const p = await start(true);
-    const A = await computer("A", SOON);
+    const A = await computer("A", over);
     await A.repo.unlockProject(p.id, PASS);
     const { c, job } = await client(A);
     let end = () => {};
@@ -481,6 +481,12 @@ describe("the jobs' journal", () => {
     end();
     await wait(300);
     expect(lines(p)).toBe(2);
+  });
+  it("the same with a drive that is waited for longer: the lock does not wait for it a second time", async () => {
+    const { A, o, end, wiped } = await waitsForAnswer({ lockAnswerMs: 4_000 });
+    A.repo.lockProject((A.repo.listProjects()[0] as Project).id);
+    expect([await soon(o, 3_200), wiped()]).toEqual(["ProjectLockedError:", true]);
+    end();
   });
   it("the same, and its project is locked, but the drive answers soon after: done", async () => {
     const { p, A, o, end, wiped } = await waitsForAnswer();
@@ -909,6 +915,29 @@ describe("the old copy of a move", () => {
     giveUpLock(A.lib);
     expect(A.lib.mode).toBe("read-only");
     expect([await del({ remainingRepo: A.repo }), existsSync(at(p.folder))]).toEqual([expect.objectContaining({ kept: [] }), false]);
+  });
+  it("the same, and that library is closed here in the middle: the deletion keeps its lock, and gives it back at the end", async () => {
+    const { p, del } = await split();
+    const A = await computer("A");
+    giveUpLock(A.lib);
+    const h = holdAt(inOld(p), "after");
+    const o = del({ remainingRepo: A.repo });
+    expect(await Promise.race([h.there.then(() => "there"), o])).toBe("there");
+    await A.lib.close();
+    expect(holder()).toBe("dev-A");
+    h.go();
+    expect([await o, existsSync(at(p.folder)), holder()]).toEqual([expect.objectContaining({ kept: [] }), false, "none"]);
+  });
+  it("the library that stayed is opened here in the middle: it has the lock when the deletion has ended", async () => {
+    const { p, del } = await split();
+    const h = holdAt(inOld(p), "after");
+    const o = del();
+    expect(await Promise.race([h.there.then(() => "there"), o])).toBe("there");
+    const A = await computer("A");
+    h.go();
+    expect([await o, holder(), await holdsLibrary(A.lib)]).toEqual([expect.objectContaining({ kept: [] }), "dev-A", true]);
+    await A.lib.close();
+    expect(holder()).toBe("none");
   });
   it("the library that stayed is closed here in the middle, and another computer opens it: nothing more is deleted, and it can be asked again", async () => {
     const { p, q, del, press } = await split();
