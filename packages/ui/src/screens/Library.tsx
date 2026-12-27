@@ -860,7 +860,9 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   useEffect(() => {
     if (!listRebuilding) return;
     // FR-1202: the service reads one record for each row, so more rows are read again less often: 100 rows in two seconds.
-    const t = setTimeout(refresh, 2000 * Math.max(1, Math.ceil((sources?.items.length ?? 0) / SOURCE_PAGE_SIZE)));
+    // An answer of no sources (a finished index is being put in place) shows no row, whatever an earlier part brought.
+    const shown = sources?.total === 0 ? 0 : (sources?.items.length ?? 0);
+    const t = setTimeout(refresh, 2000 * Math.max(1, Math.ceil(shown / SOURCE_PAGE_SIZE)));
     return () => clearTimeout(t);
   }, [listRebuilding, sources, refresh]);
 
