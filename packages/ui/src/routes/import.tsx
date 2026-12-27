@@ -153,7 +153,7 @@ function ReviewRoute({ client, project, batch, firstReadMs }: { client: ApiClien
   // R605 I2: the picker's reads and the queue's own are one page: one sentence and one "Try again" for them all.
   const unansweredRef = useRef(unanswered);
   unansweredRef.current = unanswered;
-  const { page, sentence: pageSentence, retryAll } = usePageHost({
+  const { page, sentence: pageSentence, retryAll, tryAgainRef } = usePageHost({
     sentence: oneNoAnswerSentence([unanswered.projects, unanswered.batches]),
     out: () => out.current.size > 0,
     retry: () => {
@@ -212,7 +212,7 @@ function ReviewRoute({ client, project, batch, firstReadMs }: { client: ApiClien
             <p className="ao-import__error" role="alert">
               {pageSentence}
             </p>
-            <TryAgain focusTo={pickerRef} onPress={retryAll} />
+            <TryAgain focusTo={pickerRef} onPress={retryAll} buttonRef={tryAgainRef} />
           </>
         )}
       </div>

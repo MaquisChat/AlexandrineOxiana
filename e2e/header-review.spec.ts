@@ -64,3 +64,22 @@ test("a long review count keeps the wrapped header in place and preserves keyboa
   await page.keyboard.press("Enter");
   await expect(page.getByRole("region", { name: "Capture methods" })).toBeVisible();
 });
+
+// FR-852 (6): the empty first-use area took all the height left over, as a band under the header.
+for (const width of [1280, 390]) {
+  test(`an open library with no notice has no empty band under its header, ${width} wide`, async ({ page, app }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await libraryWithProject(app, page, { library: "Band library", project: "Band study" });
+    await expect(page.getByRole("searchbox", { name: "Search sources" })).toBeVisible();
+    const box = async (selector: string) => (await page.locator(selector).boundingBox())!;
+    const header = await box(".ao-library__header");
+    const side = await box(".ao-library__side");
+    const main = await box(".ao-library__main");
+    // Whatever else stands between them (none, usually) is only as tall as its content.
+    await expect(page.locator(".ao-library__banners, .ao-library__zotero, .ao-first-use-banner")).toHaveCount(0);
+    const bottom = (b: { y: number; height: number }) => b.y + b.height;
+    expect(Math.abs(side.y - bottom(header))).toBeLessThanOrEqual(1);
+    expect(Math.abs(main.y - (width > 768 ? bottom(header) : bottom(side)))).toBeLessThanOrEqual(1);
+    await expect(page.locator(".ao-first-use-live")).toHaveCount(1);
+  });
+}

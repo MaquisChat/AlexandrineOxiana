@@ -129,7 +129,9 @@ export function usePageHost(
 
 /**
  * For a screen: reports its part to the page around it, if any. `yields`: the host shows the page's one alert, so the
- * screen shows neither its sentence nor its "Try again". `retryAll`: what the screen's own "Try again" calls.
+ * screen shows neither its sentence nor its "Try again". `retryAll`: what the screen's own "Try again" calls. `handFocus`:
+ * for that button's `onGoneWithFocus`; it hands the focus over only where the button goes because the screen yields, never
+ * where the screen is closed or mounted anew, or its read was answered (R641 C2).
  */
 export function usePageRead(key: string, part: PageRead): { yields: boolean; retryAll: () => void; handFocus: (() => void) | undefined } {
   const page = useContext(PageContext);
@@ -147,5 +149,10 @@ export function usePageRead(key: string, part: PageRead): { yields: boolean; ret
     say?.(key, part.sentence);
   }, [say, key, part.sentence]);
   const own = useCallback(() => ref.current.retry(), []);
-  return { yields: page?.hostShows === true && page.shower !== key, retryAll: page ? page.retryAll : own, handFocus: page?.handFocus };
+  const yields = page?.hostShows === true && page.shower !== key;
+  const yieldsNow = useRef(yields);
+  yieldsNow.current = yields;
+  const take = page?.handFocus;
+  const handFocus = useMemo(() => take && (() => void (yieldsNow.current && take())), [take]);
+  return { yields, retryAll: page ? page.retryAll : own, handFocus };
 }

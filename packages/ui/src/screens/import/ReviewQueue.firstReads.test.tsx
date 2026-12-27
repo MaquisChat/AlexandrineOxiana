@@ -11,6 +11,7 @@ import { http, HttpResponse } from "msw";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { importRoute } from "../../routes/import";
 import { B1, BASE, mockService, P1, server } from "../../test/importService";
+import { holdRouteLimit } from "../../test/pageLimits";
 import type { ReviewItem } from "../../api/import";
 import { ReviewQueue } from "./ReviewQueue";
 
@@ -285,4 +286,37 @@ describe("the review queue's route naming an import and no project: the picker a
         const again = { imports: imports === "answer" ? 0 : 1, queue: queue === "answer" ? 0 : 1 };
         expect(asks).toEqual({ imports: before.imports + again.imports + again.queue, queue: before.queue + again.queue });
       });
+});
+
+describe("the review queue's route: focus on the queue's “Try again” when the page takes the sentence over (FR-923)", () => {
+  it("the queue given up and its “Try again” focused, then the list of imports fails with no answer: focus goes to the page's “Try again”", async () => {
+    holdRouteLimit(LIMIT);
+    let failImports!: () => void;
+    const importsMayFail = new Promise<void>((r) => (failImports = r));
+    const m = mockService({
+      extra: [
+        http.get(url("/projects"), () => HttpResponse.json({ projects: [{ id: P1, name: "Thesis", encrypted: false, unlocked: true }] })),
+        http.get(url("/projects/:id/imports"), async () => {
+          await importsMayFail;
+          return HttpResponse.error();
+        }),
+        http.get(url("/imports/:batchId/review"), async () => {
+          await hang();
+          return undefined;
+        }),
+      ],
+    });
+    render(<>{importRoute({ pathname: "/import/review", search: `?batch=${B1}` }, m.client, { firstReadMs: LIMIT })}</>);
+    await screen.findByRole("button", { name: "Try again" }, { timeout: 5000 });
+    expect(alerts()).toEqual([NO_ANSWER]);
+    const queues = tryAgains()[0]!;
+    expect(queues.closest("main")).not.toBeNull();
+    queues.focus();
+    failImports();
+    await waitFor(() => expect(alerts()).toEqual([UNREACHABLE]));
+    expect(tryAgains()).toHaveLength(1);
+    expect(tryAgains()[0]).not.toBe(queues);
+    expect(tryAgains()[0]!.closest("main")).toBeNull();
+    expect(document.activeElement).toBe(tryAgains()[0]);
+  });
 });

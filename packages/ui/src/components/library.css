@@ -166,12 +166,15 @@ button:disabled,
 .ao-library {
   display: grid;
   grid-template-columns: minmax(13rem, 18rem) 1fr;
-  grid-template-rows: auto 1fr;
+  /* FR-852 (6): a fixed row for each strip, whether it is there or not (header, Zotero's lines, banners, first use), so
+     that only the row of the side and the main part takes the height left over. */
+  grid-template-rows: repeat(4, auto) 1fr;
   min-height: 100vh;
 }
 
 .ao-library__header {
   grid-column: 1 / -1;
+  grid-row: 1;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -221,6 +224,7 @@ button:disabled,
 }
 
 .ao-library__side {
+  grid-row: 5;
   padding: var(--space-2) var(--space-3);
   border-inline-end: 1px solid var(--line);
   background: var(--surface-2);
@@ -228,17 +232,20 @@ button:disabled,
 }
 
 .ao-library__main {
+  grid-row: 5;
   padding: var(--space-3);
   overflow: auto;
 }
 
 .ao-library__banners {
   grid-column: 1 / -1;
+  grid-row: 3;
 }
 
 /* The first-use tools question (Task 48c, R164): a non-modal banner across the screen. */
 .ao-first-use-live {
   grid-column: 1 / -1;
+  grid-row: 4;
 }
 
 .ao-first-use-banner {
@@ -467,6 +474,11 @@ button:disabled,
 @media (max-width: 48rem) {
   .ao-library {
     grid-template-columns: 1fr;
+    grid-template-rows: repeat(5, auto) 1fr;
+  }
+
+  .ao-library__main {
+    grid-row: 6;
   }
 
   .ao-library__side {
@@ -529,20 +541,23 @@ button:disabled,
   margin: 0 0 var(--space-1);
 }
 
-/* FR-846 C: the small menu a right click opens on a destroyed file's line (the annotation colour menu's look). */
+/* FR-846 C: the small menu a right click opens on a destroyed file's line (the annotation colour menu's look). It opens
+   where the click was (FR-883 b): its `left` and `top` are set on the element. */
 .ao-file-line--destroyed {
   position: relative;
 }
 
 .ao-file-menu {
   position: absolute;
-  top: 100%;
-  left: 0;
   z-index: 3;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  /* As wide as its words wherever it opens, so that its place can be held inside the line. */
+  box-sizing: border-box;
+  width: max-content;
   min-width: 9rem;
+  max-width: 100%;
   padding: var(--space-1);
   background: var(--surface);
   border: 1px solid var(--line-strong);

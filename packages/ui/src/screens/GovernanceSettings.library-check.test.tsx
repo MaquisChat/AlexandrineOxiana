@@ -729,6 +729,27 @@ describe("FR-919: “Try again” once the route's read of the libraries ends wi
     expect(alerts()).toEqual([]);
   });
 
+  it("FR-934: “Try again” has the focus and a new read is refused as another library's: it goes, and the focus is on the heading; offered again, the focus stays there", async () => {
+    const svc = serve({ open: "lib-b" });
+    route.library = "lib-a";
+    const read = routeRead();
+    const view = render(settings());
+    expect(await screen.findByText(loadFailed)).toBeTruthy();
+    read.end(true);
+    await screen.findByRole("button", { name: "Try again" });
+    tryAgain()[0]!.focus();
+    // Locked and unlocked in another window: the rules are read again, and refused again.
+    view.rerender(settings({ locked: true }));
+    view.rerender(settings());
+    await waitFor(() => expect(tryAgain()).toHaveLength(0));
+    expect(svc.reads).toEqual(["lib-a", "lib-a"]);
+    expect(alerts()).toEqual([loadFailed]);
+    expect(document.activeElement).toBe(heading());
+    read.end(true);
+    await screen.findByRole("button", { name: "Try again" });
+    expect(document.activeElement).toBe(heading());
+  });
+
   it("a newer read of the rules out when the route's read ends: no “Try again” from the older refusal; the newer read's answer is shown", async () => {
     const svc = serve({ open: "lib-b" });
     route.library = "lib-a";

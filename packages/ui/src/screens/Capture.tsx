@@ -89,6 +89,7 @@ import { PageReads, usePageHost, usePageRead } from "../components/PageReads";
 import { MissingToolNotice, modelOptionLabel, SpeechModelNotice, ToolsLink, useSpeechModels } from "../components/MissingToolNotice";
 import { DEFAULT_SPEECH_MODEL, toolsApi } from "../api/tools";
 import { useTrap } from "../components/ReasonDialog";
+import { TryAgain } from "../components/TryAgain";
 import { UserText } from "../components/UserText";
 import { inAppLink, libraryHref, navigate, normalisePath, type AppLocation } from "../navigation";
 import "./Capture.css";
@@ -498,6 +499,8 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
   const looked = useRef(new Map<string, number>());
   const [ack, setAck] = useState<{ from: "checkbox" | "service" } | null>(null);
   const [ackBusy, setAckBusy] = useState(false);
+  /** The acknowledgement's request in hand, or null: `ackBusy` is its mark, and only its own end takes that away (FR-927). */
+  const ackRunning = useRef<object | null>(null);
   const [ackError, setAckError] = useState<string | null>(null);
   const [lost, setLost] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -619,7 +622,7 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
   const noAnswer = oneNoAnswerSentence(Object.values(unanswered));
   // R605 I2: one sentence and one "Try again" for the page (with the route's list of projects); "Try again" makes
   // again every first read unanswered or still out.
-  const { yields, retryAll } = usePageRead("capture", { sentence: noAnswer, out: () => out.current.size > 0, retry: () => readAgain(true) });
+  const { yields, retryAll, handFocus } = usePageRead("capture", { sentence: noAnswer, out: () => out.current.size > 0, retry: () => readAgain(true) });
 
   /** A LEGAL_BASIS_REQUIRED refusal of a queue this screen started opens the legal-basis field (review M7). */
   const noteRefusal = (e: CaptureProgress) => {
@@ -746,6 +749,9 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
     setSwitchNote(undefined);
     // An acknowledgement asked for or given in the earlier library is not given to the later one; its project read sets it.
     setAck(null); setAckError(null); setAcknowledged(false);
+    // FR-927: nor does its request, which may never be answered, keep the later library's dialog waiting.
+    ackRunning.current = null;
+    setAckBusy(false);
     // The earlier library's outcomes are not shown under the later one's name (as at a lock).
     setNotice(null); setFormError(null); setFormErrorFrom(undefined);
   }, []);
@@ -1189,10 +1195,10 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
     setAckError(null);
     setAck({ from: "checkbox" });
   };
-  const ackRunning = useRef(false);
   const confirmAck = async () => {
     if (ackRunning.current) return;
-    ackRunning.current = true;
+    const request = {};
+    ackRunning.current = request;
     setAckBusy(true);
     setAckError(null);
     // FR-903: an answer that comes after another library (or a lock) is dropped: it ticks nothing for the later one.
@@ -1217,8 +1223,10 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
       if (current()) setAckError(plainError(err, "The acknowledgement could not be recorded."));
       else dropped();
     } finally {
-      ackRunning.current = false;
-      if (live.current) setAckBusy(false);
+      if (ackRunning.current === request) {
+        ackRunning.current = null;
+        if (live.current) setAckBusy(false);
+      }
     }
   };
 
@@ -1296,20 +1304,8 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
           {noAnswer}
         </p>
       )}
-      {noAnswer !== undefined && !yields && (
-        <p>
-          <button
-            type="button"
-            onClick={() => {
-              // The button goes while the reads are made again: focus waits on the heading, never the page.
-              headingRef.current?.focus();
-              retryAll();
-            }}
-          >
-            Try again
-          </button>
-        </p>
-      )}
+      {/* The button goes while the reads are made again: focus waits on the heading, never the page. */}
+      {noAnswer !== undefined && !yields && <TryAgain focusTo={headingRef} onPress={retryAll} onGoneWithFocus={handFocus} />}
       {project === null && (
         <p className="ao-capture__error" role="alert">
           This project was not found in the library.
@@ -1676,7 +1672,7 @@ export function CaptureRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS 
     };
   }, [api, firstReadMs, tries]);
   // R605 I2: the list and the Capture screen's own first reads are one page: one sentence and one "Try again".
-  const { page, sentence: pageSentence, screenSays, retryAll } = usePageHost({
+  const { page, sentence: pageSentence, screenSays, retryAll, tryAgainRef } = usePageHost({
     sentence: error !== null && unanswered ? error : undefined,
     out: () => listOut.current,
     retry: () => {
@@ -1709,20 +1705,8 @@ export function CaptureRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS 
           {pageSentence ?? error}
         </p>
       )}
-      {pageSentence !== undefined && (
-        <p>
-          <button
-            type="button"
-            onClick={() => {
-              // The button goes while the reads are made again: focus waits on the project choice, never the page.
-              pickerRef.current?.focus();
-              retryAll();
-            }}
-          >
-            Try again
-          </button>
-        </p>
-      )}
+      {/* The button goes while the reads are made again: focus waits on the project choice, never the page. */}
+      {pageSentence !== undefined && <TryAgain focusTo={pickerRef} onPress={retryAll} buttonRef={tryAgainRef} />}
       {unknown && (
         <p className="ao-capture__error" role="alert">
           The project in this address is not one of this library&apos;s projects. Choose a project.

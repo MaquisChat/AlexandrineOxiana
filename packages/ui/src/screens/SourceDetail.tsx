@@ -21,7 +21,7 @@
  * without such a record shows nothing new.
  */
 import { HELD_FILE_WHY_TEXT } from "@ao/shared";
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { FIRST_READ_TIMEOUT_MS, isUnreachable, readWithin } from "../api/firstRead";
 import { errorText, isProjectLocked, type Asset, type Creator, type LibraryApi, type SourcePatch } from "../api/library";
 import { isShowablePicture, type FieldReview, type PendingJob, type VerifiedSource } from "../api/verification";
@@ -190,8 +190,8 @@ function isListedDestroyedLine(asset: Asset | undefined): boolean {
   return asset !== undefined && (asset as { status?: unknown }).status === "destroyed" && !isHiddenLine(asset);
 }
 
-/** The destroyed file whose menu is open, and where the focus was before the right click. */
-type LineMenu = { assetId: string; back: HTMLElement | null };
+/** The destroyed file whose menu is open, where the focus was before the right click, and where on the line the click was. */
+type LineMenu = { assetId: string; back: HTMLElement | null; at: { x: number; y: number } };
 
 /** The focus is lost: no element has it, the page's body has it, its element has left the page, or it is a disabled control. */
 function focusIsLost(): boolean {
@@ -216,10 +216,18 @@ const notListedWords = (n: number) => (n === 1 ? "1 destroyed file is not listed
  * FR-846 C: the small menu a right click opens on a destroyed file's line, built like the annotation colour menu. Its
  * name is the file's name on the line (`labelledBy`); its one item hides the line. It takes the focus when it opens (its
  * item, or itself when the item is disabled in a read-only library); Escape or Tab, or a press outside, closes it and
- * gives the focus back to where it was (`onClose`).
+ * gives the focus back to where it was (`onClose`). It opens where the click was (`at`, from the line's left and top
+ * edges), moved left where it would pass the line's right edge (FR-883 b).
  */
-function FileLineMenu({ id, labelledBy, disabled, onHide, onClose }: { id: string; labelledBy: string; disabled: boolean; onHide(): void; onClose(): void }) {
+function FileLineMenu({ id, labelledBy, disabled, at, onHide, onClose }: { id: string; labelledBy: string; disabled: boolean; at: LineMenu["at"]; onHide(): void; onClose(): void }) {
   const ref = useRef<HTMLDivElement>(null);
+  const [left, setLeft] = useState(at.x);
+  useLayoutEffect(() => {
+    const menu = ref.current;
+    const line = menu?.parentElement;
+    if (!menu || !line) return;
+    setLeft(Math.max(0, Math.min(at.x, line.getBoundingClientRect().width - menu.getBoundingClientRect().width)));
+  }, [at]);
   useEffect(() => {
     const item = ref.current?.querySelector<HTMLButtonElement>('[role="menuitem"]');
     if (item && !item.disabled) item.focus();
@@ -231,8 +239,10 @@ function FileLineMenu({ id, labelledBy, disabled, onHide, onClose }: { id: strin
   useEffect(() => {
     const onDown = (ev: MouseEvent) => {
       if (!(ev.target instanceof Node) || ref.current?.contains(ev.target)) return;
-      // A press on something that takes the focus keeps it there; anywhere else the focus goes back where it was.
-      const takesFocus = ev.target instanceof Element && ev.target.closest("button, a[href], input, select, textarea, [tabindex]");
+      // A press on something that takes the focus keeps it there; anywhere else the focus goes back where it was. A part
+      // that only the app puts the focus on (tabindex -1, as the screen's main part) counts as anywhere else (FR-883 a), but
+      // not a row of the collection tree, of which only the current one has tabindex 0.
+      const takesFocus = ev.target instanceof Element && ev.target.closest('button, a[href], input, select, textarea, [role="treeitem"], [tabindex]:not([tabindex="-1"])');
       if (!takesFocus) ev.preventDefault();
       close.current();
     };
@@ -247,7 +257,7 @@ function FileLineMenu({ id, labelledBy, disabled, onHide, onClose }: { id: strin
     } else if (ev.key === "Enter" || ev.key === " ") ev.stopPropagation();
   };
   return (
-    <div ref={ref} id={id} role="menu" aria-labelledby={labelledBy} tabIndex={-1} className="ao-file-menu" onKeyDown={onKey}>
+    <div ref={ref} id={id} role="menu" aria-labelledby={labelledBy} tabIndex={-1} className="ao-file-menu" style={{ left, top: at.y }} onKeyDown={onKey}>
       <button type="button" role="menuitem" tabIndex={-1} disabled={disabled} onClick={onHide}>
         Hide from this list
       </button>
@@ -384,6 +394,17 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
    * is not drawn once it has moved on.
    */
   const changes = useRef(0);
+  /**
+   * FR-1149 (2): the page's read and the "Try again" follow-up's can be out together. Each read of the record takes a
+   * number when it is sent; the answer of one sent before the read last drawn is not drawn.
+   */
+  const readsSent = useRef(0);
+  const readDrawn = useRef(0);
+  const showRead = (n: number, f: VerifiedSource) => {
+    if (n < readDrawn.current) return;
+    readDrawn.current = n;
+    showFile(f);
+  };
   /** Shows a change's answer. A read of the page still out is replaced by a new one (the saved comments wait for it). */
   const showChange = (f: VerifiedSource) => {
     changes.current++;
@@ -423,6 +444,7 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
     }
     const g = gen.current;
     const c = changes.current;
+    const n = ++readsSent.current;
     let live = true;
     // FR-756: given up after `firstReadMs` (its request cancelled), and cancelled when the panel is closed.
     const ac = new AbortController();
@@ -433,7 +455,7 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
         recordOut.current = false;
         setUnanswered(undefined);
         setConfirmedRecord(requestedRecord);
-        showFile(f as VerifiedSource);
+        showRead(n, f as VerifiedSource);
       })
       .catch((err: unknown) => {
         if (!live || g !== gen.current || c !== changes.current) return;
@@ -463,10 +485,6 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
       setTries((n) => n + 1);
     },
   });
-
-  /** R641 C2: the panel's "Try again" gave way to the page's (the panel yields now), not to a closed panel or an answer. */
-  const yieldsRef = useRef(yields);
-  yieldsRef.current = yields;
 
   const src = file?.source;
   const variants = src?.title?.variants ?? [];
@@ -614,12 +632,13 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
     const t = setTimeout(
       () => {
         const c = changes.current;
+        const n = ++readsSent.current;
         apiRef.current.sources
           .get(projectId, sourceId)
           .then((f) => {
             if (g !== gen.current) return;
             // FR-873: a change answered since: not drawn, but counted as a read, so that the follow-up goes on.
-            if (c === changes.current) showFile(f as VerifiedSource);
+            if (c === changes.current) showRead(n, f as VerifiedSource);
             setRetry((r) => (r.state === "started" ? { ...r, reads: r.reads + 1 } : r));
           })
           .catch((err: unknown) => {
@@ -730,11 +749,22 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
     }
     putLineMenu(undefined);
   };
-  const openLineMenu = (ev: { preventDefault(): void }, assetId: string) => {
+  const openLineMenu = (ev: ReactMouseEvent<HTMLElement>, assetId: string) => {
     ev.preventDefault();
+    // A right click on the open menu itself comes up to its line: the menu stays as it is.
+    if (ev.target instanceof Node && document.getElementById(menuId)?.contains(ev.target)) return;
     const open = lineMenuNow.current;
     const back = open ? open.back : document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    putLineMenu({ assetId, back });
+    const line = ev.currentTarget.getBoundingClientRect();
+    putLineMenu({ assetId, back, at: { x: ev.clientX - line.left, y: ev.clientY - line.top } });
+  };
+  /**
+   * FR-883 (a): the press of a right click (or of a Mac's Control-click) on such a line moves no focus, so that the menu
+   * still finds it where the person had it. The browser would put it on the nearest part that can hold it (the screen's
+   * main part). The right click itself comes all the same.
+   */
+  const holdFocus = (ev: ReactMouseEvent<HTMLElement>) => {
+    if (ev.button === 2 || (ev.button === 0 && ev.ctrlKey)) ev.preventDefault();
   };
   const closeLineMenu = () => {
     const back = lineMenuNow.current?.back ?? null;
@@ -812,7 +842,7 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
           <p role="alert" className="ao-error">
             {unanswered}
           </p>
-          <TryAgain focusTo={closeRef} onPress={retryAll} onGoneWithFocus={() => yieldsRef.current && handFocus?.()} />
+          <TryAgain focusTo={closeRef} onPress={retryAll} onGoneWithFocus={handFocus} />
         </>
       )}
       {!src && !error && !unanswered && <p aria-live="polite">Loading…</p>}
@@ -1006,13 +1036,18 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
                     const nameId = `${id}-file-${a.id}`;
                     return (
                       // FR-846 C: only a destroyed file's line answers a right click (no button, no focus, no key: the owner's choice).
-                      <li key={a.id} className={destroyed ? "ao-file-line--destroyed" : undefined} onContextMenu={isListedDestroyedLine(a) ? (ev) => openLineMenu(ev, a.id) : undefined}>
+                      <li
+                        key={a.id}
+                        className={destroyed ? "ao-file-line--destroyed" : undefined}
+                        onMouseDown={isListedDestroyedLine(a) ? holdFocus : undefined}
+                        onContextMenu={isListedDestroyedLine(a) ? (ev) => openLineMenu(ev, a.id) : undefined}
+                      >
                         <span id={nameId}>
                           <UserText>{baseName(a.path)}</UserText>
                         </span>{" "}
                         <span className="ao-muted">{destroyedWords(a) ?? [a.kind, formatBytes(a.bytes), a.encrypted ? "encrypted" : ""].filter(Boolean).join(" · ")}</span>
                         <AcquiredLine asset={a} />
-                        {isListedDestroyedLine(a) && lineMenu?.assetId === a.id && <FileLineMenu id={menuId} labelledBy={nameId} disabled={readOnly || rowsBusy} onHide={() => hideLine(a.id)} onClose={closeLineMenu} />}
+                        {isListedDestroyedLine(a) && lineMenu?.assetId === a.id && <FileLineMenu id={menuId} labelledBy={nameId} disabled={readOnly || rowsBusy} at={lineMenu.at} onHide={() => hideLine(a.id)} onClose={closeLineMenu} />}
                       </li>
                     );
                   })}

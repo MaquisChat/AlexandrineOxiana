@@ -12,6 +12,7 @@ import { createClient } from "../api/client";
 import { GovernanceRoutes } from "../routes/governance";
 import { useLocation } from "../navigation";
 import { BASE, TOKEN, makeApi, server, url, useMsw } from "../test/msw-governance";
+import { holdRouteLimit } from "../test/pageLimits";
 import { asksInTurn, hang, REFUSED_READ } from "../test/service";
 import { AuditLog } from "./AuditLog";
 import { Fieldwork } from "./Fieldwork";
@@ -544,6 +545,76 @@ describe("FR-756, R605 I2: one sentence and one “Try again” for the page —
     expect(document.activeElement).toBe(tryAgain());
     await waitFor(() => expect(alerts()).toEqual([NO_ANSWER]), { timeout: 5000 });
     expect(screen.getAllByRole("button", { name: "Try again" })).toHaveLength(1);
+    expect(document.activeElement).toBe(tryAgain());
+  });
+
+  it.each(SCREENS)("on $path: focus on the screen's “Try again” after its read was given up, then the list fails with no answer: focus goes to the page's “Try again” (FR-923)", async (s) => {
+    routeSide();
+    s.side();
+    holdRouteLimit(LIMIT);
+    let failList!: () => void;
+    const listMayFail = new Promise<void>((r) => (failList = r));
+    server.use(
+      http.get(url("/projects"), async () => {
+        await listMayFail;
+        return HttpResponse.error();
+      }),
+    );
+    asked(url(s.read), s.body, () => "hold");
+    render(<GovernanceRoutes client={createClient(BASE, TOKEN)} loc={{ pathname: s.path, search: "?project=p1" }} firstReadMs={LIMIT} />);
+    await screen.findByRole("button", { name: "Try again" }, { timeout: 5000 });
+    expect(alerts()).toEqual([NO_ANSWER]);
+    const screensOwn = tryAgain()!;
+    expect(screensOwn.closest("main")).not.toBeNull();
+    screensOwn.focus();
+    failList();
+    await waitFor(() => expect(alerts()).toEqual([UNREACHABLE]));
+    expect(screen.getAllByRole("button", { name: "Try again" })).toHaveLength(1);
+    expect(tryAgain()).not.toBe(screensOwn);
+    expect(tryAgain()!.closest("main")).toBeNull();
+    expect(document.activeElement).toBe(tryAgain());
+  });
+
+  it("on /fieldwork with its records shown: the read after an unlock given up and its “Try again” focused, then the list fails with no answer: focus goes to the page's “Try again” (FR-923)", async () => {
+    let push: ((state: Record<string, unknown>) => void) | undefined;
+    server.use(
+      http.get(url("/events"), () => {
+        const events = new ReadableStream<Uint8Array>({
+          start(controller) {
+            push = (state) => controller.enqueue(new TextEncoder().encode(`event: library.state\ndata: ${JSON.stringify(state)}\n\n`));
+          },
+        });
+        return new HttpResponse(events, { headers: { "content-type": "text/event-stream" } });
+      }),
+      http.get(url("/libraries"), () => HttpResponse.json({ libraries: [], current: { libraryId: "l1", name: "Lib", mode: "read-write" } })),
+    );
+    const s = SCREENS.find((x) => x.path === "/fieldwork")!;
+    s.side();
+    let unlocked = false;
+    let failing = false;
+    server.use(http.get(url("/projects"), () => (failing ? HttpResponse.error() : HttpResponse.json({ projects: [{ id: "p1", name: "Coastal kinship", encrypted: true, unlocked }] }))));
+    const own = asked(url(s.read), s.body, () => (unlocked ? "hold" : "answer"));
+    render(<GovernanceRoutes client={createClient(BASE, TOKEN)} loc={{ pathname: s.path, search: "?project=p1" }} firstReadMs={LIMIT} />);
+    await s.shown();
+    await screen.findByRole("option", { name: /locked/ });
+    await waitFor(() => expect(push).toBeDefined());
+    const state = { open: true, libraryId: "l1", mode: "read-write" };
+    // The stream's first state is the one the opening reads hold; the next says that something changed: the unlock.
+    push!(state);
+    const before = own.count;
+    unlocked = true;
+    push!(state);
+    await waitFor(() => expect(own.count).toBeGreaterThan(before));
+    await screen.findByRole("button", { name: "Try again" }, { timeout: 5000 });
+    expect(alerts()).toContain(NO_ANSWER);
+    expect(screen.getByRole("heading", { level: 2, name: "Participants" })).toBeTruthy();
+    tryAgain()!.focus();
+    failing = true;
+    push!(state);
+    await waitFor(() => expect(alerts()).toContain(UNREACHABLE));
+    expect(alerts()).not.toContain(NO_ANSWER);
+    expect(screen.getAllByRole("button", { name: "Try again" })).toHaveLength(1);
+    expect(tryAgain()!.closest("main")).toBeNull();
     expect(document.activeElement).toBe(tryAgain());
   });
 
