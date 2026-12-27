@@ -450,6 +450,40 @@ describe("a lock: when lockProject has returned nothing readable is left, and no
     });
   }
 
+  it("unlocked again before the work saw the lock: a free copy's cut work holds nothing and ends as no failure; it is fetched again", async () => {
+    const { p, r, eid } = await fetching();
+    const check = holdCheck();
+    asked[0]!.piece(pdf);
+    asked[0]!.end();
+    await until(check.begun, "the check");
+    expect(lockNow(p)).toEqual([[], []]);
+    await repo.unlockProject(p.id, PASS); // nobody called the runner
+    check.open();
+    await nothingLeft(p, eid);
+    await until(() => !r.atWork(p.id, eid), "the work to end");
+    expect((await entryOf(p, eid)).state).toBe("fetching");
+    expect((await entryOf(p, eid)).reason).toBeUndefined();
+    expect([heldFiles(p), await waiting(p)]).toEqual([[], []]);
+    r.stop(p.id);
+    await repo.lockProject(p.id);
+    await fetchedAgain(p, r, eid);
+  });
+
+  it("unlocked again before the work saw the lock: a handed-over file's cut work never says the file is no PDF", async () => {
+    const { p, r, eid } = await handedOver();
+    const g = gate();
+    const h = handed(g);
+    const done = accept(r, p, eid, h.file);
+    await until(() => h.at() !== undefined, "the take");
+    expect(lockNow(p)).toEqual([[], []]);
+    await repo.unlockProject(p.id, PASS); // nobody called the runner
+    g.open();
+    expect(await done).toEqual({ outcome: "not-kept", why: "unreadable" });
+    await nothingLeft(p, eid);
+    expect(await entryOf(p, eid)).toMatchObject({ state: "no-open-copy" });
+    expect(heldFiles(p)).toEqual([]);
+  });
+
   it("during the check of a handed-over file", async () => {
     const { p, r, eid } = await handedOver();
     const check = holdCheck();
