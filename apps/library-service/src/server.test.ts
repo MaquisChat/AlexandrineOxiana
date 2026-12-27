@@ -3154,6 +3154,53 @@ describe("review round 3: move and background work (R106)", () => {
     expect(await batchState(pid, id)).toBe("finished");
     expect((await call({ url: `/projects/${pid}/sources?limit=100` })).json.total).toBe(20);
   });
+
+  it("FR-1144: a moved copy that opens and then cannot be taken over ends the answer with the same sentence; paused imports wait for its next opening", async () => {
+    const { openLibrary: realOpen } = await import("@ao/library");
+    const dest = join(tmp, "Moved");
+    const anchors = join(tmp, "config", "audit-anchors.json");
+    let blocked = false;
+    await start({
+      openLibrary: async (root, d, o) => {
+        const lib = await realOpen(root, d, o);
+        if (root === dest && !blocked) {
+          // This computer's record of the logs cannot be read any more (a folder stands in its place).
+          blocked = true;
+          await rename(anchors, `${anchors}.away`);
+          await mkdir(anchors);
+        }
+        return lib;
+      },
+    });
+    await openNewLibrary();
+    const pid = await newProject();
+    const dir = await pdfFolder(20, "fo");
+    const p = holdBatch((d) => d.done >= 2);
+    const id = (await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dir } } })).json.batchId;
+    await p;
+    const adopted = vi.spyOn(svc.state, "adopt");
+    const moving = call({ method: "POST", url: "/libraries/move", body: { dest, attempt: "a-1" } });
+    await vi.waitFor(() => expect(adopted).toHaveBeenCalledTimes(1), { timeout: 60_000, interval: 20 });
+    await expect(adopted.mock.results[0]!.value).rejects.toMatchObject({ code: "EISDIR" });
+    const r = await Promise.race([moving, new Promise<"no answer">((done) => setTimeout(done, 5_000, "no answer"))]);
+    if (r === "no answer") throw new Error("the move's answer never ended");
+    expect(JSON.parse(r.body.trim().split("\n").at(-1)!)).toEqual({
+      error: {
+        code: "LIBRARY_OFFLINE",
+        message: "The library was moved and verified, but it could not be opened at its new place. Open it there to continue; paused imports can be resumed then, and the old copy is kept until you confirm its deletion.",
+      },
+    });
+    expect(svc.state.session).toBeUndefined();
+    // The move itself is finished, not failed, and no longer running.
+    expect((await call({ url: "/libraries/move/status" })).json).toMatchObject({ running: false, failed: null, pending: { newRoot: dest } });
+    await rm(anchors, { recursive: true });
+    await rename(`${anchors}.away`, anchors);
+    const opened = await call({ method: "POST", url: "/libraries/open", body: { path: dest } });
+    expect([opened.status, opened.json.mode]).toEqual([200, "read-write"]);
+    await svc.state.idle();
+    expect(await batchState(pid, id)).toBe("finished");
+    expect((await call({ url: `/projects/${pid}/sources?limit=100` })).json.total).toBe(20);
+  });
 });
 
 describe("review round 3: appearance (R105, service side)", () => {

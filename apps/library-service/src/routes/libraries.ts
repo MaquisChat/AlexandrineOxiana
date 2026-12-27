@@ -478,6 +478,16 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
       }
       await state.closeLibrary();
       state.moving = false;
+      if (lib) {
+        try {
+          // Adopting it resumes the paused imports and the stopped work (resumeWhenOpened, in activate).
+          await state.adopt(lib);
+        } catch (err) {
+          // FR-1144: the answer has begun, so it must be ended here. A failed adoption has closed the library itself.
+          state.opts.log.warn(errorLogFields(err), "the moved library could not be opened");
+          lib = undefined;
+        }
+      }
       if (!lib) {
         // Nothing is lost: the move finished and verified; the imports paused for it wait in the new
         // copy, resumable once it is opened there. The old copy is kept until its deletion is confirmed.
@@ -487,8 +497,6 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
         reply.raw.end();
         return;
       }
-      // Adopting it resumes the paused imports and the stopped work (resumeWhenOpened, in activate).
-      await state.adopt(lib);
       await write({
         done: true,
         result: { newRoot: r.newRoot, confirmToken: r.confirmToken, expiresAt: pending.expiresAt, fileCount: r.fileCount, totalBytes: r.totalBytes, filesCopied: r.filesCopied, projectsMovedAway: r.projectsMovedAway, warnings },
