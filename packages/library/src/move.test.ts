@@ -2494,6 +2494,113 @@ describe("FR-755 (R583): split moves, the check before finishing, and what canno
     await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: 1, oldWhole: false } });
   });
 
+  // FR-1143: the Finder's own files, copied with the folder they lie in, are in the move's record; macOS rewrites them
+  // whenever the folder is looked at, which may not hold the finishing back.
+  /** A move of the whole library stopped after the copy, with `names` laid into project A and its Sources before it. */
+  async function stoppedWithFinderFiles(names: string[] = [".DS_Store"]) {
+    const f = await fixture();
+    const dirs = [join(f.lib.root, f.a.folder), join(f.lib.root, f.a.folder, "Sources")];
+    for (const d of dirs) for (const n of names) await writeFile(join(d, n), "one");
+    const dest = join(tmp, "Dest");
+    moveSeams.crashAfter = "close-source";
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await f.lib.close();
+    for (const n of names) expect(await readFile(join(dest, f.a.folder, "Sources", n), "utf8")).toBe("one");
+    return { ...f, dest };
+  }
+
+  it("FR-1143: a .DS_Store copied with a project, rewritten at the new place, and one taken away there: the move finishes; neither is touched", async () => {
+    const { lib, a, dest } = await stoppedWithFinderFiles();
+    await writeFile(join(dest, a.folder, ".DS_Store"), "two");
+    await rm(join(dest, a.folder, "Sources", ".DS_Store"));
+    expect((await finishMoveAt(dest, mkDeps()))?.verified).toBe(true);
+    expect(await readFile(join(dest, a.folder, ".DS_Store"), "utf8")).toBe("two");
+    expect(await readdir(join(dest, a.folder, "Sources"))).not.toContain(".DS_Store");
+    for (const d of [a.folder, join(a.folder, "Sources")]) expect(await readFile(join(lib.root, d, ".DS_Store"), "utf8")).toBe("one");
+    const at = await openLibrary(dest, mkDeps());
+    expect(at.mode).toBe("read-write");
+    await at.close();
+  });
+
+  it("FR-1143: the same with the companion ._.DS_Store and with .localized (emptied, rewritten, taken away)", async () => {
+    const { a, dest } = await stoppedWithFinderFiles(["._.DS_Store", ".localized", "._.localized"]);
+    await writeFile(join(dest, a.folder, "._.DS_Store"), "two");
+    await writeFile(join(dest, a.folder, ".localized"), "");
+    await rm(join(dest, a.folder, "._.localized"));
+    await rm(join(dest, a.folder, "Sources", "._.DS_Store"));
+    await writeFile(join(dest, a.folder, "Sources", ".localized"), "two");
+    expect((await finishMoveAt(dest, mkDeps()))?.verified).toBe(true);
+  });
+
+  it("FR-1143: a split cut half way, a .DS_Store rewritten under a moved project at the new place: the split ends", async () => {
+    const f = await splitFixture();
+    for (const folder of [f.a.folder, f.b.folder]) await writeFile(join(f.lib.root, folder, ".DS_Store"), "one");
+    await halfMarked(f);
+    await writeFile(join(f.dest, f.a.folder, ".DS_Store"), "two");
+    await rm(join(f.dest, f.b.folder, ".DS_Store"));
+    expect((await finishMoveAt(f.dest, mkDeps()))?.verified).toBe(true);
+    await assertSplitFinished(f);
+  });
+
+  it("FR-1143: the count names what really differs: a .DS_Store rewritten and a PDF changed at the new place is 1 file, not finished; nothing written", async () => {
+    const { lib, a, dest } = await stoppedWithFinderFiles();
+    await writeFile(join(dest, a.folder, ".DS_Store"), "two");
+    await writeFile(join(dest, a.folder, await aPdf(dest, a.folder)), "changed");
+    const [oldAt, destAt] = [await hashes(lib.root), await hashes(dest)];
+    await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: 1, oldRoot: lib.root, oldWhole: true } });
+    expect(await hashes(lib.root)).toEqual(oldAt);
+    expect(await hashes(dest)).toEqual(destAt);
+  });
+
+  it("FR-1143: a link or a folder named .DS_Store at the new place, and a file whose name only ends so, still differ (green before too)", async () => {
+    const f = await fixture();
+    await writeFile(join(f.lib.root, f.a.folder, ".DS_Store"), "one");
+    await writeFile(join(f.lib.root, f.a.folder, "x.DS_Store"), "one");
+    const dest = join(tmp, "Dest");
+    moveSeams.crashAfter = "close-source";
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await f.lib.close();
+    const at = join(dest, f.a.folder, ".DS_Store");
+    await rm(at);
+    await symlink("project.json", at);
+    await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: 1 } });
+    await rm(at);
+    await mkdir(at);
+    await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: 1 } });
+    await rm(at, { recursive: true });
+    await writeFile(at, "one");
+    await writeFile(join(dest, f.a.folder, "x.DS_Store"), "two");
+    await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: 1 } });
+    await writeFile(join(dest, f.a.folder, "x.DS_Store"), "one");
+    expect((await finishMoveAt(dest, mkDeps()))?.verified).toBe(true);
+  });
+
+  it("FR-1143: a .DS_Store whose folder has become a file is not merely absent: it counts with the folder's other files (green before too)", async () => {
+    const f = await fixture();
+    const held = dirname(await aPdf(f.lib.root, f.a.folder));
+    expect(held.split("/").length).toBeGreaterThan(1);
+    await writeFile(join(f.lib.root, f.a.folder, held, ".DS_Store"), "one");
+    const inFolder = (await walkFiles(join(f.lib.root, f.a.folder, held))).length;
+    const dest = join(tmp, "Dest");
+    moveSeams.crashAfter = "close-source";
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await f.lib.close();
+    await rm(join(dest, f.a.folder, held), { recursive: true });
+    await writeFile(join(dest, f.a.folder, held), "no folder");
+    await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: inFolder } });
+  });
+
+  it("FR-1143: a .DS_Store rewritten at the old place alone leaves the old copy whole; a PDF changed there too does not", async () => {
+    const { lib, a, dest } = await stoppedWithFinderFiles();
+    const rel = await aPdf(dest, a.folder);
+    await writeFile(join(dest, a.folder, rel), "changed");
+    await writeFile(join(lib.root, a.folder, ".DS_Store"), "two");
+    await rm(join(lib.root, a.folder, "Sources", ".DS_Store"));
+    await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: 1, oldWhole: true } });
+    await writeFile(join(lib.root, a.folder, rel), "changed too");
+    await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: 1, oldWhole: false } });
+  });
+
   it("the old copy's day-long offer of deletion runs from the finishing of a move finished later", async () => {
     const { lib, dest } = await stopped();
     now = new Date(Date.parse(NOW) + 3 * 24 * 3600_000);
