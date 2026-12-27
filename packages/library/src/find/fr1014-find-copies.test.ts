@@ -7,7 +7,7 @@
  * is given by hand, piece by piece. Every wait is for a state, never for a time.
  */
 import { getEventListeners } from "node:events";
-import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { mkdir, open, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { newId, type Project } from "@ao/core";
@@ -37,6 +37,19 @@ import type { LibraryAccess } from "./where.js";
 vi.mock("./file-check.js", async (orig) => {
   const m = await orig<typeof import("./file-check.js")>();
   return { ...m, checkFileAgainstRecord: vi.fn(m.checkFileAgainstRecord) };
+});
+/** Called once the private folder is known, before the caller hears of it. */
+const placeSeam: { found?: () => void } = {};
+vi.mock("../working-copies.js", async (orig) => {
+  const real = await orig<typeof import("../working-copies.js")>();
+  return {
+    ...real,
+    privateFolder: async (...a: Parameters<typeof real.privateFolder>) => {
+      const at = await real.privateFolder(...a);
+      placeSeam.found?.();
+      return at;
+    },
+  };
 });
 /** Called before and after each atomic copy (the held file's sealing is one). */
 const copySeam: { before?: (src: string) => void; after?: (src: string) => void } = {};
@@ -176,6 +189,7 @@ beforeEach(async () => {
 afterEach(async () => {
   copySeam.before = undefined;
   copySeam.after = undefined;
+  placeSeam.found = undefined;
   workingCopySeams.locationEnv = undefined;
   for (const g of gates) g();
   for (const r of runners) await r.stopAll();
@@ -215,6 +229,8 @@ function plainNow(dir: string, base = ""): string[] {
 const inLibrary = () => plainNow(kit.lib.root);
 const inPrivate = () => plainNow(temp.copies());
 const findFolders = (dir: string) => (existsSync(dir) ? readdirSync(dir).filter((n) => n.startsWith("find-")) : []);
+/** Who may enter the work folder in the private folder. */
+const modeOf = (eid: string) => (statSync(join(temp.copies(), `find-${eid}`)).mode & 0o777).toString(8);
 const names = (eid: string) => [activeTemp.has(`find-${eid}`), heldTemp.has(`find-${eid}`)];
 /** The work has ended and left no folder, no empty file and no name; and no listener on the project's stop. */
 async function nothingLeft(p: Project, eid: string): Promise<void> {
@@ -339,6 +355,7 @@ describe("while Find works on a publication of an encrypted project, the library
     await half(kit.tmp);
     expect(inLibrary()).toEqual([]);
     expect(inPrivate()).toEqual([`find-${eid}/1.pdf.part`]);
+    expect(modeOf(eid)).toBe("700");
     asked[0]!.piece(pdf.subarray(pdf.length - 40));
     asked[0]!.end();
     await until(check.begun, "the check");
@@ -359,6 +376,7 @@ describe("while Find works on a publication of an encrypted project, the library
     const done = accept(r, p, eid, h.file);
     await until(() => h.at() !== undefined, "the take");
     expect([inLibrary(), inPrivate()]).toEqual([[], [`find-${eid}/handed-over`]]);
+    expect(modeOf(eid)).toBe("700");
     g.open();
     await until(check.begun, "the check");
     expect([inLibrary(), inPrivate()]).toEqual([[], [`find-${eid}/handed-over.pdf`]]);
@@ -403,6 +421,31 @@ describe("a lock: when lockProject has returned nothing readable is left, and no
     await until(() => asked[0]!.aborted, "the download to be ended");
     await nothingLeft(p, eid);
     await fetchedAgain(p, r, eid);
+  });
+
+  it("while the private folder is looked for: a free copy is not asked for, and nothing is made; after the unlock it is fetched and held", async () => {
+    const p = await project(FREE);
+    const { id: eid } = await entry(p, "looking-for-copy");
+    const r = runner();
+    let locked: string[][] | undefined;
+    placeSeam.found = () => (locked ??= lockNow(p));
+    void r.resume(p.id);
+    await until(() => locked !== undefined, "the place to be looked for");
+    await until(() => !r.atWork(p.id, eid), "the work to end");
+    await nothingLeft(p, eid);
+    expect(asked).toEqual([]);
+    await until(() => !coreOf().pendingLocks.has(p.id), "the lock to end");
+    await fetchedAgain(p, r, eid);
+  });
+
+  it("while the private folder is looked for: a handed-over file is not taken, and is discarded", async () => {
+    const { p, r, eid } = await handedOver();
+    let locked: string[][] | undefined;
+    placeSeam.found = () => (locked ??= lockNow(p));
+    const h = handed();
+    expect(await accept(r, p, eid, h.file)).toEqual({ outcome: "gone" });
+    expect([locked, h.at(), h.discarded()]).toEqual([[[], []], undefined, 1]);
+    await nothingLeft(p, eid);
   });
 
   it("during the check of a free copy", async () => {
@@ -601,6 +644,22 @@ describe("the places", () => {
     await until(() => asked[0]!.aborted, "the download to be ended");
     await nothingLeft(p, eid);
   });
+
+  it("in the library's folder, a lock and then a close before the work has ended: the name is no longer held", async () => {
+    workingCopySeams.locationEnv = { homeDir: "/home/person", platform: "linux", mounts: [{ path: "/", removable: false, network: false }, { path: realpathSync(kit.tmp), removable: true, network: false }], mountsKnown: true };
+    const { p, r, eid } = await handedOver(GOV("reference_lookup, library_access", "residency:\n  allowed: [removable]\n"));
+    const g = gate();
+    const h = handed(g);
+    const done = accept(r, p, eid, h.file);
+    await until(() => h.at() !== undefined, "the take");
+    expect(inLibrary()).toEqual([`.tmp/find-${eid}/handed-over`]);
+    await repo.lockProject(p.id);
+    expect([names(eid), inLibrary()]).toEqual([[true, true], []]);
+    await r.stopAll(); // returns at its bound: the take goes on
+    g.open();
+    expect(await done).toEqual({ outcome: "gone" });
+    expect([names(eid), inLibrary(), inPrivate()]).toEqual([[false, false], [], []]);
+  }, 30_000);
 
   it("a project that is not encrypted: in the library's folder as before; the lock of another project does not touch it", async () => {
     const other = await project(FREE);
