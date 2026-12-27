@@ -1,7 +1,7 @@
 import cp from "node:child_process";
 import { addAbortListener } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
-import type { Request, Response } from "playwright-core";
+import type { Frame, Request, Response } from "playwright-core";
 import { socialAddress } from "../page-parent.js";
 import { PAGE_FETCH_PORTS } from "./address.js";
 import type { BrowserStartFailure } from "./browser.js";
@@ -189,8 +189,11 @@ async function capture(requestedUrl: string, browser: OwnedBrowser, proxy: Fetch
       closeProxy();
     }
     if (picture || !candidate.isNavigationRequest()) return;
+    // FR-1182: a second window asks for its address before it has a page. That is no business of the page's own.
+    let frame: Frame | undefined;
+    try { frame = candidate.frame(); } catch { return; }
     try {
-      if (candidate.frame() !== page.mainFrame()) return;
+      if (frame !== page.mainFrame()) return;
       const before = candidate.redirectedFrom();
       // A mail address or another program's scheme leaves the page as it is, also when a further document leads there.
       if (started.length && !/^https?:/i.test(candidate.url())) {
