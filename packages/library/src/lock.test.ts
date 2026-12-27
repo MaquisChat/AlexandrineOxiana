@@ -531,7 +531,7 @@ describe("FR-1068: a lock file that is half there", () => {
         const grow = await deliver(text);
         const seen: unknown[] = [];
         for (let t = 30; t <= 300; t += 30) {
-          pass(t === 30 ? 29_000 : 30_000);
+          pass(t === 30 ? 20_000 : 30_000); // never exactly two minutes old: the real clock goes on too
           await grow();
           await tick();
           seen.push([t, beat.sure(), (await lockText()) === text]);
@@ -548,7 +548,7 @@ describe("FR-1068: a lock file that is half there", () => {
       const { tick } = await beating();
       const grow = await deliver();
       for (let t = 30; t <= 120; t += 30) {
-        pass(30_000);
+        pass(t === 30 ? 20_000 : 30_000); // as above
         await grow();
         await tick();
       }
