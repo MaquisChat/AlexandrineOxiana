@@ -4,7 +4,7 @@
  * mark or refusal appears.
  */
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -261,6 +261,49 @@ describe("N1 (R154 e): nothing is written into a library another device holds, o
     move("newer");
     svc.state.keepMove(older);
     expect(svc.state.pendingMove()?.confirmToken).toBe("newer");
+  }, 60_000);
+
+  it("FR-1188 (5): a deletion stopped so after files are gone leaves its entry in the open library's log; asked again, a second one, and they add up", async () => {
+    const ids: string[] = [];
+    for (const name of ["Study", "Stays"]) ids.push((await call({ method: "POST", url: "/projects", body: { name, governanceYaml: OPEN_GOV, encryption: { enabled: false } } })).json.project.id);
+    const moved = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved"), excludeProjectIds: [ids[1]] } });
+    const done = moved.body.trim().split("\n").map((l: string) => JSON.parse(l)).at(-1);
+    expect(done.done, moved.body).toBe(true);
+    const lock = join(tmp, "Lib", ".lock");
+    const old = join(tmp, "Lib", "Projects", "Study");
+    /** The files of the old copy that a deletion counts (not its mark). */
+    const counted = (): number => (existsSync(old) ? readdirSync(old, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && e.name !== "MOVED.json").length : 0);
+    const all = counted();
+    asked = () => {
+      if (counted() === all || !existsSync(lock) || JSON.parse(readFileSync(lock, "utf8")).deviceId !== deps.deviceId) return;
+      asked = undefined;
+      ahead = 20 * 60_000;
+      writeFileSync(lock, JSON.stringify({ deviceId: "dev-B", hostname: "host-B", pid: 1, openedAt: now().toISOString(), heartbeatAt: now().toISOString() }));
+    };
+    const entries = async (): Promise<Array<Record<string, unknown>>> => {
+      const dir = join(tmp, "Moved", "Projects", "Study", "audit");
+      const out: Array<Record<string, unknown>> = [];
+      for (const f of (await readdir(dir)).sort()) {
+        for (const line of (await readFile(join(dir, f), "utf8")).split("\n")) {
+          const e = line.trim() ? (JSON.parse(line) as { action: string; details: Record<string, unknown> }) : undefined;
+          if (e?.action === "library.old-copy-deleted") out.push(e.details);
+        }
+      }
+      return out;
+    };
+    const press = () => call({ method: "POST", url: "/libraries/move/delete-old", body: { token: done.result.confirmToken } });
+    const first = await press();
+    expect([first.status, first.json.error.message]).toEqual([409, "Something changed in the meantime."]);
+    const gone = all - counted();
+    expect(gone).toBeGreaterThanOrEqual(1);
+    expect(gone).toBeLessThan(all);
+    expect(await entries()).toEqual([{ oldHint: expect.any(String), scope: "moved-projects-only", filesDeleted: gone, filesKept: 0, leftovers: 0, rootRemoved: false }]);
+    expect(svc.state.pendingMove()?.confirmToken).toBe(done.result.confirmToken); // kept: it can be asked again
+    rmSync(lock);
+    const second = await press();
+    expect(second.status, second.body).toBe(200);
+    expect((await entries()).map((e) => e.filesDeleted)).toEqual([gone, all - gone]);
+    expect([counted(), (await press()).status]).toEqual([0, 400]);
   }, 60_000);
 
   it("FR-1188: an old copy opened elsewhere in the middle of its deletion is not said to be a move refused, nor that nothing was changed", () => {

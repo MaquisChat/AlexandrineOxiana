@@ -51,6 +51,7 @@ import { AnchorStore } from "./repo/audit-store.js";
 import { carryOutbox, holdsLock, newAttentionId, outboxTakes, projectFolderOf, projectFolders, reasonOf, writeAttention, writeOutbox, type UnrecordedAudit } from "./repo/attention.js";
 import { KEPT_WARNINGS_FILE, readKeptWarnings } from "./repo/kept-warnings.js";
 import { openRepo, openRepoForMove, recordOrMark, recoveryPendingProjects, repoLibrary, type Repo } from "./repo/repo.js";
+import { SimulatedCrash } from "./repo/seams.js";
 import { parseProjectJson } from "./repo/state.js";
 
 export { MOVE_JOURNAL, MOVED_MARKER };
@@ -2128,6 +2129,33 @@ export async function deleteOldCopy(
   let rootRemoved = false;
   /** The moved projects' backups this deletion removed from the old place's Backups/ (names). */
   const removedBackups: string[] = [];
+  /** The deletion's entry in each moved project's log at the new place, with the counts as they stand. */
+  const record = (into: string[]) =>
+    auditIn(
+      rec.newRoot,
+      deps,
+      { repo: opts.destRepo, tz, actor },
+      rec.movedProjectIds,
+      "library.old-copy-deleted",
+      { oldHint: hintFor(root, deps), scope: rec.split ? "moved-projects-only" : "whole-library", filesDeleted, filesKept: kept.length, leftovers: leftovers.length, rootRemoved },
+      into,
+      { expectId: rec.libraryId },
+    );
+  /**
+   * FR-1188 (5): a deletion that is stopped after it removed a file writes its entry all the same, with what this run
+   * removed, and then ends with the error that stopped it, unchanged: a failure of the entry never takes its place (the
+   * entry then waits as a mark or on this computer, as ever), and its warnings go with the error. A simulated death of
+   * the process writes nothing, and one met while the entry is written is passed on, as the process would end there.
+   */
+  const stopped = async (err: unknown): Promise<never> => {
+    if (filesDeleted > 0 && !(err instanceof SimulatedMoveCrash) && !(err instanceof SimulatedCrash)) {
+      await record([]).catch((e: unknown) => {
+        if (e instanceof SimulatedCrash) throw e;
+      });
+    }
+    throw err;
+  };
+  let stop: { err: unknown } | undefined;
   try {
     const hashes = await readVerifiedHashes(rec);
     // With a split, only the moved projects' folders may be touched (allow-list), and their backups the move verified
@@ -2249,42 +2277,45 @@ export async function deleteOldCopy(
       else if (unmatched > 1) warnings.push(`${unmatched} backups in the old library's Backups folder could not be matched to a project and were left where they are.`);
     }
   } catch (err) {
-    if (err instanceof MoveNotAllowedError) used?.();
-    throw err;
+    stop = { err }; // acted on below, once the old copy's lock is given back
   } finally {
     await own?.release().catch(() => {});
   }
-  if (!rec.split && kept.length === 0 && leftovers.length === 0) await removeTempFilesOf(join(root, ".lock")).catch(() => {});
-  if (!rec.split) rootRemoved = await fsp.rmdir(root).then(() => true, () => false);
-  // R772 M1 (a): the library that stayed, when it is open here, forgets the moved backups just removed and the moved
-  // projects' notes, through its own writer (never written from here). Not open here (the usual case: the service holds
-  // the library at its new place), its bookkeeping keeps them: nothing lists them, and a later backup of the same name
-  // replaces the entry. Bookkeeping only: a failure leaves it as it was.
-  const remaining = opts.remainingRepo;
-  if (rec.split && remaining && resolve(repoLibrary(remaining).root) === root && repoLibrary(remaining).id !== rec.libraryId && removedBackups.length > 0) {
-    const { forgetMovedAwayBackups, forgetRecordedMovedAwayBackups } = await import("./export/backup.js");
-    await forgetMovedAwayBackups(remaining, removedBackups, rec.movedProjectIds).catch(() => {});
-    // FR-799: and the record left for its next opening, acted on now.
-    await forgetRecordedMovedAwayBackups(remaining).catch(() => {});
+  if (stop) {
+    const { err } = stop;
+    // The token counts again only now, directly before the answer: pressed again meanwhile, one deletion runs.
+    await stopped(err).finally(() => {
+      if (err instanceof MoveNotAllowedError) used?.();
+    });
   }
-  // The record is not dropped while anything of the library stays at the old place (R409 a): it is
-  // marked deleted (with `remains` when a file was kept or left, or the place still holds data of
-  // the moved projects), so a destruction under the retention rule that names this copy goes on
-  // looking there. (Imported when needed: retention.ts imports backups, which import this module.)
-  const { oldPlaceLook, pruneDeletedOldCopy, recordOldCopyDeleted } = await import("./retention.js");
-  const remains = kept.length > 0 || leftovers.length > 0 || (await oldPlaceLook(rec)) !== "none";
-  await markPendingDeleted(deps, rec.id, remains);
+  try {
+    if (!rec.split && kept.length === 0 && leftovers.length === 0) await removeTempFilesOf(join(root, ".lock")).catch(() => {});
+    if (!rec.split) rootRemoved = await fsp.rmdir(root).then(() => true, () => false);
+    // R772 M1 (a): the library that stayed, when it is open here, forgets the moved backups just removed and the moved
+    // projects' notes, through its own writer (never written from here). Not open here (the usual case: the service holds
+    // the library at its new place), its bookkeeping keeps them: nothing lists them, and a later backup of the same name
+    // replaces the entry. Bookkeeping only: a failure leaves it as it was.
+    const remaining = opts.remainingRepo;
+    if (rec.split && remaining && resolve(repoLibrary(remaining).root) === root && repoLibrary(remaining).id !== rec.libraryId && removedBackups.length > 0) {
+      const { forgetMovedAwayBackups, forgetRecordedMovedAwayBackups } = await import("./export/backup.js");
+      await forgetMovedAwayBackups(remaining, removedBackups, rec.movedProjectIds).catch(() => {});
+      // FR-799: and the record left for its next opening, acted on now.
+      await forgetRecordedMovedAwayBackups(remaining).catch(() => {});
+    }
+    // The record is not dropped while anything of the library stays at the old place (R409 a): it is
+    // marked deleted (with `remains` when a file was kept or left, or the place still holds data of
+    // the moved projects), so a destruction under the retention rule that names this copy goes on
+    // looking there. (Imported when needed: retention.ts imports backups, which import this module.)
+    const { oldPlaceLook } = await import("./retention.js");
+    const remains = kept.length > 0 || leftovers.length > 0 || (await oldPlaceLook(rec)) !== "none";
+    await markPendingDeleted(deps, rec.id, remains);
+  } catch (err) {
+    // Everything may be gone by now: the entry says so although the deletion's last steps failed.
+    await stopped(err);
+  }
 
-  await auditIn(
-    rec.newRoot,
-    deps,
-    { repo: opts.destRepo, tz, actor },
-    rec.movedProjectIds,
-    "library.old-copy-deleted",
-    { oldHint: hintFor(root, deps), scope: rec.split ? "moved-projects-only" : "whole-library", filesDeleted, filesKept: kept.length, leftovers: leftovers.length, rootRemoved },
-    warnings,
-    { expectId: rec.libraryId },
-  );
+  await record(warnings);
+  const { pruneDeletedOldCopy, recordOldCopyDeleted } = await import("./retention.js");
   // A destruction under the retention rule that named this old copy as not destroyed records it as
   // removed once none of its files is left there, and its warning ends (R379), in the library open
   // here. Elsewhere, the next retry pass there looks at the place.

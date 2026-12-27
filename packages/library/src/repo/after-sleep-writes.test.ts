@@ -2,7 +2,7 @@
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { Project } from "@ao/core";
+import { verifyChain, type Project } from "@ao/core";
 import { addCustomStyle, bundleAvailable } from "../citation/custom-styles.js";
 import { KeyRing } from "../crypto/keys.js";
 import { MOVED_AWAY_RECORD, backupProject, backupSeams, forgetRecordedMovedAwayBackups, listBackups, recordMovedAwayBackups, setRetentionRetry } from "../export/backup.js";
@@ -22,11 +22,12 @@ import { transcriptVersions } from "../source-actions.js";
 import { transcriptionJob, transcriptionRerun } from "../transcription-jobs.js";
 import { WorkerClient, cancelPendingJob, type JobResult, type ResumeExtras } from "../worker-client.js";
 import { stubWorker, type StubJob } from "../worker-testing.js";
+import { AuditStore } from "./audit-store.js";
 import { attentionSeams, markForSetAside, moveOutboxIntoProject, readOutbox, removeAttention, settleAttention, writeAttention, writeOutbox, type AttentionRecord } from "./attention.js";
 import { projectDataKey, recordOrMark, removeProjectAttention, writeProjectAttention } from "./repo.js";
 import { openTestRepo, seams } from "./testing.js";
 import type { RepoCore } from "./state.js";
-import { FAST, OPEN_GOV, PASS, REFUSED, SOON, at, cleanUp, computer, deps, gate, holdAt, holder, lockFile, lockOfB, makeProject, note, openLib, root, said, silent, sleep10, soon, start, text, w, wait, type Call } from "./sleep-test-kit.js";
+import { FAST, OPEN_GOV, PASS, REFUSED, SOON, at, cleanUp, computer, deps, gate, holdAt, holder, lockFile, lockOfB, makeProject, note, openLib, openRepoOn, root, said, silent, sleep10, soon, start, text, w, wait, type Call } from "./sleep-test-kit.js";
 
 const env = { homeDir: "/nowhere", platform: "linux", mounts: [{ path: "/", removable: false, network: false }] } as never;
 const coreOf = (r: unknown) => (r as { core: RepoCore }).core;
@@ -76,7 +77,7 @@ const UNTOUCHED = { answer: REFUSED, same: true };
 
 afterEach(async () => {
   for (const c of closers.splice(0)) await c();
-  backupSeams.crashAt = backupSeams.beforeCommit = backupSeams.stateWrite = moveSeams.fail = undefined;
+  backupSeams.crashAt = backupSeams.beforeCommit = backupSeams.stateWrite = moveSeams.fail = moveSeams.crashInDelete = undefined;
   attentionSeams.failRestrict = seams.failAuditAppendFor = undefined;
   await cleanUp();
 });
@@ -998,6 +999,153 @@ describe("the old copy of a move", () => {
     await sleep10();
     expect(await press()).toMatchObject({ kept: [], leftovers: [] });
     expect([existsSync(at(p.folder)), await press()]).toEqual([false, "InvalidConfirmTokenError"]);
+  });
+  describe("FR-1188 (5): a deletion that removed a file says so in the log of the new place, also when it was stopped", () => {
+    type Entry = { filesDeleted: number; filesKept: number; leftovers: number; rootRemoved: boolean; scope: string; oldHint: string; recordedLate?: unknown };
+    /** The entries of the deletion in a moved project's log at the new place, and whether that log verifies. */
+    async function entries(dest: string, p: Project): Promise<{ of: Entry[]; ok: boolean }> {
+      const ev = await AuditStore.read(join(dest, p.folder, "audit"));
+      return { of: ev.filter((e) => e?.action === "library.old-copy-deleted").map((e) => e!.details as Entry), ok: verifyChain(ev as never).ok };
+    }
+    /** The files of the old copy below `rel` that a deletion counts: not the mark, nor the lock and its own files. */
+    const counted = (rel: string) => Object.keys(files(rel)).filter((n) => !n.endsWith("/MOVED.json") && !n.includes("/.lock")).length;
+    const KEYS = ["filesDeleted", "filesKept", "leftovers", "oldHint", "rootRemoved", "scope"];
+
+    it("stopped by another computer after one file is gone: one entry with what went; asked again and ended: a second one, and they add up", async () => {
+      const { p, dest, press } = await split();
+      const all = counted(p.folder);
+      const h = holdAt(inOld(p), "after"); // one file is gone
+      const o = press();
+      await taken(h, o);
+      h.go();
+      expect(await o).toBe("old-copy-taken");
+      const gone = all - counted(p.folder);
+      const first = await entries(dest, p);
+      expect([gone >= 1, first.of.length, first.ok]).toEqual([true, 1, true]);
+      expect(first.of[0]).toEqual({ oldHint: "host-A:Lib", scope: "moved-projects-only", filesDeleted: gone, filesKept: 0, leftovers: 0, rootRemoved: false });
+      expect(Object.keys(first.of[0]!).sort()).toEqual(KEYS);
+      await sleep10();
+      expect(await press()).toMatchObject({ kept: [], leftovers: [] });
+      const both = await entries(dest, p);
+      expect([both.of.length, both.ok, both.of.map((e) => e.filesDeleted).reduce((a, b) => a + b, 0), counted(p.folder)]).toEqual([2, true, all, 0]);
+      expect(both.of[1]).toMatchObject({ scope: "moved-projects-only", rootRemoved: false });
+    });
+    it("stopped before any file is gone: nothing is recorded", async () => {
+      const { p, dest, del } = await split();
+      const h = holdAt((e) => e.path.startsWith(at(p.folder)) && e.name === "lstat" && holder() === "dev-A");
+      const all = counted(p.folder);
+      const o = del();
+      await taken(h, o);
+      h.go();
+      expect([await o, counted(p.folder), (await entries(dest, p)).of]).toEqual(["old-copy-taken", all, []]);
+    });
+    it("a whole library, stopped in the middle: one entry in each moved project's log", async () => {
+      const { p, q, dest, press } = await split({}, true);
+      const all = counted(".");
+      const h = holdAt(inOld(p), "after");
+      const o = press();
+      await taken(h, o);
+      h.go();
+      expect(await o).toBe("old-copy-taken");
+      const gone = all - counted(".");
+      expect(gone).toBeGreaterThanOrEqual(1);
+      for (const each of [p, q]) {
+        expect((await entries(dest, each)).of).toEqual([{ oldHint: "host-A:Lib", scope: "whole-library", filesDeleted: gone, filesKept: 0, leftovers: 0, rootRemoved: false }]);
+      }
+    });
+    it("a file that cannot be removed in the middle: the very error is the answer, and what went before it is recorded", async () => {
+      const { p, dest } = await split();
+      const all = counted(p.folder);
+      const busy = Object.assign(new Error("EBUSY: resource busy or locked, unlink"), { code: "EBUSY" });
+      let n = 0;
+      let lockThen: string | undefined; // as the entry is written: the old copy's lock is given back by then
+      w.before = (e) => {
+        if (e.name === "open" && e.path.startsWith(join(dest, p.folder, "audit"))) lockThen ??= holder();
+        if (inOld(p)(e) && ++n === 3) throw busy;
+      };
+      const answer = await deleteOldCopy(root(), { confirm: true }, { deps: deps("A") }).catch((e: unknown) => e);
+      w.before = undefined;
+      expect(answer).toBe(busy);
+      expect(lockThen).toBe("none");
+      expect([(answer as Error).message, all - counted(p.folder)]).toEqual(["EBUSY: resource busy or locked, unlink", 2]);
+      expect((await entries(dest, p)).of).toMatchObject([{ filesDeleted: 2, rootRemoved: false, scope: "moved-projects-only" }]);
+    });
+    it("the entry of a stopped deletion cannot be written: the answer is the stop, and the entry is recorded late, once", async () => {
+      const { p, dest, press } = await split();
+      const all = counted(p.folder);
+      seams.failAuditAppendFor = p.id;
+      const h = holdAt(inOld(p), "after");
+      const o = press();
+      await taken(h, o);
+      h.go();
+      expect(await o).toBe("old-copy-taken");
+      const gone = all - counted(p.folder);
+      expect((await entries(dest, p)).of).toEqual([]);
+      const marks = existsSync(join(dest, p.folder, "attention")) ? readdirSync(join(dest, p.folder, "attention")).length : 0;
+      expect(marks + (await readOutbox(deps("A").appConfigDir, w.kit.lib.id)).length).toBe(1);
+      seams.failAuditAppendFor = undefined;
+      for (let i = 0; i < 2; i++) {
+        const lib = await openLibrary(dest, deps("A"));
+        await openRepoOn(lib);
+        await lib.close();
+      }
+      const late = await entries(dest, p);
+      expect([late.of.length, late.ok]).toEqual([1, true]);
+      expect(late.of[0]).toMatchObject({ filesDeleted: gone, rootRemoved: false, recordedLate: { by: "dev-A" } });
+    });
+    it("the process dies as that entry's mark is written: it is a death, not an answer of the deletion", async () => {
+      const { p, dest, press } = await split();
+      seams.failAuditAppendFor = p.id;
+      seams.crashAt = "before-attention-mark";
+      const h = holdAt(inOld(p), "after");
+      const o = press();
+      await taken(h, o);
+      h.go();
+      expect(await o).toBe("SimulatedCrash");
+      expect((await entries(dest, p)).of).toEqual([]);
+    });
+    it("the process dies in the middle: no entry is written for it", async () => {
+      const { p, dest, press } = await split({}, false, true);
+      const all = counted(p.folder);
+      moveSeams.crashInDelete = { afterBackups: 0 };
+      expect(await press()).toBe("SimulatedMoveCrash");
+      expect(all - counted(p.folder)).toBeGreaterThanOrEqual(1); // files were gone by then
+      expect((await entries(dest, p)).of).toEqual([]);
+    });
+    it.each([["a split", false], ["a whole library", true]])("%s, all deleted, and this computer's list of old copies cannot be written: the error is the answer, and the entry is there", async (_name, whole) => {
+      const { p, q, dest } = await split({}, whole);
+      const all = counted(whole ? "." : p.folder);
+      const full = Object.assign(new Error("ENOSPC: no space left on device, open"), { code: "ENOSPC" });
+      let done = false;
+      w.before = (e) => {
+        if (done || e.name !== "open" || !e.path.startsWith(join(deps("A").appConfigDir, "pending-old-copies.json")) || existsSync(whole ? root() : at(p.folder))) return;
+        done = true;
+        throw full;
+      };
+      const answer = await deleteOldCopy(root(), { confirm: true }, { deps: deps("A") }).catch((e: unknown) => e);
+      w.before = undefined;
+      expect([answer, done]).toEqual([full, true]);
+      expect(answer).toBe(full);
+      for (const each of whole ? [p, q] : [p]) {
+        expect((await entries(dest, each)).of).toEqual([{ oldHint: "host-A:Lib", scope: whole ? "whole-library" : "moved-projects-only", filesDeleted: all, filesKept: 0, leftovers: 0, rootRemoved: whole }]);
+      }
+    });
+    it("pressed again while the entry of the stopped deletion is being written: still one deletion; once it has answered, the next press runs", async () => {
+      const { p, dest, press } = await split();
+      const h = holdAt(inOld(p), "after");
+      const o = press();
+      await taken(h, o);
+      const g = holdAt((e) => e.name === "open" && e.path.startsWith(join(dest, p.folder, "audit")));
+      h.go();
+      expect(await Promise.race([g.there.then(() => "there"), o])).toBe("there");
+      expect(holder()).toBe("dev-B"); // the old copy's lock is not this deletion's any more
+      expect(await press()).toBe("InvalidConfirmTokenError");
+      g.go();
+      expect(await o).toBe("old-copy-taken");
+      await sleep10();
+      expect(await press()).toMatchObject({ kept: [], leftovers: [] });
+      expect((await entries(dest, p)).of.length).toBe(2);
+    });
   });
   it.each([["a whole library", true], ["a split", false]])("%s, no answer about the lock for a while in the middle: it goes on once the drive answers", async (_name, whole) => {
     const { p, press } = await split(SOON, whole);
