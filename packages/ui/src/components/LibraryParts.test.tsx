@@ -395,3 +395,40 @@ describe("JobsIndicator", () => {
     expect(screen.getByRole("status", { name: "Background jobs" }).textContent).toBe("");
   });
 });
+
+describe("the library screen's rows (FR-852 point 6)", () => {
+  // jsdom lays nothing out: the style sheets themselves are read (e2e/header-review.spec.ts measures the screen).
+  const here = dirname(fileURLToPath(import.meta.url));
+  const css = readFileSync(join(here, "library.css"), "utf8");
+  const zotero = readFileSync(join(here, "../screens/LibraryZotero.css"), "utf8");
+  const narrowFrom = css.indexOf("@media (max-width: 48rem) {");
+  const wide = css.slice(0, narrowFrom);
+  const narrow = css.slice(narrowFrom, css.indexOf("\n}\n", narrowFrom));
+  const rule = (sheet: string, selector: string) => {
+    const at = sheet.search(new RegExp(`^\\s*${selector.replace(/\./g, "\\.")} \\{`, "m"));
+    expect(at, selector).toBeGreaterThanOrEqual(0);
+    return sheet.slice(at, sheet.indexOf("}", at));
+  };
+
+  it("wide: each strip has a row of its own that is as tall as its content, and only the last, the side's and the main part's, takes what is left", () => {
+    expect(rule(wide, ".ao-library")).toMatch(/grid-template-rows: repeat\(4, auto\) 1fr;/);
+    expect(rule(wide, ".ao-library__header")).toMatch(/grid-row: 1;/);
+    expect(rule(zotero, ".ao-library__zotero")).toMatch(/grid-row: 2;/);
+    expect(rule(wide, ".ao-library__banners")).toMatch(/grid-row: 3;/);
+    expect(rule(wide, ".ao-first-use-live")).toMatch(/grid-row: 4;/);
+    expect(rule(wide, ".ao-library__side")).toMatch(/grid-row: 5;/);
+    expect(rule(wide, ".ao-library__main")).toMatch(/grid-row: 5;/);
+  });
+
+  it("narrow: the main part stands under the side, and takes what is left", () => {
+    expect(rule(narrow, ".ao-library")).toMatch(/grid-template-rows: repeat\(5, auto\) 1fr;/);
+    expect(rule(narrow, ".ao-library__main")).toMatch(/grid-row: 6;/);
+    expect(rule(narrow, ".ao-library__side")).not.toMatch(/grid-row/);
+  });
+
+  it("the empty first-use area is never hidden: its live region must be there before its sentence", () => {
+    expect(rule(wide, ".ao-first-use-live")).not.toMatch(/display|visibility/);
+    expect(css).not.toMatch(/\.ao-first-use-live:/);
+    expect(narrow).not.toMatch(/ao-first-use-live/);
+  });
+});
