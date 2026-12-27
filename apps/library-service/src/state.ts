@@ -96,7 +96,7 @@ import {
 } from "@ao/library";
 import type { BackgroundProgressEvent, CaptureQueueProgressEvent, CaptureStartedBy, DestructionOldCopiesPending, DestructionOldCopiesState, DestructionOldCopy, DeviceNotice, FindProgressEvent, IncompleteRollback, SourceWaitView } from "@ao/shared";
 import { DESTRUCTION_OLD_COPIES_PENDING_WARNING, SCHEDULED_CHECK_FAILED_WARNING, WEB_PAGE_BASIS_BORROWED_WARNING, oldCopiesPendingText } from "@ao/shared";
-import { AppSettingUnreadableError, forgetLibraryScans, forgetSensitiveIfLocked, readDeviceNotices } from "@ao/library";
+import { AppSettingUnreadableError, forgetLibraryScans, forgetSensitiveIfLocked, privateFolders, readDeviceNotices } from "@ao/library";
 import { watchLibraryFolder, type LibraryFolderWatch } from "@ao/library";
 import type { LibraryFolderView } from "@ao/shared";
 import { LIBRARY_PROBE_EVERY_MS, markOffline, type FolderAnswer, type FolderWatchClock } from "@ao/library";
@@ -3140,7 +3140,8 @@ export class ServiceState {
       const rel = relative(resolvePath(root), resolvePath(w.path));
       return rel === "" || (rel.split(pathSep)[0] !== ".." && !isAbsolute(rel));
     };
-    return ![s.lib.root, ...this.roots].some(inside);
+    // The app's private folder too (decision 38 b): a copy there is the app's own, as one in the library's folder was.
+    return ![s.lib.root, ...this.roots, ...privateFolders()].some(inside);
   }
 
   private cachedNotices: DeviceNotice[] = [];

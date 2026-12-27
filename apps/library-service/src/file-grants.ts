@@ -39,7 +39,7 @@
  *     removed as a tree.
  * Every refusal is a code; no message, property or log line carries the path or the line.
  */
-import { constants as FS } from "node:fs";
+import { constants as FS, lstatSync, realpathSync, unlinkSync, type Stats } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { LIBRARY_FILE_MAX_BYTES } from "@ao/shared";
@@ -119,15 +119,18 @@ export type InboxRefusal = "inbox" | "outside" | "name" | "not-regular" | "not-y
 
 const uid = (): number | undefined => (typeof process.getuid === "function" ? process.getuid() : undefined);
 
+/** Step 1: a real folder (not a link), the user's, mode 0700. */
+function isPrivateInbox(st: Stats): boolean {
+  if (!st.isDirectory() || st.isSymbolicLink()) return false;
+  const me = uid();
+  if (me !== undefined && st.uid !== me) return false;
+  return process.platform === "win32" || (st.mode & 0o777) === 0o700;
+}
+
 /** The real path of the inbox when it is the shell's private folder (step 1), else null. */
 async function inboxReal(inbox: string, fs: InboxFs): Promise<string | null> {
   try {
-    const st = await fs.lstat(inbox);
-    if (!st.isDirectory() || st.isSymbolicLink()) return null;
-    const me = uid();
-    if (me !== undefined && st.uid !== me) return null;
-    if (process.platform !== "win32" && (st.mode & 0o777) !== 0o700) return null;
-    return await fs.realpath(inbox);
+    return isPrivateInbox(await fs.lstat(inbox)) ? await fs.realpath(inbox) : null;
   } catch {
     return null;
   }
@@ -273,4 +276,19 @@ export async function discardInboxFile(inbox: string, path: string, fs: InboxFs 
   if (!realInbox) return;
   const at = insideInbox(inbox, realInbox, path);
   if (at) await removeInside(at, fs);
+}
+
+/**
+ * FR-1014: `discardInboxFile` in one step, for a lock: when the project's lock has returned, its file is gone. The same
+ * checks: only an inbox that is a private folder of the user's, only a path directly in it, one entry, never a folder.
+ * Never throws.
+ */
+export function discardInboxFileNow(inbox: string, path: string): void {
+  try {
+    if (!isPrivateInbox(lstatSync(inbox))) return;
+    const at = insideInbox(inbox, realpathSync(inbox), path);
+    if (at && !lstatSync(at).isDirectory()) unlinkSync(at);
+  } catch {
+    // gone already, or not removable: nothing more is done
+  }
 }

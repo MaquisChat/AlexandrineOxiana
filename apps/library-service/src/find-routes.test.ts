@@ -23,6 +23,7 @@ import { newId } from "@ao/core";
 import { existsSync } from "node:fs";
 import { createService, type LibraryService, type ServiceOptions } from "./server.js";
 import type { ServiceEvent } from "./events.js";
+import { ownTempPlace, type OwnTempPlace } from "../../../packages/library/src/working-copies-testing.js";
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
 const PASS = "correct horse battery staple";
@@ -53,6 +54,8 @@ const cr = (...ws: Work[]) => ({ status: "ok", "message-type": "work-list", mess
 const OA_EMPTY = { meta: { count: 0, page: 1, per_page: 5 }, results: [] };
 
 let tmp: string;
+/** The test's own temporary place, with the app's private folder in it (decision 38 b). */
+let temp: OwnTempPlace;
 let deps: Deps;
 let logs: string;
 let svc: LibraryService | undefined;
@@ -212,6 +215,7 @@ afterAll(async () => {
 
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-find-routes-"));
+  temp = ownTempPlace(tmp);
   deps = { ...deviceDeps(join(tmp, "config")), settleMs: 0 };
   answers = new Map([
     [LINE, cr(ZORBLATT)],
@@ -236,6 +240,7 @@ afterEach(async () => {
   errorBodies.length = 0;
   runnerSeams.inAct = undefined;
   runnerSeams.inCreate = undefined;
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
   // Nothing comes back afterwards (R247 c: a late lookup answer never recreates a library folder).
   await sleep(100);

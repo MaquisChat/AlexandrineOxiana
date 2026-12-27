@@ -39,6 +39,7 @@ import { inboxOf, inputLineHandler } from "./file-grants.js";
 import { libraryFileHandler } from "./routes/your-library.js";
 import { BROWSER_INBOX, browserInboxOf, browserLabel } from "./routes/find-browser.js";
 import { onInputLines, readStartupToken } from "./startup-token.js";
+import { ownTempPlace, type OwnTempPlace } from "../../../packages/library/src/working-copies-testing.js";
 
 const TOKEN = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
 const PASS = "correct horse battery staple";
@@ -68,6 +69,8 @@ const TAB_KEPT = `https://${TAB_HOST}/content/quillbrook.pdf`;
 const SECRETS = [LIB_HOST, DOI, TITLE, TAB_HOST, "tabsecretf20a", "vexmoor-univ", "quillbrook"];
 
 let tmp: string;
+/** The test's own temporary place, with the app's private folder in it (decision 38 b). */
+let temp: OwnTempPlace;
 let deps: Deps;
 let logs: string;
 let svc: LibraryService | undefined;
@@ -83,6 +86,7 @@ let host: Record<string, string> = {};
 
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-find-browser-"));
+  temp = ownTempPlace(tmp);
   host = {};
   deps = { ...deviceDeps(join(tmp, "config")), settleMs: 0 };
   events = [];
@@ -110,6 +114,7 @@ afterEach(async () => {
   expect(requests).toEqual([]);
   errorBodies.length = 0;
   tickets.length = 0;
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 

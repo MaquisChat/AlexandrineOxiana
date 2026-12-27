@@ -91,7 +91,7 @@ import {
 } from "@ao/shared";
 import { ApiError, badRequest } from "../errors.js";
 import type { ServiceState, Session } from "../state.js";
-import { discardInboxFile, inboxOf, takeInboxFile, type FileGrant } from "../file-grants.js";
+import { discardInboxFile, discardInboxFileNow, inboxOf, takeInboxFile, type FileGrant } from "../file-grants.js";
 import { entryView, libraryPartsOf } from "./find.js";
 import { paramsOf, type Ctx, type Obj, type Same } from "./util.js";
 
@@ -336,18 +336,24 @@ export function registerYourLibrary(app: FastifyInstance, ctx: Ctx): void {
  * becomes of the file. No open ticket — a wrong, used or expired one, a closed library, a locked project (its lock
  * ended the ticket) — and the file is deleted if it is inside the inbox, and nothing else happens. Otherwise the runner
  * takes it through the inbox's checks (file-grants.ts) and holds it for the researcher's check, with the starting
- * address it kept with the ticket. Nothing of the line, the path or the address is logged, answered or thrown.
+ * address it kept with the ticket. FR-1014: a lock of that project meanwhile removes the file from the inbox in the same
+ * step, never another project's. Nothing of the line, the path or the address is logged, answered or thrown.
  */
 export function libraryFileHandler(state: ServiceState): (g: FileGrant) => Promise<void> {
   return async (g) => {
     const inbox = inboxOf(state.deps.appConfigDir);
-    const runner = state.session?.find;
+    const s = state.session;
+    const runner = s?.find;
     // F20a (R348 c): the shell's line hands over only a window's ticket; a browser's is answered as a wrong one (and stays open).
     const t = runner ? runner.libraryHandedOver(g.ticket, "window") : null;
-    if (!runner || !t) {
+    if (!s || !runner || !t) {
       await discardInboxFile(inbox, g.path);
       return;
     }
+    const lockStop = s.repo.lockStopOf(t.projectId);
+    const atLock = () => discardInboxFileNow(inbox, g.path);
+    if (lockStop.aborted) atLock();
+    else lockStop.addEventListener("abort", atLock, { once: true });
     const file: HandedFile = {
       take: async (path, to, maxBytes) => {
         const r = await takeInboxFile(inbox, { id: g.id, path }, to, { maxBytes });
@@ -355,6 +361,10 @@ export function libraryFileHandler(state: ServiceState): (g: FileGrant) => Promi
       },
       discard: (path) => discardInboxFile(inbox, path),
     };
-    await runner.acceptLibraryFile(t.projectId, t.entryId, g.path, "sign-in-window", runner.libraryAddressOf(t.projectId, t.entryId) ?? "", file);
+    try {
+      await runner.acceptLibraryFile(t.projectId, t.entryId, g.path, "sign-in-window", runner.libraryAddressOf(t.projectId, t.entryId) ?? "", file);
+    } finally {
+      lockStop.removeEventListener("abort", atLock);
+    }
   };
 }
