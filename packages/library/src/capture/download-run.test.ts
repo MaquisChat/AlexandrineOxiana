@@ -667,8 +667,21 @@ describe("download runs", { timeout: 120_000 }, () => {
     expect(await runs.start(p.id, id, TT_PROFILE, TR, control().ctl)).toMatchObject({ state: "finished", total: 1, done: 1, failed: 0 });
     expect((await readRunItems(repo, p.id, id)).map((i) => [i.item.postId, i.item.sourceId])).toEqual([[prof.items[0]!.id, part.source.id]]);
     expect((await repo.getSource(p.id, part.source.id)).source.availability).toEqual({ status: "available" });
-    expect((await readTranscriptionList(repo, p.id)).pending.map((e) => e.entry.sourceId)).toEqual([part.source.id]);
+    const [entry] = (await readTranscriptionList(repo, p.id)).pending;
+    expect(entry!.entry.sourceId).toBe(part.source.id);
     expect(await posts(p.id)).toHaveLength(2);
+
+    // One that has its transcript, and is completed only then, is not put on it.
+    const out = join(tmp, "transcript-out");
+    await mkdir(out, { recursive: true });
+    await writeFile(join(out, "transcript.vtt"), "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nWelcome.\n");
+    await writeFile(join(out, "segments.json"), JSON.stringify([{ start: 0, end: 2, text: "Welcome.", lang: "en", flags: [] }]));
+    await storeTranscript(repo, p.id, part.source.id, recordingOf(await repo.getSource(p.id, part.source.id))!, { id: randomUUID(), type: "audio.transcribe", output: out, files: [join(out, "transcript.vtt"), join(out, "segments.json")], meta: { model: "small", detectedLanguages: ["en"], flaggedCount: 0 }, encrypted: false }, { model: "small" }, "tester");
+    expect(await markTranscriptionEntry(repo, p.id, entry!.entryId, { status: "done" })).toBe(true);
+    await repo.updateSource(p.id, part.source.id, { availability: part.source.availability });
+    expect(await runs.start(p.id, newRunId(), TT_PROFILE, TR, control().ctl)).toMatchObject({ state: "finished", total: 1, done: 1 });
+    expect((await repo.getSource(p.id, part.source.id)).source.availability).toEqual({ status: "available" });
+    expect((await readTranscriptionList(repo, p.id)).pending).toEqual([]);
   });
 
   it("a refused transcription keeps the run going", async () => {
