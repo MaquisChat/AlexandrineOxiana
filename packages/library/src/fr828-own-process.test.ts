@@ -996,7 +996,7 @@ describe("FR-828 point 4: the engine runs each transcription in its own process 
     const first = track(c.submit(a.p.id, tjob(a.input, false)));
     await until(() => launcher.procs.length === 1 && heldBy(launcher.procs[0]!));
     const waiting = track(c.submit(e.p.id, tjob(e.input, true)));
-    // Waiting for the slot: its input decrypted, its process's temporary folder made (the last step before the wait).
+    // Waiting for the slot: its process's temporary folder made (the last step before the wait); its input not yet decrypted (FR-879).
     await until(() => workPaths().filter((d) => existsSync(join(d, "tmp"))).length === 2);
     void kit.repo.lockProject(e.p.id);
     // Its wait ends at the lock, while the first still holds the slot.
