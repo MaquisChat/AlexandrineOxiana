@@ -2135,6 +2135,43 @@ describe("FR-1072, FR-1120: a post that was saved in part is completed when it i
     expect(await mediaOf(await repo.getSource(p.id, id))).toContain("fake jpeg 2");
   });
 
+  it("FR-1194: nor does one of which one picture comes in the same bytes each time and another never does", async () => {
+    const { p, id } = await inPart();
+    process.env.FAKE_TOOL_MODE = "missingmedia";
+    const counts: number[] = [];
+    for (let n = 0; n < 4; n++) {
+      const sf = await repo.getSource(p.id, id);
+      const thirds = new Set((await Promise.all(fileOf(sf, "image").map(async (a) => ((await textOf(a)).endsWith("fake jpeg 3") ? [a.id] : [])))).flat());
+      await otherBytes(sf, (a) => thirds.has(a.id));
+      expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "incomplete", sourceId: id });
+      counts.push(fileOf(await repo.getSource(p.id, id), "image").length);
+    }
+    expect(counts).toEqual([3, 4, 4, 4]);
+    delete process.env.FAKE_TOOL_MODE;
+    expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "refreshed" });
+    const now = await repo.getSource(p.id, id);
+    expect(await mediaOf(now)).toContain("fake jpeg 2");
+    expect(now.source.availability).toEqual({ status: "available" });
+  });
+
+  it("FR-1194: a post that comes piece by piece gets each new picture once: those of an earlier piece that came again do not count against it", async () => {
+    const p = await project();
+    process.env.FAKE_TOOL_MODE = "partial";
+    const { sourceId } = await capture.captureUrl(p.id, IG_TWO, { transcribe: false });
+    delete process.env.FAKE_TOOL_MODE;
+    const work = await mkdtemp(join(tmp, "side-"));
+    await writeFile(join(work, "details.json"), "{}");
+    const come = async (...ns: number[]) => {
+      const files = await Promise.all(ns.map(async (n) => (await writeFile(join(work, `${n}.jpg`), `fake picture ${n}`), { path: join(work, `${n}.jpg`), kind: "image", ext: "jpg" })));
+      const { added } = await addMissingFiles(repo, p.id, sourceId!, { files, details: { fromPath: join(work, "details.json"), kind: "platform-metadata", ext: "json", label: "x" }, hasLocation: false, whole: false, keepDetails: false });
+      return added.length;
+    };
+    const got = [await come(1), await come(1, 2), await come(1, 2, 3), await come(2, 3, 4), await come(2, 3, 4)];
+    expect(got).toEqual([1, 1, 1, 1, 0]);
+    const pictures = await Promise.all(fileOf(await repo.getSource(p.id, sourceId!), "image").map(textOf));
+    expect(pictures.sort()).toEqual(["fake picture 1", "fake picture 2", "fake picture 3", "fake picture 4"]);
+  });
+
   it("another computer's record that arrives while the files are copied and holds the very file already: refused, and that record stays", async () => {
     const { p, id, sf } = await inPart();
     const record = join(lib.root, sf.source.folder, "source.json");
