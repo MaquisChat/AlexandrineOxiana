@@ -5,7 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi, type MockInstance } from "vitest";
 import { checkBrowserBeforeStart, deviceDeps, pageWorkRoot } from "@ao/library";
 import { fetchPage, PageFetchEnded } from "../../../packages/library/src/capture/page-fetch/fetch.js";
 import { OPEN_GOV, PASS } from "../../../packages/library/src/export/test-kit.js";
@@ -17,7 +17,7 @@ function liveProcesses(leader: number, work: string) {
   let ps: string;
   try {
     ps = execFileSync("/bin/ps", ["-Aww", "-o", "pid=,pgid=,stat=,command="], {
-      encoding: "utf8", stdio: "pipe", timeout: 1000, maxBuffer: 16 * 1024 * 1024,
+      encoding: "utf8", stdio: "pipe", timeout: 10_000, maxBuffer: 16 * 1024 * 1024,
     });
   } catch {
     throw Error("Could not inspect browser processes");
@@ -35,12 +35,28 @@ function liveProcesses(leader: number, work: string) {
   return { live, ownsProfile };
 }
 
+/**
+ * The processes left, asked for up to 5 seconds. The kernel ends a killed group a little after the signal (FR-1179). The wait
+ * holds this thread: the event loop has no turn, so nothing that the app does later can be what ended them.
+ */
+function leftAfterKill(leader: number, work: string): number[] {
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  const until = performance.now() + 5000;
+  let { live } = liveProcesses(leader, work);
+  while (live.length && performance.now() < until) {
+    Atomics.wait(sleeper, 0, 0, 20);
+    ({ live } = liveProcesses(leader, work));
+  }
+  return live;
+}
+
 describe.runIf(process.env.AO_PAGE_BROWSER_BIN && process.env.AO_TEST_PAGE_LOOPBACK === "1")("a pending page in a sealed project", () => {
   it.each(["lock", "close", "quit", "stop"])("%s removes the browser and its folder synchronously without publishing", async (action) => {
     const tmp = await mkdtemp(join(tmpdir(), "ao-capture-"));
     const token = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
     const deps = { ...deviceDeps(join(tmp, "config")), settleMs: 0 };
     const svc = await createService({ token, deps, worker: null, logLevel: "silent" });
+    let kill: MockInstance<typeof process.kill> | undefined;
     const site = createServer(); // Observe the request, but never send headers or a body.
     try {
       const created = await svc.app.inject({
@@ -88,19 +104,25 @@ describe.runIf(process.env.AO_PAGE_BROWSER_BIN && process.env.AO_TEST_PAGE_LOOPB
       expect(before.ownsProfile).toBe(true);
       expect(before.live.length).toBeGreaterThan(1);
 
+      kill = vi.spyOn(process, "kill"); // It still kills.
       const start = performance.now();
       const ending = action === "lock" ? session.repo.lockProject(project.id)
         : action === "close" ? svc.state.closeLibrary()
         : action === "quit" ? svc.close() : slot.stop(id);
-      // No await, event-loop turn or retry between the call and these checks.
+      const called = performance.now() - start;
+      // No await or event-loop turn between the call and these checks. The signal has gone to the whole group: without it the
+      // browser would also end, a little later, because its pipe is closed.
+      expect(kill.mock.calls).toContainEqual([-leader, "SIGKILL"]);
       expect(existsSync(work)).toBe(false);
-      expect(liveProcesses(leader, work).live).toEqual([]);
       expect(slot.running()).toBeUndefined();
+      expect(leftAfterKill(leader, work)).toEqual([]);
+      const settling = performance.now();
       const [failure] = await Promise.all([outcome, ending]);
-      expect(performance.now() - start).toBeLessThan(1000);
+      expect(called + performance.now() - settling).toBeLessThan(1000);
       expect(failure.end).toBe(action === "lock" ? "locked" : action === "stop" ? "stopped" : "closed");
       expect(publish).not.toHaveBeenCalled();
     } finally {
+      kill?.mockRestore();
       site.close();
       site.closeAllConnections();
       await svc.close();

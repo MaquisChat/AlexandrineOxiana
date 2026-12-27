@@ -9,6 +9,7 @@ Files under `tests/fixtures/downloaded/` are fetched by `node scripts/fetch-fixt
 | `canon-eos-5d-mark-iii-14bit.dng` | raw.pixls.us, "Canon - EOS 5D Mark III - 14bit 14bit (2.3471882640587).dng" (file id 2204). | CC0 1.0 (public domain dedication) |
 | `canon-eos-r6-craw-crop.cr3` | raw.pixls.us, "Canon - EOS R6 - 3:2.CR3", mode "CRAW 1.6x crop", contributed 2021-05-14 (file id 4659, 5.03 MB). The smallest CC0 CR3 in the repository listing (`raw.pixls.us/json/getrepository.php`). | CC0 1.0 (public domain dedication) |
 | `yt_dlp-2026.11.23-py3-none-any.whl` | yt-dlp 2026.11.23 from the Python Package Index (`pypi.org/project/yt-dlp/2026.11.23`). The real video downloader, which the app fetches for itself; here tests only run it, as its own program and without a network, against made-up answers (`services/media-worker/tests/fixtures/ytdlp-offline.py`). Nothing of it is part of the app. | The Unlicense (public domain dedication) |
+| `gallery_dl-1.32.19-py3-none-any.whl` | gallery-dl 1.32.19 from the Python Package Index (`pypi.org/project/gallery-dl/1.32.19`), the file the app's image downloader is pinned to. The app fetches it for itself when a person asks for it; here tests only run it, as its own program and without a network, against made-up answers (`services/media-worker/tests/fixtures/gallerydl-offline.py`). Nothing of it is part of the app, and it is not shipped. | GPL-2.0-only |
 
 sha256:
 
@@ -16,6 +17,7 @@ sha256:
 - `canon-eos-5d-mark-iii-14bit.dng`: `1d77dcc6cdb839b10c1948f0b4471984ab48cf15e973fb77520584cee72b603e`
 - `canon-eos-r6-craw-crop.cr3`: `74abb0a113d075ad9887a058082f40dd2a938c4813a08474d82356f11a027778` (matches the checksum raw.pixls.us publishes for the file)
 - `yt_dlp-2026.11.23-py3-none-any.whl`: `e9188e0c559905f7ee05acc1ba0b6fb3f310e7565bf6dea5f62b5300e0775e35` (matches the checksum pypi.org publishes for the file)
+- `gallery_dl-1.32.19-py3-none-any.whl`: `f6b1eb5e9a7409a988b754335d99dbb1873e130d133ed5d164d32e5e645d1c50` (the checksum of the app's own pin, `services/media-worker/ao_worker/toolpins.py`)
 
 Why this speech clip: openslr.org distributes LibriSpeech only as multi-hundred-megabyte archives,
 so a single utterance cannot be pinned there. The VOiCES "source" files are unmodified LibriSpeech

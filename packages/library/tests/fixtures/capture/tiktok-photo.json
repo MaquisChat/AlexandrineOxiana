@@ -39,6 +39,20 @@
             "https://p16-sign-va.tiktokcdn.example/tos/fake1~tplv-photomode-image.jpeg?x-expires=1767225600&x-signature=FAKE1"
           ]
         }
+      },
+      {
+        "imageURL": {
+          "urlList": [
+            "https://p16-sign-va.tiktokcdn.example/tos/fake2~tplv-photomode-image.jpeg?x-expires=1767225600&x-signature=FAKE2"
+          ]
+        }
+      },
+      {
+        "imageURL": {
+          "urlList": [
+            "https://p16-sign-va.tiktokcdn.example/tos/fake3~tplv-photomode-image.jpeg?x-expires=1767225600&x-signature=FAKE3"
+          ]
+        }
       }
     ]
   },
@@ -47,7 +61,6 @@
     "authorName": "Fake Dancer",
     "playUrl": "https://sf16.tiktokcdn.example/obj/fake.mp3?x-expires=1767225600&x-signature=FAKE"
   },
-  "count": 3,
   "extension": "jpg",
   "file_id": "fake1"
 }

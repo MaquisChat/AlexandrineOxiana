@@ -42,6 +42,14 @@ export const FIXTURES = [
     url: "https://files.pythonhosted.org/packages/30/1e/f4bf64ca733135e609696c6df77a6c22c6d4909b6e293e4563ae51ea335c/yt_dlp-2026.11.23-py3-none-any.whl",
     sha256: "e9188e0c559905f7ee05acc1ba0b6fb3f310e7565bf6dea5f62b5300e0775e35",
   },
+  {
+    // The real gallery-dl, the same file as the app's own pin (GALLERYDL in services/media-worker/ao_worker/toolpins.py), run by
+    // tests only, as its own program and without a network (FR-1129); GPL-2.0-only, not shipped. A newer pin is changed here, in
+    // tests/fixtures/ATTRIBUTION.md and in services/media-worker/tests/test_real_gallerydl.py too, which holds this file to it.
+    name: "gallery_dl-1.32.19-py3-none-any.whl",
+    url: "https://files.pythonhosted.org/packages/5d/c3/87c38fa0d392455a14b3f32b8a3acf0887ced4689a7b5fc6e0d9f761213f/gallery_dl-1.32.19-py3-none-any.whl",
+    sha256: "f6b1eb5e9a7409a988b754335d99dbb1873e130d133ed5d164d32e5e645d1c50",
+  },
 ];
 
 const sha256 = (buf) => createHash("sha256").update(buf).digest("hex");

@@ -16,6 +16,11 @@ useResolverForTests({
   helperReadRoots: () => [...source.helperReadRoots("cite"), import.meta.dirname],
 });
 
+/** Every unmet condition ends the stand-in with its own fixed words (FR-1179). */
+function unmet(condition, cause) {
+  throw new Error(phase + ": " + condition, cause && { cause });
+}
+
 function record(event) {
   writeSync(1, event + "\n");
 }
@@ -57,12 +62,17 @@ function body(value) {
 
 async function start() {
   const helper = startHelper(64);
-  if (!helper.pid || child.pid !== helper.pid) throw new Error();
+  if (!helper.pid) unmet("the helper did not start");
+  if (child.pid !== helper.pid) unmet("the helper is another process than the one started");
   record("PID " + helper.pid);
   children.add(child);
   if (phase === "startup") return helper;
-  await helper.request("style", { encoding: "l1", length: phase.length, chunks: () => [Buffer.from(phase)] });
-  if (phase !== "input") await helper.request("prepare", body({ lang: "en", locales: {} }));
+  await helper.request("style", { encoding: "l1", length: phase.length, chunks: () => [Buffer.from(phase)] })
+    .catch((error) => unmet("the helper is gone before it has its style", error));
+  if (phase !== "input") {
+    await helper.request("prepare", body({ lang: "en", locales: {} }))
+      .catch((error) => unmet("the helper is gone before it is prepared", error));
+  }
   return helper;
 }
 
@@ -70,10 +80,15 @@ const helper = await start();
 if (phase === "input") {
   // Freeze the reader so that the parent's writing end really is full.
   process.kill(helper.pid, "SIGSTOP");
-  void helper.request("prepare", body({ lang: "en", locales: { en: "s".repeat(8 * 1024 * 1024) } }));
-  while (!child.stdin.writableNeedDrain) await sleep(5);
+  let answered = false;
+  let lost;
+  helper.request("prepare", body({ lang: "en", locales: { en: "s".repeat(8 * 1024 * 1024) } }))
+    .then(() => { answered = true; }, (error) => { lost = error; });
+  while (!child.stdin.writableNeedDrain && !answered && !lost) await sleep(5);
   await sleep(50);
-  if (!child.stdin.writableNeedDrain || helper.dead) throw new Error();
+  if (lost || helper.dead) unmet("the helper is gone", lost);
+  if (answered) unmet("the whole request was read");
+  if (!child.stdin.writableNeedDrain) unmet("the writing end is not full");
 } else if (phase === "output") {
   // A single readable event could mean only a header. Wait for body bytes,
   // then stop reading well short of what it would take to drain this answer.
@@ -87,10 +102,14 @@ if (phase === "input") {
       }
     });
   });
-  void helper.request("render", body({ kind: "bibliography", lang: "en", format: "text", items: [] }));
-  await waiting;
+  // The race also takes a rejection that comes after it.
+  const answer = helper.request("render", body({ kind: "bibliography", lang: "en", format: "text", items: [] }))
+    .then(() => unmet("the whole answer was read"), (error) => unmet("the helper is gone", error));
+  await Promise.race([waiting, answer]);
   await sleep(50);
-  if (bytes >= 8 * 1024 * 1024 || helper.dead || !child.stdout.isPaused()) throw new Error();
+  if (helper.dead) unmet("the helper is gone");
+  if (bytes >= 8 * 1024 * 1024) unmet("the whole answer was read");
+  if (!child.stdout.isPaused()) unmet("the reader is not paused");
 } else if (phase !== "startup") {
   helper.unref();
 }
