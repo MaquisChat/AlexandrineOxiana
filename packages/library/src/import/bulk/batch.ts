@@ -225,8 +225,10 @@ export interface BatchRecord extends ImportBatch {
   outsideApprovals?: string[];
   /** Zotero item keys whose deletion records this batch cleared (includeDeleted); undo puts them back (R74 I3). */
   clearedDeletions?: string[];
-  /** FR-1169: how many of the journal's lines with `tombstoned` an undo has taken back (it put `clearedDeletions` back in the same change, and removed them here). */
+  /** FR-1169: how many of the journal's lines with `tombstoned` an undo has taken back or noted in `heldDeletions` (it put `clearedDeletions` back in the same change, and removed them here). */
   releasedDeletions?: number;
+  /** FR-1185: of those, the Zotero item keys not taken back yet, per line, because another source still had them; a later undo of any import takes them back once none has. Absent when there are none. */
+  heldDeletions?: string[][];
   /** FR-1169: sources this batch's merges went into that were merged on into others before its undo, which left what they had brought where it was. */
   passedOn?: string[];
   /** Profile capture (Task 18): counts detail. */
