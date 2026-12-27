@@ -621,6 +621,7 @@ export function WatchedFolders({ client, projectId, firstReadMs = FIRST_READ_TIM
   const chooseFolder = async (f: WatchedFolderSummary) => {
     if (!canAct(f) || !shell) return;
     setBusyFor(f.id, "choose");
+    const g = gen.current;
     let picked: { grantId: string; name: string } | null = null;
     try {
       picked = await shell.pickWatchFolder(`Choose the folder for “${labelOf(f)}”`);
@@ -628,7 +629,9 @@ export function WatchedFolders({ client, projectId, firstReadMs = FIRST_READ_TIM
       picked = null;
     }
     if (!alive.current) return;
-    if (!picked) {
+    // FR-1209: the library went (or the project was locked) while the chooser was open. The folder was chosen for a
+    // watch of what was shown then, so nothing is sent; the busy mark is taken off as after any other act.
+    if (!picked || g !== gen.current) {
       setBusyFor(f.id, undefined);
       return;
     }
@@ -649,6 +652,7 @@ export function WatchedFolders({ client, projectId, firstReadMs = FIRST_READ_TIM
   const startAdd = async () => {
     if (pickingRef.current || readOnly || !shell || dialogRef.current) return;
     setPicking(true);
+    const g = gen.current;
     let picked: { grantId: string; name: string } | null = null;
     try {
       picked = await shell.pickWatchFolder(WATCH_TEXT.chooserTitle);
@@ -657,7 +661,9 @@ export function WatchedFolders({ client, projectId, firstReadMs = FIRST_READ_TIM
     }
     if (!alive.current) return;
     setPicking(false);
-    if (!picked) return;
+    // FR-1209: the library went (or the project was locked) while the chooser was open; its answer was for what was
+    // shown then, so no dialog opens.
+    if (!picked || g !== gen.current) return;
     refreshCollections();
     setDialogLive({ text: "", n: 0 });
     setDialog({ kind: "add", grant: picked.grantId, name: picked.name, busy: false });

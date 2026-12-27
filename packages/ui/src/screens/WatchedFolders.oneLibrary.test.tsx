@@ -45,12 +45,14 @@ const folder = (o: Partial<WatchedFolderSummary>): WatchedFolderSummary => ({
 const A_SCANS = "Scans of library A";
 const A_LETTERS = "Letters of library A";
 const B_SCANS = "Scans of library B";
+const A_ELSEWHERE = "Elsewhere of library A";
+const B_ELSEWHERE = "Elsewhere of library B";
 
 /**
  * Library A (two folders: one with files not downloaded, one out of reach) is open; library B has the same project and
  * a folder of the same id. `changes` is what reached each library's own handlers; a refused request reaches none.
  */
-function service(o: { libraries?: () => Promise<void>; lockedInA?: boolean } = {}) {
+function service(o: { libraries?: () => Promise<void>; lockedInA?: boolean; notSetUp?: boolean } = {}) {
   seq = 0;
   const two = twoLibraries();
   const events = liveEvents();
@@ -58,6 +60,8 @@ function service(o: { libraries?: () => Promise<void>; lockedInA?: boolean } = {
     [A]: [folder({ label: A_SCANS, counts: { ...ZERO, notDownloaded: 3, notDownloadedBytes: 2_500_000, didNotComeIn: 1 } }), folder({ id: "w2", label: A_LETTERS, state: "unreachable" })],
     [B]: [folder({ label: B_SCANS })],
   };
+  // A folder of the same id in both libraries that is not set up on this computer: each offers the chooser.
+  if (o.notSetUp) for (const [lib, label] of [[A, A_ELSEWHERE], [B, B_ELSEWHERE]] as const) lists[lib]!.push(folder({ id: "w3", label, state: "not-set-up", place: null }));
   const changes: Record<string, string[]> = { [A]: [], [B]: [] };
   let onPatch: (() => Response) | undefined;
   const here = () => two.open() ?? A;
@@ -83,6 +87,7 @@ function service(o: { libraries?: () => Promise<void>; lockedInA?: boolean } = {
       changes[here()]!.push("patch");
       return HttpResponse.json({ ...lists[here()]![0]!, seq: ++seq, state: "paused", choices: { paused: true, notDownloaded: "leave" } });
     }),
+    http.put(url(`${FOLDERS}/:wid/folder`), changed("folder", () => HttpResponse.json(folder({ id: "w3", label: "Chosen" })))),
     http.post(url(`${FOLDERS}/:wid/retry`), changed("retry", () => HttpResponse.json(folder({ id: "w2", label: A_LETTERS })))),
     http.delete(url(`${FOLDERS}/:wid`), changed("remove", () => HttpResponse.json({ removed: true }))),
     http.get(url(`${FOLDERS}/:wid/files`), () =>
@@ -428,4 +433,68 @@ describe("Watched folders — each request names the library on screen (FR-1209)
     expect(svc.sent.filter((s) => s.refused)).toHaveLength(1);
     expect(seen.ever(LIBRARY_CLOSED_TEXT)).toBe(false);
   });
+
+  /**
+   * The chooser of the desktop shell is open while the screen leaves library A. What it answers afterwards was chosen
+   * for A: it opens no dialog on B's page and sends nothing.
+   */
+  const waysOut: Array<{ name: string; leave: (svc: Svc, user: User) => Promise<void> }> = [
+    { name: "a refused request", leave: async (_svc, user) => user.click(button(`Pause watching “${A_SCANS}”`)) },
+    { name: "the stream stating B", leave: (svc) => states(svc, B) },
+  ];
+  for (const w of waysOut) {
+    it(`“Add a folder…”: the chooser is open while the screen leaves A by ${w.name}; its answer opens no dialog on B's page and nothing is added to B`, async () => {
+      const svc = service();
+      const user = userEvent.setup();
+      await show(svc);
+      const seen = watchText();
+      let answer!: (picked: { grantId: string; name: string }) => void;
+      fake.shell!.pickWatchFolder.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
+      await user.click(button("Add a folder…"));
+      await waitFor(() => expect(fake.shell!.pickWatchFolder).toHaveBeenCalledTimes(1));
+      svc.serve(B);
+      await w.leave(svc, user);
+      await onB();
+      const text = document.body.textContent;
+      const from = svc.sent.length;
+      await act(async () => answer({ grantId: "c".repeat(32), name: "Chosen under A" }));
+      await settle();
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(svc.since(from)).toEqual([]);
+      expect(document.body.textContent).toBe(text);
+      expect(seen.ever("Chosen under A")).toBe(false);
+      // The button is free again: the next press is B's own chooser and dialog.
+      await user.click(button("Add a folder…"));
+      const dialog = await screen.findByRole("dialog", { name: "Add a watched folder" });
+      expect(dialog.textContent).toContain("Invented folder");
+      await user.click(button("Start watching", dialog));
+      await waitFor(() => expect(svc.changes).toEqual({ [A]: [], [B]: ["add"] }));
+      expect(seen.ever(LIBRARY_CLOSED_TEXT)).toBe(false);
+    });
+
+    it(`“Choose the folder on this Mac…”: the chooser is open while the screen leaves A by ${w.name}; its answer sends nothing, and B's folder of the same id keeps its place`, async () => {
+      const svc = service({ notSetUp: true });
+      const user = userEvent.setup();
+      await show(svc);
+      const seen = watchText();
+      let answer!: (picked: { grantId: string; name: string }) => void;
+      fake.shell!.pickWatchFolder.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
+      await user.click(button(`Choose the folder on this Mac… for “${A_ELSEWHERE}”`));
+      await waitFor(() => expect(fake.shell!.pickWatchFolder).toHaveBeenCalledTimes(1));
+      svc.serve(B);
+      await w.leave(svc, user);
+      await onB();
+      const text = document.body.textContent;
+      const from = svc.sent.length;
+      await act(async () => answer({ grantId: "c".repeat(32), name: "Chosen under A" }));
+      await settle();
+      expect(svc.since(from)).toEqual([]);
+      expect(svc.changes).toEqual({ [A]: [], [B]: [] });
+      expect(document.body.textContent).toBe(text);
+      // B's folder is free for its own choice.
+      await user.click(button(`Choose the folder on this Mac… for “${B_ELSEWHERE}”`));
+      await waitFor(() => expect(svc.changes).toEqual({ [A]: [], [B]: ["folder"] }));
+      expect(seen.ever(LIBRARY_CLOSED_TEXT)).toBe(false);
+    });
+  }
 });
