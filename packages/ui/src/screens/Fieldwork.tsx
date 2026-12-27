@@ -239,7 +239,7 @@ export function Fieldwork({
     void load();
   }, [projectLocked, load]);
   // R605 I2: one sentence and one "Try again" for the page (with the route's list of projects).
-  const { yields, retryAll } = usePageRead("fieldwork", {
+  const { yields, retryAll, handFocus } = usePageRead("fieldwork", {
     sentence: unanswered ?? undefined,
     out: reads.out,
     retry: () => {
@@ -324,7 +324,7 @@ export function Fieldwork({
           </p>
         ) : null}
         {!error && !unanswered && <p role="status">Loading…</p>}
-        {unanswered && !yields && <TryAgain focusTo={headingRef} onPress={retryAll} />}
+        {unanswered && !yields && <TryAgain focusTo={headingRef} onPress={retryAll} onGoneWithFocus={handFocus} />}
       </main>
     );
   }
@@ -345,7 +345,7 @@ export function Fieldwork({
           {unanswered}
         </p>
       ) : null}
-      {unanswered && !yields && <TryAgain focusTo={headingRef} onPress={retryAll} />}
+      {unanswered && !yields && <TryAgain focusTo={headingRef} onPress={retryAll} onGoneWithFocus={handFocus} />}
       {result ? (
         <p role="status" aria-label="Fieldwork result" className="ao-ok">
           {result}

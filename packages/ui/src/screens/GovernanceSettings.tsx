@@ -469,9 +469,6 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
       void load();
     },
   });
-  /** R641 C2, R647 (iii): the screen's "Try again" gave way to the page's (the screen yields now): focus goes there. */
-  const yieldsRef = useRef(yields);
-  yieldsRef.current = yields;
 
   const parsed = useMemo((): { cfg: Config | null; error: string | null } => {
     try {
@@ -679,7 +676,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
             {loadError}
           </p>
         )}
-        {loadAgain && !yields && <TryAgain focusTo={headingRef} onPress={retryAll} onGoneWithFocus={() => yieldsRef.current && handFocus?.()} />}
+        {loadAgain && !yields && <TryAgain focusTo={headingRef} onPress={retryAll} onGoneWithFocus={handFocus} />}
       </main>
     );
   }

@@ -6,11 +6,14 @@
  * event stream, not opened within its own limit, is closed and opened afresh after the screen's pause (300 ms); at that
  * opening the first reads still out are made again. An open, quiet stream is never dropped.
  */
-import { render, screen, waitFor } from "@testing-library/react";
+import { PAGE_CAPTURE_TEXT } from "@ao/shared";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { BASE, mockCapture, P1, server } from "../test/captureService";
+import { BASE, mockCapture, OPEN_RULES, P1, server } from "../test/captureService";
+import { holdRouteLimit } from "../test/pageLimits";
+import { catalogue } from "../test/msw-tools";
 import { hang } from "../test/service";
 import { Capture, CaptureRoute } from "./Capture";
 
@@ -216,6 +219,69 @@ describe("Capture route and screen: one sentence and one “Try again” for the
     await screen.findByRole("option", { name: "Thesis" });
     await waitFor(() => expect(rules.count()).toBe(2));
     await waitFor(() => expect(alerts()).toEqual([]));
+  });
+});
+
+describe("Capture route and screen: focus on a “Try again” that goes away by itself (FR-923)", () => {
+  /** The route's list of projects (the second ask; the screen's own is the first), held until `fail()`: then no answer. */
+  function listFailsLater() {
+    let n = 0;
+    let fail!: () => void;
+    const mayFail = new Promise<void>((r) => (fail = r));
+    const handler = http.get(url("/projects"), async () => {
+      if (++n !== 2) return undefined;
+      await mayFail;
+      return HttpResponse.error();
+    });
+    return { handler, fail: () => fail(), count: () => n };
+  }
+
+  it("the screen's rules given up and its “Try again” focused, then the route's list fails with no answer: focus goes to the page's “Try again”; pressed, focus goes to the project choice", async () => {
+    holdRouteLimit(300);
+    const list = listFailsLater();
+    const rules = holding(`/projects/${P1}/governance`, (n) => n === 1);
+    const m = mockCapture({ extra: [list.handler, rules.handler] });
+    render(<CaptureRoute client={m.client} loc={{ pathname: "/capture", search: `?project=${P1}` }} firstReadMs={300} />);
+    await screen.findByRole("button", { name: "Try again" }, { timeout: 5000 });
+    expect(alerts()).toEqual([NO_ANSWER]);
+    const screens = tryAgain()!;
+    expect(screens.closest("main")).not.toBeNull();
+    screens.focus();
+    list.fail();
+    await waitFor(() => expect(alerts()).toEqual([UNREACHABLE]));
+    expect(screen.getAllByRole("button", { name: "Try again" })).toHaveLength(1);
+    expect(tryAgain()!.closest("main")).toBeNull();
+    expect(document.activeElement).toBe(tryAgain());
+    await userEvent.setup().click(tryAgain()!);
+    await screen.findByRole("option", { name: "Thesis" });
+    await waitFor(() => expect(alerts()).toEqual([]));
+    expect(document.activeElement).toBe(screen.getByRole("combobox", { name: "Project" }));
+  });
+
+  it("the page address part is put on the screen anew while its “Try again” has the focus: the route's list failing later takes no focus from a field", async () => {
+    const list = listFailsLater();
+    let reached = false;
+    const m = mockCapture({
+      governance: { [P1]: OPEN_RULES.replace("[downloader]", "[downloader, page_fetch]") },
+      tools: [{ ...catalogue()[0]!, id: "page-browser", group: "capture", installed: true, managed: true, usable: true, components: [] }],
+      extra: [list.handler, http.get(url(`/projects/${P1}/page-capture`), () => (reached ? HttpResponse.json({}) : HttpResponse.error()))],
+    });
+    render(<CaptureRoute client={m.client} loc={{ pathname: "/capture", search: `?project=${P1}` }} />);
+    await screen.findByRole("button", { name: "Try again" }, { timeout: 5000 });
+    expect(alerts()).toEqual([`${UNREACHABLE}Try again`]); // the part's own alert holds its button
+    await waitFor(() => expect(m.streams()).toBe(1));
+    const part = tryAgain()!.closest("section")!;
+    tryAgain()!.focus();
+    reached = true;
+    await act(async () => m.emit("library.state", { open: true, libraryId: "lib-1" }));
+    await waitFor(() => expect(tryAgain()).toBeNull());
+    await waitFor(() => expect(screen.getByRole("region", { name: PAGE_CAPTURE_TEXT.heading })).not.toBe(part));
+    const links = screen.getByRole("textbox", { name: "Links, one per line" });
+    links.focus();
+    list.fail();
+    await waitFor(() => expect(alerts()).toEqual([UNREACHABLE]));
+    expect(tryAgain()!.closest("main")).toBeNull();
+    expect(document.activeElement).toBe(links);
   });
 });
 

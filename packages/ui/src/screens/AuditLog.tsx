@@ -513,7 +513,7 @@ export function AuditLog({ api, projectId, pageSize = 100, firstReadMs = FIRST_R
     void load();
   }, [load]);
   // R605 I2: one sentence and one "Try again" for the page (with the route's list of projects).
-  const { yields, retryAll } = usePageRead("audit", {
+  const { yields, retryAll, handFocus } = usePageRead("audit", {
     sentence: unanswered ?? undefined,
     out: reads.out,
     retry: () => {
@@ -563,7 +563,7 @@ export function AuditLog({ api, projectId, pageSize = 100, firstReadMs = FIRST_R
           {unanswered}
         </p>
       ) : null}
-      {unanswered && !yields && <TryAgain focusTo={headingRef} onPress={retryAll} />}
+      {unanswered && !yields && <TryAgain focusTo={headingRef} onPress={retryAll} onGoneWithFocus={handFocus} />}
       {reading && !unanswered && <p role="status">Reading the audit log…</p>}
       <NeedsAttention api={api} projectId={projectId} onChanged={() => void load()} />
       {page ? (

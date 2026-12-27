@@ -464,10 +464,6 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
     },
   });
 
-  /** R641 C2: the panel's "Try again" gave way to the page's (the panel yields now), not to a closed panel or an answer. */
-  const yieldsRef = useRef(yields);
-  yieldsRef.current = yields;
-
   const src = file?.source;
   const variants = src?.title?.variants ?? [];
   const title = variants[0]?.value ?? "";
@@ -812,7 +808,7 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
           <p role="alert" className="ao-error">
             {unanswered}
           </p>
-          <TryAgain focusTo={closeRef} onPress={retryAll} onGoneWithFocus={() => yieldsRef.current && handFocus?.()} />
+          <TryAgain focusTo={closeRef} onPress={retryAll} onGoneWithFocus={handFocus} />
         </>
       )}
       {!src && !error && !unanswered && <p aria-live="polite">Loading…</p>}

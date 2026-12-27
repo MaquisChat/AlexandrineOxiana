@@ -673,7 +673,7 @@ export function ReviewQueue({ client, projectId, batchId, sourceId, pageSize = P
     };
   }, [api, projectId, batchId, sourceId, pageSize, pump, locked, readKey, forget, holdQuiet, putLayout, panelQuiet, firstReadMs]);
   // FR-756 (R605 I2): one sentence and one "Try again" for the page (with the route's picker, when there is one).
-  const { yields, retryAll } = usePageRead("queue", {
+  const { yields, retryAll, handFocus } = usePageRead("queue", {
     sentence: unanswered ?? undefined,
     out: () => queueOut.current,
     retry: () => {
@@ -1307,7 +1307,7 @@ export function ReviewQueue({ client, projectId, batchId, sourceId, pageSize = P
           <p className="ao-import__error" role="alert">
             {unanswered}
           </p>
-          <TryAgain focusTo={title} onPress={retryAll} />
+          <TryAgain focusTo={title} onPress={retryAll} onGoneWithFocus={handFocus} />
         </>
       )}
       <div className="ao-visually-hidden" role="status">
