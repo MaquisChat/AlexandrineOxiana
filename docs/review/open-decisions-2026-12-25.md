@@ -1390,6 +1390,17 @@ Also asked before and still open: have you ever saved an Instagram profile with 
 
 Each small. Since 27 December. (FR-1064, FR-1205, FR-1208, FR-1209, FR-847, FR-1071, FR-1176, FR-1213, FR-1175, FR-852, FR-655, FR-1206)
 
+### G21. Four short questions from the repairs of 27 December, night
+
+For each one I recommend yes, except where I say otherwise.
+
+1. **Warnings after "Delete the old copy" when the new place was split meanwhile.** The entry is now written at once where it can be, so the warning "could not be recorded … kept on this computer" appears less often. Where it still appears, it gives the old cause ("the folder holds a different library") although "opened read-only" would be truer. May it say the truer cause? Both are existing words.
+2. **A `.DS_Store` that the Finder made in the old copy after the move** still keeps the old folder, with the sentence "1 file(s) in the old copy were not part of the move and were left in place…". May the app remove such Finder files too, although the move never checked them? I recommend yes: they hold no research data.
+3. **Earlier comments.** The engine and the service part are built; nothing on screen reaches them. The button, its sentences and the audit log's name for the act wait for your words (asked before under the earlier-comments paper). Nothing new to answer here; it is listed so you know the rest is ready.
+4. **A comment file whose highlights file is damaged** is not made searchable until a good highlights file is back. Keep it so (recommended), or make it searchable all the same?
+
+Each small. Since 27 December. (FR-1216, FR-1217, FR-1218)
+
 ---
 
 *Where each question comes from, with the places in the code: [sources of the open decisions](../handoff/briefs/open-decisions-sources-r1170.md). That page is for the coordinating agent.*
