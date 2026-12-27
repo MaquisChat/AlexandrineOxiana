@@ -251,7 +251,10 @@ it("another library's requests are answered as such when the open library is rea
   const before = await contents(otherPath);
   for (const c of changes) {
     refusedAsOther(await send(pid, c, { libraryId }));
-    expect((await send(pid, c)).json().error.code, c.what).toBe("READ_ONLY");
+    // The request's own refusal, which says why the library is read-only; the engine's later one gives no reason.
+    const refused = await send(pid, c);
+    expect(refused.statusCode, `${c.what}: ${refused.body}`).toBe(409);
+    expect(refused.json().error, c.what).toMatchObject({ code: "READ_ONLY", reason: "newer-format" });
   }
   for (const [, at] of reads) refusedAsOther(await read(pid, at, `?libraryId=${libraryId}`));
   expect(await contents(otherPath)).toEqual(before);
