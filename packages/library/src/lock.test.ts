@@ -548,7 +548,7 @@ describe("FR-1068: a lock file that is half there", () => {
       const { tick } = await beating();
       const grow = await deliver();
       for (let t = 30; t <= 120; t += 30) {
-        pass(30_000);
+        pass(t === 30 ? 29_000 : 30_000); // not two minutes to the millisecond at the last of these
         await grow();
         await tick();
       }
