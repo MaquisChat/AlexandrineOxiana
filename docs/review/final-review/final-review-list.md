@@ -2148,23 +2148,33 @@ Found 25 December 2026 UTC, run offline. (1) One refusal in the middle of the co
 
 ### FR-1077 — A pasted page that changes its own address while it opens is refused
 
+**Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1077-pages-that-move`.
+
 Found 25 December 2026 UTC, run offline by two readers, the first with Wikipedia's own script (points 1, 19, 20, 24 and 25 of `docs/handoff/briefs/real-tools-r1168/browser-pages.md`). (1) A person pastes an address under "Save a web page". If the page's own script rewrites the address while the page opens, nothing is saved, and the person reads "The app could not open the page. Try again later." A new try ends the same way. Wikipedia's program does this for every title that redirects (in the run `/wiki/UK`), and some sites take campaign words such as `utm_source` out of their own address. An immediate refresh, `location.replace` and a cookie check that loads the page once more end the same way. The app ends the run when the address, without the part after `#`, is no longer the one that answered, and at any second document (`packages/library/src/capture/page-fetch/fetch.ts:130, 162-173, 200, 213`); the tests expect it (`fetch.test.ts:102-104`).
 
 (2) The address of a picture, a film or a sound is saved as a web page of the browser's own viewer, with the note that begins "The saved page looks empty or blocked"; the app knows a file only by a download that starts (`fetch.ts:178`). A web page is stored, not the file. (3) A page whose web font never arrives ended, after 32 to 36 seconds, with "The app's browser stopped unexpectedly while opening the page, so nothing was saved. Try again; if it happens again, the page may be too heavy for it." when the font was first needed further down the page, or when several sources for it, asked for after loading, did not answer (`fetch.ts:287-290`). The browser was well; another server was slow. (4) Over plain http an answer with a header line of 20,000 characters, or with 24 cookies of 720 characters, ended as in (1) (`proxy.ts:534-540`). Rare. (5) Of a name with several addresses only the first is tried (`proxy.ts:383-387`); where only the second answered, the page was refused as in (1), though the browser alone opened it. Small. Nothing ran on a Mac, and saving a page by its address is in no build yet (list of open decisions, D11 row 30). Being repaired on `wip/fr1077-pages-that-move` (R1170); (1) changes the driver's choice of R1061 (2).
 
 ### FR-1078 — The PDF of a pasted page repeats every fixed bar and banner on each page, over the text
 
+**Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1078-page-as-seen` (the app) and `wip/fr1086-extension-picture` (the extension); accepted limits are FR-1189.
+
 Found 25 December 2026 UTC, run offline by two readers, who looked at the PDF's pages (point 5 of the report named in FR-1077). A person saves a news article by its address. Whatever the site fixes to the window (a head bar, a cookie banner, a consent dialog) is printed again on every page of the PDF, over the text. In the run a head bar of 80 pixels hid one and a half paragraphs at the top of every page from the second on, and a banner of 230 pixels at the bottom hid three paragraphs on every full page. The app prints with the screen's styles (`packages/library/src/capture/page-fetch/render.ts:120`, `:59-67`), which the plan recommended "so it matches the picture" (`docs/superpowers/plans/2026-12-03-paste-an-address.md:512`); a bar that the site itself hides for printing is therefore printed too. The app's browser starts with an empty profile for every page (`owned-browser.ts:32, 139`), so it meets the banner that a site shows to a first visitor. Lines of the text are missing from the PDF on page after page. The app says "PDF saved." and gives no note. The picture shows the bar once, and the kept HTML is whole. Being repaired on `wip/fr1078-page-as-seen` (R1170).
 
 ### FR-1079 — Text in a scrolling box is cut after the first screen; text in page components and frames is not in the kept HTML
+
+**Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1078-page-as-seen` (the app) and `wip/fr1086-extension-picture` (the extension); accepted limits are FR-1189.
 
 Found 25 December 2026 UTC, run offline by two readers, for pasted pages and for the extension (points 9 and 12). (1) On a page whose window stays still while a box inside it scrolls, as many document sites, mail readers and web apps are built, the picture and the PDF hold the first screen only. A pasted page gave 1280 × 800 pixels and one PDF page, where the same text on an ordinary page gave 2,194 pixels and four pages; the extension's picture was 1280 × 720. A consent dialog that holds the page still does the same to a pasted page. Both ways take the height from the document alone (`packages/library/src/capture/page-fetch/render.ts:39-55, 129-130`; `apps/browser-extension/src/content/screenshot.ts:128-136`). The app says "Picture saved." and "PDF saved.", the extension "Captured: saved to your library.", and nothing says that the rest is missing, though the app's description promises "a picture of the whole page, a PDF" (`packages/shared/src/api/page-capture.ts:100`). The kept HTML and the search text are whole. (2) Text that a page keeps inside components of its own (shadow roots) or in frames is in the picture but not in the kept HTML, so the search does not find it. The copy is the document's `outerHTML`, which holds neither (`render.ts:165-177`; `apps/browser-extension/src/content/index.ts:26-38`), and the cleaning step removes frames (`packages/library/src/capture/html-strip.mjs:22`). A pasted page built wholly of components was saved without its text, with the note that sends the person to the extension, which does no better. Being repaired on `wip/fr1078-page-as-seen` for pasted pages and on `wip/fr1086-extension-picture` for the extension (R1170).
 
 ### FR-1080 — Parts that fade in while a reader scrolls, and pictures fetched only then, are blank in a pasted page's picture
 
+**Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1078-page-as-seen` (the app) and `wip/fr1086-extension-picture` (the extension); accepted limits are FR-1189.
+
 Found 25 December 2026 UTC, run offline by two readers, the first with the real page libraries framer-motion 11.18.2 and AOS 2.3.4 (point 10). The app scrolls down the page in steps of 640 pixels with at most 120 ms for each, goes back to the top, then stops the page's scripts and holds its animations (`packages/library/src/capture/page-fetch/render.ts:47-54, 125, 128`). (1) Where a page hides its parts again when they leave the window, as framer-motion's `whileInView` does unless it is told to show a part once, parts are blank or pale in the picture and in the PDF: in the second reader's run, of ten parts 1 to 6 were blank and 7 to 10 pale, and PDF pages 1 to 4 were empty. Where parts appear once and stay, as with AOS, nothing is missing; only the last are pale. (2) Found by the second reader: pictures that a site fetches only when a reader comes to them are blank in the picture on an ordinary connection. Of twelve such pictures all were there when their server answered after 0.3 seconds, 9 after 0.6 seconds, 6 after one second and 2 after two. The PDF, which is made after the picture (`render.ts:152`), held more of them. The test uses a picture that is written into the page itself and needs no network (`render.test.ts:71-87`). The app says "Picture saved." and has no note for either case (`render.ts:10-11`); the kept HTML is whole. Being repaired on `wip/fr1078-page-as-seen` (R1170; (2) was added to the branch's task by R1171 (4)).
 
 ### FR-1081 — A pasted page can lose its picture, its PDF or its HTML without a word; two smaller points of the kept copy
+
+**Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1078-page-as-seen` (the app) and `wip/fr1086-extension-picture` (the extension); accepted limits are FR-1189.
 
 Found 25 December 2026 UTC, run offline by two readers (points 16, 17 and 18). (1) A part that is over its limit is left out, and the screen only lists the parts that were kept: for a picture over 25 MB, a PDF over 50 MB or HTML of more than 5,242,880 characters it says nothing (`packages/library/src/capture/page-fetch/render.ts:140-141, 160, 175, 181`; `packages/ui/src/components/PageCaptureOutcome.tsx:71-72, 84`). The second reader calls this a loss of data: with ordinary WebP photographs, 1,600 pixels wide, a page of 13 loses its PDF and a page of 16 its picture too. Then only "Page HTML saved." is listed, and no photograph is kept. The HTML is measured with the page's scripts still in it, though scripts are never kept; a short page with 5.4 million characters in a script lost its HTML, and with it its author, its date and its search text (`packages/library/src/capture/page-capture.ts:96, 151`).
 
@@ -2172,11 +2182,15 @@ Found 25 December 2026 UTC, run offline by two readers (points 16, 17 and 18). (
 
 ### FR-1082 — The extension stores the first page's date, and on some sites its title and author, for the page a person moved to
 
+**Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1082-extension-details`.
+
 Found 25 December 2026 UTC, run offline on pages of the real shape; what the sites do was read in maintained public programs (points 3 and 4). No live site was opened. (1) Zotero's reader for YouTube pages says that YouTube does not renew a page's details when a suggested video is opened in the same tab. The extension reads a video's date from a data block in the page and checks only the page's canonical link against the address (`apps/browser-extension/src/content/selectors.json:60`; `apps/browser-extension/src/content/extractors/index.ts:30-35, 55`). On the test page, moved inside the page to a second video, it sent the second video's address, title and channel with the first one's date, and the app stored that date as "single-source" (`packages/library/src/capture/browser-capture.ts:354, 360`). A person who clicks through suggested videos and captures each gets the first video's date on every later record; a capture with the downloader keeps the downloader's date (`browser-capture.ts:323-346`). (2) On other sites that change pages without loading and leave their head tags as they were, the title, the author and the date of the page opened first are stored for the page shown (`packages/library/src/extract/html.ts:78, 88-90, 99`; `browser-capture.ts:314, 353-361`): in the run the second article was stored as "Floods in the north", the first one's title, with its author and date. On Discourse forums only the date is wrong. Where a site puts its own name first as a title tag (`og:title`) on every page and the article's title after it, the site's name is stored as the title, for a pasted page too: the first such tag is taken (`html.ts:70, 78`).
 
 (3) Found by the second reader, on two Shorts pages that others really captured from YouTube: a Short gets no title and no channel, because the extension looks for them in a part of the page that is hidden and empty on a Short (`selectors.json:57-59`). Public reports say that YouTube keeps the page of the video watched before, hidden, in the document; on a page built so the extension sent that video's title, channel and date for the Short (the reader had put the date's line back into the captured page). In all three the address is right, so the record looks sound. Being repaired on `wip/fr1082-extension-details` (R1170; (3) was added to the branch's task by R1171 (4)).
 
 ### FR-1083 — The extension can no longer collect a YouTube channel; names in other letters and `/live/` addresses are not recognised
+
+**Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1082-extension-details`.
 
 Found 25 December 2026 UTC: (1) read in maintained public programs and run by the second reader on two channel pages that others had captured from YouTube and published; (2) and (3) run offline (points 2 and 8). (1) A person presses "Capture profile as I scroll" on a YouTube channel and scrolls it. The counter stays at "0 posts noted", and Finish answers "No post links were noted. Scroll the profile, then press Finish." Nothing is sent. The extension looks for the videos' cards under names that these pages no longer have (`apps/browser-extension/src/content/selectors.json:72`): of the 9 and the 23 videos on the two pages it noted none. No test page is a YouTube channel, and the test of this function uses Instagram only (`apps/browser-extension/e2e/extension.spec.ts:183-222`).
 
@@ -2184,17 +2198,25 @@ Found 25 December 2026 UTC: (1) read in maintained public programs and run by th
 
 ### FR-1084 — An Instagram post opened by its own address is saved without author, date and text; over a profile a comment's day can become the post's
 
+**Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1082-extension-details`.
+
 Found 25 December 2026 UTC: (1) read in public programs that are kept up with Instagram's page, and run on a page of that shape; (2) run by the second reader on a reel that somebody had really saved from Instagram and published (point 7). Instagram's own site was not opened. (1) Those programs treat a post that is opened by its own address as a page without `<article>`. The extension's rules for the author, the shown name, the text, the date, the likes and the pictures of a post all begin with `article` (`apps/browser-extension/src/content/selectors.json:10-15`). On such a page the extension sent only the address, the kind and the post's code. The person reads "Captured: saved to your library."; the library shows "instagram post" and the code, with no author, no date and no text (`packages/library/src/capture/browser-capture.ts:353`). The picture is there. The second reader looked for a really saved page of this kind and found none. (2) Found by the second reader: in a post opened over a profile the author is lost when the post's header holds a second link, here the reel's sound, because a field is taken only when exactly one element matches (`selectors.json:10`; `apps/browser-extension/src/content/extractors/engine.ts:69-78`). The rule for the date matches the times of comments and not the post's own (`selectors.json:13`). With the page's two comments no date was read; with one of them taken out, the comment's time was sent as the post's date, and the app stored that day as "single-source". In the run it was the post's own day, by chance: the comment came a minute after the post. Being repaired on `wip/fr1082-extension-details` (R1170). The branch's task names (1), with the rule that the name or the date of a comment or of another post on the page is never taken; (2) was added to it by R1171 (4).
 
 ### FR-1085 — The numbers the extension reads are not kept; a page's date with a time and a zone can be a day off
+
+**Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1082-extension-details`.
 
 Found 25 December 2026 UTC, read in the code and run through the app's own storing code; yt-dlp's rule was read in its source (points 13 and 27). (1) The extension reads likes, views, comments and shares and the links to a post's pictures, and sends them. The app's check copies eight other fields only, and nothing reads these (`packages/library/src/capture/browser-capture.ts:116-121`; declared at `:64-65`). Given what the extension sent from a really saved TikTok page (2,044 likes, 52 comments, 90 shares), the stored record held none of the numbers. The extension's README says that what it reads "is stored as `page-dom` evidence" (`apps/browser-extension/README.md:3-6`), and the specification names "engagement counts" (`docs/handoff/SPEC.md:262`). A study of reach finds no number of likes or views in the library's records; only the kept HTML and the picture still show them. On YouTube the likes are read only where the site is shown in English: the rule looks for the English label of the button (`apps/browser-extension/src/content/selectors.json:62`). (2) The extension's date is stored as the day that is written on the page (`browser-capture.ts:125, 132-135`): 2026-10-04T20:00:00-07:00 was stored as 2026-10-04, though the same moment is 5 October in UTC, the day that yt-dlp gives. So a video published in the late afternoon or evening of California can get one day from the extension and the next from the downloader. Small. Being repaired on `wip/fr1082-extension-details` (R1170): the numbers are kept with the capture, each with the day of the capture; the media links stay out, because such addresses end after hours, and the README is put right. The English label was added to the branch's task by R1171 (4).
 
 ### FR-1086 — The extension's picture leaves out sticky headings and table heads, and the end of a page that grows
 
+**Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1078-page-as-seen` (the app) and `wip/fr1086-extension-picture` (the extension); accepted limits are FR-1189.
+
 Found 25 December 2026 UTC, run offline by two readers (points 6 and 26). (1) From the second screen on the extension hides every element that is fixed to the window or sticky, so that a bar is not repeated (`apps/browser-extension/src/content/screenshot.ts:146-154, 206`). A sticky heading or table head that the first screen did not show is then a blank place in the picture: on a page of seven sections with sticky day headings, DAY 3 to DAY 7 were gaps. The popup says only "Captured: saved to your library." The picture looks as if the headings had never been there; the kept HTML still has the words. (2) Found by the second reader: the page's height is read once, at the start (`screenshot.ts:198-199`), so a page that grows while it is photographed is cut off. Of an article that was 9,433 pixels high at the start and 14,433 with all its pictures, the picture held 9,433. Nothing says that the picture is not whole; the kept HTML has the rest. (3) Smaller: a browser that draws scroll bars leaves a strip with pieces of the bar down the right side of the picture; a page that snaps from section to section gets a band without content; a post opened over a profile is followed by thousands of pixels of the profile; at 90 and 150 % zoom there are hair-thin lines between the frames. In a pasted page's picture and PDF a table wider than 1,280 pixels is cut on the right without a note (`packages/library/src/capture/page-fetch/render.ts:130`). Being repaired on `wip/fr1086-extension-picture` (R1170): (1); (2), which R1171 (4) added to the branch's task; and of (3) the scroll bar and the snapping. The profile under an opened post, the thin lines and the wide table are not being repaired.
 
 ### FR-1087 — The extension saves a PDF tab as if it were a web page, and refuses a very long address in the program's words
+
+**Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1086-extension-picture`.
 
 Found 25 December 2026 UTC, run offline by two readers (points 11 and 21). (1) A person reads an article as a PDF in Chrome and presses "Capture this page". The popup says "Captured: saved to your library." What is kept is a picture of one screen of the browser's PDF viewer and a page copy without text (272 characters of HTML were sent), stored as a web page. The extension never looks at the kind of document a tab shows (`apps/browser-extension/src/background.ts:114-161`). A tab that shows a picture by itself was saved in the same way. Firefox 162 and 128 refused a PDF tab with "This page cannot be captured from here. Open the extension on the page itself and try again." (`background.ts:107`). Edge was not run. (2) The app accepts a page address of at most 2,048 characters (`apps/library-service/src/routes/capture.ts:443`). With a longer one, as library search pages, sign-in links and shared maps have, nothing is saved, and the popup shows the service's own words: `"url" is too long.` (`apps/library-service/src/routes/util.ts:42`; `background.ts:104`). Being repaired on `wip/fr1086-extension-picture` (R1170). For (1) such a tab gets the existing sentence quoted above; a better sentence is the owner's. For (2) the page's canonical address is sent where it is on the same site and short enough; the limit stays.
 
@@ -2516,6 +2538,8 @@ Found 25 December 2026 UTC. By the second reader of FR-1138's plan. The entry ab
 
 ### FR-1151 — After sleep, a computer can write into a library that another one has taken over
 
+**Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1151-after-sleep`; what is left is FR-1188.
+
 Found 25 December 2026 UTC by the second reader of FR-1131's plan; run for an opening. The app checks its lock every 30 seconds. A computer that slept while another one took the library over still believes, until the first check after waking, that it holds the lock. An opening in that time writes a second entry with the same number, and the audit log no longer verifies. By reading, every other change has the same gap; R21 calls the check "best effort". Possible repair: when the last good check is more than a minute old, check before writing. **It touches the lock and the audit log**, so it needs a plan. Not repaired.
 
 ### FR-1152 — After a split the screen can name the library in use as the folder to delete by hand
@@ -2574,21 +2598,31 @@ Found 25 and 26 December 2026 UTC. By the repairer of FR-1142, by reading; older
 
 ### FR-1163 — A destruction does not see a backup under its temporary name in an old copy
 
+**Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1164-small-gaps`.
+
 Found 25 and 26 December 2026 UTC. By the same repairer, by reading. `packages/library/src/retention.ts`, `oldBackupsLook`, reads only finished names. It needs a project folder removed by hand beside a `Backups` folder that was not. **Private data.** Not repaired.
 
 ### FR-1164 — A backup of a project with a damaged highlights file cannot be restored
+
+**Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1164-small-gaps`.
 
 Found 25 and 26 December 2026 UTC. By the builder of FR-1005, by reading; older. `packages/library/src/repo/restore.ts`, near line 757. **It touches data.** Not repaired.
 
 ### FR-1165 — The media helper can make a library's old folder again
 
+**Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1164-small-gaps`; what yt-dlp itself does is FR-1184.
+
 Found 25 and 26 December 2026 UTC. By both reviewers of FR-946, by reading: the rest of FR-795 (7). `services/media-worker/ao_worker/jobs.py:140`, `download.py:576`, `transcribe.py:274`, `ocr.py:61`, `image_proxy.py:140`, `video_proxy.py:94`, `unpack.py:90` make folders with all their parents, and their output lies in the library. Not repaired.
 
 ### FR-1166 — Subtitles that arrive with no other file name no origin
 
+**Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1164-small-gaps`.
+
 Found 25 and 26 December 2026 UTC. What is left of FR-839, task 4. `packages/library/src/capture/link-capture.ts:669`. They are therefore never on the list of raw data that is due. Not repaired.
 
 ### FR-1167 — Three small gaps in tests and order
+
+**Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1164-small-gaps`.
 
 Found 25 and 26 December 2026 UTC. (1) Two destructions in the same minute are listed by name, not by time (`packages/library/src/retention.ts:760`). (2) A slow first look over a page's start tags would pass the timing test of `html-strip`. (3) On GitHub, run [#661](https://github.com/MaquisChat/AlexandrineOxiana/actions) failed one of 17,904 tests: "M1: a suspend that lands after the timeout" ran out of its 60 seconds. The cause is unknown; it has not come again so far.
 
@@ -2598,9 +2632,13 @@ Found 26 December 2026 UTC. (1) On a disk without hard links, when the backup's 
 
 ### FR-1169 — Undo of a merge: three gaps
 
+**Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1169-undo-order`; what is left is FR-1185.
+
 Found 26 December 2026 UTC. (1) Two undos in one project at the same moment: one can leave a part for the other, which then stays for good. Undos of one project should run one after the other. (2) An undo does nothing and says nothing when the source merged into was itself merged into another (`undo.ts:162`). (3) An undo that stopped near its end releases the deletion records a second time when it is run again. By reading. Not repaired.
 
 ### FR-1170 — An empty or unusual line in the rules file makes the Governance screen disappear
+
+**Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1170-odd-rules`; what is left is FR-1187.
 
 Found 26 December 2026 UTC. `consent:` with nothing under it (`governanceModel.ts:324`), or a YAML anchor on a field that is emptied. The first was run, on `bf87010e` too. Also: text typed in a field is dropped at a lock while no second reading is out. Free repair, no words. Not repaired.
 
@@ -2630,6 +2668,8 @@ Found 26 December 2026 UTC. Also after the repair FR-1059: a scan that was store
 
 ### FR-1177 — A scheduled check that a move halted records only its last part's counts
 
+**Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1164-small-gaps`.
+
 Found 26 December 2026 UTC. Older, found with FR-946: when the run then finishes by itself while the app stays open (`profile-checks.ts`, `outcomeOfEnd`). Not repaired.
 
 ### FR-1178 — A sleep in the middle of closing a library
@@ -2646,4 +2686,91 @@ Found 26 December 2026 UTC. Found with FR-1005. Nothing is lost from the list it
 
 ### FR-1181 — Two new people in one imported group: the first one's record is lost
 
+**Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1181-late-small`.
+
 Found 26 December 2026 UTC by reading, by two readers of the design for late files; not run yet. `packages/library/src/repo/sources.ts:677`. In an encrypted project that puts codes in place of names, an import stores up to 32 sources in one change. When two of them bring new people, the second write of the project's record begins from the state before the change, so the first person is missing in it, though the first source names that person. One computer is enough. **It touches data.** Test first; next batch.
+
+
+### FR-1182 — A page that opens another window ends the whole capture
+
+Found 26 December 2026 UTC in a real browser, in the review of FR-1077. `packages/library/src/capture/page-fetch/fetch.ts:189`. A pasted address whose page opens a second window with an address, also without a click, ends as "no answer"; nothing is saved. Probably the lookup of the new window's frame throws and the catch ends the run. Older than FR-1077. Not repaired.
+
+### FR-1183 — A page that replaces itself by a `javascript:` address during the picture ends as "crashed"
+
+Found 26 December 2026 UTC in the review of FR-1077. `packages/library/src/capture/page-fetch/fetch.ts:251`. Nothing is lost but the capture. Not repaired.
+
+### FR-1184 — yt-dlp makes an old library folder again, with its parents
+
+Found 26 December 2026 UTC in the review of FR-1165. `services/media-worker/ao_worker/download.py:926` and `:947`. The media helper no longer makes a missing folder itself (FR-1165), but yt-dlp makes the folder of every file it is about to write. After a move, a download still under way can so make the old place anew. Not repaired.
+
+### FR-1185 — A deletion record stays when a chain of Zotero imports is undone in the order it was made
+
+Found 26 December 2026 UTC in the review of FR-1169. `packages/library/src/import/bulk/undo.ts:485`. The first undo keeps the first item's record, because the last source still has its key; nothing releases it later. That Zotero item is then never offered again. No data is lost. Not repaired.
+
+### FR-1186 — Small places around files that arrive late
+
+Found 26 December 2026 UTC by reading, in the reviews of FR-1181. Not repaired.
+
+1. `repo/mutate.ts:327`: a copy into the library checks once, before a long copy, that nothing has the name. A file of another computer that arrives meanwhile is overwritten.
+2. `repo/pending-writes.ts:331`: an interrupted change resolved by hand is written into a log that is not here yet, as its first entry.
+3. `repo/destroy-day.ts:29`: while the project's log is not here, an older rules file still makes raw data due.
+4. `repo/state.ts:803`: in a library with a single project whose log has not arrived, no other computer can be seen, and the first entry is written as before.
+5. `repo/pseudonyms.ts:146`: people already lost through FR-1181 stay lost; their name has a code, so no new record is made.
+6. `GovernanceSettings.tsx:881`: "Save changes" cannot be pressed while the text equals the file, though one save here may be what makes the rules count.
+
+Points 1 to 4 touch data; they belong to the larger part (G13).
+
+### FR-1187 — Small places in the governance screen
+
+Found 26 December 2026 UTC in the reviews of FR-1170. **Repaired 27 December 2026 UTC**, `wip/fr1187-rules-screen`: a mapping, a list or an empty entry in a list field is no longer shown as `[object Object]` or written over; leaving such a field changes nothing; an empty yes/no rule shows its default and asks for a reason; Elicit is not ticked where the vendors are no list; the default legal basis for files a person adds no longer replaces what its field does not show. No word changed.
+
+Left, small:
+
+1. A whole number beyond 2^53 anywhere in the file is rounded when the screen saves it.
+2. An empty yes/no line is filled in only by unticking and ticking it again.
+3. An empty section `audit:` stays empty when a profile is ticked; `encryption.atRest:` and `sharing.locationMetadata:` without a value are not filled in under HIPAA.
+4. An empty entry in a list, which the service refuses, stays unseen when a name is added beside it. Emptying the field first clears it.
+
+### FR-1188 — What is left of a computer that sleeps during a move
+
+Found 26 December 2026 UTC in the building and the reviews of FR-1151. **Points about data repaired 27 December 2026 UTC**, `wip/fr1188-lock-before-writes` and `wip/fr1188-stopped-split`: the remaining writes (backups' list, job journals, run lists, the later look at a destruction, citation styles, attention marks) ask for the lock directly before they write; the deletion of the old copy has a heartbeat of its own, asks before each file, and can be asked again after a stop; a job whose outcome is stored is recorded as done once a silent drive answers, and a lock or a close waits for that two seconds at most; finishing a stopped split sees files laid by hand or by a synced folder, counts only its own marks, and compares also while the library is still open here. No word changed.
+
+Left:
+
+1. When the old place's drive stays silent, the answer of a move waits until the drive answers, because the release of the lock reads without a limit.
+2. After a split of several projects that is stopped between two marks, the existing sentence is not quite true; a truer one needs the owner.
+3. When this computer's list of checksums of the move is gone, or a file of the old place cannot be read once, the refusal does not give the true reason. Nothing is marked.
+4. A move of the whole library that is stopped after its mark, with the library still open, compares nothing; and once the old library is closed, a change in a project already marked is not reported.
+5. "The old copy is open on another device" is answered with a sentence about moving. A deletion that ends in the middle writes no audit entry. After a deletion that kept changed files the screen still says "The old copy was deleted."
+6. A stopped split that is asked for again is still refused every time when the other computer deleted the old copy after a later split of its own, when a source was saved after two stopped splits, or when the other computer's clock is behind. Nothing is lost; the refusal is the safe answer.
+7. A file laid by hand after another computer's later mark is not reported when the split is finished; the deletion of the old copy keeps it.
+8. A job left waiting after a lock on a silent drive runs again, and can store a second transcript.
+9. By reading only: when one step gives the old copy's lock back in the same moment as another step of this computer takes it, the lock file can be missing until the next heartbeat.
+10. When the library that stayed is closed here during the deletion of the old copy, the deletion ends there and has to be asked again, also when no other computer came. Meant so.
+
+### FR-1189 — Limits of the pictures of pages, in the app and in the extension
+
+Found 26 December 2026 UTC in real browsers, in the reviews of FR-1078, FR-1079 and FR-1086. Accepted for now.
+
+1. App, PDF only: when a page scrolls its text in a frame with a bar below it, and the text holds many large blocks that do not break, the bar can stand in the middle of the text.
+2. App, PDF only: a layer behind the text stays on every page, because light text cannot be read without it.
+3. App, PDF only: a pane fixed to the window stands where the page itself puts it in a window as wide as the sheet. One that would stand off the sheet is made narrower, to a quarter of the sheet at least. For a table or another thing that cannot be broken it is made wider again, up to its width in the window, and the page is printed smaller; but not beside a fixed column, in a page or pane read from right to left, or where the pane hides something at its side. There the last columns of a wide table can be cut off.
+4. App, PDF only: a line of code in a box with a scroll bar of its own, between two fixed columns, can lose its last word. A fixed pane with a width in pixels can stand under a fixed column at the right edge, as before.
+5. App: a dialog centred as a table cell stands at the top of the picture. In a column that ends at the bottom, with a fixed head, the first lines can stand under the head, as before.
+6. Extension: when a chat loads earlier messages while the first part of it is photographed, some messages can stand in the picture twice; of those it goes on loading, only the ones that come before the first part is taken are in the picture.
+7. Extension: a list that draws only the rows near the reader, and guesses their height wrongly, can lose its last rows.
+8. Extension: when the page puts text into the lower half of a box while it is photographed, the end of the box can be cut off by as much.
+9. Extension: of two equal columns, one that gets late pictures can lose rows; the picture follows the other one.
+10. Extension: rows that slide up or are sorted anew while the picture is made can stand in it twice or in part; so can a row of a strip that moves up by itself.
+
+### FR-1190 — Older small leftovers from the reviews of 25 and 26 December
+
+Collected 26 December 2026 UTC so that they are not lost. Not repaired; most were found by reading.
+
+1. The proxy between the page browser and the network limits the head of a request to 16 KB for later requests as well.
+2. A page whose script moves on without saying so is recorded under the address it had before.
+3. The undo of an import of whole profiles can stop before it forgets the posts; they then count as known.
+4. A halted download's end can be told without its report (`apps/library-service/src/downloads.ts`, `tellAsRead`).
+5. A restore accepts highlights that were changed outside the app and records their new checksum.
+6. The warning before an old copy of a split library is deleted does not name files with temporary names.
+7. A merge in the review keeps its two sources whole or merges them, but the import's journal does not say which.

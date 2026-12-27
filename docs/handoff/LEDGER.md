@@ -6490,4 +6490,18 @@ Written 14:21 UTC.
 
 6. **The full verification alone** of `wip/r1166-join` at `52d6f0a5` (ended before 14:48 UTC): types, builds, style checks, scripts, the tests as an ordinary user and the extension in a browser passed. Of 20,453 tests one failed, 102 were skipped. The one (`fr825-private-copies.test.ts`, 5) still expected the files of the older stand-in for the downloader; GitHub's run of the same state failed on the same test only, and therefore did not reach its browser and Python steps. The expectation is put right and the file passes. In the browser 154 passed; the 129 that failed all need WebKit, which this machine cannot start. In Python 1,583 passed, with the known local gaps (no speech model: 6 errors; no tesseract: 1 failure). The whole run on GitHub for the repaired state, `8698cab9`, then passed, WebKit included ([run 51963501103](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/51963501103), ended by 16:52 UTC).
 
-Next ruling R1177. Next list number FR-1182.
+## R1177 — Thirteen repairs are built, reviewed and joined (27 December 2026 UTC)
+
+Written 04:03 UTC. The joined line is `wip/r1166-join` at `3784e169d`.
+
+1. **Joined, in this order:** `wip/fr1164-small-gaps`, `wip/fr840-partly-saved`, `wip/fr1077-pages-that-move`, `wip/fr1181-late-small`, `wip/fr1170-odd-rules`, `wip/fr1082-extension-details`, `wip/fr1151-after-sleep`, `wip/fr1169-undo-order`, `wip/fr1078-page-as-seen`, `wip/fr1086-extension-picture`, `wip/fr1187-rules-screen`, `wip/fr1188-stopped-split`, `wip/fr1188-lock-before-writes`.
+2. **A computer that slept** asks for the library's lock again before each step that writes (FR-1151). When a stopped split is finished, the projects not yet marked are compared under the old place's lock; work done there meanwhile refuses the mark. In the join, the entry about a log that has not arrived (FR-1065) asks for the lock too.
+3. **Undo of an import** names what was kept in the last source of a chain of merges, and only what is still there (FR-1169).
+4. **Pictures of pages.** The extension measures the text at the top of each part itself and sets the next part on it; nothing of the page is hidden for the picture. In the app a pane fixed to the window keeps its place in the picture, and stands on the sheet where the page puts it in a window of that width. The limits are FR-1189.
+5. **Reviews.** Every branch was read by at least one independent reviewer. The three about data and the rules screen, and the pictures, were read again after each correction until no serious fault was left; the last look, at the small corrections of 27 December, found five small points, which are in FR-1188 and FR-1189. The last small changes to `wip/fr1170-odd-rules`, `wip/fr1082-extension-details` and `wip/fr1181-late-small` are tests and guards by the coordinator and had no second reader.
+6. **Full verification** of `3784e169d`, alone, in two parts because the machine was started anew in between: types, all unit tests, scripts, tests as an ordinary user, styles, colours, the build, the app in Chromium (154) and the extension (78) passed. What did not pass cannot run on this machine: 129 tests in WebKit, and seven of the media helper's tests that need programs which are not here (1603 passed). GitHub's run 744 of the joined line before the last small corrections (`e67aa6791`) passed as a whole.
+7. **FR-1171 (1) and FR-1174 (5)** were found repaired already in the base.
+8. **For the owner, FR-840:** the count of saved comments may include replies, and the line goes with the job after about one hour; it is not kept with the source.
+9. FR-1182 to FR-1190 are listed; what of FR-1187 and FR-1188 touches data is repaired already. 70 questions wait.
+
+Next ruling R1178. Next list number FR-1191.
