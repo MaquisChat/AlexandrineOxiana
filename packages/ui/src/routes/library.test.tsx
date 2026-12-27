@@ -2,6 +2,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { LIBRARY_HEADER } from "@ao/shared";
 import { CURRENT_RW, hang, LIBRARIES, libraryHandlers, server, serviceError, testClient, url, useMockService } from "../test/service";
 import { navigate } from "../navigation";
 import { LibraryRoutes, isLibraryPath } from "./library";
@@ -26,6 +27,30 @@ describe("library routes", () => {
     server.use(...libraryHandlers());
     render(<LibraryRoutes client={testClient()} />);
     expect(await screen.findByRole("navigation", { name: "Projects" })).toBeTruthy();
+  });
+
+  it("FR-1198: the open library's page names its library on what it asks of the library, and on nothing else", async () => {
+    const named = new Map<string, Set<string | null>>();
+    server.use(
+      http.all(url("/*"), ({ request }) => {
+        const path = new URL(request.url).pathname;
+        named.set(path, (named.get(path) ?? new Set()).add(request.headers.get(LIBRARY_HEADER)));
+        return undefined;
+      }),
+      http.get(url("/zotero/sync"), () => HttpResponse.json({ links: [] })),
+      ...libraryHandlers(),
+    );
+    render(<LibraryRoutes client={testClient()} />);
+    expect(await screen.findByRole("button", { name: "Ethnography at Work" })).toBeTruthy();
+    const of = (path: string) => [...(named.get(path) ?? [])];
+    for (const path of ["/projects", "/projects/p1/collections", "/projects/p1/tags", "/projects/p1/sources", "/jobs", "/zotero/sync", "/projects/p1/recheck", "/projects/p1/page-text", "/projects/p1/downloads"]) {
+      await waitFor(() => expect(of(path), path).toEqual([CURRENT_RW.libraryId]));
+    }
+    await waitFor(() => expect(of("/projects/p1/review"), "/projects/p1/review").toEqual([CURRENT_RW.libraryId]));
+    // The look at the libraries, the event stream and the tools are of this computer.
+    for (const path of ["/libraries", "/events", "/tools"]) expect(of(path), path).toEqual([null]);
+    // Nothing else was asked with a name.
+    expect([...named].filter(([path, names]) => !path.startsWith("/projects") && !["/jobs", "/zotero/sync"].includes(path) && [...names].some((n) => n !== null))).toEqual([]);
   });
 
   it("with none open, the chooser; a missing library leads to not found, and back", async () => {

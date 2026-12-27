@@ -10,6 +10,7 @@ import { FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, isUnreachable, readWithin } fr
 import { backgroundApi, type BackgroundApi } from "../api/background";
 import { governanceApi, type GovernanceApi, type ProjectSummary } from "../api/governance";
 import { errorText, libraryApi, type CurrentLibrary, type LibraryState } from "../api/library";
+import { namingLibrary } from "../api/oneLibrary";
 import { libraryFolderOf } from "../api/sourceWait";
 import { PageReads, usePageHost } from "../components/PageReads";
 import { TryAgain } from "../components/TryAgain";
@@ -29,17 +30,47 @@ export interface GovernanceRoute {
   render(
     api: GovernanceApi,
     projectId: string,
-    ctx: { libraryIdentityPending?: boolean; requireIdentifiedProjects?: () => void; currentLibraryId?: () => string | null | undefined; libraryRefused?: () => Promise<boolean>; readOnlyReason?: string | undefined; encrypted?: boolean | undefined; privateCopies?: boolean | undefined; readOnlyLibrary?: boolean; firstReadMs?: number; background?: BackgroundApi; projectLocked?: boolean },
+    ctx: { oneLibrary: OneLibraryCtx; libraryIdentityPending?: boolean; requireIdentifiedProjects?: () => void; currentLibraryId?: () => string | null | undefined; libraryRefused?: () => Promise<boolean>; readOnlyReason?: string | undefined; encrypted?: boolean | undefined; privateCopies?: boolean | undefined; readOnlyLibrary?: boolean; firstReadMs?: number; background?: BackgroundApi; projectLocked?: boolean },
   ): ReactNode;
 }
 
 export const governanceRoutes: GovernanceRoute[] = [
   { path: PATHS.governance, label: "Governance", needsProject: true, render: (api, pid, ctx) => <GovernanceSettings key={pid} libraryIdentityPending={ctx.libraryIdentityPending} requireIdentifiedProjects={ctx.requireIdentifiedProjects} currentLibraryId={ctx.currentLibraryId} libraryRefused={ctx.libraryRefused} api={api} projectId={pid} readOnlyReason={ctx.readOnlyReason} encrypted={ctx.encrypted} privateCopies={ctx.privateCopies} background={ctx.background} projectLocked={ctx.projectLocked} {...(ctx.firstReadMs !== undefined ? { firstReadMs: ctx.firstReadMs } : {})} /> },
-  { path: PATHS.audit, label: "Audit log", needsProject: true, render: (api, pid, ctx) => <AuditLog key={pid} api={api} projectId={pid} {...(ctx.firstReadMs !== undefined ? { firstReadMs: ctx.firstReadMs } : {})} /> },
-  { path: PATHS.fieldwork, label: "Fieldwork", needsProject: true, render: (api, pid, ctx) => <Fieldwork key={pid} api={api} projectId={pid} encrypted={ctx.encrypted} readOnly={ctx.readOnlyLibrary === true} projectLocked={ctx.projectLocked} {...(ctx.firstReadMs !== undefined ? { firstReadMs: ctx.firstReadMs } : {})} /> },
+  { path: PATHS.audit, label: "Audit log", needsProject: true, render: (_api, pid, ctx) => <OneLibrary key={`${ctx.oneLibrary.turn}:${pid}`} {...ctx.oneLibrary}>{(api) => <AuditLog api={api} projectId={pid} {...(ctx.firstReadMs !== undefined ? { firstReadMs: ctx.firstReadMs } : {})} />}</OneLibrary> },
+  { path: PATHS.fieldwork, label: "Fieldwork", needsProject: true, render: (_api, pid, ctx) => <OneLibrary key={`${ctx.oneLibrary.turn}:${pid}`} {...ctx.oneLibrary}>{(api) => <Fieldwork api={api} projectId={pid} encrypted={ctx.encrypted} readOnly={ctx.readOnlyLibrary === true} projectLocked={ctx.projectLocked} {...(ctx.firstReadMs !== undefined ? { firstReadMs: ctx.firstReadMs } : {})} />}</OneLibrary> },
   { path: PATHS.moveLibrary, label: "Move library", needsProject: false, render: (api) => <MoveLibrary api={api} /> },
   { path: PATHS.missingFiles, label: "Missing files", needsProject: false, render: (api) => <MissingFiles api={api} /> },
 ];
+
+/** What the route gives each screen that names its library (FR-1198). */
+interface OneLibraryCtx {
+  client: ApiClient;
+  /** The library the list of projects shown came from; undefined until a list has said one (an older service never does). */
+  listFrom: string | undefined;
+  /** Moves on each time the list comes from another library than the one before: the screen is then a fresh one. */
+  turn: number;
+  /** A request named `named` was refused because another library is open. */
+  refused: (named: string) => void;
+}
+
+/**
+ * FR-1198: one screen of Fieldwork or the Audit log, tied to the library whose list of projects it was opened from. Its
+ * `api` names that library on every request, so the service refuses one made after another library was opened, before
+ * anything of that library is read or written. The library is held for the screen's whole life: nothing until the list
+ * has named one, then that one and never another (a list from another library moves the key, so the screen is a fresh
+ * one), and a late request of a screen that has gone still names its own. A screen shown from the address before the
+ * list answered sends its first reads unnamed and is not mounted anew when the list arrives. The `api` is made once for
+ * the client: a new one would make the screen's first reads repeat.
+ */
+function OneLibrary({ client, listFrom, refused, children }: OneLibraryCtx & { children: (api: GovernanceApi) => ReactNode }) {
+  const library = useRef<string | undefined>(undefined);
+  // In the render, so that the screen's first reads (its effects run before this component's) already name it.
+  if (library.current === undefined && typeof listFrom === "string") library.current = listFrom;
+  const tell = useRef(refused);
+  tell.current = refused;
+  const api = useMemo(() => governanceApi(namingLibrary(client, { library: () => library.current, refused: (named) => tell.current(named) })), [client]);
+  return <>{children(api)}</>;
+}
 
 export const isGovernancePath = (path: string): boolean => governanceRoutes.some((r) => r.path === normalisePath(path));
 
@@ -64,6 +95,10 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
   // Undefined on the opening read (the URL may already name a project). Null after losing the
   // library: no project, even one with the same id, inherits the previous form or its approvals.
   const [projects, setProjects] = useState<ProjectSummary[] | null>();
+  // FR-1198: the library the list last taken came from (as its answer said), and how often that has become another one.
+  const [listOf, setListOf] = useState<{ from: string | undefined; turn: number }>({ from: undefined, turn: 0 });
+  /** The same library, and the page shown, as of the last render: read when a refusal arrives. */
+  const shown = useRef<{ listFrom: string | undefined; path: string; listed: boolean }>({ listFrom: undefined, path: "", listed: false });
   // The last explicit identity, null while closed, undefined before the service identifies it.
   const libraryId = useRef<string | null | undefined>(undefined);
   const [libraryIdentityPending, setLibraryIdentityPending] = useState(true);
@@ -121,7 +156,12 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
             const locked = libraryFolderOf((e.data as { libraryFolder?: unknown } | null)?.libraryFolder)?.projectsLocked;
             const state = e.type === "library.state" ? (e.data as LibraryState | null) : null;
             const changed = typeof state?.libraryId === "string" && libraryId.current !== undefined && libraryId.current !== state.libraryId;
-            const reset = state?.open === false || changed;
+            // FR-1198: on Fieldwork, a list that is shown and already came from the library this state names (a refusal or
+            // a reread brought it before the stream said so) has made the screen that library's fresh one: the identity is
+            // taken, and nothing is reset a second time (what was typed since stays). Fieldwork only: the Governance form
+            // is not made anew by a list, so there every change of identity resets as before.
+            const already = changed && shown.current.path === PATHS.fieldwork && shown.current.listed && shown.current.listFrom === state.libraryId;
+            const reset = state?.open === false || (changed && !already);
             const apply = () => {
               if (reset) {
                 setLibraryIdentityPending(true);
@@ -182,6 +222,9 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
         if (libraryId.current === null) return;
         if (listLibrary && listLibrary !== libraryId.current) return;
         setProjects(r.projects);
+        // FR-1198: in the same step, whose list it is. An answer that names none (an older service) leaves it as it is.
+        const from = r.libraryId;
+        if (typeof from === "string") setListOf((was) => (was.from === from ? was : { from, turn: was.from === undefined ? was.turn : was.turn + 1 }));
         setLibraryIdentityPending(!listLibrary);
         setListError(undefined);
         setListUnreachable(false);
@@ -326,6 +369,23 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
     return mine.unchanged;
   }, [client, firstReadMs]);
 
+  shown.current = { listFrom: listOf.from, path, listed: !!projects };
+  /**
+   * FR-1198: the service refused a request of Fieldwork or the Audit log that named `named`, because another library is
+   * open. When that is the library whose list is still shown, and one of those two pages is the one shown, the page
+   * takes the path of a library change it has seen: the screen goes at once (no project is chosen while the list is
+   * null) and the list is read again, from the library open now. It needs no read of the libraries and no event stream,
+   * so it works on the Audit log too. Each further refusal of that library starts the list's read afresh (the one out
+   * is given up), until a list from another library is taken. A refusal that comes after the list is another
+   * library's, or after the page was changed to another, changes nothing.
+   */
+  const otherLibraryRefused = useCallback((named: string) => {
+    if (shown.current.listFrom !== named || (shown.current.path !== PATHS.fieldwork && shown.current.path !== PATHS.audit)) return;
+    setProjects(null);
+    setStateSeq((n) => n + 1);
+  }, []);
+  const oneLibrary: OneLibraryCtx = { client, listFrom: listOf.from, turn: listOf.turn, refused: otherLibraryRefused };
+
   const list = projects ?? [];
   // The project named in the address when it is one of the library's. A name that is not selects
   // none (never another project's screen, 41b2 M1); no name selects the first.
@@ -389,7 +449,7 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
         </p>
       )}
       <PageReads value={page}>
-        {route ? route.needsProject && !projectId ? <p className="ao-screen">Choose a project first.</p> : route.render(api, projectId, { libraryIdentityPending, requireIdentifiedProjects, currentLibraryId, libraryRefused, readOnlyReason, encrypted: project?.encrypted, privateCopies: project?.privateCopies, readOnlyLibrary: libraryMode === "read-only", firstReadMs, background, projectLocked: isLocked(project) }) : null}
+        {route ? route.needsProject && !projectId ? <p className="ao-screen">Choose a project first.</p> : route.render(api, projectId, { oneLibrary, libraryIdentityPending, requireIdentifiedProjects, currentLibraryId, libraryRefused, readOnlyReason, encrypted: project?.encrypted, privateCopies: project?.privateCopies, readOnlyLibrary: libraryMode === "read-only", firstReadMs, background, projectLocked: isLocked(project) }) : null}
       </PageReads>
     </div>
   );

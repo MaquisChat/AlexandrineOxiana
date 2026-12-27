@@ -930,14 +930,16 @@ export class ServiceState {
    * between links and it continues with the rest on the moved library (R106 C1). With `after`, the
    * queue waits for that (another queue) to end before its first link (R116). The promise settles
    * when this run of the queue has ended. The queue is recorded (readable again) at once, before
-   * anything is awaited.
+   * anything is awaited. With `libraryId` (FR-1198: the library the links were accepted in), a queue
+   * that finds another library open when its work begins ends as a failed queue and captures nothing;
+   * a continuation after a move hands none over and is not checked.
    */
   startCaptureQueue(
     queueId: string,
     projectId: string,
     urls: string[],
     opts: CaptureOptions,
-    at: { offset?: number; total?: number; after?: Promise<unknown>; startedBy?: CaptureStartedBy } = {},
+    at: { offset?: number; total?: number; after?: Promise<unknown>; startedBy?: CaptureStartedBy; libraryId?: string } = {},
   ): Promise<void> {
     // A queue ended while it was stopped for a move (an encrypted project's queue at the close): it
     // is not continued, and only now gives its extension slot back.
@@ -975,6 +977,8 @@ export class ServiceState {
       };
       try {
         const s = this.requireSession();
+        // FR-1198: the library open now is not the one these links were accepted in (ids, so a moved library counts as itself).
+        if (at.libraryId !== undefined && s.lib.id !== at.libraryId) throw new LibraryClosedError();
         const worker = await this.workerClient();
         const capture = createLinkCapture({ repo: s.repo, worker, index: s.index });
         outcomes = await capture.captureUrls(

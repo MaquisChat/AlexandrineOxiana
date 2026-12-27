@@ -338,7 +338,8 @@ async function rulesSha256(yaml: string, method: "GET" | "PUT"): Promise<string>
 export function governanceApi(client: ApiClient) {
   const r = client.request;
   return {
-    projects: (o: { signal?: AbortSignal } = {}) => r<{ projects: ProjectSummary[] }>("GET", "/projects", o),
+    /** `libraryId` (FR-1198): the library the list is of; an older service says none. */
+    projects: (o: { signal?: AbortSignal } = {}) => r<{ projects: ProjectSummary[]; libraryId?: string }>("GET", "/projects", o),
     /** Whether the open library may be changed here (its mode), for screens that say so before a change is refused. */
     libraryMode: async () => (await r<{ current?: { mode?: string } }>("GET", "/libraries")).current?.mode,
 

@@ -12,7 +12,8 @@
  * the library it began with was closed before its change was made (R551 M5), as does a read or save of a project's
  * rules (R1088), a destruction of its raw files (FR-839), or another request of the Governance page (the time zone, the
  * approval documents, a backup, the certificates, the automatic transcription switch; FR-1013), that names a library
- * other than the open one (reason `other-library`); and a request other than GET, HEAD or OPTIONS also 503
+ * other than the open one (reason `other-library`), and any request that names another library in the header
+ * LIBRARY_HEADER (FR-1198; the same answer, before its handler runs); and a request other than GET, HEAD or OPTIONS also 503
  * MOVE_IN_PROGRESS while the library is being moved.
  */
 
@@ -60,10 +61,19 @@ export interface ServiceErrorBody {
  * R551 M5 (word for word): a change that reached the library after that library was closed (409 LIBRARY_CLOSED).
  * True whether or not another library is open by then. Also the answer to a read or save of a project's rules (R1088),
  * a destruction of its raw files (FR-839), or another request of the Governance page (FR-1013), made for a library other
- * than the open one (reason `other-library`), and to some reads whose library closed under them. A request that finds no library open at all keeps 503 LIBRARY_OFFLINE
+ * than the open one (reason `other-library`), to any request that names another library in its header (LIBRARY_HEADER,
+ * FR-1198), and to some reads whose library closed under them. A request that finds no library open at all keeps 503 LIBRARY_OFFLINE
  * "No library is open.".
  */
 export const LIBRARY_CLOSED_TEXT = "That library has been closed, so nothing was changed.";
+
+/**
+ * FR-1198: the request header that names the library a request was made for (the library's id). Optional. When it is
+ * sent and another library is open, the service refuses the request before its handler runs (409 LIBRARY_CLOSED,
+ * reason `other-library`); with no library open the handler answers as without it. Lower case, as Node gives header
+ * names. The preflight offers it to the desktop app only.
+ */
+export const LIBRARY_HEADER = "x-ao-library";
 
 /**
  * FR-798 (R801 ruling 31, word for word): an open, create or reconnect of a library that a later one superseded while it

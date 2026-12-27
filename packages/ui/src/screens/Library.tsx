@@ -9,7 +9,7 @@
  * other selection. "New recovery code…" (an unlocked encrypted project) opens the new-recovery-code
  * dialog (Task 61).
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import type { AttachOutcome, Collection, CurrentLibrary, LibraryApi, LibraryState, ProfileId, IndexStatus, ProjectSummary, SourcePage, Tag } from "../api/library";
 import { errorText, isProjectLocked, knownProfiles } from "../api/library";
 import { ApiClientError, SERVICE_NO_ANSWER, STREAM_LISTEN_AGAIN_MS, STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS } from "../api/client";
@@ -65,8 +65,16 @@ export interface LibraryProps {
   onSwitchLibrary?: () => void;
   /** In-app navigation for links (falls back to ordinary links). */
   navigate?: (path: string) => void;
-  /** The service reports no library open any more (library.state open:false). */
+  /**
+   * The service reports no library open any more (library.state open:false), or that another library than `current` is
+   * open (FR-1198: a state that names another library, or a request of this page refused as another library's).
+   */
   onClosed?: () => void;
+  /**
+   * FR-1198: filled in by this page while it is shown, emptied when it goes. Whoever made `api` calls it when the
+   * service refused a request of this page because another library is open: the page then leaves as at a close.
+   */
+  leave?: { current: (() => void) | null };
   /**
    * The project named in the address (`?project=<id>`). It is selected whenever it changes; an id
    * that is not one of the library's selects nothing and says so. Without one, the first project.
@@ -155,7 +163,7 @@ const OUTCOME_TEXT: Record<AttachOutcome["outcome"], string> = {
 
 const JOB_LABELS: Record<string, string> = { recheck: "Rechecking sources", ocr: "Recognising text", proxy: "Making viewing copies", import: "Importing", transcription: "Transcribing recordings" };
 
-export function Library({ api, current, onSwitchLibrary, navigate, onClosed, projectFromAddress, sourceFromAddress, onProjectSelected, firstUse, firstReadMs = FIRST_READ_TIMEOUT_MS, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS }: LibraryProps) {
+export function Library({ api, current, onSwitchLibrary, navigate, onClosed, leave, projectFromAddress, sourceFromAddress, onProjectSelected, firstUse, firstReadMs = FIRST_READ_TIMEOUT_MS, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS }: LibraryProps) {
   const [state, setState] = useState<LibraryState>({
     mode: current.mode,
     ...(current.readOnlyReason ? { readOnlyReason: current.readOnlyReason } : {}),
@@ -379,6 +387,32 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
     for (const c of creates) if (c) noteLostCreate(current.libraryId, libraryNameRef.current, c.name);
   }, [current.libraryId]);
 
+  /** FR-1198: the leaving below was asked and no state of this page's own library was seen since. */
+  const leftAsked = useRef(false);
+  /**
+   * This page's library is not the open one any more: the service says none is open, or (FR-1198) that another is. The
+   * library is marked not open and what waited on it is noted or dropped, each time. The leaving itself is asked once,
+   * until a state of this library is seen again: `onClosed`, or, while a recovery code not yet confirmed is on screen
+   * (never taken away, R134 I2), the dialog is told and the page is left once the code is confirmed.
+   */
+  const leaveLibrary = useCallback(() => {
+    setLibraryOpen(false);
+    noteUnknownCreates();
+    clearPendingFind();
+    if (leftAsked.current) return;
+    leftAsked.current = true;
+    if (holdClose.current) setClosedUnder(true);
+    else closedRef.current?.();
+  }, [noteUnknownCreates]);
+  // A layout effect: set before any request of this page can be answered, and gone with the page.
+  useLayoutEffect(() => {
+    if (!leave) return;
+    leave.current = leaveLibrary;
+    return () => {
+      leave.current = null;
+    };
+  }, [leave, leaveLibrary]);
+
   /**
    * Forgets everything read from a project that is now locked (R114): its collections, tags,
    * sources, open source and attach outcomes; UnlockProject shows in their place.
@@ -520,6 +554,8 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
     const listen = async () => {
       const again = streams++ > 0;
       let first = true;
+      /** FR-1198: the last state on this stream named another library than this page's. */
+      let other = false;
       // FR-756 B: at an opening after the stream was lost, without waiting for an event on it, what has not been read is
       // read again (as FR-750's screens do). The first opening, with the first reads still out, reads nothing more.
       const onOpen = () => {
@@ -532,6 +568,19 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
       try {
         for await (const e of api.events({ signal: ac.signal, onOpen, openWithinMs: streamOpenMs, quietWithinMs: streamQuietMs })) {
           if (ac.signal.aborted) return;
+          // FR-1198: a state that names another library. Nothing of it is taken over (this page's lists are of its own
+          // library); the page leaves as at a close. Until this library is stated again, nothing the stream says is
+          // about it, so nothing more is taken from the stream. A state that names no library is used as before.
+          if (e.type === "library.state" && e.data && typeof e.data === "object") {
+            const said = e.data as LibraryState;
+            other = said.open === true && typeof said.libraryId === "string" && said.libraryId !== current.libraryId;
+            if (other) {
+              leaveLibrary();
+              // A notice that names this library's projects is not kept under another library's state (as before FR-1198).
+              setPageNotices(undefined);
+            }
+          }
+          if (other) continue;
           comments.frame(e);
           feed.event(e);
           const folder = libraryFolderOf((e.data as { libraryFolder?: unknown } | null)?.libraryFolder);
@@ -558,15 +607,11 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
               return { api, libraryId: current.libraryId, ids };
             });
             if (d.open === false) {
-              setLibraryOpen(false);
-              noteUnknownCreates();
-              clearPendingFind();
-              // A new project's recovery code on screen is never taken away (R134 I2): the dialog
-              // says the library closed, and the library is left once the code is confirmed.
-              if (holdClose.current) setClosedUnder(true);
-              else closedRef.current?.();
+              leaveLibrary();
               continue;
             }
+            // The page has stayed (nothing took it away): a later close leaves again.
+            leftAsked.current = false;
             setLibraryOpen(true);
             // Each event is the whole state: a reason, lock holder or index state it no longer names is gone.
             setState(({ readOnlyReason: _r, lockedBy: _l, index: _i, projectWarnings: _w, ...s }) => ({ ...s, ...d }));
@@ -612,7 +657,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
       clearTimeout(retry);
       setPageNotices(undefined);
     };
-  }, [api, current.libraryId, noteUnknownCreates, streamOpenMs, streamQuietMs, feed]);
+  }, [api, current.libraryId, leaveLibrary, streamOpenMs, streamQuietMs, feed]);
 
   // ---- projects and their profile badges ----
   /** Called as a project list is asked for: its number, and how much of `locksLearned` is known by then. */

@@ -12,7 +12,9 @@
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { appConfigDir, clearWorkingCopies, deviceDeps, deviceNoticesIdle, onCopiesLeft, pageWorkRoot, sweepPageWork, type Deps, type LocationEnv, type openLibrary, type rebuildIndexIfNeeded, type watchLibraryFolder } from "@ao/library";
 import { Pairing, SHELL_ORIGINS, bearerOf, hostAllowed, isExtensionOrigin, queryCarriesToken, sameSecret, type PairingOptions } from "./auth.js";
+import { LIBRARY_HEADER } from "@ao/shared";
 import { ApiError, errorBody, errorLogFields, toApiError } from "./errors.js";
+import { refuseOtherLibrary } from "./routes/util.js";
 import { FolderGrants } from "./folder-grants.js";
 import { ServiceState, defaultWorkerProvider, type FolderGoneSeams, type WorkerProvider } from "./state.js";
 import { registerAnnotations } from "./routes/annotations.js";
@@ -172,6 +174,12 @@ const WRITES_NOTHING = new Set([
 const EXTENSION_ROUTES = new Set(["POST /capture/browser", "POST /capture/browser/links", "GET /projects", "POST /find/browser/waiting", "POST /find/browser/file/:ticket"]);
 /** The browser's file route as a preflight asks for it (R353 c). */
 const BROWSER_FILE_PREFLIGHT = /^\/find\/browser\/file\/[^/]+$/u;
+/** Does this preflight ask to send the library's name (FR-1198)? Its `Access-Control-Request-Headers` are names separated by commas, in any case. */
+function asksForLibraryHeader(req: FastifyRequest): boolean {
+  return String(req.headers["access-control-request-headers"] ?? "")
+    .split(",")
+    .some((name) => name.trim().toLowerCase() === LIBRARY_HEADER);
+}
 /**
  * Extension routes reached without an Origin header (R111): Chrome sends none on a GET to a host the
  * extension has permission for. Only this read; every POST needs the paired origin.
@@ -333,9 +341,12 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
           // `range` only for the shell's preflight of the document route (Task R5 review I1); `x-ao-page` only for a paired
           // extension's preflight of the browser's file route (R353 c: the tab's address; Chrome does not ask, another
           // browser may).
+          // The library's name (FR-1198) only for the shell, on any of its paths, and only when the preflight asks for it:
+          // every other preflight is answered exactly as before.
           .header(
             "Access-Control-Allow-Headers",
-            SHELL_ORIGINS.has(origin) && isDocumentPreflight(req) ? "authorization, content-type, range" : pairing.isPairedOrigin(origin) && BROWSER_FILE_PREFLIGHT.test(path) ? "authorization, content-type, x-ao-page" : "authorization, content-type",
+            (SHELL_ORIGINS.has(origin) && isDocumentPreflight(req) ? "authorization, content-type, range" : pairing.isPairedOrigin(origin) && BROWSER_FILE_PREFLIGHT.test(path) ? "authorization, content-type, x-ao-page" : "authorization, content-type") +
+              (SHELL_ORIGINS.has(origin) && asksForLibraryHeader(req) ? `, ${LIBRARY_HEADER}` : ""),
           )
           .header("Access-Control-Max-Age", "600")
           .send();
@@ -398,6 +409,24 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
     if (route === `POST ${PAGE_CAPTURE_ROUTE}`) return;
     inFlightMutating++;
     reply.raw.once("close", () => inFlightMutating--);
+  });
+
+  // FR-1198: a request may name the library it was made for (the header LIBRARY_HEADER). When another library is open
+  // it is refused here, before its handler runs, so nothing of the open library is read or written for it. After the
+  // hook above: a move refuses first. Not async, and nothing is waited for: the handler starts in the same step as the
+  // comparison. `state.session` and not `requireSession()`: a lock of an encrypted project is answered while the
+  // library's folder is gone (routes/projects.ts), which `requireSession()` would refuse. With no library open the
+  // handler gives its own answer, as without the header. The header's value is never logged or put into an answer.
+  app.addHook("preHandler", (req: FastifyRequest, _reply: FastifyReply, done: (err?: Error) => void) => {
+    const named = req.headers[LIBRARY_HEADER];
+    const s = state.session;
+    if (named === undefined || !s) return done();
+    try {
+      refuseOtherLibrary(s, { libraryId: named });
+    } catch (err) {
+      return done(err as Error);
+    }
+    done();
   });
 
   app.setErrorHandler((err: unknown, req, reply) => {

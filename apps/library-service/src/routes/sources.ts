@@ -255,9 +255,11 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
   const record = (sf: SourceFile) => sourceRecord(sf, state.roots);
 
   app.get("/projects/:id/sources/:sid", async (req) => {
+    // FR-1198: the session is taken before the read, so the folder asked about is the read source's library's.
+    const s = state.requireSession();
     const projectId = projectParam(ctx, req);
     const sf = await sourceOf(ctx, projectId, paramsOf(req).sid ?? "");
-    return withReach(state.requireSession().lib.root, record(sf));
+    return withReach(s.lib.root, record(sf));
   });
 
   app.get("/projects/:id/sources/:sid/comments", async (req, reply): Promise<SavedCommentsResponse> => {
