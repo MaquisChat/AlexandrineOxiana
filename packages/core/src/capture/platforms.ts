@@ -198,7 +198,10 @@ function youtube(u: URL, host: string): ClassifiedUrl {
     if (list) q.set("list", list);
     return { platform: "youtube", kind: "video", canonicalUrl: `https://www.youtube.com/watch?${q}`, postId: id };
   }
-  if ((seg[0] === "shorts" || seg[0] === "live" || seg[0] === "embed") && seg[1] && YT_ID.test(seg[1])) {
+  // FR-1175 (1): `/embed/videoseries?list=…` is a playlist and `/embed/live_stream?channel=…` a channel's stream of the
+  // moment, as in the older `/v/` and `/e/` forms (`LEADS_TO_A_POST`): the word is no video's id.
+  const embeddedList = seg[0] === "embed" && (seg[1] === "videoseries" || seg[1] === "live_stream");
+  if ((seg[0] === "shorts" || seg[0] === "live" || seg[0] === "embed") && seg[1] && YT_ID.test(seg[1]) && !embeddedList) {
     const id = seg[1];
     return seg[0] === "shorts"
       ? { platform: "youtube", kind: "short", canonicalUrl: `https://www.youtube.com/shorts/${id}`, postId: id }

@@ -127,6 +127,21 @@ const EDGE_CASES: Array<[string, Platform, LinkKind]> = [
 ];
 
 
+describe("FR-1175 (1): the words videoseries and live_stream after /embed/ are no video's id", () => {
+  it.each(["https://www.youtube.com/embed/videoseries?list=PL1234567", "https://www.youtube.com/embed/live_stream?channel=UCfakeChannel000000000001", "https://www.youtube-nocookie.com/embed/videoseries?list=PL1234567"])("%s is not one video", (url) => {
+    const c = classifyUrl(url);
+    expect([c.platform, c.kind, c.postId]).toEqual(["youtube", "unknown", undefined]);
+    expect(leadsToOnePost(c)).toBe(false);
+  });
+
+  it("an embedded video is still that video, and so are a short and a stream by their ids", () => {
+    expect(classifyUrl("https://www.youtube.com/embed/dQw4w9WgXcQ")).toEqual({ platform: "youtube", kind: "video", canonicalUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", postId: "dQw4w9WgXcQ" });
+    expect(classifyUrl("https://www.youtube.com/embed/dQw4w9WgXcQ?list=PL1234567").postId).toBe("dQw4w9WgXcQ");
+    expect(classifyUrl("https://www.youtube.com/shorts/videoseries")).toMatchObject({ kind: "short", postId: "videoseries" });
+    expect(classifyUrl("https://www.youtube.com/live/live_stream")).toMatchObject({ kind: "video", postId: "live_stream" });
+  });
+});
+
 describe("leadsToOnePost: what the download tool may be asked for as one post (FR-1026)", () => {
   it.each([
     // a post by its own address, also beside a list
@@ -151,6 +166,8 @@ describe("leadsToOnePost: what the download tool may be asked for as one post (F
     "https://www.tiktok.com/", "https://vm.tiktok.com/", "https://www.tiktok.com/foryou", "https://www.tiktok.com/tag/market", "https://www.tiktok.com/music/a-song-7234567890", "https://www.tiktok.com/search?q=market",
     // lists, and a channel by its old short name
     "https://www.youtube.com/watch?list=PL1234567", "https://www.youtube.com/v/videoseries?list=PL1234567", "https://www.youtube.com/someone",
+    // FR-1175 (1): the embedded form of a playlist, and of a channel's stream of the moment
+    "https://www.youtube.com/embed/videoseries?list=PL1234567", "https://www.youtube.com/embed/live_stream?channel=UCfakeChannel000000000001",
     "https://www.tiktok.com/@someone/collection/market-7234567890", "https://www.instagram.com/someone/tagged/",
     // all the stories a person has now
     "https://www.instagram.com/stories/someone", "https://www.instagram.com/stories/someone/", "https://www.instagram.com/stories/highlights/",
