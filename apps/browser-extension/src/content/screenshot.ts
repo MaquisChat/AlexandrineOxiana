@@ -318,8 +318,10 @@ export class PageScroller {
       // Text that moves by itself (a headline that slides) takes nothing with it: the next piece has not moved as far.
       if (!by || Math.abs(by - moves.at(-2)!) <= 1) break;
     }
-    const last = moves.at(-1) ?? 0;
-    const by = !last || Math.abs(last - moves.at(-2)!) <= 1 ? last : moves[0]!;
+    // Where the next ones moved on further than the first, something has grown between them and it.
+    const [first = 0, last = 0] = [moves[0], moves.at(-1)];
+    const grown = first * last > 0 && Math.abs(last) >= Math.abs(first);
+    const by = !grown && (!last || Math.abs(last - moves.at(-2)!) <= 1) ? last : first;
     if (Math.abs(by) >= 1) {
       for (const seen of this.lastSeen) seen.top += by;
       this.passedOver += by;
