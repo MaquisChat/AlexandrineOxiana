@@ -2264,6 +2264,22 @@ describe("FR-1072: a post that was saved in part is completed by a later run of 
     expect(await byPost(p.id, PART)).toBeUndefined();
   });
 
+  it("the person deletes a source while its edited caption is asked for: the run goes on, for a post in part and for a whole one", async () => {
+    for (const id of [PART, igId(12)]) {
+      const { p } = await first();
+      const sid = (await byPost(p.id, id)).source.id;
+      const prof = withNew(three());
+      await setProfile({ ...prof, items: prof.items.map((it) => (it.id === id ? { ...it, caption: "Now at the river" } : it)) });
+      let deleted = 0;
+      const w = await startToolWorker({ beforeCapture: async (j) => void (j.input.includes(id) && !deleted++ && (await repo.deleteSource(p.id, sid))) });
+      closers.push(() => w.close());
+      const c = createLinkCapture({ repo, worker: new WorkerClient({ repo, worker: w, index: { db: handle.db }, pollMs: 5 }), index: handle, sleep: async () => {} });
+      expect(await c.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ status: "completed", created: 1, incomplete: 0, failed: 0, edited: 0 });
+      expect(deleted).toBeGreaterThan(0);
+      expect(await byPost(p.id, id)).toBeUndefined();
+    }
+  });
+
   it("slowed down before it comes: the run pauses, the source stays as it was, and the next run completes it", async () => {
     const { p, sf } = await first();
     await setProfile({ ...three(), rateLimitAfter: 0 });

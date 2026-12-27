@@ -1235,7 +1235,10 @@ export function createProfileCapture(core: CaptureCore) {
       await hooks?.leftOut?.(e, asked);
     };
     const countEdit = async (sid: string, e: ListedEntry) => {
-      const edit = await recordEdit(projectId, sid, e, platform, tool, opts, check, signal);
+      const edit = await recordEdit(projectId, sid, e, platform, tool, opts, check, signal).catch((err: unknown) => {
+        if (repo.listSourceIds(projectId).includes(sid)) throw err;
+        return "deleted" as const; // by the person, while the platform was asked: the run goes on
+      });
       if (edit === "edited") report.edited++;
       if (edit === "not-checked") report.editsNotChecked++;
       return edit;
@@ -1261,10 +1264,16 @@ export function createProfileCapture(core: CaptureCore) {
       const part = existing ? await inPart(e) : undefined;
       if (part) {
         // The person's edit is looked at first, as for every known post: the new details hold the new words already.
-        if ((await countEdit(part, e)) === "policy-changed") {
+        const edit = await countEdit(part, e);
+        if (edit === "policy-changed") {
           policyChanged();
           stopped = true;
           break;
+        }
+        if (edit === "deleted") {
+          await leaveOut(e, true);
+          resetWaits();
+          continue;
         }
       }
       let out: CaptureOutcome;
