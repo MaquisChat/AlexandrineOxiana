@@ -1631,6 +1631,8 @@ describe("undoing a merge into a source that was itself merged into another (FR-
     await kit.repo.updateSource(p.id, own.source.id, { [key]: [] });
     expect(await partsNow(p, own, key)).toEqual([]);
     expect((await undoBatch(kit.repo, p.id, BATCH)).kept).toEqual([]);
+    // Not put back by the undo in between either.
+    expect(await partsNow(p, own, key)).toEqual([]);
     expect((await undoBatch(kit.repo, p.id, BATCH2)).kept).toEqual([]);
     expect(settled(await kit.repo.getSource(p.id, own.source.id))).toEqual(settled(own));
   });

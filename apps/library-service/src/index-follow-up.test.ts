@@ -41,6 +41,8 @@ residency: { allowed: [device, removable, network] }
 `;
 /** A quiet time that never passes by itself during a test (the tests let it pass: `fire`). */
 const NEVER = 200_000;
+/** What the library says of an index that could not be rebuilt, when the failure has no words of its own. */
+const NOT_REBUILT = 'The library\'s search index could not be rebuilt. Your sources are safe in the library folder; try "Rebuild library from folder" again.';
 
 let tmp: string;
 let lib: string;
@@ -441,7 +443,7 @@ describe("it never loops", () => {
       throw new Error("disk trouble");
     };
     expect((await rebuildNow()).status).toBe(500);
-    expect(svc.state.libraryState().index).toMatchObject({ state: "failed", message: 'The library\'s search index could not be rebuilt. Your sources are safe in the library folder; try "Rebuild library from folder" again.' });
+    expect(svc.state.libraryState().index).toMatchObject({ state: "failed", message: NOT_REBUILT });
     await nothingMore(session(), duringWait ? 2 : 1);
   });
 });
@@ -597,9 +599,8 @@ describe("a move", () => {
     // The follow-up it was, and it failed before it had replaced the index.
     expect(failed).toEqual([2]);
     expect(s.index!.db).toBe(live);
-    const message = 'The library\'s search index could not be rebuilt. Your sources are safe in the library folder; try "Rebuild library from folder" again.';
-    expect(svc.state.libraryState().index).toEqual({ state: "failed", message, partial: true });
-    expect(said).toEqual([{ kind: "index", ok: false, error: message }]);
+    expect(svc.state.libraryState().index).toEqual({ state: "failed", message: NOT_REBUILT, partial: true });
+    expect(said).toEqual([{ kind: "index", ok: false, error: NOT_REBUILT }]);
     expect(svc.state.findIndexState(s)).toBe("needs-rebuild");
     expect(mark()).toBe("missing");
     await nothingMore(s, 2);
