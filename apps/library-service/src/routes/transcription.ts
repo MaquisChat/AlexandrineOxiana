@@ -14,7 +14,7 @@
  */
 import type { FastifyInstance } from "fastify";
 import { DEFAULT_SPEECH_MODEL, SPEECH_MODELS, speechToolId, type TranscribeRequest, type TranscriptionJobResponse } from "@ao/shared";
-import { ProjectLockedError, cancelPendingJob, jobRunningHere, transcriptionRecords } from "@ao/library";
+import { LibraryClosedError, ProjectLockedError, cancelPendingJob, jobRunningHere, transcriptionRecords } from "@ao/library";
 import { ApiError, badRequest, notFound } from "../errors.js";
 import { busyError, fromRecord } from "../transcriptions.js";
 import type { Session } from "../state.js";
@@ -64,7 +64,12 @@ export function registerTranscription(app: FastifyInstance, ctx: Ctx): void {
       if (pending) throw busyError();
       const client = await state.workerClient(); // 503 when the media helper cannot run
       await requireModel(model ?? DEFAULT_SPEECH_MODEL);
-      const job = await state.transcriptions.start(state.requireWritable(), client, projectId, sid, { ...(model ? { model } : {}), ...(language ? { language } : {}) }, token);
+      // FR-1198: the waits above may have outlasted the library the request was made for. Another library open now
+      // (ids: the same library opened again is still that one) gets nothing of this request: it is not read, its rules
+      // are not asked, no job is started in it.
+      const now = state.requireWritable();
+      if (now.lib.id !== s.lib.id) throw new LibraryClosedError();
+      const job = await state.transcriptions.start(now, client, projectId, sid, { ...(model ? { model } : {}), ...(language ? { language } : {}) }, token);
       release(); // the job holds the source now
       return reply.status(202).send({ job } satisfies TranscriptionJobResponse);
     } catch (err) {

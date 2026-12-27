@@ -3,7 +3,7 @@
  * jobs), against the real worker client and, except for the catalogue check, a stand-in media worker over HTTP.
  */
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -11,7 +11,7 @@ import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { WorkerClient, WorkerUnavailableError, devWorkerPython, deviceDeps, type Deps, type WorkerToolsClient } from "@ao/library";
-import type { ToolsResponse, TranscriptListResponse, TranscriptionJob, TranscriptResponse } from "@ao/shared";
+import { LIBRARY_CLOSED_TEXT, type ToolsResponse, type TranscriptListResponse, type TranscriptionJob, type TranscriptResponse } from "@ao/shared";
 import { createService, type LibraryService, type ServiceOptions, type WorkerProvider } from "./server.js";
 import { defaultWorkerProvider, workerClientFor } from "./state.js";
 import { ownTempPlace, type OwnTempPlace } from "../../../packages/library/src/working-copies-testing.js";
@@ -253,6 +253,75 @@ describe("transcription as a job (Task 62)", () => {
     expect((await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/transcribe`, body: {} })).status).toBe(202);
     await svc!.state.idle();
     expect(worker.runs).toHaveLength(2);
+  });
+
+  it("FR-1198: another library opened in the place of the request's own while the handler waits for the media helper: answered as a closed library, no job in the open one, and the source can be transcribed again", async () => {
+    worker = await stubWorker();
+    const real = provider(worker);
+    let letAnswer!: () => void;
+    const held = new Promise<void>((r) => (letAnswer = r));
+    onTestFinished(() => letAnswer());
+    let asks = 0;
+    // The helper runs; its list of optional tools (asked for before each transcription) is held back.
+    const slow: WorkerProvider = {
+      start: async () => ({
+        ...(await real.start()),
+        tools: {
+          catalogue: async () => {
+            asks++;
+            await held;
+            return { platform: "linux-x64", tools: [] };
+          },
+        } as unknown as WorkerToolsClient,
+      }),
+    };
+    await start({ worker: slow, autoStartWorker: false });
+    const { pid, folder } = await library();
+    const sid = await audioSource(pid);
+    await svc!.state.ensureWorker();
+    await svc!.state.idle();
+    const libraryId = svc!.state.requireSession().lib.id;
+    // A second library that holds the same project and source (its folder copied there outside the app).
+    const other = await call({ method: "POST", url: "/libraries", body: { path: join(tmp, "Other"), name: "Other" } });
+    expect(other.status, other.body).toBe(200);
+    const otherId = other.json.libraryId as string;
+    expect(otherId).not.toBe(libraryId);
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    await cp(join(tmp, "Lib", ...folder.split("/")), join(tmp, "Other", ...folder.split("/")), { recursive: true });
+    const open = async (name: string) => {
+      const r = await call({ method: "POST", url: "/libraries/open", body: { path: join(tmp, name) } });
+      expect(r.status, r.body).toBe(200);
+    };
+    await open("Lib");
+    const otherJournal = () => readFile(join(tmp, "Other", ...folder.split("/"), "jobs", "journal.jsonl")).catch(() => Buffer.alloc(0));
+    const before = await otherJournal();
+    // Asked of the first library; the handler waits for the media helper.
+    const asked = call({ method: "POST", url: `/projects/${pid}/sources/${sid}/transcribe`, body: {} });
+    await until(() => asks === 1);
+    await open("Other");
+    expect(svc!.state.requireSession().lib.id).toBe(otherId);
+    const there = svc!.state.requireSession().repo;
+    expect(there.listSourceIds(pid)).toContain(sid);
+    // Nothing of the library open now is read for the request (its rules would be asked next, and a refusal by them audited there).
+    const read = vi.spyOn(there, "getSource");
+    letAnswer();
+    const res = await asked;
+    expect(res.status, res.body).toBe(409);
+    expect(res.json.error).toEqual({ code: "LIBRARY_CLOSED", message: LIBRARY_CLOSED_TEXT });
+    expect(read).not.toHaveBeenCalled();
+    read.mockRestore();
+    await svc!.state.idle();
+    // Nothing was started in the library that is open now: no job held, none in its journal, none handed to the helper.
+    expect((await call({ url: "/jobs" })).json.transcriptions).toEqual([]);
+    expect(await stateOf(pid, sid)).toBeNull();
+    expect((await otherJournal()).equals(before)).toBe(true);
+    expect(worker.runs).toEqual([]);
+    // The source was let go: in its own library it can be transcribed.
+    await open("Lib");
+    const again = await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/transcribe`, body: {} });
+    expect(again.status, again.body).toBe(202);
+    worker.release();
+    await until(async () => (await stateOf(pid, sid))?.status === "done");
   });
 
   it("the run can be cancelled: the worker stops, the job is recorded cancelled, and the source can be transcribed again", async () => {
