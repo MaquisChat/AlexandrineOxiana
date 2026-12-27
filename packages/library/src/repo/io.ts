@@ -232,7 +232,11 @@ export async function appendDurable(
     if (!mayUndo || (await mayUndo())) await undoAppend(undo).catch(() => {});
     throw err;
   }
-  fs.closeSync(fd);
+  try {
+    fs.closeSync(fd);
+  } catch {
+    // FR-989: the disk has kept the text already (fsync): it is written, whatever closing says.
+  }
   return undo;
 }
 

@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import { sealEvent, verifyChain, type AuditEvent, type AuditVerifyResult } from "@ao/core";
 import { readMaybeWithRetry, renameWithRetry, writeFileAtomic, writeSmallFileAtomic } from "../fs/atomic.js";
 import { SimulatedCrash, seams } from "./seams.js";
-import { TornFileError } from "./errors.js";
+import { AuditLogUncertainError, TornFileError } from "./errors.js";
 import { appendDurable, assertContained, incompleteTail, makeInside, stripUndefined, undoAppend, type AppendUndo } from "./io.js";
 import type { IncompleteRollback } from "@ao/shared";
 import type { UndoCause } from "./txn.js";
@@ -117,6 +117,9 @@ export async function auditSegments(dir: string): Promise<string[]> {
 }
 
 export class AuditStore {
+  /** FR-989: the writing of a line was begun and failed: it can be in the file all the same, and `head` not be the log's end. */
+  private unsure = false;
+
   constructor(
     public dir: string,
     public head: Head | null,
@@ -203,8 +206,23 @@ export class AuditStore {
     return `${String(Math.ceil(seq / this.segmentSize)).padStart(4, "0")}.jsonl`;
   }
 
+  /**
+   * FR-989: after an append that failed, reads the log's end again from the files; nothing otherwise. Before every use of
+   * `head` that a further entry depends on. A log that does not verify, or that no longer holds the entry `head` names,
+   * throws, here and at the next call: the end is never guessed.
+   */
+  async settle(): Promise<void> {
+    if (!this.unsure) return;
+    const { store, events, verify } = await AuditStore.load(this.dir, this.segmentSize);
+    const none = events.length === 0 && this.head === null;
+    if (!none && checkAnchor(events, verify, this.head ?? undefined)) throw new AuditLogUncertainError();
+    this.head = store.head;
+    this.unsure = false;
+  }
+
   /** The event `append(input)` would write next (its seq and hash), without writing anything (R362 b). */
-  peek(input: AuditInput): AuditEvent {
+  async peek(input: AuditInput): Promise<AuditEvent> {
+    await this.settle();
     return sealEvent(stripUndefined(input), this.head);
   }
 
@@ -216,6 +234,7 @@ export class AuditStore {
     /** FR-1151: see `appendDurable`. */
     mayUndo?: () => Promise<boolean>,
   ): Promise<{ event: AuditEvent; undo: () => Promise<void> }> {
+    await this.settle();
     const event = sealEvent(stripUndefined(input), this.head);
     if (seams.failAuditAppendFor !== undefined && seams.failAuditAppendFor === input.projectId) {
       throw new Error("simulated audit append failure");
@@ -239,7 +258,12 @@ export class AuditStore {
       await appendDurable(path, line.slice(0, line.length >> 1), undefined, onPlan);
       throw new SimulatedCrash("simulated crash while writing an audit line");
     }
-    const u = await appendDurable(path, `${JSON.stringify(event)}\n`, undefined, onPlan, mayUndo);
+    const planned = async (plan: AppendUndo) => {
+      await onPlan?.(plan);
+      this.unsure = true; // from here the line is written; a refusal before it leaves the file as it was
+    };
+    const u = await appendDurable(path, `${JSON.stringify(event)}\n`, undefined, planned, mayUndo);
+    this.unsure = false;
     this.head = { seq: event.seq, hash: event.hash };
     return {
       event,

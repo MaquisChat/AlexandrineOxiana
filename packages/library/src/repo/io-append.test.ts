@@ -15,7 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { appendDurable } from "./io.js";
 
 /** R436 f: an injected writer that reports no bytes written (at most `left` times, then it gives up loudly). */
-const writer = vi.hoisted(() => ({ zero: false, calls: 0, left: 0 }));
+const writer = vi.hoisted(() => ({ zero: false, calls: 0, left: 0, closeFails: false, fsyncFails: false }));
 vi.mock("node:fs", async (importOriginal) => {
   const m = await importOriginal<typeof import("node:fs")>();
   return {
@@ -26,6 +26,15 @@ vi.mock("node:fs", async (importOriginal) => {
       if (writer.left-- <= 0) throw new Error("the write loop kept spinning");
       return 0;
     }) as typeof m.writeSync,
+    fsyncSync: ((fd: number) => {
+      if (writer.fsyncFails) throw Object.assign(new Error("EIO: fsync"), { code: "EIO" });
+      m.fsyncSync(fd);
+    }) as typeof m.fsyncSync,
+    // The descriptor is given back all the same, as Linux does.
+    closeSync: ((fd: number) => {
+      m.closeSync(fd);
+      if (writer.closeFails) throw Object.assign(new Error("EIO: close"), { code: "EIO" });
+    }) as typeof m.closeSync,
   };
 });
 
@@ -45,7 +54,7 @@ beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-append-"));
 });
 afterEach(async () => {
-  writer.zero = false;
+  Object.assign(writer, { zero: false, closeFails: false, fsyncFails: false });
   await rm(tmp, { recursive: true, force: true });
 });
 
@@ -62,6 +71,28 @@ describe("appendDurable when a write reports nothing written (R436 f)", () => {
     expect(err).toBeInstanceOf(Error);
     expect(err!.message).not.toBe("the write loop kept spinning");
     expect(writer.calls).toBe(1);
+    expect(await readFile(file, "utf8")).toBe("first line\n");
+  });
+});
+
+describe("appendDurable when closing the file fails (FR-989)", () => {
+  it("a line that the disk has kept already counts as written, once", async () => {
+    const file = join(tmp, "new.jsonl");
+    writer.closeFails = true;
+    expect(await appendDurable(file, "first line\n")).toEqual({ path: file, prevSize: 0, created: true });
+    writer.closeFails = false;
+    await appendDurable(file, "second line\n");
+    expect(await readFile(file, "utf8")).toBe("first line\nsecond line\n");
+  });
+
+  it("a line that the disk did not keep is still taken back, and its own error is told", async () => {
+    const file = join(tmp, "log.jsonl");
+    await writeFile(file, "first line\n");
+    writer.fsyncFails = true;
+    // From the write on only: the look at the file's last byte before it closes a file too.
+    const planned = async () => void (writer.closeFails = true);
+    await expect(appendDurable(file, "second line\n", undefined, planned)).rejects.toThrow("EIO: fsync");
+    writer.closeFails = false;
     expect(await readFile(file, "utf8")).toBe("first line\n");
   });
 });

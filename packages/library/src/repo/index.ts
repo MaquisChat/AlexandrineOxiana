@@ -45,6 +45,7 @@ export {
   PendingWriteIncompleteError,
   RecoveryPendingError,
   TornFileError,
+  AuditLogUncertainError,
   AnnotationsUnreadableError,
 } from "./errors.js";
 export type { PendingWrite, PendingWriteChoice } from "./pending-writes.js";

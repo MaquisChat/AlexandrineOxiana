@@ -161,6 +161,18 @@ export class TornFileError extends Error {
 }
 
 /**
+ * FR-989: an audit entry could not be written, and the log read again afterwards does not verify, or no longer holds the
+ * last entry this app knows of: where the next entry belongs cannot be told, and nothing is written until the library is
+ * opened again (or the log is back).
+ */
+export class AuditLogUncertainError extends Error {
+  override name = "AuditLogUncertainError";
+  constructor() {
+    super("A library record is damaged; see the library's integrity warnings.");
+  }
+}
+
+/**
  * FR-1005: highlights or notes to add to a source whose earlier ones cannot be read now (its record counts them; their
  * file is missing). Written without them, the new list would take their place: nothing was written.
  */
