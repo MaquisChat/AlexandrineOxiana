@@ -204,6 +204,45 @@ describe.skipIf(noBrowser)("a page whose text scrolls in a box of its own", () =
     if (inner.includes("cell")) expect(text.match(/cell-\d/g)).toHaveLength(9);
   });
 
+  // Wide things make a pane no wider where that would cost other text: beside a column, and in a page read from the right.
+  it("does not print a pane under the column beside it", async () => {
+    const words = Array.from({ length: 60 }, (_, i) => `<p>line-${i} ${"water ".repeat(13)}end-${i}</p>`).join("");
+    const cells = Array.from({ length: 8 }, (_, i) => `<td style="min-width:100px">cell-${i}</td>`).join("");
+    const { pdf } = await see(`<style>html,body{margin:0;height:100%}main{position:fixed;top:0;bottom:0;left:0;right:320px;overflow:auto}</style><main>${words}<table><tr>${cells}</tr></table></main><aside style="position:fixed;top:0;bottom:0;right:0;width:320px;background:#fd8">beside</aside>`);
+    const items = (await pdfPages(pdf)).flatMap((p) => p.items);
+    expect(items.map((item) => item.text).join(" ").match(/water/g)).toHaveLength(780);
+    expect(Math.max(...items.filter((item) => /water|end-/.test(item.text)).map((item) => item.left + item.width))).toBeLessThan(476);
+  });
+  it.each([
+    ["a table", `<table><tr>${Array.from({ length: 8 }, (_, i) => `<td style="min-width:120px">cell-${i}</td>`).join("")}</tr></table>`],
+    ["a shut menu", `<div style="position:absolute;top:0;left:0;width:320px;height:100%;transform:translateX(-100%)">menu</div>`],
+  ])("shows on the sheet every word of a page read from right to left, with %s", async (_, wide) => {
+    const words = Array.from({ length: 60 }, (_, i) => `<p>line-${i} ${"water ".repeat(20)}end-${i}</p>`).join("");
+    const { pdf } = await see(`<!doctype html><html dir="rtl"><style>html,body{margin:0;height:100%}main{position:fixed;inset:0;overflow:hidden auto}</style><main>${words}${wide}</main>`);
+    const text = (await pdfPages(pdf)).map((p) => p.items.map((item) => item.text).join(" ")).join(" ");
+    expect(text.match(/water/g)).toHaveLength(1200);
+  });
+  it("prints a page no smaller for a menu that is shut beside it", async () => {
+    const words = Array.from({ length: 60 }, (_, i) => `<p>line-${i} ${"water ".repeat(40)}</p>`).join("");
+    const { pdf } = await see(`<style>html,body{margin:0;height:100%}main{position:fixed;inset:0;overflow:hidden auto}</style><main>${words}<div style="position:absolute;top:0;right:0;width:320px;height:100%;transform:translateX(100%)">menu</div></main>`);
+    const lines = (await pdfPages(pdf)).flatMap((p) => p.items).filter((item) => /water/.test(item.text));
+    expect(Math.max(...lines.map((item) => item.left + item.width))).toBeGreaterThan(730);
+  });
+
+  it("leaves no gap between a head and the text below it", async () => {
+    const words = Array.from({ length: 60 }, (_, i) => `<p style="margin:0">line-${i} ${"water ".repeat(14)}</p>`).join("");
+    const { png } = await see(`<style>html,body{margin:0;height:100%}</style><div style="position:fixed;inset:0;display:flex;flex-direction:column;justify-content:center;align-items:center;background:#fff"><header style="width:700px;height:50px;background:rgb(9,90,9)"></header><div style="width:700px;height:500px;overflow:auto;background:rgb(200,220,240)">${words}</div></div>`);
+    const at = await colours(png!, Array.from({ length: 300 }, (_, y): [number, number] => [980, y]));
+    const head = at.lastIndexOf("9,90,9");
+    expect([head > 0, at[head + 2]]).toEqual([true, "200,220,240"]);
+  });
+  it("keeps what stands above the text, though the page had been scrolled past it", async () => {
+    const words = Array.from({ length: 60 }, (_, i) => `<p>line-${i} ${"water ".repeat(14)}</p>`).join("");
+    const { png, pdf } = await see(`<style>html,body{margin:0;height:100%}</style><div id="l" style="height:100vh;overflow:auto"><div style="height:200px;background:rgb(9,90,9)"></div><main style="height:100vh;overflow:auto;transform:translateZ(0);background:rgb(200,220,240)">${words}</main></div><script>document.querySelector("#l").scrollTop=1e4</script>`);
+    expect(await colours(png!, [[900, 10], [900, 190], [900, 230]])).toEqual(["9,90,9", "9,90,9", "200,220,240"]);
+    expect((await pdfPages(pdf)).flatMap((p) => p.items.map((item) => item.text)).join(" ").match(/water/g)).toHaveLength(840);
+  });
+
   it("keeps a dialog in the middle of the window at its height", async () => {
     const { png } = await see(`<dialog style="width:600px;height:600px;padding:0;border:0;overflow:auto;background:rgb(200,220,240)">${text}</dialog><script>document.querySelector("dialog").showModal()</script>`);
     const [above, begins] = await colours(png!, [[400, 90], [400, 110]]);
