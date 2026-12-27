@@ -1333,6 +1333,160 @@ describe("deleteOldCopy", () => {
     const r = await openTestRepo(rest, ring, { clock: () => now, tz: "UTC", scryptN: FAST });
     expect(r.listProjects().map((p) => p.id)).toEqual([f.b.id]);
   });
+
+  // FR-1208 (3): the Finder's own files, copied with the folder they lie in, are in the move's list; macOS rewrites them
+  // whenever the folder is opened, and one of them kept would keep the whole old folder. As the finishing of a move
+  // (FR-1143), the deletion takes such a file of the list that is a plain file now for what the move verified.
+  /** A finished move of the whole library, with `names` laid into its root, project A and A's Sources before it. */
+  async function movedWithFinderFiles(names: string[] = [".DS_Store"]) {
+    const f = await fixture();
+    const dirs = ["", f.a.folder, `${f.a.folder}/Sources`];
+    for (const d of dirs) for (const n of names) await writeFile(join(f.lib.root, d, n), "one");
+    const dest = join(tmp, "Dest");
+    const res = await executeMove(f.lib, dest, { deps: mkDeps(), env });
+    for (const d of dirs) for (const n of names) expect(await readFile(join(dest, d, n), "utf8")).toBe("one");
+    return { ...f, dest, res, dirs };
+  }
+  /** How many files of the move's list lie at the old place now: those that are at the new place too (the mark and the lock are not). */
+  const listedAtOld = async (m: { lib: Library; dest: string }) => {
+    const there = new Set(await walkFiles(m.dest));
+    return (await walkFiles(m.lib.root)).filter((rel) => there.has(rel)).length;
+  };
+  /** The old copy is gone whole, the entry says so and counts each of the `listed` files that lay there, and `names` at the new place are as they were moved. */
+  async function assertAllGone(m: Awaited<ReturnType<typeof movedWithFinderFiles>>, listed: number, out: Awaited<ReturnType<typeof deleteOldCopy>>, names: string[]) {
+    expect({ kept: out.kept, leftovers: out.leftovers, warnings: out.warnings, rootRemoved: out.rootRemoved }).toEqual({ kept: [], leftovers: [], warnings: [], rootRemoved: true });
+    await expect(stat(m.lib.root)).rejects.toThrow();
+    expect(listed).toBeGreaterThan(names.length);
+    expect(out.filesDeleted).toBe(listed);
+    expect((await auditOf(m.dest, m.a.folder)).at(-1)).toMatchObject({ action: "library.old-copy-deleted", details: { filesDeleted: listed, filesKept: 0, leftovers: 0, rootRemoved: true } });
+    for (const d of m.dirs) for (const n of names) expect(await readFile(join(m.dest, d, n), "utf8")).toBe("one");
+  }
+
+  it("FR-1208 (3): a .DS_Store of the move rewritten at the old place, one emptied and one taken away: the old copy goes whole", async () => {
+    const m = await movedWithFinderFiles();
+    await writeFile(join(m.lib.root, ".DS_Store"), "two");
+    await writeFile(join(m.lib.root, m.a.folder, ".DS_Store"), "");
+    await rm(join(m.lib.root, m.a.folder, "Sources", ".DS_Store"));
+    await assertAllGone(m, await listedAtOld(m), await deleteOldCopy(m.lib.root, m.res.confirmToken), [".DS_Store"]);
+  });
+
+  it("FR-1208 (3): the same with the companion ._.DS_Store and with .localized and its companion", async () => {
+    const names = ["._.DS_Store", ".localized", "._.localized"];
+    const m = await movedWithFinderFiles(names);
+    await writeFile(join(m.lib.root, "._.DS_Store"), "two");
+    await writeFile(join(m.lib.root, ".localized"), "");
+    await rm(join(m.lib.root, "._.localized"));
+    await writeFile(join(m.lib.root, m.a.folder, "._.DS_Store"), "");
+    await rm(join(m.lib.root, m.a.folder, ".localized"));
+    await writeFile(join(m.lib.root, m.a.folder, "._.localized"), "two");
+    await rm(join(m.lib.root, m.a.folder, "Sources", "._.DS_Store"));
+    await writeFile(join(m.lib.root, m.a.folder, "Sources", ".localized"), "two");
+    await writeFile(join(m.lib.root, m.a.folder, "Sources", "._.localized"), "");
+    await assertAllGone(m, await listedAtOld(m), await deleteOldCopy(m.lib.root, m.res.confirmToken), names);
+  });
+
+  it("FR-1208 (3): split library: a .DS_Store rewritten under a moved project goes with its folder; one in the project that stayed is untouched", async () => {
+    const f = await fixture(HIPAA_GOV, true);
+    // The library's root and the folder of all projects stay with the library that stayed; a split copies their Finder
+    // files all the same, so they are in the move's list, and only the moved projects' folders keep the deletion off them.
+    const stays = ["", dirname(f.a.folder), f.b.folder];
+    for (const folder of [f.a.folder, ...stays]) await writeFile(join(f.lib.root, folder, ".DS_Store"), "one");
+    const dest = join(tmp, "Dest");
+    const res = await executeMove(f.lib, dest, { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    for (const folder of ["", dirname(f.a.folder), f.a.folder]) expect(await readFile(join(dest, folder, ".DS_Store"), "utf8")).toBe("one");
+    for (const folder of [f.a.folder, ...stays]) await writeFile(join(f.lib.root, folder, ".DS_Store"), "two");
+    const keepB = await hashes(join(f.lib.root, f.b.folder));
+    const out = await deleteOldCopy(f.lib.root, res.confirmToken);
+    expect({ kept: out.kept, leftovers: out.leftovers, rootRemoved: out.rootRemoved }).toEqual({ kept: [], leftovers: [], rootRemoved: false });
+    await expect(stat(join(f.lib.root, f.a.folder))).rejects.toThrow();
+    expect(await hashes(join(f.lib.root, f.b.folder))).toEqual(keepB);
+    for (const folder of stays) expect(await readFile(join(f.lib.root, folder, ".DS_Store"), "utf8")).toBe("two");
+    expect(await readFile(join(dest, f.a.folder, ".DS_Store"), "utf8")).toBe("one");
+    const rest = await openLibrary(f.lib.root, mkDeps());
+    open.push(rest);
+    expect(rest.mode).toBe("read-write");
+  });
+
+  it("FR-1208 (3): a .DS_Store rewritten and a project's file changed: only the project's file is kept, and the old copy stays a library", async () => {
+    const m = await movedWithFinderFiles();
+    for (const d of m.dirs) await writeFile(join(m.lib.root, d, ".DS_Store"), "two");
+    const changed = `${m.a.folder}/project.json`;
+    await writeFile(join(m.lib.root, changed), "edited after the move");
+    const out = await deleteOldCopy(m.lib.root, m.res.confirmToken);
+    expect(out.kept).toEqual([changed]);
+    expect(out.rootRemoved).toBe(false);
+    expect((await walkFiles(m.lib.root)).sort()).toEqual(["MOVED.json", changed, "library.json"].sort());
+    expect(await readFile(join(m.lib.root, changed), "utf8")).toBe("edited after the move");
+    expect((await auditOf(m.dest, m.a.folder)).at(-1)).toMatchObject({ action: "library.old-copy-deleted", details: { filesKept: 1, rootRemoved: false } });
+    expect((await openLibrary(m.lib.root, mkDeps())).readOnlyReason).toBe("moved");
+  });
+
+  it("FR-1208 (3): a .DS_Store of the move that cannot be read stops the deletion with its own error, as any other file (green before too)", async () => {
+    const m = await movedWithFinderFiles();
+    const unreadable = join(m.lib.root, m.a.folder, ".DS_Store");
+    await writeFile(unreadable, "two");
+    const real = fs.createReadStream as (...args: unknown[]) => fs.ReadStream;
+    const spy = vi.spyOn(fs, "createReadStream").mockImplementation(((path: unknown, ...rest: unknown[]) => {
+      const stream = real(path, ...rest);
+      if (String(path) === unreadable) stream.destroy(Object.assign(new Error("EACCES: permission denied, open"), { code: "EACCES" }));
+      return stream;
+    }) as unknown as typeof fs.createReadStream);
+    syncBuiltinESMExports();
+    try {
+      await expect(deleteOldCopy(m.lib.root, m.res.confirmToken)).rejects.toMatchObject({ code: "EACCES" });
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+    expect(await readFile(unreadable, "utf8")).toBe("two");
+    expect((await openLibrary(m.lib.root, mkDeps())).readOnlyReason).toBe("moved");
+  });
+
+  it("FR-1208 (3): a link named .DS_Store to a file outside the old copy, and a folder of that name, are kept (green before too)", async () => {
+    const m = await movedWithFinderFiles();
+    const outside = join(tmp, "outside.txt");
+    await writeFile(outside, "keep me");
+    const linked = `${m.a.folder}/.DS_Store`;
+    await rm(join(m.lib.root, linked));
+    await symlink(outside, join(m.lib.root, linked));
+    const folder = `${m.a.folder}/Sources/.DS_Store`;
+    await rm(join(m.lib.root, folder));
+    await mkdir(join(m.lib.root, folder));
+    const out = await deleteOldCopy(m.lib.root, m.res.confirmToken);
+    expect(out.kept.sort()).toEqual([linked, folder].sort());
+    expect(out.rootRemoved).toBe(false);
+    expect(await readFile(outside, "utf8")).toBe("keep me");
+    expect((await fsp.lstat(join(m.lib.root, linked))).isSymbolicLink()).toBe(true);
+    expect((await stat(join(m.lib.root, folder))).isDirectory()).toBe(true);
+    expect((await walkFiles(m.lib.root)).sort()).toEqual(["MOVED.json", "library.json", linked].sort());
+  });
+
+  it("FR-1208 (3): a file whose name only ends in .DS_Store, and one named .ds_store, changed since the move, are kept (green before too)", async () => {
+    const f = await fixture();
+    const near = [`${f.a.folder}/x.DS_Store`, `${f.b.folder}/.ds_store`];
+    for (const rel of near) await writeFile(join(f.lib.root, rel), "one");
+    const dest = join(tmp, "Dest");
+    const res = await executeMove(f.lib, dest, { deps: mkDeps(), env });
+    for (const rel of near) expect(await readFile(join(dest, rel), "utf8")).toBe("one");
+    for (const rel of near) await writeFile(join(f.lib.root, rel), "two");
+    const out = await deleteOldCopy(f.lib.root, res.confirmToken);
+    expect(out.kept.sort()).toEqual([...near].sort());
+    expect(out.rootRemoved).toBe(false);
+    for (const rel of near) expect(await readFile(join(f.lib.root, rel), "utf8")).toBe("two");
+  });
+
+  it("FR-1208 (3): a .DS_Store that came after the move is no part of it: left in place and said, as any such file (green before too)", async () => {
+    const { lib, b, res } = await moved();
+    const came = `${b.folder}/.DS_Store`;
+    await writeFile(join(lib.root, came), "new");
+    const out = await deleteOldCopy(lib.root, res.confirmToken);
+    expect(out.kept).toEqual([]);
+    expect(out.leftovers).toEqual([came]);
+    expect(out.warnings).toEqual(["1 file(s) in the old copy were not part of the move and were left in place; the old copy stays read-only until you remove them"]);
+    expect(out.rootRemoved).toBe(false);
+    expect(await readFile(join(lib.root, came), "utf8")).toBe("new");
+    expect((await walkFiles(lib.root)).sort()).toEqual(["MOVED.json", came, "library.json"].sort());
+  });
 });
 
 
@@ -5456,6 +5610,228 @@ describe("FR-1105 (4), FR-1150: after a split, what waits on this computer reach
     expect(await hashes(join(src(), "Projects"))).toEqual(before);
     expect(await kept(other)).toEqual([]);
     expect((await kept(f.id2)).map(([id]) => id)).toEqual([f.stay.C!.id, f.stay.C!.id, f.stay.D!.id, f.stay.D!.id].sort());
+  });
+
+  describe("FR-1153: the entry about a deleted old copy reaches each project in the library that holds it now", () => {
+    type P = { id: string; folder: string };
+    const entries = async (root: string, folder: string) => (await auditOf(root, folder)).filter((e) => e.action === "library.old-copy-deleted");
+    const wholeMove = async (lib: Library, dest: string) => {
+      const res = await executeMove(lib, at(dest), { deps: mkDeps(), env });
+      expect(res.verified).toBe(true);
+      return res;
+    };
+    /** A, B and C moved from Src to N1 as a whole; then A split off from N1 to N2, which keeps the library's number. */
+    async function movedThenSplit() {
+      const f = await fixture();
+      const c = await addProject(f.repo, "C");
+      const first = await wholeMove(f.lib, "N1");
+      expect((await take(await opened(at("N1")), "N2", ["A"])).verified).toBe(true);
+      const rest = await numberOf(at("N1"));
+      expect([await numberOf(at("N2")), rest === f.lib.id]).toEqual([f.lib.id, false]);
+      return { ...f, c, first, id1: f.lib.id, rest };
+    }
+    /** After an opening of each place (and a second one), each project's log holds the entry once where the project is; no place's own log names a missing project, nothing waits, each log verifies. */
+    async function assertArrived(where: Array<[string, P]>, numbers: string[], said: Partial<{ scope: string; filesDeleted: number; rootRemoved: boolean }>) {
+      const roots = [...new Set(where.map(([root]) => root))];
+      for (let i = 0; i < 2; i++) for (const root of roots) await visit(root);
+      for (const [root, p] of where) {
+        const own = await entries(root, p.folder);
+        expect(own, `${root} ${p.folder}`).toHaveLength(1);
+        expect(own[0]!.details).toMatchObject(said);
+      }
+      for (const root of roots) {
+        expect(await missingAt(root), root).toEqual([]);
+        const x = await opened(root);
+        for (const [r, p] of where) if (r === root) expect(await x.repo.verifyAudit(p.id), p.folder).toMatchObject(INTACT);
+        await x.lib.close();
+      }
+      for (const n of numbers) expect(await kept(n), n).toEqual([]);
+    }
+    const warned = (warnings: string[], ps: P[]) => {
+      expect(warnings).toHaveLength(ps.length);
+      for (const p of ps) expect(warnings.filter((w) => w.includes(p.id)), p.folder).toHaveLength(1);
+    };
+
+    for (const how of ["its token", "{ confirm: true } and deps"] as const) {
+      it(`a whole move, then a split of the new place, then the first old copy deleted with ${how}: the projects that stayed there have the entry at once, the one that went on at its next opening, each once`, async () => {
+        const f = await movedThenSplit();
+        const outdated = await hashes(join(at("N1"), f.a.folder));
+        const out = how === "its token" ? await deleteOldCopy(src(), f.first.confirmToken) : await deleteOldCopy(src(), { confirm: true }, { deps: mkDeps() });
+        expect([out.kept, out.leftovers, out.rootRemoved]).toEqual([[], [], true]);
+        // Only the project that is elsewhere waits, under the library's number; the others' entries are written already.
+        warned(out.warnings, [f.a]);
+        expect([(await kept(f.id1)).map(([id]) => id), await kept(f.rest)]).toEqual([[f.a.id], []]);
+        expect([(await entries(at("N1"), f.b.folder)).length, (await entries(at("N1"), f.c.folder)).length]).toEqual([1, 1]);
+        // Nothing went into the outdated copy of the project that the split took.
+        expect(await hashes(join(at("N1"), f.a.folder))).toEqual(outdated);
+        await assertArrived([[at("N2"), f.a], [at("N1"), f.b], [at("N1"), f.c]], [f.id1, f.rest], { scope: "whole-library", filesDeleted: out.filesDeleted, rootRemoved: true });
+      });
+    }
+
+    it("the new place, split since, is the library open here and is passed: the entries of the projects that stayed are written through it", async () => {
+      const f = await movedThenSplit();
+      const x = await opened(at("N1"));
+      // Passed as the new place's repo alone, as a caller may that has no library that stayed.
+      const out = await deleteOldCopy(src(), f.first.confirmToken, { destRepo: x.repo });
+      warned(out.warnings, [f.a]);
+      expect([(await entries(at("N1"), f.b.folder)).length, (await entries(at("N1"), f.c.folder)).length]).toEqual([1, 1]);
+      expect([(await kept(f.id1)).map(([id]) => id), await kept(f.rest)]).toEqual([[f.a.id], []]);
+      await x.lib.close();
+      await assertArrived([[at("N2"), f.a], [at("N1"), f.b], [at("N1"), f.c]], [f.id1, f.rest], { filesDeleted: out.filesDeleted });
+    });
+
+    it("the place the split went to is the library open here and is passed: the new place of the move is opened for the projects that stayed in it, and the open library's own project waits as before", async () => {
+      const f = await movedThenSplit();
+      const x = await opened(at("N2"));
+      const out = await deleteOldCopy(src(), f.first.confirmToken, { destRepo: x.repo, remainingRepo: x.repo });
+      warned(out.warnings, [f.a]);
+      expect([(await entries(at("N1"), f.b.folder)).length, (await entries(at("N1"), f.c.folder)).length, (await entries(at("N2"), f.a.folder)).length]).toEqual([1, 1, 0]);
+      expect([(await kept(f.id1)).map(([id]) => id), await kept(f.rest)]).toEqual([[f.a.id], []]);
+      await x.lib.close();
+      await assertArrived([[at("N2"), f.a], [at("N1"), f.b], [at("N1"), f.c]], [f.id1, f.rest], { filesDeleted: out.filesDeleted });
+    });
+
+    it("two splits after the move: each project has the entry once where it is now, and no place's log names a missing project", async () => {
+      const f = await movedThenSplit();
+      expect((await take(await opened(at("N1")), "N3", ["B"])).verified).toBe(true);
+      const last = await numberOf(at("N1"));
+      expect([await numberOf(at("N3")), last === f.rest, last === f.id1]).toEqual([f.rest, false, false]);
+      const outdated = await hashes(join(at("N1"), f.b.folder));
+      const out = await deleteOldCopy(src(), f.first.confirmToken);
+      // The one that stayed through both is written at once; the two that went wait under the numbers they went with.
+      warned(out.warnings, [f.a, f.b]);
+      expect((await entries(at("N1"), f.c.folder)).length).toBe(1);
+      expect([await kept(f.id1), await kept(f.rest), await kept(last)].map((k) => k.map(([id]) => id))).toEqual([[f.a.id], [f.b.id], []]);
+      expect(await hashes(join(at("N1"), f.b.folder))).toEqual(outdated);
+      await assertArrived([[at("N2"), f.a], [at("N3"), f.b], [at("N1"), f.c]], [f.id1, f.rest, last], { filesDeleted: out.filesDeleted });
+    });
+
+    it("two splits after the move, and the new place is the library open here and is passed: it is not opened a second time, and goes on being written", async () => {
+      const f = await movedThenSplit();
+      expect((await take(await opened(at("N1")), "N3", ["B"])).verified).toBe(true);
+      const last = await numberOf(at("N1"));
+      const x = await opened(at("N1"));
+      const lock = await readFile(join(at("N1"), ".lock"), "utf8");
+      const out = await deleteOldCopy(src(), f.first.confirmToken, { destRepo: x.repo, remainingRepo: x.repo });
+      warned(out.warnings, [f.a, f.b]);
+      // The entry of the project elsewhere under a third number waits because the repo passed is not its library's.
+      expect(out.warnings.find((w) => w.includes(f.b.id))).toContain("the repo passed is not open on this library");
+      expect((await entries(at("N1"), f.c.folder)).length).toBe(1);
+      expect([await kept(f.id1), await kept(f.rest), await kept(last)].map((k) => k.map(([id]) => id))).toEqual([[f.a.id], [f.b.id], []]);
+      // The library open here still holds its lock and writes.
+      expect([isClosed(x.lib), await readFile(join(at("N1"), ".lock"), "utf8")]).toEqual([false, lock]);
+      await addProject(x.repo, "D");
+      await x.lib.close();
+      await assertArrived([[at("N2"), f.a], [at("N3"), f.b], [at("N1"), f.c]], [f.id1, f.rest, last], { filesDeleted: out.filesDeleted });
+    });
+
+    it("a split, then a split of its new place, then the first split's old copy deleted: the same, and the library that stayed at the old place is left as it is", async () => {
+      const f = await fixture();
+      const c = await addProject(f.repo, "C");
+      const first = await take(f, "N1", ["A", "B"]);
+      expect((await take(await opened(at("N1")), "N2", ["A"])).verified).toBe(true);
+      const rest = await numberOf(at("N1"));
+      const stayed = await hashes(join(src(), c.folder));
+      const out = await deleteOldCopy(src(), first.confirmToken);
+      expect([out.kept, out.leftovers, out.rootRemoved]).toEqual([[], [], false]);
+      warned(out.warnings, [f.a]);
+      expect((await entries(at("N1"), f.b.folder)).length).toBe(1);
+      expect([(await kept(f.lib.id)).map(([id]) => id), await kept(rest), await kept(await numberOf(src()))]).toEqual([[f.a.id], [], []]);
+      expect(await hashes(join(src(), c.folder))).toEqual(stayed);
+      await assertArrived([[at("N2"), f.a], [at("N1"), f.b]], [f.lib.id, rest], { scope: "moved-projects-only", filesDeleted: out.filesDeleted, rootRemoved: false });
+      expect(await entries(src(), c.folder)).toEqual([]);
+    });
+
+    it("the new place, split since, is open on another computer while the old copy is deleted: the entries of the projects that stayed wait under its present number and are recorded at the next opening here, once", async () => {
+      const f = await movedThenSplit();
+      const other = await openLibrary(at("N1"), { ...mkDeps(), deviceId: "dev-B", hostname: "host-B", pid: 99, appConfigDir: at("configB") });
+      open.push(other);
+      expect(other.mode).toBe("read-write");
+      const out = await deleteOldCopy(src(), f.first.confirmToken);
+      warned(out.warnings, [f.a, f.b, f.c]);
+      expect([(await kept(f.id1)).map(([id]) => id), (await kept(f.rest)).map(([id]) => id)]).toEqual([[f.a.id], [f.b.id, f.c.id].sort()]);
+      expect([(await entries(at("N1"), f.b.folder)).length, (await entries(at("N1"), f.c.folder)).length]).toEqual([0, 0]);
+      await other.close();
+      await assertArrived([[at("N2"), f.a], [at("N1"), f.b], [at("N1"), f.c]], [f.id1, f.rest], { filesDeleted: out.filesDeleted });
+    });
+
+    for (const passed of [false, true]) {
+      it(`the new place, split since, cannot be written to here${passed ? ", and the library the split went to is open here and passed" : ""}: each warning names the cause it named before entries went by the place's present number (green before)`, async () => {
+        const f = await movedThenSplit();
+        const other = await openLibrary(at("N1"), { ...mkDeps(), deviceId: "dev-B", hostname: "host-B", pid: 99, appConfigDir: at("configB") });
+        open.push(other);
+        const x = passed ? await opened(at("N2")) : undefined;
+        const out = await deleteOldCopy(src(), f.first.confirmToken, x ? { destRepo: x.repo, remainingRepo: x.repo } : {});
+        await x?.lib.close();
+        await other.close();
+        warned(out.warnings, [f.a, f.b, f.c]);
+        const cause = passed ? "the repo passed is not open on this library" : "the folder holds a different library";
+        for (const p of [f.a, f.b, f.c]) {
+          expect(out.warnings).toContain(`The library.old-copy-deleted audit event could not be recorded for project ${p.id} (${cause}); it is kept on this computer and recorded when the library is next opened here with write access`);
+        }
+        expect([(await kept(f.id1)).map(([id]) => id), (await kept(f.rest)).map(([id]) => id)]).toEqual([[f.a.id], [f.b.id, f.c.id].sort()]);
+        await assertArrived([[at("N2"), f.a], [at("N1"), f.b], [at("N1"), f.c]], [f.id1, f.rest], { filesDeleted: out.filesDeleted });
+      });
+    }
+
+    it("a deletion stopped after it removed a file, the new place split since: the entry of the stop goes where the entry of a deletion that ended goes", async () => {
+      const f = await movedThenSplit();
+      const busy = Object.assign(new Error("EBUSY: resource busy or locked, unlink"), { code: "EBUSY" });
+      const real = fsp.unlink;
+      let n = 0;
+      const spy = vi.spyOn(fsp, "unlink").mockImplementation(async (file) => {
+        if (String(file).startsWith(join(src(), "Projects")) && ++n === 2) throw busy;
+        return real(file);
+      });
+      syncBuiltinESMExports();
+      const answer = await deleteOldCopy(src(), { confirm: true }, { deps: mkDeps() })
+        .catch((e: unknown) => e)
+        .finally(() => {
+          spy.mockRestore();
+          syncBuiltinESMExports();
+        });
+      expect([answer === busy, n]).toEqual([true, 2]);
+      // The projects that stayed at the new place have the entry of the stop; only the one elsewhere waits, under the library's number.
+      expect([(await entries(at("N1"), f.b.folder)).length, (await entries(at("N1"), f.c.folder)).length]).toEqual([1, 1]);
+      expect([(await kept(f.id1)).map(([id]) => id), await kept(f.rest)]).toEqual([[f.a.id], []]);
+      // What went before the stop (files outside the projects too), the same count in each.
+      const gone = (await entries(at("N1"), f.b.folder))[0]!.details!.filesDeleted as number;
+      expect(gone).toBeGreaterThanOrEqual(1);
+      await assertArrived([[at("N2"), f.a], [at("N1"), f.b], [at("N1"), f.c]], [f.id1, f.rest], { scope: "whole-library", filesDeleted: gone, rootRemoved: false });
+    });
+
+    it("a library that does not come from this one stands in the new place's folder: nothing is written into it, and all entries wait under the library's number (green before)", async () => {
+      const f = await movedThenSplit();
+      const { splitFrom: _s, movedAway: _m, ...meta } = JSON.parse(await readFile(join(at("N1"), "library.json"), "utf8")) as Record<string, unknown>;
+      const foreign = newId();
+      await writeFile(join(at("N1"), "library.json"), JSON.stringify({ ...meta, libraryId: foreign }));
+      const before = await hashes(join(at("N1"), "Projects"));
+      const out = await deleteOldCopy(src(), f.first.confirmToken);
+      warned(out.warnings, [f.a, f.b, f.c]);
+      expect(await hashes(join(at("N1"), "Projects"))).toEqual(before);
+      expect([(await kept(f.id1)).map(([id]) => id), await kept(foreign), await kept(f.rest)]).toEqual([[f.a.id, f.b.id, f.c.id].sort(), [], []]);
+    });
+
+    it("a whole move and then another whole move, the first old copy deleted: all entries arrive at the last place at its next opening, once (green before)", async () => {
+      const f = await fixture();
+      const c = await addProject(f.repo, "C");
+      const first = await wholeMove(f.lib, "N1");
+      await wholeMove((await opened(at("N1"))).lib, "N2");
+      const out = await deleteOldCopy(src(), first.confirmToken);
+      warned(out.warnings, [f.a, f.b, c]);
+      expect((await kept(f.lib.id)).map(([id]) => id)).toEqual([f.a.id, f.b.id, c.id].sort());
+      await assertArrived([[at("N2"), f.a], [at("N2"), f.b], [at("N2"), c]], [f.lib.id], { scope: "whole-library", filesDeleted: out.filesDeleted });
+    });
+
+    it("the plain case, one move and its old copy deleted: one entry for each project, and no warning (green before)", async () => {
+      const f = await fixture();
+      const c = await addProject(f.repo, "C");
+      const first = await wholeMove(f.lib, "N1");
+      const out = await deleteOldCopy(src(), first.confirmToken);
+      expect(out.warnings).toEqual([]);
+      for (const p of [f.a, f.b, c]) expect((await entries(at("N1"), p.folder)).length, p.folder).toBe(1);
+      await assertArrived([[at("N1"), f.a], [at("N1"), f.b], [at("N1"), c]], [f.lib.id], { scope: "whole-library", filesDeleted: out.filesDeleted, rootRemoved: true });
+    });
   });
 
   describe("FR-1134: this computer's watched folders, their choices and the folders approved for imports reach the library that stays", () => {

@@ -881,9 +881,10 @@ describe("marks that need attention", () => {
 
 describe("the old copy of a move", () => {
   /** A split of P1 (P2 stays), or with `whole` a move of both, finished; the old copy can be deleted. */
-  async function split(over = {}, whole = false, backup = false) {
+  async function split(over = {}, whole = false, backup = false, lay: (p: Project) => void = () => {}) {
     w.kit = await makeKit("ao-1188-");
     const p = await makeProject(w.kit, OPEN_GOV, false, "P1");
+    lay(p);
     const q = await makeProject(w.kit, OPEN_GOV, false, "P2");
     await w.kit.lib.close();
     const A = await computer("A");
@@ -928,6 +929,18 @@ describe("the old copy of a move", () => {
     const was = files(p.folder);
     h.go();
     expect([await o, files(p.folder)]).toEqual(["old-copy-taken", was]);
+  });
+  it("FR-1208 (3): the Finder's own file of the move, rewritten since, is asked for like every other: it is not taken away either", async () => {
+    const { p, dest, del } = await split({}, false, false, (q) => writeFileSync(at(q.folder, ".DS_Store"), "one"));
+    expect(readFileSync(join(dest, p.folder, ".DS_Store"), "utf8")).toBe("one");
+    writeFileSync(at(p.folder, ".DS_Store"), "two");
+    const h = holdAt((e) => e.path === at(p.folder, ".DS_Store") && e.name === "lstat" && holder() === "dev-A");
+    const o = del();
+    await taken(h, o);
+    const was = files(p.folder);
+    h.go();
+    expect([await o, holder(), files(p.folder)]).toEqual(["old-copy-taken", "dev-B", was]);
+    expect(was[`${p.folder}/.DS_Store`]).toBe("two");
   });
   it("the last steps too: neither the mark nor an empty folder is taken away", async () => {
     const { p, del } = await split();

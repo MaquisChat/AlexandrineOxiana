@@ -1846,7 +1846,24 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
 async function whereStayed(oldRoot: string, j: Journal): Promise<Array<{ libraryId: string; projectIds: string[] }>> {
   const sw = j.switch!;
   const given = sw.remainingLibraryId!;
-  const all = [{ libraryId: given, projectIds: sw.excludedProjectIds }];
+  const ours = [...sw.movedFolders.map((f) => ({ folder: f.slice("Projects/".length) })), ...sw.movedProjectIds.map((project) => ({ project }))];
+  return whereNow(oldRoot, j, given, sw.excludedProjectIds, ours);
+}
+
+/**
+ * The one reader of "which library holds each of these projects now" (FR-1150, FR-1153), by what the folder `oldRoot`
+ * says: `given` is the number the projects `ids` were left under there, `j.libraryId` the number of the library they
+ * were of before, whose marks say nothing new of a project, and `ours` what that library's `movedAway` keys must name
+ * (or `splitFrom` name `given`) for a library with another number there to count as coming from it.
+ */
+async function whereNow(
+  oldRoot: string,
+  j: { libraryId: string },
+  given: string,
+  ids: string[],
+  ours: Array<{ folder: string } | { project: string }>,
+): Promise<Array<{ libraryId: string; projectIds: string[] }>> {
+  const all = [{ libraryId: given, projectIds: ids }];
   let meta: Partial<LibraryJson> | null;
   try {
     meta = JSON.parse(await fsp.readFile(join(oldRoot, "library.json"), "utf8")) as Partial<LibraryJson> | null;
@@ -1857,11 +1874,10 @@ async function whereStayed(oldRoot: string, j: Journal): Promise<Array<{ library
   if (typeof present !== "string" || present === given || !outboxTakes(present)) return all;
   // `splitFrom` names the split before only; `movedAway` keeps what every earlier one took (FR-1138), this one's too.
   const listed = Array.isArray(meta!.movedAway) ? meta!.movedAway : [];
-  const ours = [...sw.movedFolders.map((f) => ({ folder: f.slice("Projects/".length) })), ...sw.movedProjectIds.map((project) => ({ project }))];
   if (meta!.splitFrom !== given && !ours.some((by) => listed.includes(movedAwayKey(j.libraryId, by)))) return all;
   const folders = await projectFolders(oldRoot);
   const groups = new Map<string, string[]>();
-  for (const id of sw.excludedProjectIds) {
+  for (const id of ids) {
     const folder = folders.get(id);
     let at = given;
     if (folder !== undefined && !(await projectMovedAway(oldRoot, basename(folder)))) at = present;
@@ -1978,6 +1994,10 @@ async function auditOrMark(
   return `${what}; it is kept on this computer and recorded when the library is next opened here with write access`;
 }
 
+/** Why auditIn did not write, as its warning says it. */
+const NOT_THIS_REPO = "the repo passed is not open on this library";
+const OTHER_LIBRARY = "the folder holds a different library";
+
 /**
  * Appends `action` to each project through `ctx.repo` or a repo opened on
  * `root` (which also records the location hint when it opens the library).
@@ -1994,28 +2014,34 @@ async function auditIn(
   action: string,
   details: Record<string, unknown>,
   warnings: string[],
-  check: { expectId: string; ignoreMoveJournal?: boolean },
+  /** `saidAs`: what the warning and the waiting entry name as the cause in place of `err`; `refused`: by this function's own look, not by a failed opening. */
+  check: { expectId: string; ignoreMoveJournal?: boolean; saidAs?: (err: unknown, refused: boolean) => unknown },
 ): Promise<void> {
   if (projectIds.length === 0) return;
   let lib: Library | undefined;
   let repo: Repo | undefined;
   let cause: unknown;
+  let refused = false;
+  const refuse = (why: string) => {
+    refused = true;
+    return new Error(why);
+  };
   try {
     repo = ctx.repo;
     if (repo) {
       const l = repoLibrary(repo);
-      if (resolve(l.root) !== resolve(root) || l.id !== check.expectId) throw new Error("the repo passed is not open on this library");
+      if (resolve(l.root) !== resolve(root) || l.id !== check.expectId) throw refuse(NOT_THIS_REPO);
     } else {
       lib = await openLibraryInternal(root, deps, {}, { ignoreMoveJournal: check.ignoreMoveJournal });
-      if (lib.id !== check.expectId) throw new Error("the folder holds a different library");
-      if (lib.mode !== "read-write") throw new Error(`the library opened read-only (${lib.readOnlyReason ?? "unknown"}); pass its open repo`);
+      if (lib.id !== check.expectId) throw refuse(OTHER_LIBRARY);
+      if (lib.mode !== "read-write") throw refuse(`the library opened read-only (${lib.readOnlyReason ?? "unknown"}); pass its open repo`);
       const o = { clock: deps.clock, ...(ctx.tz ? { tz: ctx.tz } : {}), ...(ctx.actor ? { actor: ctx.actor } : {}) };
       // FR-977: at a new place whose move has not finished, no waiting note is delivered.
       repo = check.ignoreMoveJournal ? await openRepoForMove(lib, new KeyRing(), o) : await openRepo(lib, new KeyRing(), o);
     }
   } catch (err) {
     repo = undefined;
-    cause = err;
+    cause = check.saidAs ? check.saidAs(err, refused) : err;
   }
   try {
     // This device may write into the folder only while it holds that library's lock (R154 e).
@@ -2072,7 +2098,11 @@ export interface DeleteOldCopyResult {
   filesDeleted: number;
   /** Up to 50 library-relative paths in the old copy that were not part of the verified move; they and the library's identity files were kept. */
   leftovers: string[];
-  /** Library-relative files of the old copy that were kept: changed since the move, or not safely inside it. */
+  /**
+   * Library-relative files of the old copy that were kept: changed since the move, or not safely inside it. FR-1208 (3):
+   * never the Finder's own file (`.DS_Store`, `.localized`, their `._` companions) that the move verified and that is a
+   * plain file now: changed or emptied since, it is deleted with the rest.
+   */
   kept: string[];
   /** `Projects/<n>` folders moved away by an earlier move: not part of this one, left untouched. */
   movedAwayKept: string[];
@@ -2088,6 +2118,10 @@ export interface DeleteOldCopyResult {
  * hours of the move. Holds the old folder's lock while deleting (refused if
  * another device holds it). Only files verified at the destination and still
  * identical are deleted, never through a symbolic link or outside `oldRoot`.
+ * FR-1208 (3): the Finder's own files among them (`.DS_Store`, `.localized`,
+ * their `._` companions) need not be identical, only plain files still: macOS
+ * rewrites them whenever a folder is opened, and one kept would keep the folder.
+ * One that was not there at the move is, as any such file, left in place.
  * When the old folder kept excluded projects (a separate library now), only the
  * moved projects' folders are deleted there. Recorded as
  * `library.old-copy-deleted` in the destination; pass `destRepo` if it is open.
@@ -2167,18 +2201,28 @@ export async function deleteOldCopy(
   let rootRemoved = false;
   /** The moved projects' backups this deletion removed from the old place's Backups/ (names). */
   const removedBackups: string[] = [];
-  /** The deletion's entry in each moved project's log at the new place, with the counts as they stand. */
-  const record = (into: string[]) =>
-    auditIn(
-      rec.newRoot,
-      deps,
-      { repo: opts.destRepo, tz, actor },
-      rec.movedProjectIds,
-      "library.old-copy-deleted",
-      { oldHint: hintFor(root, deps), scope: rec.split ? "moved-projects-only" : "whole-library", filesDeleted, filesKept: kept.length, leftovers: leftovers.length, rootRemoved },
-      into,
-      { expectId: rec.libraryId },
-    );
+  /**
+   * The deletion's entry in each moved project's log, with the counts as they stand. FR-1153: addressed to the library that
+   * holds the project now, read from the place the move went to. That place may have been split since: it then has a new
+   * number and the projects that stayed in it, and the library's own number went on with the others. Unsplit (or unreadable,
+   * or holding a library that does not come from this one) it is one address, the move's own.
+   */
+  const record = async (into: string[]) => {
+    const details = { oldHint: hintFor(root, deps), scope: rec.split ? "moved-projects-only" : "whole-library", filesDeleted, filesKept: kept.length, leftovers: leftovers.length, rootRemoved };
+    const groups = await whereNow(rec.newRoot, rec, rec.libraryId, rec.movedProjectIds, rec.movedProjectIds.map((project) => ({ project })));
+    for (const at of groups) {
+      // The move's own number: as ever. Another one: through the repo passed that is open on exactly that library there,
+      // else auditIn opens the place itself. Under a number that is not the place's, auditIn keeps the entries on this
+      // computer; a repo open on the place then goes with them all the same, so that the place, open here, is not opened
+      // a second time (auditIn opens no folder when the repo passed is another library's).
+      const there = [opts.destRepo, opts.remainingRepo].filter((r) => r !== undefined && resolve(repoLibrary(r).root) === resolve(rec.newRoot));
+      const repo = at.libraryId === rec.libraryId ? opts.destRepo : (there.find((r) => repoLibrary(r!).id === at.libraryId) ?? there[0]);
+      // An entry that cannot be written at once under another number than the move's own waits with the warning it had
+      // before entries were addressed by the place's present number: the same words in the same case.
+      const saidAs = at.libraryId === rec.libraryId ? undefined : (err: unknown, refused: boolean) => (opts.destRepo !== undefined ? new Error(NOT_THIS_REPO) : refused ? new Error(OTHER_LIBRARY) : err);
+      await auditIn(rec.newRoot, deps, { repo, tz, actor }, at.projectIds, "library.old-copy-deleted", details, into, { expectId: at.libraryId, ...(saidAs ? { saidAs } : {}) });
+    }
+  };
   /**
    * FR-1188 (5): a deletion that is stopped after it removed a file writes its entry all the same, with what this run
    * removed, and then ends with the error that stopped it, unchanged: a failure of the entry never takes its place (the
@@ -2251,7 +2295,10 @@ export async function deleteOldCopy(
         kept.push(rel);
         return;
       }
-      if (!st.isFile() || (await sha256File(p)) !== hash) {
+      // FR-1208 (3): the Finder's own file of the move's list, a plain file now, is taken for what the move verified
+      // whatever it holds (macOS rewrites it whenever its folder is opened), as the finishing of a move takes it
+      // (FR-1143). It is read all the same: one that cannot be read stops the deletion as any other file does.
+      if (!st.isFile() || ((await sha256File(p)) !== hash && !finderOwn(rel))) {
         kept.push(rel);
         return;
       }
