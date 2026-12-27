@@ -130,6 +130,8 @@ export const DAMAGES = {
   "where the block stands, past the end": (b: Buffer, _gps: number, main: number) => b.writeUInt32LE(0xffffff, entryAt(b, main, 0x8825) + 8),
   "where the block stands, at another one": (b: Buffer, _gps: number, main: number) => b.writeUInt32LE(main, entryAt(b, main, 0x8825) + 8),
   "the kind of the entry that names the block": (b: Buffer, _gps: number, main: number) => b.writeUInt16LE(2, entryAt(b, main, 0x8825) + 2),
+  "the count of the entry that names the block, a small one": (b: Buffer, _gps: number, main: number) => b.writeUInt32LE(2, entryAt(b, main, 0x8825) + 4),
+  "the count of the entry that names the block, a larger one": (b: Buffer, _gps: number, main: number) => b.writeUInt32LE(60, entryAt(b, main, 0x8825) + 4),
 } satisfies Record<string, (photo: Buffer, gps: number, main: number) => void>;
 
 /** A photo of `placePhoto` with its place block damaged in one way. */

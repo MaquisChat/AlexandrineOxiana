@@ -281,12 +281,25 @@ describe("files read by the real tool", () => {
       ["the block named a second time", ["GPS pointer references previous GPS directory"], NO_PLACE],
       ["a block of a size that cannot be", ["Illegal GPS directory size (20 entries)"], UNREAD],
       ["a value that cannot be reached", ["Invalid offset for GPS entry 2"], UNREAD],
+      ["a damaged block that the tool calls a minor matter", ["[minor] Bad GPS directory"], UNREAD],
     ])("%s", async (_name, warnings, expected) => {
       setExifReaderForTests(async () => ({ Make: "Canon", errors: [], warnings }));
       try {
         expect(said((await extractMetadata(join(tmp, "gone.tif"), "image/tiff")).media!)).toEqual(expected);
       } finally {
         setExifReaderForTests(undefined);
+      }
+    });
+
+    it("the warnings are read again without the points of a film's track: on a long film that takes minutes", async () => {
+      const spy = vi.spyOn(ExifTool.prototype, "readRaw");
+      try {
+        expect(said(await readBytes("other fault, how it is read", photoWithOtherFault(placePhoto())))).toEqual(NO_PLACE);
+        const asked = spy.mock.calls.map((args) => JSON.stringify(args)).filter((args) => args.includes('"-Warning"'));
+        expect(asked).toHaveLength(1);
+        expect(asked[0]).not.toContain('"-ee"');
+      } finally {
+        spy.mockRestore();
       }
     });
 
@@ -325,6 +338,41 @@ describe("files read by the real tool", () => {
       expect(media.gps).toBeUndefined();
     });
 
+    // Of a file whose own place is 0/0 the tool's wrapper takes every GPS tag away, the destination too.
+    describe.each<[string, PlaceBlock]>([
+      ["nothing, south west", { lat: NOTHING, latRef: "S", lon: NOTHING, lonRef: "W" }],
+      ["0 and 0", { lat: ZERO, latRef: "N", lon: ZERO, lonRef: "E" }],
+      ["0 and 0, no references", { lat: ZERO, lon: ZERO }],
+    ])("beside an own place of %s", (own, block) => {
+      it.each<[string, PlaceBlock, object]>([
+        ["a good one", dest("N", "E"), LOCATED],
+        ["on the equator", dest("N", "E", ZERO), LOCATED],
+        ["half readable", dest("N", "E", HALF_LAT, HALF_LON), UNREAD],
+        ["half readable, south west", dest("S", "W", HALF_LAT, HALF_LON), UNREAD],
+        ["all parts 0/0, south west", dest("S", "W", NOTHING, NOTHING), NO_PLACE],
+        ["0 and 0", dest("N", "E", ZERO, ZERO), NO_PLACE],
+      ])("%s", async (name, place, expected) => {
+        const path = join(tmp, `dest-dropped-${`${own} ${name}`.replace(/\W+/gu, "-")}`);
+        const photo = placePhoto({ ...block, ...place });
+        await writeFile(`${path}.tif`, photo);
+        await writeFile(`${path}.jpg`, asJpeg(photo));
+        for (const [file, mime] of [[`${path}.tif`, "image/tiff"], [`${path}.jpg`, "image/jpeg"]] as const) {
+          const media = (await extractMetadata(file, mime)).media!;
+          expect(said(media)).toEqual(expected);
+          expect(media.gps).toBeUndefined();
+        }
+      });
+    });
+
+    it.each<[string, string, string, object]>([
+      ["a good one", "51,25.4903N", "0,40.4137W", LOCATED],
+      ["digits beside undef", "51 25.4903 undef", "", UNREAD],
+      ["both empty", "", "", NO_PLACE],
+    ])("in XMP, beside an own place of 0 and 0: %s", async (name, lat, lon, expected) => {
+      const written = ` exif:GPSLatitude="0,0N" exif:GPSLongitude="0,0E" exif:GPSDestLatitude="${lat}" exif:GPSDestLongitude="${lon}"/>`;
+      expect(said(await read(`dest dropped xmp ${name}`, { xmp: { lat: "", lon: "", written } }))).toEqual(expected);
+    });
+
     it("beside a good place nothing changes", async () => {
       const own = { lat: GOOD_LAT, latRef: "N", lon: GOOD_LON, lonRef: "E" } as const;
       expect(await read("own and dest", { ...own, ...dest("S", "W", HALF_LAT) })).toEqual(await read("own alone", own));
@@ -361,6 +409,8 @@ describe("files read by the real tool", () => {
     it.each<[string, Parameters<typeof placeFilm>[1]]>([
       ["in its position", { keys: "+00.0000-074.0445/" }],
       ["in a loci box, which the tool gives only through its own values", { loci: [0, -74.0445] }],
+      ["in its position, beside a track of points", { keys: "+00.0000-074.0445/", track: [POINT, POINT] }],
+      ["in the other position, beside a track of points", { userData: "+00.0000-074.0445/", track: [POINT, POINT] }],
     ])("a film on the equator, %s, stays located", async (name, place) => {
       const path = join(tmp, `equator-${name.replace(/\W+/gu, "-")}.mov`);
       await writeFile(path, placeFilm("mov", place));
@@ -368,6 +418,18 @@ describe("files read by the real tool", () => {
       expect(Math.abs(media!.gps!.lat)).toBe(0);
       expect(media!.gps!.lon).toBeCloseTo(-74.0445, 3);
       expect(said(media!, "video/quicktime")).toEqual(LOCATED);
+    });
+
+    it("the file cannot be looked at again: the 0 is not taken for a place", async () => {
+      setExifReaderForTests(async () => ({ Make: "Canon", errors: [], GPSLatitude: 51.5, GPSLongitude: 0 }));
+      try {
+        const media = (await extractMetadata(join(tmp, "gone.tif"), "image/tiff")).media!;
+        expect(media.gps).toBeUndefined();
+        expect(said(media)).toEqual(UNREAD);
+        expect(media.device).toBe("Canon");
+      } finally {
+        setExifReaderForTests(undefined);
+      }
     });
   });
 
