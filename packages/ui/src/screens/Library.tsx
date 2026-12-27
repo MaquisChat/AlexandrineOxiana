@@ -625,7 +625,8 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, lea
           if (e.type === "job.progress" && e.data && typeof e.data === "object") {
             const d = e.data as { kind?: string; jobId?: string; done?: number; total?: number; finished?: boolean; job?: { privateCopy?: unknown } };
             if (typeof d.done !== "number" || typeof d.total !== "number") continue;
-            if (d.kind === "page-text") continue; // Only the selected project follows this job, through the feed.
+            // Only the selected project follows a saved-pages job, through the feed. Earlier comments have no line either.
+            if (d.kind === "page-text" || d.kind === "comment-text") continue;
             // A project recheck shows its own progress by its button (announced at start and end only, R113).
             if (d.kind === "recheck") recheckEvent.current(e.data);
             else if (d.kind === "index") {

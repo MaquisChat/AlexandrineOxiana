@@ -1326,6 +1326,19 @@ export class ServiceState {
   }
 
   /**
+   * Whether the words the index holds can be taken for what the library holds: it is open, not being rebuilt (nor
+   * checked after an open, nor left by a rebuild that failed), waits for no rebuild, and no unlocked project is being loaded into it.
+   */
+  indexSettled(s: Session): boolean {
+    const index = s.index;
+    if (this.session !== s || !index || !index.isOpen) return false;
+    // A failed rebuild's index can hold only part of the library.
+    if (s.stampHold.on || s.indexRebuild || s.indexStatus !== undefined) return false;
+    if (s.indexFollowUp || this.indexMarked(index)) return false;
+    return index.waitForLoaders() === undefined;
+  }
+
+  /**
    * FR-898: rebuilds the index of `s` once more when no index write has begun for a quiet time, counted anew whenever one
    * did. One wait per session; it is not registered work (nothing waits for it), only the rebuild itself is. `stopped`: a
    * move stopped the rebuild; it is then made up for whatever the mark says, since between two passes the mark is away.

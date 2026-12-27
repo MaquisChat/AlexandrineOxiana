@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { join, posix } from "node:path";
-import { SourceFile, type Asset } from "@ao/core";
+import { SourceFile, type Asset, type Source } from "@ao/core";
 import { CHUNK_SIZE, HEADER_LEN, TAG_LEN } from "../crypto/format.js";
 import { abandonable } from "../fs/source-stop.js";
 import { absPath, decryptBytes } from "../repo/io.js";
@@ -78,6 +78,8 @@ export function parseSavedComments(raw: unknown): SavedComment[] {
 
 // Bound each file before allocation. Dense JSON can cost far more than its byte size in objects.
 const MAX_BYTES = 8 * 1024 * 1024;
+/** The largest comments file any reader takes. */
+export const COMMENTS_MAX_BYTES = MAX_BYTES;
 function decode(bytes: Buffer, limit: number): unknown {
   const json = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   let quoted = false, depth = 0, tokens = 0;
@@ -166,7 +168,8 @@ async function readLocal({ root, key, signal }: CommentLocation, rel: string, ch
   });
 }
 
-function newest(assets: Asset[]) {
+/** The one comments original a reader takes. Throws when two share a capture time or a time cannot be read. */
+export function newestComments(assets: Asset[]) {
   let best: Asset | undefined, latest = "", tied = false;
   for (const asset of assets) {
     if (asset.status === "destroyed" || asset.role !== "original" || asset.kind !== "platform-comments") continue;
@@ -182,6 +185,29 @@ function newest(assets: Asset[]) {
   }
   if (tied) throw Error();
   return best;
+}
+
+/** The newest comments original is a stored file of this source's own folder, named once and matching its recorded hash. */
+function storedComments(source: Source, assets: Asset[], asset: Asset, encrypted: boolean): boolean {
+  return !asset.linked && asset.encrypted === encrypted && asset.sourceId === source.id &&
+    posix.dirname(asset.path) === source.folder + "/original" && source.provenance.fileHashes[asset.id] === asset.sha256 &&
+    !assets.some((a) => a !== asset && (a.id === asset.id || a.path === asset.path));
+}
+
+/**
+ * The comments original an explicit opt-in may mark for search: the newest one, under the conditions the index reader
+ * sets for a marked one, from the video downloader. A picture post's tool records the same capture method, so the tool's
+ * name decides. Undefined when there is none. Throws when the newest cannot be told (`newestComments`).
+ */
+export function markableComments({ source, assets }: Pick<SourceFile, "source" | "assets">, projectId: string, encrypted: boolean): Asset | undefined {
+  const asset = newestComments(assets);
+  if (!asset || !storedComments(source, assets, asset, encrypted) || !videoDownloaderOwn(source, projectId)) return;
+  return asset;
+}
+
+/** The source is this project's own (its first project) and was captured by the video downloader. */
+export function videoDownloaderOwn(source: Source, projectId: string): boolean {
+  return source.projectIds[0] === projectId && source.provenance.captureMethod === "downloader" && source.provenance.tool?.name === "yt-dlp";
 }
 
 // A later disclosure check retains only the stamps, paths and original lifetime, never decrypted data.
@@ -221,15 +247,13 @@ async function readOriginal<T>(location: CommentLocation, parse: (rows: unknown[
   check();
   const { source, assets } = SourceFile.parse(record.data);
   if (source.id !== sourceId || source.folder !== folder || !source.projectIds.includes(projectId)) throw Error();
-  const asset = newest(assets);
+  const asset = newestComments(assets);
   if (!asset) return;
-  if (asset.linked || asset.encrypted !== encrypted || asset.sourceId !== sourceId ||
-      posix.dirname(asset.path) !== folder + "/original" || source.provenance.fileHashes[asset.id] !== asset.sha256 ||
-      assets.some((a) => a !== asset && (a.id === asset.id || a.path === asset.path))) throw Error();
+  if (!storedComments(source, assets, asset, encrypted)) throw Error();
   // Search requires both the index input and the current record to approve the same
   // newest original. Selecting before checking the marker prevents an older fallback.
   if (indexInput) {
-    const expected = newest(indexInput.assets);
+    const expected = newestComments(indexInput.assets);
     if (!asset.commentsSearchable || !expected?.commentsSearchable ||
         expected.id !== asset.id || expected.sha256 !== asset.sha256 || expected.path !== asset.path ||
         indexInput.source.folder !== folder || indexInput.source.projectIds[0] !== projectId ||
@@ -242,21 +266,34 @@ async function readOriginal<T>(location: CommentLocation, parse: (rows: unknown[
   // A changed record could now name a different newest original. Refuse stale results.
   const stillCurrent = recheckOriginal(signal, check, location.root, record.path, record.seen, asset.path, file.seen);
   if (!(await stillCurrent())) throw Error();
-  return { assetId: asset.id, capturedAt: asset.metadata!.capturedAt!, comments, identifiable: source.provenance.identifiable, stillCurrent };
+  return {
+    shown: { assetId: asset.id, capturedAt: asset.metadata!.capturedAt!, comments, identifiable: source.provenance.identifiable, stillCurrent },
+    asset, seen: file.seen,
+  };
 }
 
-export function readCommentOriginal(location: CommentLocation) {
-  return readOriginal(location, parseSavedComments);
+export async function readCommentOriginal(location: CommentLocation) {
+  return (await readOriginal(location, parseSavedComments))?.shown;
+}
+
+function textOf(rows: unknown[]): string {
+  const texts: string[] = [];
+  for (const row of rows) {
+    if (row && typeof row === "object" && "text" in row && typeof row.text === "string") texts.push(row.text);
+  }
+  return texts.join("\n");
 }
 
 /** Only the text fields. The index applies its byte budget across the thread, independently of display clipping. */
 export async function readCommentText(location: CommentLocation, indexInput: SourceFile) {
-  const original = await readOriginal(location, (rows) => {
-    const texts: string[] = [];
-    for (const row of rows) {
-      if (row && typeof row === "object" && "text" in row && typeof row.text === "string") texts.push(row.text);
-    }
-    return texts.join("\n");
-  }, indexInput);
-  return original?.comments;
+  return (await readOriginal(location, textOf, indexInput))?.shown.comments;
+}
+
+/**
+ * For the change that marks an earlier original: the same verified read as the display, whatever the marker says.
+ * Gives the record's entry, the file's stamps from this very read, and whether the index would get any text of it.
+ */
+export async function readCommentsToMark(location: CommentLocation) {
+  const original = await readOriginal(location, textOf);
+  return original && { asset: original.asset, seen: original.seen, hasText: original.shown.comments.length > 0 };
 }

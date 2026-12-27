@@ -78,12 +78,16 @@ import {
   getSource,
   getSourceRecord,
   getSourceRecordWithAssets,
+  commentsEntryToMark,
   hideAssetRow,
   listSourceIds,
+  markCommentsSearchable,
+  reindexMarkedComments,
   relinkLinkedAsset as relinkLinkedAssetIn,
   showAssetRows,
   sourceRecordStamp,
   updateSource,
+  type CheckedComments,
   type CreateInTx,
   type CreateSourceOptions,
   type NewSourceInput,
@@ -330,6 +334,13 @@ export class Repo {
   }
   updateSource(projectId: string, id: string, patch: SourcePatch): Promise<SourceFile> {
     return updateSource(this.core, projectId, id, patch);
+  }
+  /**
+   * Explicit opt-in for one video saved earlier: marks its newest comments original as searchable (one governed,
+   * audited change; the file is not rewritten). `checked` is what a verified read of that file saw.
+   */
+  markCommentsSearchable(projectId: string, sourceId: string, checked: CheckedComments): Promise<"marked" | "already" | "gone" | "unreadable"> {
+    return markCommentsSearchable(this.core, projectId, sourceId, checked);
   }
   /** FR-846 B: hides a destroyed file's line from its source's list (one governed, audited change; the record stays). */
   hideAssetRow(projectId: string, sourceId: string, assetId: string): Promise<SourceFile> {
@@ -2330,6 +2341,16 @@ export function pageFolders(repo: Repo, projectId: string, id: string) {
   const st = cores.get(repo)!.state(projectId);
   const folder = st.sources.get(id);
   return folder ? { folder, project: st.rel } : undefined;
+}
+
+/** Package-internal. The comments original an opt-in would mark, by the record as it is now (no write). */
+export function commentsToMarkOf(repo: Repo, projectId: string, id: string) {
+  return commentsEntryToMark(cores.get(repo)!, projectId, id);
+}
+
+/** Package-internal. The index reads an already marked record again, in a turn of its own (no change, no audit entry). */
+export function rereadMarkedComments(repo: Repo, projectId: string, id: string, signal: AbortSignal) {
+  return reindexMarkedComments(cores.get(repo)!, projectId, id, signal);
 }
 
 /** Package-internal. A page's text and the details declared by that same original. */

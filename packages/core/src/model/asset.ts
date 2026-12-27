@@ -67,7 +67,10 @@ export const Asset = z
    * still sees the destroyed file. Set and cleared by governed changes of the record (`asset.hide-row`, `asset.show-row`).
    */
   hiddenFromListAt: Timestamp.optional(),
-  /** Explicitly captured for search. Absent on older originals, including after restore. */
+  /**
+   * Explicitly captured for search. Absent on older originals, including after restore, until the researcher's explicit
+   * opt-in sets it by a governed change of the record (`asset.comments-searchable`).
+   */
   commentsSearchable: z.literal(true).optional(),
   metadata: z
     .object({

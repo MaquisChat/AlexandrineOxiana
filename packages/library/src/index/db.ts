@@ -655,6 +655,16 @@ function clearSourceText(db: IndexDb, S: Store, id: string): void {
   clearChunks(db, S.commentFts, S.commentChunks, id);
 }
 
+/**
+ * Whether the index holds comment text of this source, in the persistent tables or in an unlocked project's memory
+ * tables (the pair the writer fills, `putChunks`). Read only. A locked project's memory rows are purged: false.
+ */
+export function commentsIndexed(db: IndexDb, sourceId: string): boolean {
+  return [MAIN, TEMP].some((S) => db.prepare(
+    `SELECT 1 FROM ${S.commentChunks} c JOIN ${S.commentFts} t ON t.rowid = c.fts_rowid WHERE c.source_id = ? LIMIT 1`,
+  ).get(sourceId) !== undefined);
+}
+
 export interface IndexSourceOptions {
   /** Eligible comment bodies only, in capture order. Omission clears any stale comments. */
   commentText?: string;

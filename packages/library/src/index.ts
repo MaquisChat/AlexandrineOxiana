@@ -423,7 +423,8 @@ export { fetchPage, PageFetchEnded, type FetchedPage, type FetchEnd, type PageNo
 export { capturePastedPage, NoPagePartsError, PagePlatformError, type PastedPageResult } from "./capture/page-capture.js";
 export { TrialError, runTrial } from "./capture/page-fetch/browser.js";
 export { disposePageText, pageTextIdle } from "./capture/page-text.js";
-export { addPageText, pagesWithoutText, type BackfillOne } from "./capture/page-text-backfill.js";
+export { addPageText, pagesWithoutText, recordReads, type BackfillOne, type RecordReads } from "./capture/page-text-backfill.js";
+export { earlierComments, makeCommentsSearchable, type CommentsBackfillOne, type EarlierComments } from "./capture/comment-backfill.js";
 export { parseSavedComments, readSavedComments, COMMENT_MAX_CHARS, COMMENTS_MAX_SHOWN, type SavedComment } from "./capture/saved-comments.js";
 export type { BrowserCaptureInput, BrowserCaptureResult, ExtractedPage } from "./capture/browser-capture.js";
 export { startMediaWorker } from "./media-worker.js";
