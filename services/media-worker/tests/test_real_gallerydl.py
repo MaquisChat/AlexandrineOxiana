@@ -147,7 +147,7 @@ PAGE = rf"GET {IG}/{re.escape(PAINTER)}/$"
 def instagram_world(**changes):
     posts = {
         SINGLE: {"owner": PAINTER, "date": "2026-11-20", "caption": "One made-up picture #made", "media": ["picture"], "place": "Invented Hall", "tagged": [FRIEND], "coauthors": [FRIEND]},
-        CAROUSEL: {"owner": PAINTER, "date": "2026-11-21", "caption": "Three made-up pictures #made", "media": ["picture"] * 3, "place": "Invented Hall", "tagged": [FRIEND], "coauthors": [FRIEND]},
+        CAROUSEL: {"owner": PAINTER, "date": "2026-11-21", "caption": "Three made-up pictures #made #also #made", "media": ["picture"] * 3, "place": "Invented Hall", "tagged": [FRIEND], "coauthors": [FRIEND]},
         FILM: {"owner": PAINTER, "date": "2026-11-22", "caption": "A made-up film", "media": ["film"]},
         **{code: {"owner": PAINTER, "date": f"2026-11-{28 - n:02}", "caption": f"Made-up post {n}", "media": ["picture"] * (2 if n == 4 else 1)} for n, code in enumerate(LISTED)},
     }
@@ -200,8 +200,8 @@ def read_lines(said):
 
 
 class Ran:
-    def __init__(self, job, said, exit_code, asked):
-        self.job, self.said, self.exit, self.asked = job, said, exit_code, asked
+    def __init__(self, job, said, exit_code, asked, args):
+        self.job, self.said, self.exit, self.asked, self.args = job, said, exit_code, asked, args  # `args`: what the worker started the tool with
         meta = job["result"]["meta"] if job["status"] == "done" else {}
         self.details = [json.loads(Path(f).read_text(encoding="utf-8")) for f in meta.get("infoJson", [])]
         self.files = collections.Counter(Path(f).suffix for f in meta.get("files", []))
@@ -226,9 +226,10 @@ def ig(tool, worker, tmp_path, monkeypatch):
         monkeypatch.setenv(name, str(tmp_path / name))
 
     def keeping(program, n):
-        """`program`, and what it wrote as errors and how it ended are kept beside the job."""
+        """`program`, and what it was started with, what it wrote as errors and how it ended are kept beside the job."""
         script, said = tmp_path / f"keeping{n}", tmp_path / f"said{n}"
         script.write_text(f'#!/bin/sh\ncase " $* " in *" --version "*) exec {shlex.quote(str(program))} "$@";; esac\n'
+                          f'printf "%s\\n" "$@" >{shlex.quote(str(said))}.args\n'
                           f'{shlex.quote(str(program))} "$@" 2>{shlex.quote(str(said))}\nend=$?\ncat {shlex.quote(str(said))} >&2\necho $end >{shlex.quote(str(said))}.end\nexit $end\n')
         script.chmod(0o755)
         return script, said
@@ -253,7 +254,7 @@ def ig(tool, worker, tmp_path, monkeypatch):
             assert [a for a in asked if a["status"] == "unanswered"] == []  # the world answers everything the tool asks
             again = [a for a, n in collections.Counter(json.dumps(a, sort_keys=True) for a in asked).items() if n > 1]
             assert repeats or again == []
-        return Ran(job, said.read_text(encoding="utf-8"), int(Path(f"{said}.end").read_text()), asked)
+        return Ran(job, said.read_text(encoding="utf-8"), int(Path(f"{said}.end").read_text()), asked, Path(f"{said}.args").read_text(encoding="utf-8").splitlines())
 
     run.times, run.home = 0, tmp_path
     return run
@@ -263,6 +264,12 @@ def same(real, stand_in):
     """The worker makes the same of the stand-in's run, and the stand-in writes no detail that the real tool does not."""
     assert stand_in.outcome == real.outcome
     assert sorted(stand_in.keys - real.keys) == []
+
+
+def tags_as_the_tool_writes_them(ran):
+    """The tool's own rule (extractor/instagram.py): every "#word" of the text, each once, sorted. More than one, so that the order shows."""
+    for d in ran.details:
+        assert d["tags"] == sorted(set(re.findall(r"#\w+", d["description"]))) and len(d["tags"]) > 1, d["tags"]
 
 
 def fetched(ran):
@@ -283,6 +290,7 @@ def test_one_picture_of_instagram_comes_with_the_details_the_library_reads(ig):
     assert (d["description"], d["tags"], d["location_name"], d["location_slug"]) == ("One made-up picture #made", ["#made"], "Invented Hall", "invented-hall")
     friend = {"id": "9100000002", "username": FRIEND, "full_name": "Invented Friend"}
     assert (d["tagged_users"], d["coauthors"], d["pinned"], d["video_url"]) == ([friend], [friend], [], None)
+    assert real.args[real.args.index("--sleep") + 1] == "3-8"  # a wait before every file; a list has none (below)
     assert [(a["method"], a["url"].split("?")[0], a["signedIn"]) for a in real.asked] == [
         ("GET", f"{IG}/api/v1/media/3469576937568423221/info/", False), ("GET", "https://scontent.cdninstagram.invalid/pic3469576937568423221_n.jpg", False)]
     same(real, ig(f"{IG}/p/{SINGLE}/", stand_in="ok", feed={PAINTER: [SINGLE]}))
@@ -296,6 +304,9 @@ def test_the_stand_in_s_own_post_has_no_detail_that_the_real_tool_does_not_write
     assert {(d["sidecar_shortcode"], d["post_shortcode"], d["count"]) for d in real.details} == {(CAROUSEL, CAROUSEL, 3)}
     same(real, mine)
     assert set(fixture) <= mine.keys
+    tags_as_the_tool_writes_them(real)
+    assert [d["tags"] for d in real.details] == [["#also", "#made"]] * 3  # "#made #also #made" in the text
+    tags_as_the_tool_writes_them(mine)  # nothing else holds the fixture's tags to the tool's form
 
 
 def test_a_picture_without_an_address_makes_the_post_partial_with_its_own_code(ig):
@@ -356,6 +367,15 @@ def test_a_slow_down_at_a_post_is_waited_for_four_times_without_waiting(ig):
     same(real, ig(f"{IG}/p/{SINGLE}/", stand_in="ratelimit", feed={PAINTER: [SINGLE]}, profile={"rateLimitAfter": 0}))
 
 
+def test_a_slow_down_that_ends_lets_the_post_through(ig):
+    """Instagram says 429 once: the tool waits (not slept here), asks again, and the post is saved whole."""
+    real = ig(f"{IG}/p/{SINGLE}/", rules=[{"match": INFO, "status": 429, "times": 1}], repeats=True)
+    out = real.outcome
+    assert (out["status"], real.exit, out["partial"], out["errorCode"], out["files"], out["details"]) == ("done", 0, False, None, {".jpg": 1}, 1), real.job
+    assert out["lines"] == ["[instagram][info] Waiting for N minutes until N:N:N (N Too Many Requests)"]
+    assert [a["status"] for a in real.asked] == [429, 200, 200]
+
+
 def test_a_share_link_leads_to_its_post(ig):
     real = ig(f"{IG}/share/p/BAmadeUpLink/")
     assert (real.outcome["status"], real.outcome["files"], {d["post_shortcode"] for d in real.details}) == ("done", {".jpg": 3}, {CAROUSEL}), real.job
@@ -412,6 +432,7 @@ def test_a_profile_s_list_is_read_page_by_page_and_no_file_is_fetched(ig):
     out = real.outcome
     assert (out["status"], real.exit, out["partial"], out["files"], out["details"], out["posts"], out["lines"]) == ("done", 0, False, {}, 15, 14, []), real.job
     assert codes(real) == sorted(LISTED) and fetched(real) == []
+    assert "--sleep" not in real.args and "--no-download" in real.args  # no file is fetched, so no wait is asked for before one
     assert [(a["query"], a["after"]) for a in real.asked if a["query"] and "PostsTab" in a["query"]] == [
         ("PolarisProfilePostsTabContentQuery_connection", None), ("PolarisProfilePostsTabContentQuery_connection", "12")]
     assert not any("/info/" in a["url"] for a in real.asked)  # the list itself carries each post's details

@@ -236,7 +236,7 @@ def instagram_s(request, u):
                 record({**note, "status": "lost"})
                 raise lost(request, rule["lost"])
             status = rule["status"]
-            got = status, "text/html", b"", {"Location": SIGN_IN} if status == 302 else {"Retry-After": "60"} if status == 429 else {}
+            got = status, "text/html", b"", {"Location": SIGN_IN} if status == 302 else {}
             break
     else:
         got = ig_answer(request, u, asked, signed_in)
