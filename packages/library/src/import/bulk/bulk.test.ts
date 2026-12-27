@@ -1243,6 +1243,30 @@ describe("review round 1: undo (R61)", () => {
     expect(existsSync(join(lib.root, ...bAsset.path.split("/")))).toBe(true);
   });
 
+  it("FR-1201: two imports merge an item with the same tag into one source; undoing the first leaves the tag, undoing the second takes it off", async () => {
+    const p = await project();
+    const DOI = "10.5555/fr1201.merge";
+    const s = await repo.createSource(p.id, plainDraft("Same work", { identifiers: { doi: DOI } }), [], { provenance: plainProvenance() });
+    const tagged = (key: string): ImportSourceAdapter => ({
+      kind: "csl-json",
+      location: `synthetic-${key}`,
+      async *scan(): AsyncGenerator<ScanItem> {
+        yield { key, files: [], tags: ["x"], referenceMetadata: { type: "article-journal", title: { variants: [{ lang: "en", kind: "original", value: "Same work" }] }, identifiers: { doi: DOI } } };
+      },
+    });
+    const a = await run(p, tagged("a"));
+    const b = await run(p, tagged("b"));
+    expect([a.result.counts.merged, b.result.counts.merged]).toEqual([1, 1]);
+    const [x] = (await projectCollectionsAndTags(repo, p.id)).tags;
+    expect(x!.name).toBe("x");
+    expect((await repo.getSource(p.id, s.source.id)).source.tagIds).toEqual([x!.id]);
+
+    await bulk.undoBatch(p.id, a.handle.batchId);
+    expect((await repo.getSource(p.id, s.source.id)).source.tagIds).toEqual([x!.id]);
+    await bulk.undoBatch(p.id, b.handle.batchId);
+    expect((await repo.getSource(p.id, s.source.id)).source.tagIds).toEqual([]);
+  });
+
   it("undo after a review merge removes the files the decision copied in", async () => {
     const p = await project();
     const { handle: h } = await run(p, folderAdapter(folder));

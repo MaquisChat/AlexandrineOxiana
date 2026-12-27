@@ -451,6 +451,9 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
   const reverted: UndoResult["reverted"] = { merged: 0, updated: 0, unmarked: 0, remarked: 0 };
   for (const e of [...journal].reverse()) {
     if (!e.mergedInto || !e.merge) continue;
+    // FR-1201: a line that only notes what an update found on the source brought nothing to it.
+    const noteOnly = e.outcome === "unchanged" && !e.snapshot;
+    if (noteOnly && !hasSource(repo, projectId, e.mergedInto)) continue; // merged into another since: nothing of this line went along
     if (!hasSource(repo, projectId, e.mergedInto)) {
       // FR-1169: merged into another source since. Which of that one's parts were this merge's cannot be told, so it is
       // left as it is, and said; undoing the import of the merge that took them there takes them away.
@@ -466,6 +469,11 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
       if (deleted) continue;
       kept.push({ kind: "field", id: "", sourceId: at, reason: "changed after the import; kept" });
       continue;
+    }
+    if (noteOnly) {
+      // Nothing an undone import left for it, to take off or to leave for a later one: no change is opened.
+      const shared = shareOut(e.merge, batchId, await others(e.mergedInto));
+      if (!shared.left && Object.values(partsAdded(shared.rec)).every((ids) => ids.length === 0)) continue;
     }
     const cur = await repo.getSource(projectId, e.mergedInto);
     const p = cur.source.provenance;

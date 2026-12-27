@@ -149,7 +149,7 @@ import {
   type ShownState,
 } from "./batch.js";
 import { BatchDedupe, type DedupeProject } from "./dedupe.js";
-import { applyMerge, missingFields, type MarkRecord, type MergeRecord } from "./merge.js";
+import { applyMerge, missingFields, type MarkRecord, type MergeRecord, type SharedParts } from "./merge.js";
 import { OUTSIDE_NOTE, OUTSIDE_REASON, OutsidePolicy, approvalHashes } from "./outside.js";
 import { IN_LIBRARY_TEXT } from "@ao/shared";
 import { folderId, importOverlapsLibrary, insideFolder, insideLibrary, libraryRealRoot, onFolderPath, realOrNearest, within } from "../../fs/inside-library.js";
@@ -2097,6 +2097,41 @@ class Run {
     if (notes.length) this.fileNotes.set(item.key, [...(this.fileNotes.get(item.key) ?? []), ...notes]);
   }
 
+  /**
+   * FR-1201 (the ruling under FR-1011: each merge records what it found already there): the item's tags the source has,
+   * and, with `memberships`, the collections the item is in at its origin now that the batch's structure maps and the
+   * source is in. Ids only. Undefined when there is none. It only looks up (in the run's own list, loaded by the
+   * caller): a tag or a collection not found here (renamed or deleted here) is left out, and nothing is created. What
+   * the source has decides, so a tag deleted while the run goes is never noted.
+   */
+  private foundOn(cur: SourceFile, item: ScanItem, memberships: boolean): SharedParts | undefined {
+    const known = this.projectTags;
+    if (!known) return undefined;
+    const mode = this.rec.options.structure;
+    const paths = memberships && mode !== "none" ? itemPaths(item) : [];
+    const names = [...(item.tags ?? []), ...(mode === "tags" ? paths.flat() : [])];
+    const tagIds = new Set<string>();
+    for (const name of names) {
+      const t = known.tags.find((x) => x.name.toLowerCase() === name.toLowerCase());
+      if (t && cur.source.tagIds.includes(t.id)) tagIds.add(t.id);
+    }
+    const collectionIds = new Set<string>();
+    if (mode === "collections") {
+      for (const path of paths) {
+        let parent: string | undefined;
+        let c: { id: string } | undefined;
+        for (const seg of path) {
+          c = known.collections.find((x) => x.name === seg && x.parentId === parent);
+          if (!c) break;
+          parent = c.id;
+        }
+        if (c && cur.source.collectionIds.includes(c.id)) collectionIds.add(c.id);
+      }
+    }
+    if (!tagIds.size && !collectionIds.size) return undefined;
+    return { assetIds: [], annotationIds: [], deletedKeys: [], participantIds: [], sessionIds: [], tagIds: [...tagIds], jobIds: [], reviewIds: [], collectionIds: [...collectionIds] };
+  }
+
   private async structure(folderPath: string[]): Promise<{ collectionIds: string[]; tagIds: string[] }> {
     const mode = this.rec.options.structure;
     if (mode === "none" || folderPath.length === 0) return { collectionIds: [], tagIds: [] };
@@ -2656,7 +2691,9 @@ class Run {
       dropped = ann.dropped;
       deletedHere = ann.deletedHere;
       const next = this.withPendingProxies(item.key, ann.added.length ? { ...merged.next, annotations: [...merged.next.annotations, ...ann.added] } : merged.next, this.pendingForAdded(plan, newInputs, prep.shaOf, added, rule.mode()), rule.mode(), unread);
-      return { next, record: ann.added.length ? { ...merged.record, addedAnnotationIds: ann.added.map((a) => a.id) } : merged.record, outcome: "merged" };
+      // FR-1201: the item's tags the source had already (this merge maps no memberships).
+      const found = this.foundOn(cur, item, false);
+      return { next, record: { ...merged.record, ...(ann.added.length ? { addedAnnotationIds: ann.added.map((a) => a.id) } : {}), ...(found ? { found } : {}) }, outcome: "merged" };
     }, () => ({ ...(dropped ? { annotationsDropped: dropped } : {}), ...(deletedHere ? { annotationsDeletedHere: deletedHere } : {}) }), rule.hook);
     // FR-837 (R906 1): the item's own files in the batch's work folder (an unpacked archive entry) go once the merge is stored.
     await this.dropStored(v.inputs);
@@ -2758,7 +2795,12 @@ class Run {
     if (!anything && !preAnn.backfilled.length && !marked) {
       // FR-837 (R910 1): nothing to change, so nothing is stored; the item's downloads (copies of files the source holds) go as well.
       await this.dropStored(inputs);
-      return this.queue({ key: item.key, outcome: "unchanged", sourceId, ...(kept.length ? { merge: emptyRecord(kept) } : {}), ...(preAnn.dropped ? { annotationsDropped: preAnn.dropped } : {}), ...(preAnn.deletedHere ? { annotationsDeletedHere: preAnn.deletedHere } : {}) }, target.assets);
+      // FR-1201: this import read the item's tags and collections at its origin and found them here: noted, so that the
+      // undo of the import that put them here leaves them (`mergedInto`: only such lines are read for it). No change is
+      // open here; the line is written with its group.
+      const found = this.foundOn(target, item, true);
+      const noted: MergeRecord | undefined = found ? { addedAssetIds: [], filled: [], addedEvidence: [], ...(kept.length ? { kept } : {}), found } : kept.length ? emptyRecord(kept) : undefined;
+      return this.queue({ key: item.key, outcome: "unchanged", sourceId, ...(found ? { mergedInto: sourceId } : {}), ...(noted ? { merge: noted } : {}), ...(preAnn.dropped ? { annotationsDropped: preAnn.dropped } : {}), ...(preAnn.deletedHere ? { annotationsDeletedHere: preAnn.deletedHere } : {}) }, target.assets);
     }
     const tagIds = [...(await this.namedTags(item.tags, item.tagColors)), ...structTags];
     // New files may carry a location: location governance applies to them (R57; R74 I1; R83).
@@ -2805,6 +2847,7 @@ class Run {
         dropped = ann.dropped;
         deletedHere = ann.deletedHere;
         const keptAll = [...plan.kept, ...keptLabels(merged.next, ann.kept)];
+        const found = this.foundOn(cur, item, true);
         const record: MergeRecord = {
           ...merged.record,
           ...(ann.added.length ? { addedAnnotationIds: ann.added.map((a) => a.id) } : {}),
@@ -2816,6 +2859,8 @@ class Run {
           ...(conflictRecords.length ? { conflicts: conflictRecords } : {}),
           ...(addedCollectionIds.length ? { addedCollectionIds } : {}),
           ...(clearedKept.length ? { clearedKept } : {}),
+          // FR-1201: what this update relied on and found already there, on the source as the change finds it.
+          ...(found ? { found } : {}),
         };
         const changed =
           plan.filled.length > 0 || added.length > 0 || ann.added.length > 0 || ann.updated.length > 0 || (record.addedTagIds?.length ?? 0) > 0 || extraEvidence.length > 0 || addedCollectionIds.length > 0;
@@ -2936,7 +2981,8 @@ class Run {
           const files = fileCounts(r.next.assets.filter((a) => added.has(a.id)).map((a) => a.linked !== undefined));
           entry = this.withNotes({ key: item.key, outcome: r.outcome, sourceId: targetId, mergedInto: targetId, snapshot: snapshotRel, merge: r.record, ...(files ? { files } : {}), ...extra() }, r.next.assets);
         } else {
-          entry = this.withNotes({ key: item.key, outcome: r.outcome, sourceId: targetId, ...(r.record.kept?.length ? { merge: r.record } : {}), ...extra() }, cur.assets);
+          // FR-1201: a line that only notes what it found names the source it found it on, as a merge's line does.
+          entry = this.withNotes({ key: item.key, outcome: r.outcome, sourceId: targetId, ...(r.record.found ? { mergedInto: targetId } : {}), ...(r.record.kept?.length || r.record.found ? { merge: r.record } : {}), ...extra() }, cur.assets);
         }
         await appendJournal(tx, projectRel, this.rec.dir, [...this.pending.slice(0, flush), entry]);
         return r.next ?? cur;
