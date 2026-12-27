@@ -4,6 +4,7 @@ export {
   findSourceBy,
   getMeta,
   indexProject,
+  commentsIndexed,
   indexSource,
   normalizeDoi,
   normalizeIsbn13,

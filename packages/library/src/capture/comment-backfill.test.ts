@@ -1,0 +1,612 @@
+/**
+ * Decision D (b), ruling R1044 (4): the saved comments of a video saved before the search could read comments become
+ * searchable only by an explicit opt-in. `makeCommentsSearchable` is the engine behind it: a verified read, one
+ * governed and audited change of the video's record (the mark `commentsSearchable`), and the index's own answer.
+ * The comments file is never rewritten, and nothing is written when anything is doubtful.
+ */
+import { copyFile, link, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import type { Asset, Project, SourceFile } from "@ao/core";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { tinyPng } from "../../../../tests/fixtures/generate.mjs";
+import { backupProject, restoreBackup } from "../export/backup.js";
+import { DEID_GOV, PASS, PSEUDO_GOV, auditEvents, makeKit, makeProject, scratchFile, walk, type Kit } from "../export/test-kit.js";
+import { sourceTest, type SourceClock } from "../fs/source-stop.js";
+import { commentsIndexed, createIndexSink, INDEX_FILE, IndexHandle, rebuildIndex, search } from "../index/index.js";
+import * as load from "../index/load.js";
+import { PolicyDeniedError, ProjectLockedError, ReadOnlyLibraryError } from "../repo/errors.js";
+import * as io from "../repo/io.js";
+import { freshComments, pauseBetweenSourceFilesForTests, type SourceInputFile } from "../repo/sources.js";
+import { openTestRepo, seams, SimulatedCrash } from "../repo/testing.js";
+import { destroyRaw } from "../retention.js";
+import { makeCommentsSearchable } from "../index.js";
+import { COMMENTS_READ_MS } from "./comment-backfill.js";
+import { pageTextIdle } from "./page-text.js";
+import { readSavedComments } from "./saved-comments.js";
+
+const PLAIN_GOV = DEID_GOV + "residency:\n  allowed: [device, removable, network]\n";
+const OP = "asset.comments-searchable";
+const first = "2026-10-02T00:00:00Z";
+const second = "2026-10-02T00:00:00.001Z";
+const ROWS = [
+  { text: "Oldword", author: "Nevername", author_id: "Neverid", id: "Neverkey" },
+  { text: "Replyword" }, { text: 34, author: "Neverauthor" },
+];
+const NEVER = ["Nevername", "Neverid", "Neverkey", "Neverauthor"];
+const title = (value: string) => ({ variants: [{ lang: "en", kind: "original" as const, value }] });
+
+let kit: Kit;
+let handle: IndexHandle;
+let sink: ReturnType<typeof createIndexSink>;
+
+async function withIndex() {
+  handle = new IndexHandle(kit.lib.root);
+  sink = createIndexSink(handle, { root: kit.lib.root, keyRing: kit.ring });
+  await kit.reopen({ index: sink });
+}
+beforeEach(async () => {
+  kit = await makeKit("ao-comment-backfill-");
+  await withIndex();
+});
+afterEach(async () => {
+  pauseBetweenSourceFilesForTests(undefined);
+  seams.crashAt = undefined;
+  delete sourceTest.before;
+  delete sourceTest.clock;
+  vi.restoreAllMocks();
+  await pageTextIdle(kit.repo);
+  handle.close();
+  await kit.close();
+});
+
+const hits = (text: string, projectId?: string) => search(handle.db, { text, ...(projectId ? { projectId } : {}) }).items;
+const project = (encrypted = false) => makeProject(kit, encrypted ? PSEUDO_GOV : PLAIN_GOV, encrypted);
+
+async function thread(capturedAt = first, rows: unknown = ROWS, fresh = false): Promise<SourceInputFile> {
+  return {
+    path: await scratchFile(kit, "comments.json", JSON.stringify(rows)),
+    role: "original", handling: "copy", kind: "platform-comments", metadata: { capturedAt },
+    ...(fresh ? { [freshComments]: true as const } : {}),
+  };
+}
+
+/** An Instagram reel as the video downloader saved it before comments were searchable: its comments entry has no mark. */
+async function reel(p: Project, files?: SourceInputFile[], tool = "yt-dlp") {
+  const sf = await kit.repo.createSource(p.id, {
+    projectIds: [p.id], type: "video", title: title("Reeltitleqz"),
+    creators: [], identifiers: { platform: "instagram" }, caseAttributes: {}, availability: { status: "available" },
+    collectionIds: [], tagIds: [], participantIds: [],
+  }, files ?? [await thread()], { provenance: {
+    captureMethod: "downloader", capturedAt: first, tool: { name: tool, version: "1" }, fileHashes: {},
+    legal: { status: "consented", basis: "test" }, identifiable: true,
+  } });
+  expect(kit.repo.indexErrors).toEqual([]);
+  return sf;
+}
+
+const entryOf = (sf: SourceFile): Asset => sf.assets.filter((a) => a.kind === "platform-comments").at(-1)!;
+const fileOf = (sf: SourceFile) => join(kit.lib.root, entryOf(sf).path);
+const recordOf = (p: Project, sf: SourceFile) => join(kit.lib.root, sf.source.folder, p.encryption.enabled ? "source.json.enc" : "source.json");
+const press = (p: Project, sf: SourceFile, stop?: AbortSignal) => makeCommentsSearchable(kit.repo, handle, p.id, sf.source.id, stop);
+const stored = (p: Project, sf: SourceFile) => kit.repo.getSource(p.id, sf.source.id);
+const marked = async (p: Project, sf: SourceFile) => entryOf(await stored(p, sf)).commentsSearchable === true;
+const entries = async (p: Project) => (await auditEvents(kit, p)).filter((e) => e.details?.op === OP);
+const changeLog = async (p: Project) => {
+  const dir = join(kit.lib.root, p.folder, "changes");
+  return Promise.all((await walk(dir)).sort().map((f) => readFile(join(dir, f), "utf8")));
+};
+
+/** What must hold whenever a call wrote nothing: the record as it was, no audit entry, no word in the search. */
+async function untouched(p: Project, sf: SourceFile, audit = 0) {
+  expect(await stored(p, sf)).toEqual(sf);
+  expect(await entries(p)).toHaveLength(audit);
+  expect(hits("Oldword", p.id)).toEqual([]);
+}
+
+/**
+ * Runs `between` after the call's verified read and before its change: the record read that precedes the change (the
+ * second read of the record in a call) answers with the record as it was, and `between` happens before it returns.
+ */
+function afterTheRead(p: Project, sf: SourceFile, between: () => Promise<unknown>) {
+  const record = recordOf(p, sf);
+  const read = io.readMaybe;
+  let seen = 0;
+  vi.spyOn(io, "readMaybe").mockImplementation(async (path, signal) => {
+    if (path !== record || ++seen !== 2) return read(path, signal);
+    const old = await read(path, signal);
+    await between();
+    return old;
+  });
+  return () => seen;
+}
+
+it.each([false, true])("1: one call makes the comment words of an earlier reel searchable, never names or ids; the file stays byte for byte (encrypted %s)", async (encrypted) => {
+  const p = await project(encrypted);
+  const sf = await reel(p);
+  const id = sf.source.id;
+  expect(entryOf(sf).commentsSearchable).toBeUndefined();
+  expect(hits("Oldword")).toEqual([]);
+  const bytes = await readFile(fileOf(sf));
+  const listing = await walk(join(kit.lib.root, sf.source.folder));
+
+  expect(await press(p, sf)).toBe("searchable");
+
+  expect(hits("Oldword Replyword")).toMatchObject([{ id, matchedIn: "comment" }]);
+  for (const word of [...NEVER, "commentsSearchable"]) expect(hits(word), word).toEqual([]);
+  expect(await marked(p, sf)).toBe(true);
+  expect((await readFile(fileOf(sf))).equals(bytes)).toBe(true);
+  expect(await walk(join(kit.lib.root, sf.source.folder))).toEqual(listing);
+  expect(kit.repo.indexErrors).toEqual([]);
+  // Only the mark and the record's last change differ.
+  const after = await stored(p, sf);
+  expect({ ...after, source: { ...after.source, modifiedAt: sf.source.modifiedAt, modifiedBy: sf.source.modifiedBy },
+    assets: after.assets.map(({ commentsSearchable: _m, ...a }) => a) }).toEqual(sf);
+
+  // A second call changes nothing and writes no second audit entry.
+  const log = await changeLog(p);
+  const record = await readFile(recordOf(p, sf));
+  expect(await press(p, sf)).toBe("searchable");
+  expect(await entries(p)).toHaveLength(1);
+  expect(await changeLog(p)).toEqual(log);
+  expect((await readFile(recordOf(p, sf))).equals(record)).toBe(true);
+  expect(hits("Oldword")).toHaveLength(1);
+
+  for (const suffix of ["", "-wal", "-shm"]) {
+    const index = await readFile(join(kit.lib.root, INDEX_FILE + suffix));
+    for (const word of [...NEVER, ...(encrypted ? ["Oldword", "Replyword"] : [])]) expect(index.includes(word), word + suffix).toBe(false);
+  }
+  if (encrypted) {
+    for (const rel of await walk(kit.lib.root)) {
+      const on = await readFile(join(kit.lib.root, rel)).catch(() => undefined);
+      if (on) expect(on.includes("Oldword"), rel).toBe(false);
+    }
+  }
+  expect((await kit.repo.verifyAudit(p.id)).ok).toBe(true);
+});
+
+it.each([false, true])("2: the mark outlives a title edit, a rebuild, a lock and unlock, a restart and a later backup; an earlier backup has none (encrypted %s)", async (encrypted) => {
+  const p = await project(encrypted);
+  const sf = await reel(p);
+  const id = sf.source.id;
+  const earlier = encrypted ? undefined : await backupProject(kit.repo, p.id);
+  expect(await press(p, sf)).toBe("searchable");
+  const found = () => expect(hits("Oldword", p.id)).toMatchObject([{ id, matchedIn: "comment" }]);
+
+  await kit.repo.updateSource(p.id, id, { title: title("Retitledqz") });
+  expect(await marked(p, sf)).toBe(true);
+  found();
+  expect((await rebuildIndex(handle, kit.ring, kit.lib)).errors).toEqual([]);
+  found();
+  if (encrypted) {
+    await kit.repo.lockProject(p.id);
+    expect(hits("Oldword")).toEqual([]);
+    expect(commentsIndexed(handle.db, id)).toBe(false);
+    await kit.repo.unlockProject(p.id, PASS);
+    found();
+  }
+  expect(commentsIndexed(handle.db, id)).toBe(true);
+  handle.close();
+  await withIndex();
+  if (encrypted) {
+    expect(hits("Oldword")).toEqual([]);
+    await kit.repo.unlockProject(p.id, PASS);
+  }
+  expect(await marked(p, sf)).toBe(true);
+  found();
+  expect((await kit.repo.verifyAudit(p.id)).ok).toBe(true);
+
+  if (!earlier) return;
+  const later = await backupProject(kit.repo, p.id);
+  const kept = await restoreBackup(kit.repo, later.path);
+  const [keptId] = kit.repo.listSourceIds(kept.projectId);
+  expect(entryOf(await kit.repo.getSource(kept.projectId, keptId!)).commentsSearchable).toBe(true);
+  expect(hits("Oldword", kept.projectId)).toHaveLength(1);
+  const before = await restoreBackup(kit.repo, earlier.path);
+  const [beforeId] = kit.repo.listSourceIds(before.projectId);
+  expect(entryOf(await kit.repo.getSource(before.projectId, beforeId!)).commentsSearchable).toBeUndefined();
+  expect(hits("Oldword", before.projectId)).toEqual([]);
+  expect((await rebuildIndex(handle, kit.ring, kit.lib)).errors).toEqual([]);
+  expect(hits("Oldword", before.projectId)).toEqual([]);
+  expect(hits("Oldword", kept.projectId)).toHaveLength(1);
+});
+
+it("3: what is no earlier video with saved comments is \"gone\": nothing written, no audit entry", async () => {
+  const p = await project();
+  const other = await project();
+  const events = async () => (await auditEvents(kit, p)).length;
+
+  // A picture post: its tool records the same capture method as the video downloader.
+  const picture = await kit.repo.createSource(p.id, {
+    projectIds: [p.id], type: "social-post", title: title("Photo"), creators: [],
+    identifiers: { platform: "instagram", platformPostId: "C0FAKEPOST1", url: "https://www.instagram.com/p/C0FAKEPOST1/" },
+    caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [],
+  }, [{ path: await scratchFile(kit, "picture.png", tinyPng()), role: "original", handling: "copy" }, await thread()], {
+    provenance: { captureMethod: "downloader", capturedAt: first, tool: { name: "gallery-dl", version: "1" },
+      fileHashes: {}, legal: { status: "consented", basis: "test" }, identifiable: true },
+  });
+  expect(picture.source.provenance.captureMethod).toBe("downloader");
+  expect(entryOf(picture)).toMatchObject({ kind: "platform-comments" });
+
+  const destroyed = await reel(p);
+  await destroyRaw(kit.repo, p.id, [entryOf(destroyed).id], "tester");
+  const linked = await reel(p, [{ ...(await thread()), handling: "link" }]);
+  expect(entryOf(linked).linked).toBeDefined();
+  const bare = await reel(p, [{ path: await scratchFile(kit, "picture.png", tinyPng()), role: "original", handling: "copy" }]);
+  // A video that this project holds, but not as its first project: the index never takes its words.
+  const elsewhere = await reel(p);
+  const record = recordOf(p, elsewhere);
+  await writeFile(record, JSON.stringify({ ...elsewhere, source: { ...elsewhere.source, projectIds: [other.id, p.id] } }, null, 2));
+
+  for (const sf of [picture, destroyed, linked, bare, elsewhere]) {
+    const before = await stored(p, sf);
+    const bytes = await readFile(recordOf(p, sf));
+    const count = await events();
+    expect(await press(p, sf), sf.source.id).toBe("gone");
+    expect(await stored(p, sf)).toEqual(before);
+    expect((await readFile(recordOf(p, sf))).equals(bytes)).toBe(true);
+    expect(await events()).toBe(count);
+  }
+  expect(await entries(p)).toEqual([]);
+  expect(hits("Oldword")).toEqual([]);
+  // The comments of the picture post can still be read on its page.
+  expect(await readSavedComments(kit.repo, p.id, picture.source.id)).toHaveProperty("comments.0.text", "Oldword");
+  expect(await press(p, { ...bare, source: { ...bare.source, id: "01JNOSUCHSOURCE0000000000X" } })).toBe("gone");
+});
+
+it.each([false, true])("4: a damaged, shortened, missing, linked or doubly named file writes nothing; once it is put right the next call works (encrypted %s)", async (encrypted) => {
+  const p = await project(encrypted);
+  const sf = await reel(p);
+  const path = fileOf(sf);
+  const good = await readFile(path);
+  const aside = join(kit.tmp, "aside");
+  const wrong = async () => {
+    expect(await press(p, sf)).toBe("not-searchable");
+    await untouched(p, sf);
+  };
+
+  const flipped = Buffer.from(good);
+  flipped[flipped.length - 20]! ^= 1;
+  await writeFile(path, flipped);
+  await wrong();
+  await writeFile(path, good.subarray(0, good.length - 3));
+  await wrong();
+  await writeFile(path, good);
+  await rename(path, aside);
+  await wrong();
+  await symlink(aside, path);
+  await wrong();
+  await rm(path);
+  await rename(aside, path);
+  await link(path, aside);
+  await wrong();
+  await rm(aside);
+
+  expect(await press(p, sf)).toBe("searchable");
+  expect(hits("Oldword", p.id)).toHaveLength(1);
+  expect(await entries(p)).toHaveLength(1);
+});
+
+it("4: a file that is no list, one over the size limit, two of one capture time, and a read that stays silent write nothing", async () => {
+  const p = await project();
+  const noList = await reel(p, [await thread(first, { text: "Oldword" })]);
+  const huge = await reel(p, [await thread(first, [{ text: "Oldword " + "x".repeat(8 * 1024 * 1024) }])]);
+  const tied = await reel(p, [await thread(first), await thread(first)]);
+  for (const sf of [noList, huge, tied]) {
+    expect(await press(p, sf)).toBe("not-searchable");
+    await untouched(p, sf);
+  }
+
+  const sf = await reel(p);
+  const timers: Array<{ fn: () => void; ms: number }> = [];
+  const clock: SourceClock = {
+    setTimeout: (fn, ms) => (ms === COMMENTS_READ_MS ? timers.push({ fn, ms }) : setTimeout(fn, ms)),
+    clearTimeout: (h) => { if (typeof h !== "number") clearTimeout(h as NodeJS.Timeout); },
+  };
+  sourceTest.clock = clock;
+  let begun!: () => void, release!: () => void;
+  const started = new Promise<void>((resolve) => { begun = resolve; });
+  const silent = new Promise<void>((resolve) => { release = resolve; });
+  sourceTest.before = async (step, file) => {
+    if (step === "open" && file === fileOf(sf)) { begun(); await silent; }
+  };
+  const job = press(p, sf);
+  await started;
+  try {
+    expect(timers).toHaveLength(1);
+    timers[0]!.fn();
+    expect(await job).toBe("not-searchable");
+  } finally { release(); }
+  await untouched(p, sf);
+  delete sourceTest.before;
+  delete sourceTest.clock;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(await press(p, sf)).toBe("searchable");
+});
+
+it.each(["same bytes", "other bytes"] as const)("5: the file is replaced between the read and the change (%s): nothing written", async (how) => {
+  const p = await project();
+  const sf = await reel(p);
+  const path = fileOf(sf);
+  const copy = join(kit.tmp, "copy.json");
+  if (how === "same bytes") await copyFile(path, copy);
+  else await writeFile(copy, JSON.stringify([{ text: "Swappedword" }]));
+  const reads = afterTheRead(p, sf, () => rename(copy, path));
+  expect(await press(p, sf)).toBe("not-searchable");
+  expect(reads()).toBeGreaterThanOrEqual(2);
+  vi.restoreAllMocks();
+  await untouched(p, sf);
+  expect(hits("Swappedword")).toEqual([]);
+  // The same bytes under a new name are the file the record means: the next call reads them anew.
+  expect(await press(p, sf)).toBe(how === "same bytes" ? "searchable" : "not-searchable");
+});
+
+it("5: the file is replaced while the record is being written: the mark is rolled back with it", async () => {
+  const p = await project();
+  const sf = await reel(p);
+  const path = fileOf(sf);
+  const copy = join(kit.tmp, "copy.json");
+  await copyFile(path, copy);
+  let swapped = 0;
+  pauseBetweenSourceFilesForTests(async () => {
+    swapped++;
+    await rename(copy, path);
+  });
+  expect(await press(p, sf)).toBe("not-searchable");
+  pauseBetweenSourceFilesForTests(undefined);
+  expect(swapped).toBe(1);
+  await untouched(p, sf);
+  expect((await kit.repo.verifyAudit(p.id)).ok).toBe(true);
+  expect(await press(p, sf)).toBe("searchable");
+});
+
+it.each(["newer", "deleted", "destroyed"] as const)("6: between the read and the change the comments are %s: \"gone\"", async (what) => {
+  const p = await project();
+  const sf = await reel(p);
+  const old = entryOf(sf);
+  const reads = afterTheRead(p, sf, async () => {
+    if (what === "newer") {
+      await kit.repo.addOriginalAsset(p.id, sf.source.id, {
+        fromPath: await scratchFile(kit, "later.json", JSON.stringify([{ text: "Laterword" }])),
+        kind: "platform-comments", ext: "json", label: "comments later", metadata: { capturedAt: second },
+      });
+    } else if (what === "deleted") await kit.repo.deleteSource(p.id, sf.source.id);
+    else await destroyRaw(kit.repo, p.id, [old.id], "tester");
+  });
+  expect(await press(p, sf)).toBe("gone");
+  expect(reads()).toBeGreaterThanOrEqual(2);
+  vi.restoreAllMocks();
+  expect(await entries(p)).toEqual([]);
+  expect(hits("Oldword")).toEqual([]);
+  expect(hits("Laterword")).toEqual([]);
+  if (what === "deleted") return;
+  const now = await stored(p, sf);
+  expect(now.assets.every((a) => a.commentsSearchable === undefined)).toBe(true);
+  if (what === "newer") {
+    // An original added after the capture has no recorded hash: the reader refuses it, so no call marks it, and the
+    // older file is never marked in its place.
+    expect(await press(p, sf)).toBe("gone");
+    expect((await stored(p, sf)).assets.every((a) => a.commentsSearchable === undefined)).toBe(true);
+    expect(await entries(p)).toEqual([]);
+    expect(hits("Laterword")).toEqual([]);
+    expect(hits("Oldword")).toEqual([]);
+  }
+});
+
+it("7: a title edited between the read and the change is kept, and the mark is set", async () => {
+  const p = await project();
+  const sf = await reel(p);
+  afterTheRead(p, sf, () => kit.repo.updateSource(p.id, sf.source.id, { title: title("Editedtitleqz"), publisher: "Editedpublisher" }));
+  expect(await press(p, sf)).toBe("searchable");
+  vi.restoreAllMocks();
+  const now = await stored(p, sf);
+  expect(now.source.title).toEqual(title("Editedtitleqz"));
+  expect(now.source.publisher).toBe("Editedpublisher");
+  expect(entryOf(now).commentsSearchable).toBe(true);
+  expect(await entries(p)).toHaveLength(1);
+  expect(hits("Oldword")).toHaveLength(1);
+  expect(hits("Editedtitleqz")).toHaveLength(1);
+});
+
+it.each(["missing", "damaged", "unreadable for a moment"] as const)("8: while the video's highlights file is %s nothing is written, the record keeps them and their file stays", async (state) => {
+  const p = await project();
+  const sf = await reel(p, [
+    { path: await scratchFile(kit, "paper.pdf", "%PDF-1.7\nhello\n%%EOF\n"), role: "original", handling: "copy" },
+    await thread(),
+  ]);
+  const id = sf.source.id;
+  await kit.repo.createAnnotation(p.id, id, {
+    kind: "highlight", assetId: sf.assets[0]!.id, anchors: [{ page: 1, rects: [{ x: 72, y: 600, w: 200, h: 12 }] }], quote: "Highlightqz", colorName: "yellow",
+  });
+  const dir = join(kit.lib.root, sf.source.folder);
+  const file = join(dir, "annotations.json");
+  const good = await readFile(file);
+  const record = recordOf(p, sf);
+  const counted = async () => {
+    const { annotationCount, annotationsSha256 } = JSON.parse(await readFile(record, "utf8")) as SourceFile;
+    return { annotationCount, annotationsSha256 };
+  };
+  const before = await counted();
+  expect(before.annotationCount).toBe(1);
+  const whole = await walk(dir);
+  const away = join(kit.tmp, "annotations-away.json");
+  if (state === "missing") await rename(file, away);
+  if (state === "damaged") await writeFile(file, "{ not json");
+  if (state === "unreadable for a moment") {
+    const read = io.readMaybe;
+    vi.spyOn(io, "readMaybe").mockImplementation(async (path, signal) => {
+      if (path === file) throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+      return read(path, signal);
+    });
+  }
+  const listing = await walk(dir);
+  const bytes = await readFile(record);
+
+  expect(await press(p, sf)).toBe("not-searchable");
+
+  expect(await walk(dir)).toEqual(listing);
+  expect((await readFile(record)).equals(bytes)).toBe(true);
+  expect(await counted()).toEqual(before);
+  if (state === "damaged") expect(await readFile(file, "utf8")).toBe("{ not json");
+  if (state === "unreadable for a moment") expect((await readFile(file)).equals(good)).toBe(true);
+  expect(await entries(p)).toEqual([]);
+  expect(hits("Oldword")).toEqual([]);
+
+  // The file is there again: the call works, and the highlights are as they were.
+  vi.restoreAllMocks();
+  if (state === "missing") await rename(away, file);
+  if (state === "damaged") await writeFile(file, good);
+  expect(await press(p, sf)).toBe("searchable");
+  expect((await readFile(file)).equals(good)).toBe(true);
+  expect(await counted()).toEqual(before);
+  expect((await kit.repo.getSource(p.id, id)).annotations.map((a) => a.quote)).toEqual(["Highlightqz"]);
+  expect(await walk(dir)).toEqual(whole);
+  expect(hits("Oldword")).toHaveLength(1);
+});
+
+it.each([false, true])("9: the index does not take the words: \"not-searchable\" with the mark set; the next call writes nothing, asks the index again and answers \"searchable\" (encrypted %s)", async (encrypted) => {
+  const p = await project(encrypted);
+  const sf = await reel(p);
+  const real = load.readIndexTexts;
+  const failing = vi.spyOn(load, "readIndexTexts").mockImplementationOnce((root, record, k, _location, replacement) => real(root, record, k, undefined, replacement));
+  expect(await press(p, sf)).toBe("not-searchable");
+  expect(failing).toHaveBeenCalledOnce();
+  expect(await marked(p, sf)).toBe(true);
+  expect(await entries(p)).toHaveLength(1);
+  expect(hits("Oldword")).toEqual([]);
+  expect(commentsIndexed(handle.db, sf.source.id)).toBe(false);
+
+  const log = await changeLog(p);
+  const record = await readFile(recordOf(p, sf));
+  expect(await press(p, sf)).toBe("searchable");
+  expect(await entries(p)).toHaveLength(1);
+  expect(await changeLog(p)).toEqual(log);
+  expect((await readFile(recordOf(p, sf))).equals(record)).toBe(true);
+  expect(hits("Oldword")).toMatchObject([{ id: sf.source.id, matchedIn: "comment" }]);
+  expect(kit.repo.indexErrors).toEqual([]);
+});
+
+it("9: a comments file whose rows hold no text is \"searchable\" at once", async () => {
+  const p = await project();
+  const sf = await reel(p, [await thread(first, [{ id: "Neverkey", author: "Nevername" }, { text: 34 }])]);
+  expect(await press(p, sf)).toBe("searchable");
+  expect(await marked(p, sf)).toBe(true);
+  expect(await entries(p)).toHaveLength(1);
+  expect(commentsIndexed(handle.db, sf.source.id)).toBe(false);
+  expect(await press(p, sf)).toBe("searchable");
+  expect(await entries(p)).toHaveLength(1);
+});
+
+async function nothingReadable(p: Project) {
+  expect(handle.db.prepare("SELECT count(*) AS n FROM temp.t_comment_text").get()).toEqual({ n: 0 });
+  expect(handle.db.prepare("SELECT count(*) AS n FROM temp.t_comment_chunks").get()).toEqual({ n: 0 });
+  expect(handle.db.prepare("SELECT count(*) AS n FROM main.comment_text").get()).toEqual({ n: 0 });
+  expect(hits("Oldword")).toEqual([]);
+  for (const rel of await walk(kit.lib.root)) {
+    const on = await readFile(join(kit.lib.root, rel)).catch(() => undefined);
+    if (on) for (const word of ["Oldword", "Replyword", "Nevername"]) expect(on.includes(word), rel).toBe(false);
+  }
+  expect(kit.repo.isUnlocked(p.id)).toBe(false);
+}
+
+it("10: a lock during the read ends the call as locked; nothing is written and no comment word is left in memory", async () => {
+  const p = await project(true);
+  const sf = await reel(p);
+  let begun!: () => void, release!: () => void;
+  const started = new Promise<void>((resolve) => { begun = resolve; });
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  sourceTest.before = async (_, file) => { if (file === fileOf(sf)) { begun(); await held; } };
+  const job = press(p, sf).catch((e: unknown) => e);
+  await started;
+  try {
+    await kit.repo.lockProject(p.id);
+    expect(await job).toBeInstanceOf(ProjectLockedError);
+    await nothingReadable(p);
+    await expect(press(p, sf)).rejects.toBeInstanceOf(ProjectLockedError);
+  } finally { release(); }
+  delete sourceTest.before;
+  await kit.repo.unlockProject(p.id, PASS);
+  await untouched(p, sf);
+  expect(await press(p, sf)).toBe("searchable");
+});
+
+it("10: a lock during the write ends the call as locked; the change is undone and no comment word is left in memory", async () => {
+  const p = await project(true);
+  const sf = await reel(p);
+  let lock: Promise<void> | undefined;
+  pauseBetweenSourceFilesForTests(async () => { lock ??= kit.repo.lockProject(p.id); });
+  await expect(press(p, sf)).rejects.toBeInstanceOf(ProjectLockedError);
+  pauseBetweenSourceFilesForTests(undefined);
+  expect(lock).toBeDefined();
+  await lock;
+  await nothingReadable(p);
+  await kit.repo.unlockProject(p.id, PASS);
+  await untouched(p, sf);
+  expect((await kit.repo.verifyAudit(p.id)).ok).toBe(true);
+  expect(await press(p, sf)).toBe("searchable");
+  expect(await entries(p)).toHaveLength(1);
+});
+
+it("10: the caller's own stop ends the call before anything is written", async () => {
+  const p = await project();
+  const sf = await reel(p);
+  const stop = new AbortController();
+  const reason = new Error("stopped by the caller");
+  sourceTest.before = async (_, file) => { if (file === fileOf(sf)) stop.abort(reason); };
+  await expect(press(p, sf, stop.signal)).rejects.toBe(reason);
+  delete sourceTest.before;
+  await untouched(p, sf);
+});
+
+for (const encrypted of [false, true]) {
+  for (const [point, committed] of [["before-changes", false], ["before-audit", false], ["before-marker-delete", true]] as const) {
+    it(`11: a crash at ${point} leaves ${committed ? "all" : "nothing"} of the change (encrypted ${encrypted})`, async () => {
+      const p = await project(encrypted);
+      const sf = await reel(p);
+      seams.crashAt = point;
+      await expect(press(p, sf)).rejects.toBeInstanceOf(SimulatedCrash);
+      seams.crashAt = undefined;
+      handle.close();
+      await withIndex();
+      if (!kit.repo.isUnlocked(p.id)) await kit.repo.unlockProject(p.id, PASS);
+      expect(await marked(p, sf)).toBe(committed);
+      expect(await entries(p)).toHaveLength(committed ? 1 : 0);
+      if (!committed) expect(await stored(p, sf)).toEqual(sf);
+      expect((await kit.repo.verifyAudit(p.id)).ok).toBe(true);
+      expect(await press(p, sf)).toBe("searchable");
+      expect(await entries(p)).toHaveLength(1);
+      expect(hits("Oldword", p.id)).toHaveLength(1);
+      expect((await kit.repo.verifyAudit(p.id)).ok).toBe(true);
+    });
+  }
+}
+
+it("12: the project's rules refuse the store: one denied audit entry, no mark, the refusal thrown", async () => {
+  const p = await project();
+  const sf = await reel(p);
+  await writeFile(join(kit.lib.root, p.folder, "governance.yaml"), PLAIN_GOV.replace("atRest: optional", "atRest: required"));
+  await expect(press(p, sf)).rejects.toBeInstanceOf(PolicyDeniedError);
+  expect(await stored(p, sf)).toEqual(sf);
+  expect((await entries(p)).map((e) => [e.action, e.decision?.result, e.entity])).toEqual([["store", "deny", { type: "asset", id: entryOf(sf).id }]]);
+  expect(hits("Oldword")).toEqual([]);
+});
+
+it("12: a read-only library is refused and nothing is written", async () => {
+  const p = await project();
+  const sf = await reel(p);
+  const ro = await openTestRepo({ ...kit.lib, mode: "read-only", readOnlyReason: "locked-by-other-device" }, kit.ring, { clock: () => kit.clock.now, tz: "UTC", actor: "tester", scryptN: 2 ** 10 });
+  await expect(makeCommentsSearchable(ro, handle, p.id, sf.source.id)).rejects.toBeInstanceOf(ReadOnlyLibraryError);
+  await untouched(p, sf);
+});
+
+it.each([false, true])("13: the audit entry names the operation and the file's entry, and holds no title, name or comment word (encrypted %s)", async (encrypted) => {
+  const p = await project(encrypted);
+  const sf = await reel(p);
+  expect(await press(p, sf)).toBe("searchable");
+  const [entry] = await entries(p);
+  expect(entry).toMatchObject({
+    action: "store", actor: "tester", entity: { type: "asset", id: entryOf(sf).id }, details: { op: OP, changes: 1 },
+  });
+  expect(["allow", "allow_with_conditions"]).toContain(entry!.decision?.result);
+  const text = JSON.stringify(entry);
+  for (const word of ["Reeltitleqz", "Oldword", "Replyword", ...NEVER, "comments.json", sf.source.folder]) expect(text.includes(word), word).toBe(false);
+});

@@ -424,6 +424,7 @@ export { capturePastedPage, NoPagePartsError, PagePlatformError, type PastedPage
 export { TrialError, runTrial } from "./capture/page-fetch/browser.js";
 export { disposePageText, pageTextIdle } from "./capture/page-text.js";
 export { addPageText, pagesWithoutText, type BackfillOne } from "./capture/page-text-backfill.js";
+export { makeCommentsSearchable, type CommentsBackfillOne } from "./capture/comment-backfill.js";
 export { parseSavedComments, readSavedComments, COMMENT_MAX_CHARS, COMMENTS_MAX_SHOWN, type SavedComment } from "./capture/saved-comments.js";
 export type { BrowserCaptureInput, BrowserCaptureResult, ExtractedPage } from "./capture/browser-capture.js";
 export { startMediaWorker } from "./media-worker.js";

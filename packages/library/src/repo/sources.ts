@@ -1,6 +1,6 @@
 /** Sources: create (capture + store), read, update, delete; source.json / source.json.enc and manifest.json. */
 import { createHash } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, statSync, type BigIntStats } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { extname, isAbsolute, relative, resolve, sep } from "node:path";
 import {
@@ -32,6 +32,7 @@ import { hashSource } from "../fs/atomic.js";
 import { SET_ASIDE, joinAnnotations, setAsideFiles } from "./joined-annotations.js";
 import { decryptBytes, deepEqual, foldName, kindFor, mimeFor, namesIn, readMaybe } from "./io.js";
 import { runMutation, type RefuseHook, type InternalMutateOptions, type MutateRequest, type Tx } from "./mutate.js";
+import { markableComments } from "../capture/comment-original.js";
 import { legalBasisFor, pastedPageBasis, type LegalChoice } from "../capture/legal-basis.js";
 import { fullDataInChange, readFullData, writeProjectData } from "./projects.js";
 import { assignableWorkspaceTags, refuseUnknownTags } from "./collections.js";
@@ -1204,4 +1205,142 @@ export async function showAssetRows(core: RepoCore, projectId: string, sourceId:
     if (err instanceof NothingToChange) return readSourceFile(core, st, sourceId);
     throw err;
   }
+}
+
+/** What a verified read of a comments original saw (`readCommentsToMark`), and the stop of the work that asked. */
+export interface CheckedComments {
+  id: string;
+  sha256: string;
+  path: string;
+  seen: Pick<BigIntStats, "dev" | "ino" | "ctimeNs" | "size">;
+  signal: AbortSignal;
+}
+
+class CommentsGone extends Error {}
+class CommentsChanged extends Error {}
+
+/**
+ * The comments original of `sf` that may be marked for search (`markableComments`). CommentsGone when the record names
+ * none; CommentsChanged when the newest cannot be told.
+ */
+function commentsToMark(core: RepoCore, st: ProjectState, sf: SourceFile): Asset {
+  let asset: Asset | undefined;
+  try {
+    asset = markableComments(sf, st.project.id, core.encrypted(st));
+  } catch {
+    throw new CommentsChanged();
+  }
+  if (!asset) throw new CommentsGone();
+  return asset;
+}
+
+/** Highlights the record counts were not read now (see SourceFile): a change made for many sources at once leaves that folder alone. */
+const highlightsUnread = (sf: SourceFile): boolean => sf.annotationCount !== undefined && sf.annotationsSha256 === undefined;
+
+async function checkCommentsFile(core: RepoCore, checked: CheckedComments): Promise<void> {
+  checked.signal.throwIfAborted();
+  const now = await fsp.lstat(core.abs(checked.path), { bigint: true }).catch(() => undefined);
+  checked.signal.throwIfAborted();
+  if (!now?.isFile() || now.nlink !== 1n || now.dev !== checked.seen.dev || now.ino !== checked.seen.ino ||
+      now.ctimeNs !== checked.seen.ctimeNs || now.size !== checked.seen.size) throw new CommentsChanged();
+}
+
+/** The record's comments original that an opt-in would mark, read now. No write, no audit entry. */
+export async function commentsEntryToMark(core: RepoCore, projectId: string, sourceId: string): Promise<Asset | "gone" | "unreadable"> {
+  const st = core.state(projectId);
+  core.assertUnlocked(st);
+  try {
+    return commentsToMark(core, st, await readSourceFile(core, st, sourceId));
+  } catch (err) {
+    if (err instanceof CommentsGone || err instanceof NotFoundError) return "gone";
+    if (err instanceof CommentsChanged) return "unreadable";
+    throw err;
+  }
+}
+
+/**
+ * Explicit opt-in for a video saved before comments were searchable: ONE governed, audited change (R26) sets
+ * `commentsSearchable` on the newest comments original, and the record is indexed again. The file is never rewritten.
+ * `checked` is what the caller's verified read saw. Inside the change the record's entry must still be that one
+ * ("gone" when the record names no such original any more, or a newer one) and the file must carry the same stamps,
+ * before and after the write ("unreadable"). Only the entry and its file are compared, so another edit made meanwhile
+ * is kept. While highlights the record counts cannot be read, nothing is written either ("unreadable").
+ * "already": marked meanwhile, nothing changed, no audit entry. The project's rules are asked the store
+ * request every change of a source's record asks (a refusal is audited and thrown).
+ */
+export async function markCommentsSearchable(
+  core: RepoCore, projectId: string, sourceId: string, checked: CheckedComments,
+): Promise<"marked" | "already" | "gone" | "unreadable"> {
+  core.assertWritable();
+  const st = core.state(projectId);
+  core.assertUnlocked(st);
+  const { signal } = checked;
+  signal.throwIfAborted();
+  try {
+    const current = await readSourceFile(core, st, sourceId);
+    signal.throwIfAborted();
+    if (commentsToMark(core, st, current).id !== checked.id) return "gone";
+    const asked = storeRequest(current.source.provenance);
+    await runMutation(
+      core,
+      projectId,
+      asked,
+      async (tx) => {
+        const cur = await readSourceFile(core, st, sourceId);
+        signal.throwIfAborted();
+        const before = commentsToMark(core, st, cur);
+        if (before.id !== checked.id) throw new CommentsGone();
+        if (highlightsUnread(cur) || tx.state !== st || st.sources.get(sourceId) !== cur.source.folder || before.sha256 !== checked.sha256 ||
+            before.path !== checked.path || !deepEqual(storeRequest(cur.source.provenance), asked)) throw new CommentsChanged();
+        if (before.commentsSearchable) throw new NothingToChange();
+        await checkCommentsFile(core, checked);
+        const after: Asset = { ...before, commentsSearchable: true };
+        const written = await writeSourceFile(core, tx, {
+          ...cur,
+          source: { ...cur.source, modifiedAt: tx.at, modifiedBy: tx.actor },
+          assets: cur.assets.map((a) => (a === before ? after : a)),
+        });
+        // The file can be replaced while the record is written: fail inside this turn, so the mark rolls back with it.
+        await checkCommentsFile(core, checked);
+        signal.throwIfAborted();
+        tx.entity("asset", before.id);
+        tx.record("asset", before.id, before, after);
+        tx.index((sink) => sink.indexSource(written));
+      },
+      { op: "asset.comments-searchable", entity: { type: "asset", id: checked.id } },
+    );
+    return "marked";
+  } catch (err) {
+    if (err instanceof NothingToChange) return "already";
+    if (err instanceof CommentsGone || err instanceof NotFoundError) return "gone";
+    if (err instanceof CommentsChanged) return "unreadable";
+    throw err;
+  }
+}
+
+/**
+ * The index reads a marked record again, in a turn of its own: no change, no audit entry, and no stamp moves (the view
+ * of a change, never finished, as a restore's). Nothing is asked of the index when the record names no marked original.
+ */
+export function reindexMarkedComments(core: RepoCore, projectId: string, sourceId: string, signal: AbortSignal): Promise<"read" | "gone" | "unreadable"> {
+  return core.serial(async () => {
+    const st = core.state(projectId);
+    core.assertUnlocked(st);
+    signal.throwIfAborted();
+    try {
+      const sf = await readSourceFile(core, st, sourceId);
+      signal.throwIfAborted();
+      if (!commentsToMark(core, st, sf).commentsSearchable) return "unreadable";
+      try {
+        await (core.index.forChange?.(projectId, () => undefined) ?? core.index).indexSource(sf);
+      } catch (error) {
+        core.indexErrors.push({ op: "asset.comments-searchable", error });
+      }
+      return "read";
+    } catch (err) {
+      if (err instanceof CommentsGone || err instanceof NotFoundError) return "gone";
+      if (err instanceof CommentsChanged) return "unreadable";
+      throw err;
+    }
+  });
 }
