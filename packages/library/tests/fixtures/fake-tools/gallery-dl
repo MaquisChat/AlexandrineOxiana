@@ -322,7 +322,7 @@ if (!post) {
 // As the real tool names them, the files do not sort in the order of the post: each part has its place in `num`, and
 // Instagram's its own tagged people. A song under a TikTok post is one more file, with the number 0.
 const key = post.post_shortcode ?? post.id;
-const total = post.count ?? 1;
+const total = post.count ?? post.imagePost?.images.length ?? 1; // for TikTok the real tool writes no number of its own (FR-1129)
 const write = (name, details, bytes) => {
   put(name, details, args.includes("--no-download") ? undefined : bytes);
   console.log(join(out, name));
