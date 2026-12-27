@@ -122,6 +122,8 @@ const applyLearned = (held: ProjectSummary | undefined) => (p: ProjectSummary, l
 
 /** Sources asked for per page; "Load more" asks for the next page by offset. */
 export const SOURCE_PAGE_SIZE = 100;
+/** The most sources the service gives in one answer (its `limit` is 1 to 500): a reload of more rows asks in parts. */
+const SOURCE_READ_MOST = 500;
 const baseName = (p: string) => p.split(/[\\/]/).filter(Boolean).at(-1) ?? p;
 
 /** FR-783 (R735 ruling 7, word for word): a file let go by "Stop attaching" (outcome `cancelled` with no reason). */
@@ -347,6 +349,13 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
    * unmounting moves it on, and a "Load more" answer for an older generation is dropped (41b1 I1).
    */
   const pageGen = useRef(0);
+  /**
+   * FR-1202: how many rows are wanted for the search on screen: one page, and one more from each press on "Load more
+   * sources". A reload of the same search (`searchRead`: its project and filter) asks for as many, so the list does not
+   * fall back to its first page; another search or project, and a lock, begin at one page again.
+   */
+  const rowsWanted = useRef(SOURCE_PAGE_SIZE);
+  const searchRead = useRef<{ projectId: string; filter: object } | undefined>(undefined);
   const morePage = useRef<AbortController | undefined>(undefined);
   const staleMore = useCallback(() => {
     pageGen.current++;
@@ -735,13 +744,39 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   useEffect(() => {
     staleMore();
     setListCurrent(false);
-    if (!projectId || locked) return answered("sources");
+    if (!projectId || locked) {
+      rowsWanted.current = SOURCE_PAGE_SIZE;
+      searchRead.current = undefined;
+      return answered("sources");
+    }
+    if (searchRead.current?.projectId !== projectId || searchRead.current.filter !== filter) {
+      rowsWanted.current = SOURCE_PAGE_SIZE;
+      searchRead.current = { projectId, filter };
+    }
+    const wanted = rowsWanted.current;
     const ac = new AbortController();
     const asked = filter.text;
     out.current.add("sources");
-    readWithin((signal) => api.sources.search(projectId, { ...query(), limit: SOURCE_PAGE_SIZE }, { signal }), firstReadMs, ac.signal)
+    /**
+     * FR-1202: all the rows wanted, in parts of at most what the service gives at once, one request after the other,
+     * until as many have been asked for or the list has ended. The parts are joined by id; the rest is as the last
+     * answer says. Nothing is shown before every part is here, and one part that fails fails the whole read.
+     */
+    const readWanted = async () => {
+      let list: SourcePage | undefined;
+      for (let offset = 0; offset < wanted; offset += SOURCE_READ_MOST) {
+        const limit = Math.min(SOURCE_READ_MOST, wanted - offset);
+        const part = await readWithin((signal) => api.sources.search(projectId, { ...query(), limit, ...(offset ? { offset } : {}) }, { signal }), firstReadMs, ac.signal);
+        if (ac.signal.aborted) return undefined;
+        const have = new Set(list?.items.map((x) => x.id));
+        list = list ? { ...part, items: [...list.items, ...part.items.filter((x) => !have.has(x.id))] } : part;
+        if (offset + limit >= part.total) break;
+      }
+      return list;
+    };
+    readWanted()
       .then((r) => {
-        if (ac.signal.aborted) return;
+        if (ac.signal.aborted || !r) return;
         answered("sources");
         setSources(r);
         setListCurrent(true);
@@ -822,7 +857,8 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   const listPartial = !!listIndex && "partial" in listIndex && listIndex.partial === true;
   useEffect(() => {
     if (!listRebuilding) return;
-    const t = setTimeout(refresh, 2000);
+    // FR-1202: the service reads one record for each row, so more rows are read again less often: 100 rows in two seconds.
+    const t = setTimeout(refresh, 2000 * Math.max(1, Math.ceil((sources?.items.length ?? 0) / SOURCE_PAGE_SIZE)));
     return () => clearTimeout(t);
   }, [listRebuilding, sources, refresh]);
 
@@ -830,6 +866,8 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
 
   const loadMore = async () => {
     if (!projectId || !sources || !listCurrent) return;
+    // FR-1202: wanted from the press on, so that a reload that overtakes this page brings its rows too.
+    rowsWanted.current = sources.items.length + SOURCE_PAGE_SIZE;
     const pid = projectId;
     const gen = pageGen.current;
     const ac = new AbortController();
