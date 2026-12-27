@@ -43,6 +43,7 @@ import {
   type PageCaptureProgressEvent,
 } from "@ao/shared";
 import { ApiClientError, STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS, type ApiClient } from "../api/client";
+import { namingLibrary } from "../api/oneLibrary";
 import { FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, isUnreachable, oneNoAnswerSentence, readWithin } from "../api/firstRead";
 import { backgroundProgress } from "../api/background";
 import {
@@ -375,7 +376,41 @@ export function Capture(props: CaptureProps) {
 }
 
 function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS }: CaptureProps) {
-  const api = useMemo(() => captureApi(client), [client]);
+  /**
+   * FR-1198: the library whose project and rules are on screen. It is set where an open state of the stream is handled
+   * (in the step in which a replacement clears the draft) and reaches `libraryShown` only once React has rendered that
+   * step: until then the links and the legal basis typed for the earlier library are still on screen, and a press sends
+   * them under the earlier library's name. A closing keeps it (nothing is sent while closed, and a late request must
+   * not become nameless). Before the stream's first open state no library is known: a request then names none and is
+   * served as before FR-1198; the service states its library at each opening of the stream, so that time is short.
+   */
+  const [shownLibrary, setShownLibrary] = useState<string | undefined>();
+  const libraryShown = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    libraryShown.current = shownLibrary;
+  }, [shownLibrary]);
+  /** Opens the event stream again (set below, beside `attempt`). */
+  const reopenStream = useRef<() => void>(() => {});
+  /**
+   * FR-1198: every request of this screen that is not a GET names the library on screen, so the service refuses it when
+   * another is open. Reads stay unnamed (the screen drops answers of a library that went, FR-903). One object for the
+   * life of the screen: the library is asked through a function, never a dependency (PastePage starts over when its
+   * client changes). The event stream and the tools of this computer keep the plain client. A refusal opens the stream
+   * again, at which the service states the library that is open; a refusal that comes after the screen has already
+   * moved on to another library needs nothing.
+   */
+  const named = useMemo(
+    () =>
+      namingLibrary(client, {
+        library: () => libraryShown.current,
+        reads: false,
+        refused: (library) => {
+          if (library === libraryShown.current) reopenStream.current();
+        },
+      }),
+    [client],
+  );
+  const api = useMemo(() => captureApi(named), [named]);
   const installedModels = useSpeechModels(useMemo(() => toolsApi(client), [client]));
   const id = useId();
   const live = useRef(true);
@@ -504,6 +539,10 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
   const [ackError, setAckError] = useState<string | null>(null);
   const [lost, setLost] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  // FR-1198: as "Reconnect" opens it, without touching `lost` (the opening itself takes that away); only while mounted.
+  reopenStream.current = () => {
+    if (live.current) setAttempt((n) => n + 1);
+  };
   /** Links a lock of this project cut before they were captured, as the service counts them (R464 b). */
   const [cutByLock, setCutByLock] = useState(0);
   const [cutAckError, setCutAckError] = useState<string | null>(null);
@@ -843,6 +882,8 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
                 );
                 lastOpen.current = next;
                 library.current = next;
+                // FR-1198: named from the render in which this state (and a replacement's cleared draft) is shown.
+                setShownLibrary(typeof next === "string" ? next : undefined);
                 closedNow.current = false;
                 setClosed(false);
                 setPageOnline(true);
@@ -1233,7 +1274,7 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
   const canReadSchedules = !!policy && !!project && project.unlocked !== false;
   // A scheduled run changes its row at start and finish. An ordinary run can release a hold at finish.
   const queueState = queues.filter(q => q.startedBy === "schedule" || q.finished).map(q => `${q.queueId}:${q.finished}`).join(",");
-  const schedules = useScheduledChecks(client, projectId, canReadSchedules, firstReadMs, queueState, feed.events, lockGeneration);
+  const schedules = useScheduledChecks(named, projectId, canReadSchedules, firstReadMs, queueState, feed.events, lockGeneration);
   const locked = project?.unlocked === false || schedules.locked;
   const ready = canReadSchedules && !locked;
   const [wasLocked, setWasLocked] = useState(false);
@@ -1598,7 +1639,7 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
       {notice && <p role="status"><UserText>{notice}</UserText></p>}
 
       {page && (
-        <PastePage key={tries.project} client={client} projectId={projectId} allowed={page.allowed} needsBasis={page.needsBasis}
+        <PastePage key={tries.project} client={named} projectId={projectId} allowed={page.allowed} needsBasis={page.needsBasis}
           encrypted={project?.encrypted === true} progress={pageProgress} reconnect={reconnect} firstReadMs={firstReadMs}
           onLock={schedules.confirmLock} />
       )}
@@ -1606,7 +1647,7 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
       <p className="ao-capture__hint">
         Captures started earlier or from the browser extension are shown here too, for as long as the library service runs; a finished capture stays listed for up to an hour.
       </p>
-      {!locked && <WorkLines client={client} projectId={projectId} events={feed.events} privateCopies={project?.privateCopies === true} />}
+      {!locked && <WorkLines client={named} projectId={projectId} events={feed.events} privateCopies={project?.privateCopies === true} />}
       {!locked && <CaptureQueue queues={queues} privateCopies={project?.privateCopies === true} />}
       {ready && <ScheduledChecks key={projectId} schedules={schedules} policy={policy} checkNow={checkNow} />}
 

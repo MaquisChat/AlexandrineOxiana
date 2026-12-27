@@ -248,6 +248,10 @@ export function registerCapture(app: FastifyInstance, ctx: Ctx): void {
     await checkCaptureAllowed(s.repo, projectId, urls, extra.methods); // 403 with the reason when denied
     requireAcknowledged(s, projectId, opts);
     await state.workerClient(); // 503 when the media helper cannot run
+    // FR-1198: a queue belongs to the library it was accepted in. Another library opened during the two waits above
+    // (it may hold a copy of this project, under the same id) takes none of these links: nothing is queued. Ids are
+    // compared, not sessions: the library moved, or opened again at its place, is the same library.
+    if (state.session && state.session.lib.id !== s.lib.id) throw new LibraryClosedError();
     // Checked and recorded with nothing awaited in between, so parallel requests cannot both pass.
     requireUnlocked(s, projectId);
     // An ended capture's download still occupies the worker: its addresses are forgotten, so the
@@ -258,7 +262,7 @@ export function registerCapture(app: FastifyInstance, ctx: Ctx): void {
     const queueId = randomUUID();
     // In the work registry: a library move stops it between links and it continues afterwards (R106).
     // The legal basis is checked per link as it is stored, as for every capture.
-    const done = state.startCaptureQueue(queueId, projectId, urls, opts, { ...(extra.after ? { after: extra.after } : {}), startedBy: extra.startedBy ?? "desktop" });
+    const done = state.startCaptureQueue(queueId, projectId, urls, opts, { ...(extra.after ? { after: extra.after } : {}), startedBy: extra.startedBy ?? "desktop", libraryId: s.lib.id });
     extra.onQueued?.(queueId, done);
     return { queueId };
   }
