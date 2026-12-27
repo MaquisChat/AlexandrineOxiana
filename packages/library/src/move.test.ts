@@ -1347,11 +1347,18 @@ describe("deleteOldCopy", () => {
     for (const d of dirs) for (const n of names) expect(await readFile(join(dest, d, n), "utf8")).toBe("one");
     return { ...f, dest, res, dirs };
   }
-  /** The old copy is gone whole, the entry says so, and `names` at the new place are as they were moved. */
-  async function assertAllGone(m: Awaited<ReturnType<typeof movedWithFinderFiles>>, out: Awaited<ReturnType<typeof deleteOldCopy>>, names: string[]) {
+  /** How many files of the move's list lie at the old place now: those that are at the new place too (the mark and the lock are not). */
+  const listedAtOld = async (m: { lib: Library; dest: string }) => {
+    const there = new Set(await walkFiles(m.dest));
+    return (await walkFiles(m.lib.root)).filter((rel) => there.has(rel)).length;
+  };
+  /** The old copy is gone whole, the entry says so and counts each of the `listed` files that lay there, and `names` at the new place are as they were moved. */
+  async function assertAllGone(m: Awaited<ReturnType<typeof movedWithFinderFiles>>, listed: number, out: Awaited<ReturnType<typeof deleteOldCopy>>, names: string[]) {
     expect({ kept: out.kept, leftovers: out.leftovers, warnings: out.warnings, rootRemoved: out.rootRemoved }).toEqual({ kept: [], leftovers: [], warnings: [], rootRemoved: true });
     await expect(stat(m.lib.root)).rejects.toThrow();
-    expect((await auditOf(m.dest, m.a.folder)).at(-1)).toMatchObject({ action: "library.old-copy-deleted", details: { filesKept: 0, leftovers: 0, rootRemoved: true } });
+    expect(listed).toBeGreaterThan(names.length);
+    expect(out.filesDeleted).toBe(listed);
+    expect((await auditOf(m.dest, m.a.folder)).at(-1)).toMatchObject({ action: "library.old-copy-deleted", details: { filesDeleted: listed, filesKept: 0, leftovers: 0, rootRemoved: true } });
     for (const d of m.dirs) for (const n of names) expect(await readFile(join(m.dest, d, n), "utf8")).toBe("one");
   }
 
@@ -1360,7 +1367,7 @@ describe("deleteOldCopy", () => {
     await writeFile(join(m.lib.root, ".DS_Store"), "two");
     await writeFile(join(m.lib.root, m.a.folder, ".DS_Store"), "");
     await rm(join(m.lib.root, m.a.folder, "Sources", ".DS_Store"));
-    await assertAllGone(m, await deleteOldCopy(m.lib.root, m.res.confirmToken), [".DS_Store"]);
+    await assertAllGone(m, await listedAtOld(m), await deleteOldCopy(m.lib.root, m.res.confirmToken), [".DS_Store"]);
   });
 
   it("FR-1208 (3): the same with the companion ._.DS_Store and with .localized and its companion", async () => {
@@ -1375,22 +1382,25 @@ describe("deleteOldCopy", () => {
     await rm(join(m.lib.root, m.a.folder, "Sources", "._.DS_Store"));
     await writeFile(join(m.lib.root, m.a.folder, "Sources", ".localized"), "two");
     await writeFile(join(m.lib.root, m.a.folder, "Sources", "._.localized"), "");
-    await assertAllGone(m, await deleteOldCopy(m.lib.root, m.res.confirmToken), names);
+    await assertAllGone(m, await listedAtOld(m), await deleteOldCopy(m.lib.root, m.res.confirmToken), names);
   });
 
   it("FR-1208 (3): split library: a .DS_Store rewritten under a moved project goes with its folder; one in the project that stayed is untouched", async () => {
     const f = await fixture(HIPAA_GOV, true);
-    for (const folder of [f.a.folder, f.b.folder]) await writeFile(join(f.lib.root, folder, ".DS_Store"), "one");
+    // The library's root and the folder of all projects stay with the library that stayed; a split copies their Finder
+    // files all the same, so they are in the move's list, and only the moved projects' folders keep the deletion off them.
+    const stays = ["", dirname(f.a.folder), f.b.folder];
+    for (const folder of [f.a.folder, ...stays]) await writeFile(join(f.lib.root, folder, ".DS_Store"), "one");
     const dest = join(tmp, "Dest");
     const res = await executeMove(f.lib, dest, { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
-    expect(await readFile(join(dest, f.a.folder, ".DS_Store"), "utf8")).toBe("one");
-    for (const folder of [f.a.folder, f.b.folder]) await writeFile(join(f.lib.root, folder, ".DS_Store"), "two");
+    for (const folder of ["", dirname(f.a.folder), f.a.folder]) expect(await readFile(join(dest, folder, ".DS_Store"), "utf8")).toBe("one");
+    for (const folder of [f.a.folder, ...stays]) await writeFile(join(f.lib.root, folder, ".DS_Store"), "two");
     const keepB = await hashes(join(f.lib.root, f.b.folder));
     const out = await deleteOldCopy(f.lib.root, res.confirmToken);
     expect({ kept: out.kept, leftovers: out.leftovers, rootRemoved: out.rootRemoved }).toEqual({ kept: [], leftovers: [], rootRemoved: false });
     await expect(stat(join(f.lib.root, f.a.folder))).rejects.toThrow();
     expect(await hashes(join(f.lib.root, f.b.folder))).toEqual(keepB);
-    expect(await readFile(join(f.lib.root, f.b.folder, ".DS_Store"), "utf8")).toBe("two");
+    for (const folder of stays) expect(await readFile(join(f.lib.root, folder, ".DS_Store"), "utf8")).toBe("two");
     expect(await readFile(join(dest, f.a.folder, ".DS_Store"), "utf8")).toBe("one");
     const rest = await openLibrary(f.lib.root, mkDeps());
     open.push(rest);
@@ -1408,6 +1418,27 @@ describe("deleteOldCopy", () => {
     expect((await walkFiles(m.lib.root)).sort()).toEqual(["MOVED.json", changed, "library.json"].sort());
     expect(await readFile(join(m.lib.root, changed), "utf8")).toBe("edited after the move");
     expect((await auditOf(m.dest, m.a.folder)).at(-1)).toMatchObject({ action: "library.old-copy-deleted", details: { filesKept: 1, rootRemoved: false } });
+    expect((await openLibrary(m.lib.root, mkDeps())).readOnlyReason).toBe("moved");
+  });
+
+  it("FR-1208 (3): a .DS_Store of the move that cannot be read stops the deletion with its own error, as any other file (green before too)", async () => {
+    const m = await movedWithFinderFiles();
+    const unreadable = join(m.lib.root, m.a.folder, ".DS_Store");
+    await writeFile(unreadable, "two");
+    const real = fs.createReadStream as (...args: unknown[]) => fs.ReadStream;
+    const spy = vi.spyOn(fs, "createReadStream").mockImplementation(((path: unknown, ...rest: unknown[]) => {
+      const stream = real(path, ...rest);
+      if (String(path) === unreadable) stream.destroy(Object.assign(new Error("EACCES: permission denied, open"), { code: "EACCES" }));
+      return stream;
+    }) as unknown as typeof fs.createReadStream);
+    syncBuiltinESMExports();
+    try {
+      await expect(deleteOldCopy(m.lib.root, m.res.confirmToken)).rejects.toMatchObject({ code: "EACCES" });
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+    expect(await readFile(unreadable, "utf8")).toBe("two");
     expect((await openLibrary(m.lib.root, mkDeps())).readOnlyReason).toBe("moved");
   });
 
