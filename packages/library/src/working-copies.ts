@@ -1,7 +1,8 @@
 /**
  * Decision 38 (b) (FR-825 (3), FR-826 (5) and (6)): the private folder of this computer for the unencrypted working
  * copies of an ENCRYPTED project's jobs, in the place of `<library>/.tmp`: the library may be in a synced folder, on a
- * network place or on a drive that is pulled out.
+ * network place or on a drive that is pulled out. FR-1074: and for the downloads of ANY project, whose tool keeps the
+ * browser's sign-ins where it works.
  *
  * One folder for each running app (the service, or one `ao` command), in the person's own temporary place:
  * `ao-copies-<process number>-<moment that process was started>-<random letters>`, made by `mkdtemp` when the first job
@@ -57,7 +58,7 @@ export const workingCopySeams: {
 // ---------- where a project's copies lie ----------
 
 /**
- * Whether the working copies of an ENCRYPTED project lie in the private folder. `allowed`: the kinds of places its rules
+ * Whether the working copies of an ENCRYPTED project, and the downloads of any (FR-1074), lie in the private folder. `allowed`: the kinds of places its rules
  * name for the library (`residency.allowed`; undefined when they cannot be read). One case stays in the library's
  * folder, as before, until the owner has answered (design paper, section 6): the rules leave out "This computer", and the
  * library is on a drive, or in a place the app cannot tell. A synced folder or a network place never holds a copy.

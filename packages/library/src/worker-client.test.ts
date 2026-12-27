@@ -249,7 +249,8 @@ describe("WorkerClient.submit", () => {
         await mkdir(dirname(inFolder));
         for (const f of [inFolder, join(out, ".work-abc.mp4")]) await writeFile(f, "own");
         // One accented name composed, one decomposed (as HFS+ keeps them); listed as the folder gives them, as the worker does.
-        for (const n of ["abc.mp4", "Caf\u00e9 M\u00fcller.mp4", "Zu\u0308rich.jpg", "abc.info.json", "abc.comments.json"]) await writeFile(join(out, n), n);
+        // Its details are true JSON: a download hands over no other (FR-1074).
+        for (const n of ["abc.mp4", "Caf\u00e9 M\u00fcller.mp4", "Zu\u0308rich.jpg", "abc.info.json", "abc.comments.json"]) await writeFile(join(out, n), JSON.stringify(n));
         const own = async (end: RegExp) => (await readdir(out)).filter((n) => end.test(n)).sort().map((n) => join(out, n));
         // The second names the same file by a path that begins in the job's folder and climbs out of it.
         // The last two are no text at all: they are passed by, and do not end the job.
@@ -373,7 +374,7 @@ describe("WorkerClient.submit", () => {
       const worker = await stubWorker(async (job) => {
         const dir = download ? job.body.output : dirname(job.body.output);
         for (const n of made) {
-          await writeFile(join(dir, n), "made");
+          await writeFile(join(dir, n), '"made"'); // true JSON: a download hands over no other details file (FR-1074)
           await writeFile(join(dir, `._${n}`), "Mac OS X");
         }
         // The worker's lists are of what is in its folder, so they name a download's companion files too.

@@ -473,7 +473,9 @@ describe("FR-848: the raw info JSON leaves the capture's folder right after its 
     const work = await onlyCaptureDir();
     expect((await walk(work)).filter((n) => n.endsWith(".info.json"))).toEqual([]);
     expect(links).toHaveLength(1);
-    expect((await readFile(links[0]!.link, "utf8")).includes("fake-secret-cookie")).toBe(true);
+    const raw = await readFile(links[0]!.link, "utf8");
+    expect(raw).toContain("sig=SECRET");
+    expect(raw).not.toContain("fake-secret-cookie"); // FR-1074: taken out before the file came into the library
     expect(await h.release()).toMatchObject({ status: "created" });
   });
 

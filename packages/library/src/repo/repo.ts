@@ -1347,7 +1347,14 @@ export async function projectPolicy(repo: Repo, projectId: string): Promise<Gove
  * encrypted, whose jobs work in the library's folder as before, and for the one case `copiesArePrivate` leaves there.
  */
 export async function copiesInPrivateFolder(repo: Repo, projectId: string): Promise<boolean> {
-  if (!projectEncrypted(repo, projectId)) return false;
+  return projectEncrypted(repo, projectId) && (await downloadsInPrivateFolder(repo, projectId));
+}
+
+/**
+ * FR-1074: whether a download of this project, encrypted or not, works in that folder: the browser's sign-ins lie where it
+ * works. No screen speaks of it (the notice is about the copies of an encrypted project, above).
+ */
+export async function downloadsInPrivateFolder(repo: Repo, projectId: string): Promise<boolean> {
   return copiesArePrivate(cores.get(repo)!.root, (await projectPolicy(repo, projectId))?.residency.allowed);
 }
 
