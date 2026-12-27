@@ -55,6 +55,7 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync } from "node:fs";
 import * as fsp from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import { libraryVersion } from "../../resources.js";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -95,6 +96,7 @@ import {
   importChange,
   projectCollectionsAndTags,
   projectEncrypted,
+  copiesInPrivateFolder,
   hasSource,
   deletedHere,
   deletedRecordsTrouble,
@@ -105,7 +107,9 @@ import {
   repoClock,
   recoveryPendingProjects,
 } from "../../repo/repo.js";
-import { activeTemp, heldTemp, holdPlace, releasePlace } from "../../tmp-registry.js";
+import { WorkFolderGoneError, activeTemp, heldTemp, holdPlace, releasePlace } from "../../tmp-registry.js";
+import { leaveOutPlaces, privateFolder, privateFolders } from "../../working-copies.js";
+import { sameFile, type FileId } from "../../fs/shred.js";
 import { folderListing } from "./scan-read.js";
 import { SourceAbandonedError, SourceFolderNotAnsweringError, SourceWaitStoppedError, abandonReason, abandonable, noteAbandonedRead, sourceFolderOutstanding, sourceReadsOutstandingUnder, stallable, withSourceStop, type SourceStep } from "../../fs/source-stop.js";
 import { acceptedType } from "../attach.js";
@@ -159,7 +163,7 @@ import { PATTERN_BUDGET_MS, PatternWatchdog } from "./patterns.js";
 import { adapterFor, unpackingInFlight, type ImportSourceAdapter, type ScanItem } from "./scan.js";
 import { makeInside } from "../../repo/io.js";
 import { ZOTERO_NOTES } from "../zotero-local.js";
-import { DISK_FULL_NOTE, DISK_FULL_UNDONE_NOTE, NoRoomError, RECOVERY_NOTE, fileMargin, fitSentence, freeRoom, isDiskFull, rememberScan, rememberedScan, spaceMargin, zoteroCopyBytes, zoteroDataDir, type ScanApprovals } from "./space.js";
+import { DISK_FULL_NOTE, DISK_FULL_UNDONE_NOTE, NoRoomError, RECOVERY_NOTE, fileMargin, fitSentence, freeRoom, isDiskFull, onAnotherDisk, rememberScan, rememberedScan, spaceMargin, zoteroCopyBytes, zoteroDataDir, type ScanApprovals } from "./space.js";
 import { capAnnotations, conflictVerification, planAnnotations, planBackfill, planUpdate, toAnnotation, uniqueKey, type AnnotationPlan } from "./update.js";
 
 const VERSION: string = libraryVersion();
@@ -242,14 +246,67 @@ type LibraryFileTest = (file: { path: string; link?: boolean }, real: string) =>
  * folder (not a link to it from elsewhere) and not a file a source links in place (a path named by the source's data).
  * So no caller can name it: an export's file field, a Zotero linked file or a link in a folder pointing into the work
  * folder is the library's like any other.
+ *
+ * FR-826 (decision 38 b): the work folder of an import into an encrypted project lies outside the library, in this
+ * app's private folder. A file in ANY private folder of this app (this run's, another job's working copies) is the
+ * app's own in the same way and is refused with the same words, but for what this run wrote itself; the folders are
+ * asked for at each check (one may be made while the run goes). `work` null: no work folder can be made (the run
+ * stops when it needs one), so nothing is exempt.
  */
-async function libraryFileTest(repo: Repo, work: string, kind: string): Promise<LibraryFileTest> {
-  const [root, rootId, own] = await Promise.all([libraryRealRoot(repoLibrary(repo).root), folderId(repoLibrary(repo).root), realOrNearest(work)]);
-  const ownAsWritten = resolve(work);
+async function libraryFileTest(repo: Repo, work: string | null, kind: string): Promise<LibraryFileTest> {
+  const [root, rootId, own] = await Promise.all([libraryRealRoot(repoLibrary(repo).root), folderId(repoLibrary(repo).root), work === null ? null : realOrNearest(work)]);
+  const ownAsWritten = work === null ? null : resolve(work);
   const written = (f: { path: string; link?: boolean }, real: string) =>
-    WORK_KINDS.has(kind) && f.link !== true && (insideFolder(ownAsWritten, resolve(f.path)) || insideFolder(own, resolve(f.path))) && insideFolder(own, real);
+    own !== null && ownAsWritten !== null && WORK_KINDS.has(kind) && f.link !== true && (insideFolder(ownAsWritten, resolve(f.path)) || insideFolder(own, resolve(f.path))) && insideFolder(own, real);
   // By name, or by device and inode (a folder on the real path is the library's folder; R368 d).
-  return async (f, real) => !written(f, real) && (insideFolder(root, real) || (await onFolderPath(real, rootId)));
+  return async (f, real) => !written(f, real) && (insideFolder(root, real) || (await onFolderPath(real, rootId)) || privateFolders().some((p) => insideFolder(p, real)));
+}
+
+/**
+ * FR-826 (decision 38 b): where a run's, or a trial scan's, work folder `name` lies, decided once for the whole run. For
+ * an encrypted project whose working copies are private (`copiesInPrivateFolder`; the one case the owner has not answered
+ * stays in the library's folder): in this app's private folder on this computer, outside the library. Otherwise in
+ * `<library>/.tmp`, as before. When no private folder can be made there is no place (`dir` null) and `error` says why:
+ * the work never falls back to the library's folder; it stops when it first needs the folder.
+ */
+interface WorkPlace {
+  dir: string | null;
+  inPrivate: boolean;
+  error?: unknown;
+}
+async function chooseWorkPlace(repo: Repo, projectId: string, name: string): Promise<WorkPlace> {
+  const root = repoLibrary(repo).root;
+  if (!(await copiesInPrivateFolder(repo, projectId))) return { dir: join(root, ".tmp", name), inPrivate: false };
+  try {
+    return { dir: join(await privateFolder(root), name), inPrivate: true };
+  } catch (error) {
+    return { dir: null, inPrivate: true, error: error ?? new Error("no private folder") };
+  }
+}
+
+/** FR-826: whether the work folder made at `dir` (then `id`) is still that folder there. */
+async function workFolderStill(dir: string, id: FileId): Promise<boolean> {
+  const st = await fsp.lstat(dir, { bigint: true }).catch(() => undefined);
+  return st?.isDirectory() === true && sameFile(st, id);
+}
+
+/**
+ * FR-826: makes the work folder `dir` in the private place: the app's private folder is asked for again first (it may
+ * have been cleared and made anew elsewhere; then the run's place is gone), and the folder is made alone, never one
+ * above it. `cut`: a lock came meanwhile (then null: the caller refuses). `clear`: what an earlier run of the same name
+ * left there is removed first (a trial scan's name is never used twice). What the folder is, to know it again later.
+ */
+async function makePrivateWork(root: string, dir: string, cut: () => boolean, clear: boolean): Promise<FileId | null> {
+  if ((await privateFolder(root)) !== dirname(dir)) {
+    if (cut()) return null;
+    throw new WorkFolderGoneError();
+  }
+  if (cut()) return null;
+  if (clear) await fsp.rm(dir, { recursive: true, force: true });
+  await fsp.mkdir(dir, { mode: 0o700 });
+  if (process.platform !== "win32") await fsp.chmod(dir, 0o700);
+  const st = await fsp.lstat(dir, { bigint: true });
+  return { dev: st.dev, ino: st.ino };
 }
 
 /** The run's note on files removed here and not brought back (Z4), counted over the batch's lines. */
@@ -685,6 +742,10 @@ const COPY_ONLY_KINDS: ReadonlySet<string> = new Set(["zip", "zotero-web"]);
  * 500 MB) and, for a Zotero local import, its database copy, they must fit in the free room on the library's disk, or
  * the start is refused (BatchRefusedError, nothing written). Returns the room the scan's own temporary copies must
  * leave free beyond themselves (ScanContext.reserveBytes): the files and the margin.
+ *
+ * FR-826 (decision 38 b): each disk is asked only for what goes there. When the database copy lies on another disk than
+ * the library (`copiesOnAnotherDisk`), it is not counted here, and it must leave free, where it lies, the margin alone:
+ * the files do not go to that disk.
  */
 async function preflightSpace(repo: Repo, projectId: string, adapter: ImportSourceAdapter, options: ImportOptions, approvals: ScanApprovals | undefined): Promise<number> {
   if (options.fileHandling === "link") return spaceMargin(0);
@@ -694,10 +755,20 @@ async function preflightSpace(repo: Repo, projectId: string, adapter: ImportSour
   const copy = Math.max(0, est.totalBytes - (options.linkedFiles === "link" && !linkRefused ? est.linkedBytes : 0));
   const reserve = copy + spaceMargin(copy);
   if (!copy) return reserve;
-  const db = adapter.kind === "zotero-local" ? await zoteroCopyBytes(zoteroDataDir(adapter.location)) : 0;
+  const apart = adapter.kind === "zotero-local" && (await copiesOnAnotherDisk(repo, projectId));
+  const db = adapter.kind === "zotero-local" && !apart ? await zoteroCopyBytes(zoteroDataDir(adapter.location)) : 0;
   const free = await freeRoom(repoLibrary(repo).root);
   if (Number.isFinite(free) && reserve + db > free) throw new BatchRefusedError(fitSentence(copy, db, free, !linkRefused && !COPY_ONLY_KINDS.has(adapter.kind)));
-  return reserve;
+  return apart ? spaceMargin(0) : reserve;
+}
+
+/**
+ * FR-826 (decision 38 b): whether this project's working copies lie in the private folder of this computer AND that
+ * folder's place is on another disk than the library. False for a project that is not encrypted, on one disk, and when
+ * the system cannot say.
+ */
+async function copiesOnAnotherDisk(repo: Repo, projectId: string): Promise<boolean> {
+  return (await copiesInPrivateFolder(repo, projectId)) && (await onAnotherDisk(repoLibrary(repo).root, tmpdir()));
 }
 
 /** The refusal of a batch, or of a dry run, for a project that is locked. */
@@ -926,6 +997,10 @@ class Run {
   private workDir: string | null = null;
   /** FR-849 (R919 1): the work folder's real path, read once when it is made (the spelled one when it cannot be read). */
   private workReal: string | null = null;
+  /** FR-826 (decision 38 b): where this run's work folder lies, chosen once at its start (`chooseWorkPlace`). */
+  private place: WorkPlace | null = null;
+  /** FR-826: what the work folder made in the private place is, to tell when it is not there any more. */
+  private workId: FileId | null = null;
   /** File notes per item key (ScanItem.fileNotes), added to the item's journal line. */
   private fileNotes = new Map<string, string[]>();
   /** Files outside the adapter's roots need approval (R67); undefined when the adapter declares no roots. */
@@ -1063,15 +1138,36 @@ class Run {
     return this.repo.getProject(this.projectId).folder;
   }
 
+  /**
+   * FR-826 (decision 38 b): the work folder, at the place chosen for this run (`place`), made at its first use. In the
+   * private place it is looked at again at every call: the system may clear the temporary place under a run (one that
+   * stays paused for days). A folder that is not there any more is the batch's condition, never an item's
+   * (WorkFolderGoneError: the run stops as for a file that was not found; a resume unpacks again in a new folder). When no
+   * private folder could be made, the error of that is thrown here, where a folder is first needed, never earlier: an
+   * import that needs none runs as before.
+   */
   private async ensureWorkDir(): Promise<string> {
-    if (this.workDir) return this.workDir;
+    if (this.workDir) {
+      if (this.workId !== null && !this.cutAtLock && !(await workFolderStill(this.workDir, this.workId)) && !this.cutAtLock) throw new WorkFolderGoneError();
+      return this.workDir;
+    }
     // FR-825 (R852 7): after the lock the place is held; nothing makes the folder again.
     if (this.cutAtLock) throw new ProjectLockedError(this.projectId);
-    const dir = join(repoLibrary(this.repo).root, ".tmp", this.workName);
+    const place = this.place ?? (this.place = await chooseWorkPlace(this.repo, this.projectId, this.workName));
+    if (this.cutAtLock) throw new ProjectLockedError(this.projectId);
+    if (place.dir === null) throw place.error;
+    const dir = place.dir;
     activeTemp.add(this.workName);
-    await fsp.rm(dir, { recursive: true, force: true });
-    await makeInside(repoLibrary(this.repo).root, dir, 0o700);
-    if (process.platform !== "win32") await fsp.chmod(dir, 0o700);
+    if (place.inPrivate) {
+      // Never `makeInside`: for a path outside the library it would make the folders above, past `privateFolder`'s checks.
+      const id = await makePrivateWork(repoLibrary(this.repo).root, dir, () => this.cutAtLock, true);
+      if (id === null) throw new ProjectLockedError(this.projectId);
+      this.workId = id;
+    } else {
+      await fsp.rm(dir, { recursive: true, force: true });
+      await makeInside(repoLibrary(this.repo).root, dir, 0o700);
+      if (process.platform !== "win32") await fsp.chmod(dir, 0o700);
+    }
     this.workReal = await fsp.realpath(dir).catch(() => dir);
     // R928 Part 4 (design FR831-856 H point 3): a lock while the folder was being made may have removed the place before
     // the folder landed in it: held again, and refused (as the dry scan's workDir, FR-831).
@@ -1092,19 +1188,54 @@ class Run {
   private readonly cleanupAtLock = (): void => {
     // R852 7: an empty file takes the folder's place (made or not yet), so that an unpacking still in flight cannot
     // make it again and write an entry in the clear; its name is held (sweeps skip it) until that unpacking has answered.
+    // FR-826: the place is the one chosen for this run. While it is still being chosen nothing was made, so nothing is
+    // held: the run ends at the lock as soon as the choice has answered (`run`).
     this.cutAtLock = true;
     activeTemp.delete(this.workName);
-    holdPlace(join(repoLibrary(this.repo).root, ".tmp", this.workName));
+    const dir = this.place?.dir;
+    if (dir != null) holdPlace(dir);
   };
   /** FR-825 (R852 7): the lock removed the work folder and holds its place. */
   private cutAtLock = false;
+
+  /** Whether one of the item's files lies in the work folder (an item whose files cannot even be listed has none there). */
+  private hasFileInWork(item: ScanItem): boolean {
+    try {
+      return item.files.some((f) => this.inWork(f.path));
+    } catch {
+      return false;
+    }
+  }
+
+  /** Whether `path` lies in this run's work folder, as spelled or by the folder's real path (FR-849, R919 1). */
+  private inWork(path: string): boolean {
+    const work = this.workDir;
+    if (!work) return false;
+    const p = resolve(path);
+    return within(work, p) || within(this.workReal ?? work, p);
+  }
+
+  /**
+   * FR-826: the work folder made in the private place is not there any more, and no lock took it (the system cleared
+   * the temporary place). A file of it that is then missing is the batch's condition (WorkFolderGoneError): the item it
+   * belonged to is never failed for it, and never stored without it.
+   */
+  private workGone(): boolean {
+    if (this.workDir === null || this.workId === null || this.cutAtLock) return false;
+    try {
+      const st = lstatSync(this.workDir, { bigint: true, throwIfNoEntry: false });
+      return !(st?.isDirectory() === true && sameFile(st, this.workId));
+    } catch {
+      return false; // unreadable: not known to be gone
+    }
+  }
 
   private async cleanup(): Promise<void> {
     // R729 N2: the name is dropped BEFORE the folder is removed, so that an unpacking given up and answering late (it
     // may write into this folder after this removal) removes what it wrote, and the folder once empty, itself.
     activeTemp.delete(this.workName);
-    const dir = join(repoLibrary(this.repo).root, ".tmp", this.workName);
-    if (heldTemp.has(this.workName)) {
+    const dir = this.place?.dir;
+    if (dir != null && heldTemp.has(this.workName)) {
       // FR-825 (R852 7): a place the lock holds is released here only when no unpacking into it is still in flight;
       // else the one that answers last releases it (`removeLateUnpacking`). A folder made in it meanwhile (a run
       // under the same name) is removed, and the place held again. R928 Part 4 (design FR831-856 H point 2): only a
@@ -1132,8 +1263,8 @@ class Run {
    * `mkdir -p` cannot land; an empty file that is there is left as it is.
    */
   private releaseAfterCleanup(): void {
-    if (!this.cutAtLock || !heldTemp.has(this.workName)) return;
-    const dir = join(repoLibrary(this.repo).root, ".tmp", this.workName);
+    const dir = this.place?.dir;
+    if (dir == null || !this.cutAtLock || !heldTemp.has(this.workName)) return;
     if (!unpackingInFlight(this.workName)) {
       releasePlace(dir);
       return;
@@ -1233,6 +1364,11 @@ class Run {
       this.lockStop = lockStop;
       // FR-825 (ruling 6): the work folder goes at the lock itself, not when the run next notices the lock.
       lockStop.addEventListener("abort", this.cleanupAtLock, { once: true });
+      // FR-826 (decision 38 b): the work folder's place, chosen once for the whole run, before anything can need it. A
+      // lock while it was looked for made nothing and holds nothing: the run ends as at any lock.
+      const place = await chooseWorkPlace(this.repo, this.projectId, this.workName);
+      if (this.cutAtLock) throw new ProjectLockedError(this.projectId);
+      this.place = place;
       await this.buildLookup();
       // FR-771: the same stop ends the adapter's own requests (a Zotero Web import's listings and files) at the lock.
       const scanStop = AbortSignal.any([this.abort.signal, lockStop]);
@@ -1244,13 +1380,13 @@ class Run {
       // FR-780 (R727): the realpath of each of the batch's roots and of each approved folder is a read before the scan, let
       // go at once at a cancel or the lock. R729 M3: each is its own read, so one given up is registered under its own
       // folder only, until it answers (never under a folder whose realpath had already answered). The work folder is the
-      // library's own.
-      const workFolder = join(repoLibrary(this.repo).root, ".tmp", this.workName);
-      const allowedFolders = [workFolder, ...(await approvedFolders(repoLibrary(this.repo)))];
+      // app's own (FR-826: when no private folder can be made there is none; it is then neither allowed nor exempt).
+      const workFolder = place.dir;
+      const allowedFolders = [...(workFolder === null ? [] : [workFolder]), ...(await approvedFolders(repoLibrary(this.repo)))];
       this.outside = await OutsidePolicy.create(this.adapter.roots, allowedFolders, this.rec.secret, this.rec.outsideApprovals ?? [], (f) =>
         f === workFolder ? realOrNearest(f) : this.read("realpath", folderListing(f), () => realOrNearest(f)),
       );
-      this.inLibrary = await libraryFileTest(this.repo, join(repoLibrary(this.repo).root, ".tmp", this.workName), this.rec.source.kind);
+      this.inLibrary = await libraryFileTest(this.repo, workFolder, this.rec.source.kind);
       if (this.adapter.incremental) {
         this.known = await knownVersions(this.repo, this.projectId, this.rec.source.kind, this.marks);
         await this.refreshDeleted();
@@ -1530,6 +1666,8 @@ class Run {
   private stopCondition(err: unknown): unknown {
     // FR-856 (R928 Q1): a key a lock wiped while a read decrypted (KeyWipedError) is this project's lock (R386 a).
     if (isLockedRefusal(err) && !(err instanceof ProjectLockedError)) return new ProjectLockedError(this.projectId);
+    // FR-826: a work folder the lock took is the lock, never a folder that vanished.
+    if (err instanceof WorkFolderGoneError && this.cutAtLock) return new ProjectLockedError(this.projectId);
     if (!(err instanceof SourceAbandonedError)) return err;
     if (err.reason instanceof SourceWaitStoppedError) return new SourceFolderNotAnsweringError();
     if (err.reason instanceof ProjectLockedError && err.reason.projectId !== this.projectId) return new SourceFolderNotAnsweringError();
@@ -1627,6 +1765,10 @@ class Run {
     // FR-749 (R551 I1): a lookup the library's closing cut short, and a write the closed library refused, are the
     // batch's condition, not the item's: the batch is left paused (`run`) and the item in hand gets no line.
     if (isClosingCut(err)) throw err;
+    // FR-826: a work folder that is not there any more is the batch's condition too: the item whose file lay in it gets
+    // no line (a resumed run unpacks, or downloads, again).
+    if (err instanceof WorkFolderGoneError) throw err;
+    if (this.hasFileInWork(item) && this.workGone()) throw new WorkFolderGoneError();
     // Anything else is unexpected (R393 a, b): the line keeps its kind and the report says it; the log gets the
     // kind and the program's stack, never the error's message (it may hold a path, a title or a name).
     const cause = causeOf(err);
@@ -1904,6 +2046,8 @@ class Run {
       Run.notAnswering(f.path);
       const st = await this.read("stat", f.path, () => fsp.stat(f.path).catch(() => null));
       if (!st?.isFile()) {
+        // FR-826: missing with the whole work folder (the temporary place was cleared): the batch stops, resumable.
+        if (this.inWork(f.path) && this.workGone()) throw new WorkFolderGoneError();
         out.dropped.push({ note: ENGINE_FILE_NOTES.vanished, reason: REASONS.missing });
         continue;
       }
@@ -2242,6 +2386,8 @@ class Run {
         return !!st?.isFile() && r !== null && !(await this.inLibrary({ path: f.path }, r)) && (!outside || (await outside.check(f.path)).ok);
       });
       if (ok) kept.push(f);
+      // FR-826: gone with the whole work folder: the batch stops (resumable), and no item is stored without its file.
+      else if (this.inWork(f.path) && this.workGone()) throw new WorkFolderGoneError();
       else changed++;
     }
     if (!changed) return { inputs, fail: false };
@@ -2470,9 +2616,7 @@ class Run {
     // FR-849 (R918 5): only a path inside the work folder by its spelling reaches a system call (never a person's file).
     // R919 1: inside it as spelled, or inside its real path (the inputs are real paths; the library may be reached
     // through a symbolic link).
-    const real = this.workReal ?? work;
-    const inWork = (p: string) => within(work, p) || within(real, p);
-    await dropStoredCopies({ root: repoLibrary(this.repo).root, projectId: this.projectId, work, paths: inputs.map((f) => f.path).filter((p) => inWork(resolve(p))) });
+    await dropStoredCopies({ root: repoLibrary(this.repo).root, projectId: this.projectId, work, paths: inputs.map((f) => f.path).filter((p) => this.inWork(p)) });
   }
 
   /**
@@ -3452,7 +3596,8 @@ async function spaceOfScan(repo: Repo, projectId: string, adapter: ImportSourceA
   const free = await freeRoom(repoLibrary(repo).root);
   if (!Number.isFinite(free)) return;
   summary.freeBytes = free;
-  const db = adapter.kind === "zotero-local" ? await zoteroCopyBytes(zoteroDataDir(adapter.location)) : 0;
+  // FR-826: a database copy that lies on another disk than the library is not counted on the library's.
+  const db = adapter.kind === "zotero-local" && !(await copiesOnAnotherDisk(repo, projectId)) ? await zoteroCopyBytes(zoteroDataDir(adapter.location)) : 0;
   if (copy && copy + spaceMargin(copy) + db > free) summary.spaceWarning = fitSentence(copy, db, free, !linkRefused && !COPY_ONLY_KINDS.has(adapter.kind));
 }
 
@@ -3460,12 +3605,32 @@ async function spaceOfScan(repo: Repo, projectId: string, adapter: ImportSourceA
  * Dry run (wizard step 2): what a batch from `adapter` would find. Nothing is written to the
  * library: archives are unpacked into a private work folder that is removed before this returns;
  * nothing is looked up online and no audit event is written.
+ *
+ * FR-826 (decision 38 b): for an encrypted project that work folder (`batch-dry-<id>`) lies in this app's private folder
+ * on this computer, outside the library, as a run's does (`chooseWorkPlace`); otherwise in `<library>/.tmp`, as before.
+ * No path in a private folder leaves with an error (`leaveOutPlaces`). A work folder that is not there any more (the
+ * system cleared the temporary place) is no error of the scan: the source says of it what it said before the folder
+ * moved (an archive that could not be read, an entry passed over; `goneInTrialScan`).
  */
 export async function dryRun(
   deps: BulkImportDeps,
   projectId: string,
   adapter: ImportSourceAdapter,
   opts: { approveOutside?: { folders?: string[]; files?: string[] } } = {},
+): Promise<ScanSummary> {
+  try {
+    return await dryRunOf(deps, projectId, adapter, opts);
+  } catch (err) {
+    leaveOutPlaces(err);
+    throw err;
+  }
+}
+
+async function dryRunOf(
+  deps: BulkImportDeps,
+  projectId: string,
+  adapter: ImportSourceAdapter,
+  opts: { approveOutside?: { folders?: string[]; files?: string[] } },
 ): Promise<ScanSummary> {
   const repo = deps.repo;
   repo.getProject(projectId);
@@ -3481,8 +3646,12 @@ export async function dryRun(
   const dedupe = new BatchDedupe(deps.index, dedupeProject(repo, projectId), (p) => orStopped(p, [lockStop]));
   const summary: ScanSummary = { items: 0, byType: {}, totalBytes: 0, likelyDuplicates: 0, alreadyImported: 0, unreadable: [], notes: [], outsideFiles: [], linkedFiles: 0 };
   const name = `batch-dry-${newId()}`;
-  const dir = join(repoLibrary(repo).root, ".tmp", name);
+  // FR-826: the place is chosen once, before the lock listener is added (the check for a lock meanwhile follows it).
+  const place = await chooseWorkPlace(repo, projectId, name);
+  const dir = place.dir;
   let made = false;
+  /** FR-826: what the folder made in the private place is, to tell when it is not there any more. */
+  let madeId: FileId | null = null;
   // FR-831 (R928; as FR-825's `Run.cleanupAtLock`): at the lock of an encrypted project, inside `lockProject` (its lock
   // stop's abort runs this at once), the dry scan's work folder (unpacked archive entries, all plain) is removed and an
   // empty file holds its place, so that an unpacking still in flight cannot make it again; nothing makes it afterwards.
@@ -3490,7 +3659,7 @@ export async function dryRun(
   const atLock = (): void => {
     cutAtLock = true;
     activeTemp.delete(name);
-    holdPlace(dir);
+    if (dir !== null) holdPlace(dir);
   };
   const seenSha = new Set<string>();
   const seenIds = new Set<string>();
@@ -3523,10 +3692,20 @@ export async function dryRun(
       workDir: async () => {
         // FR-831: after the lock the place is held; nothing makes the folder again.
         if (cutAtLock || lockStop.aborted) throw lockStop.reason;
-        if (!made) {
+        // FR-826: no private folder could be made: the scan stops here, where it first needs one; never in the library.
+        if (dir === null) throw place.error;
+        if (made) {
+          // FR-826: the system may have cleared the temporary place. The sources tell a trial scan's missing folder in
+          // the words they had before (`goneInTrialScan`): this error does not leave the scan.
+          if (madeId !== null && !(await workFolderStill(dir, madeId))) throw cutAtLock || lockStop.aborted ? lockStop.reason : new WorkFolderGoneError();
+        } else {
           activeTemp.add(name);
           try {
-            await makeInside(repoLibrary(repo).root, dir, 0o700);
+            if (place.inPrivate) {
+              // Never `makeInside`: for a path outside the library it would make the folders above too.
+              madeId = await makePrivateWork(repoLibrary(repo).root, dir, () => cutAtLock, false);
+              if (madeId === null) throw lockStop.reason;
+            } else await makeInside(repoLibrary(repo).root, dir, 0o700);
           } catch (err) {
             throw cutAtLock ? lockStop.reason : err;
           }
@@ -3548,7 +3727,7 @@ export async function dryRun(
     });
     // The approvals the batch would be given count here too (kept in memory only, under a throwaway secret).
     const secret = randomBytes(32).toString("hex");
-    const policy = await OutsidePolicy.create(adapter.roots, [dir, ...(await approvedFolders(repoLibrary(repo)))], secret, await approvalHashes(secret, opts.approveOutside));
+    const policy = await OutsidePolicy.create(adapter.roots, [...(dir === null ? [] : [dir]), ...(await approvedFolders(repoLibrary(repo)))], secret, await approvalHashes(secret, opts.approveOutside));
     const inLibrary = await libraryFileTest(repo, dir, adapter.kind);
     const zotero = adapter.kind === "zotero-local" || adapter.kind === "zotero-web";
     /** The Zotero items found, by version id: whether one came in before is asked of the journals after the scan (FR-726). */
@@ -3658,14 +3837,14 @@ export async function dryRun(
     activeTemp.delete(name);
     // FR-831: the lock listener stays on through this removal: a lock during it removes the folder and holds its place
     // at once.
-    if (!cutAtLock && made) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+    if (!cutAtLock && made && dir !== null) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
     lockStop.removeEventListener("abort", atLock);
     // FR-831: a place the lock holds is released here only when no unpacking into it is in flight; else the one that
     // answers last releases it (`removeLateUnpacking`). A dry name is never used again, so an empty file that holds the
     // place is not held a second time. R928 fix rulings Part 4 (Q4): a lock during the removal above held the place and
     // that removal then took the empty file with it: with an unpacking in flight and no regular file at the path
     // (nothing, or a folder), the place is held again, so that its late `mkdir -p` cannot land.
-    if (cutAtLock && heldTemp.has(name)) {
+    if (cutAtLock && dir !== null && heldTemp.has(name)) {
       if (!unpackingInFlight(name)) releasePlace(dir);
       else {
         let file = true;

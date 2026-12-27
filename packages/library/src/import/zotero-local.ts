@@ -56,6 +56,7 @@ import { extraCitationKey, recordFields, zoteroAnnotation, zoteroCreator, zotero
 
 export { ITEM_TYPES, zoteroAnnotation, zoteroTimestamp, type ZoteroAnnotationRow } from "./zotero-common.js";
 import { isDiskFull, spaceMargin } from "./bulk/space.js";
+import { goneInTrialScan } from "../tmp-registry.js";
 import { CopyNoSpace, CopyTooLarge, CopyUnstable, CopyUnusual, UNUSUAL_STATE_REASON, cappedRows, columnsOf, copyDatabases, openCopy, plainTables, t64, tN } from "./sqlite-copy.js";
 
 export const ZOTERO_REASONS = {
@@ -440,8 +441,15 @@ async function* scanZotero(dataDir: string, o: Required<Pick<ZoteroLocalOptions,
   const root = resolve(dataDir);
   const storage = join(root, "storage");
   let copy;
+  /** FR-826: an error of the work folder itself (none can be made, or it is not there any more) is the batch's. */
+  let noWork: { err: unknown } | undefined;
+  let hadWork = false;
   try {
-    const work = await ctx.workDir();
+    const work = await ctx.workDir().catch((err: unknown) => {
+      noWork = { err };
+      throw err;
+    });
+    hadWork = true;
     // FR-780 (R724 I1): the copy of the data folder's databases is one read, let go at once at the scan's stop (a copy
     // that answers late is removed).
     copy = await scanRead(
@@ -464,6 +472,11 @@ async function* scanZotero(dataDir: string, o: Required<Pick<ZoteroLocalOptions,
     // R436 a: a full disk (or a quota) during the copy, after its own check of the room passed, ends the scan: the run
     // stops the batch, resumable (copyDatabases has removed its folder). Never "missing or damaged".
     if (isDiskFull(err)) throw err;
+    // FR-826: the work folder's own error leaves as it is; and the engine is asked for the folder again, so that one
+    // cleared during the copy is told as that (WorkFolderGoneError). Never "missing or damaged". Only a trial scan whose
+    // folder is gone answers as it did before, with the line below.
+    if (noWork && !goneInTrialScan(ctx, (noWork as { err: unknown }).err)) throw (noWork as { err: unknown }).err;
+    if (hadWork && !ctx.dryRun) await ctx.workDir();
     yield fail(zoteroCopyReason(err));
     return;
   }

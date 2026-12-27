@@ -3,7 +3,8 @@
  *
  * Calibre's `metadata.db` is never opened in place (Calibre may be running): it is copied into a
  * private (0700) folder inside the batch's work folder (`<Library>/.tmp/batch-<id>/`, swept on
- * startup as a `batch-*` leftover), opened read-only, read in full, closed, and deleted before the
+ * startup as a `batch-*` leftover; for an encrypted project `batch-<id>/` in this app's private folder
+ * on this computer, outside the library: FR-826, decision 38 b), opened read-only, read in full, closed, and deleted before the
  * first item is yielded; a failed copy or query deletes it too. The join: `books`, `authors`
  * (through `books_authors_link`), `identifiers`, `tags` (through `books_tags_link`), `series`
  * (through `books_series_link`; an old library may lack it) and `data`, whose rows name the format
@@ -28,6 +29,7 @@ import type { ImportSourceAdapter, ScanContext, ScanItem } from "./bulk/scan.js"
 import { folderListing, scanRead } from "./bulk/scan-read.js";
 import { SourceFolderNotAnsweringError } from "../fs/source-stop.js";
 import { isDiskFull } from "./bulk/space.js";
+import { goneInTrialScan } from "../tmp-registry.js";
 import { CopyNoSpace, CopyTooLarge, CopyUnstable, CopyUnusual, UNUSUAL_STATE_REASON, cappedRows, columnsOf, copyDatabases, openCopy, plainTables, t64 } from "./sqlite-copy.js";
 import { arxivOf, exportIdentity, isbnsOf, recordItem, skippedNote, tagList, text, doiOf, issnOf, type RecordFields } from "./refman.js";
 
@@ -264,11 +266,18 @@ async function* scanCalibre(libraryDir: string, signal: AbortSignal, ctx: ScanCo
   }
   let books: CalibreBook[];
   let realRoot: string;
+  /** FR-826: an error of the work folder itself (none can be made, or it is not there any more) is the batch's. */
+  let noWork: { err: unknown } | undefined;
+  let hadWork = false;
   try {
     // FR-780 (R724 I1): the library folder's realpath and the copy of its metadata.db are each one read, let go at once at
     // the scan's stop (a copy that answers late is removed).
     realRoot = await scanRead(signal, "realpath", folderListing(root), () => fsp.realpath(root));
-    const work = await ctx.workDir();
+    const work = await ctx.workDir().catch((err: unknown) => {
+      noWork = { err };
+      throw err;
+    });
+    hadWork = true;
     const copy = await scanRead(signal, "open", join(root, "metadata.db"), () => copyCalibreDb(root, work, signal), { onLate: (c) => c.remove() });
     try {
       books = readBooks(copy.path);
@@ -283,6 +292,11 @@ async function* scanCalibre(libraryDir: string, signal: AbortSignal, ctx: ScanCo
     // R439 (4), as R436 a: a full disk (or a quota) while copying the database ends the scan: the run stops the batch,
     // resumable (copyDatabases has removed its folder). Never "missing or damaged".
     if (isDiskFull(err)) throw err;
+    // FR-826: the work folder's own error leaves as it is; and the engine is asked for the folder again, so that one
+    // cleared during the copy is told as that (WorkFolderGoneError). Never "missing or damaged". Only a trial scan whose
+    // folder is gone answers as it did before, with the line below.
+    if (noWork && !goneInTrialScan(ctx, (noWork as { err: unknown }).err)) throw (noWork as { err: unknown }).err;
+    if (hadWork && !ctx.dryRun) await ctx.workDir();
     yield err instanceof CalibreUnreadable ? { ...fail(), unreadable: err.reason } : fail();
     return;
   }

@@ -22,6 +22,7 @@ import { createLibrary, type Library } from "../../library.js";
 import { HttpClient } from "../../lookup/index.js";
 import type { Repo } from "../../repo/repo.js";
 import { openTestRepo } from "../../repo/testing.js";
+import { ownTempPlace, type OwnTempPlace } from "../../working-copies-testing.js";
 import { BatchRefusedError, createBulkImport, folderAdapter, zipAdapter, type BulkImport, type ImportSourceAdapter, type ScanItem } from "./index.js";
 import { bulkSpaceSeams } from "./space.js";
 import { activeTemp, heldTemp, isStaleWorkDir } from "../../tmp-registry.js";
@@ -97,6 +98,8 @@ processing:
 const MARK = "FR831-dry-entry-Qm7Zt4";
 
 let tmp: string;
+/** FR-826: the test's own temporary place; the app's private folder, where an encrypted project's work folders lie, is made in it. */
+let temp: OwnTempPlace;
 let lib: Library;
 let ring: KeyRing;
 let repo: Repo;
@@ -153,14 +156,25 @@ async function plainFiles(): Promise<string[]> {
       // gone since the walk
     }
   }
+  // FR-826: and under the app's private folder, where an encrypted project's work folders lie ("<private>/...").
+  for (const rel of await walk(temp.copies())) {
+    try {
+      if ((await readFile(join(temp.copies(), rel))).includes(MARK)) found.push(`<private>/${rel.replace(UUID, "<id>")}`);
+    } catch {
+      // gone since the walk
+    }
+  }
   return found.sort();
 }
-/** Every `.tmp/batch-dry-*` entry (a folder, or the empty file that holds a removed folder's place). */
-const dryDirs = async () => (await readdir(join(lib.root, ".tmp")).catch(() => [] as string[])).filter((n) => n.startsWith("batch-dry-"));
+/** The entries of a folder, none when it is not there. */
+const entriesOf = async (dir: string) => readdir(dir).catch(() => [] as string[]);
+/** Every `batch-dry-*` entry, in the library's `.tmp` and in the private folder (a folder, or the empty file that holds a removed folder's place). */
+const dryDirs = async () => [...(await entriesOf(join(lib.root, ".tmp"))), ...(await entriesOf(temp.copies()))].filter((n) => n.startsWith("batch-dry-"));
 const dryNames = (set: Set<string>) => [...set].filter((n) => n.startsWith("batch-dry-"));
-/** The place of `.tmp/<name>`: an empty regular file (held), a folder, or nothing. */
+/** The place of `<private folder>/<name>` (FR-826): an empty regular file (held), a folder, or nothing. Nothing may lie at `.tmp/<name>`. */
 async function placeOf(name: string): Promise<"held" | "folder" | "none" | "other"> {
-  const st = await stat(join(lib.root, ".tmp", name)).catch(() => undefined);
+  expect(await stat(join(lib.root, ".tmp", name)).catch(() => undefined)).toBeUndefined();
+  const st = await stat(join(temp.copies(), name)).catch(() => undefined);
   if (!st) return "none";
   if (st.isDirectory()) return "folder";
   return st.isFile() && st.size === 0 ? "held" : "other";
@@ -207,6 +221,7 @@ function entryAdapter(label: string, pdf: Buffer) {
 
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-fr831-dry-"));
+  temp = ownTempPlace(tmp);
   ring = new KeyRing();
   lib = await createLibrary(join(tmp, "Lib"), "Lib", deps());
   handle = new IndexHandle(lib.root);
@@ -229,6 +244,7 @@ afterEach(async () => {
   handle.close();
   await lib.close();
   ring.clear();
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 afterAll(async () => {
@@ -245,7 +261,7 @@ describe("FR-831, Bulk Import's dry scan at a lock", () => {
     const [name] = await dryDirs();
     expect(name).toMatch(/^batch-dry-/u);
     expect(await placeOf(name!)).toBe("folder");
-    expect(await plainFiles()).toEqual([".tmp/batch-dry-<id>/zip-1/notes.pdf"]);
+    expect(await plainFiles()).toEqual(["<private>/batch-dry-<id>/zip-1/notes.pdf"]);
 
     const locking = repo.lockProject(p.id);
     // Inside lockProject itself: the folder is gone, an empty file holds its place, the name is held and no longer active.
@@ -506,7 +522,7 @@ describe("FR-831, Bulk Import's dry scan at a lock", () => {
     const dry = bulk.dryRun(p.id, adapter);
     dry.catch(() => {});
     await atRm.opened;
-    expect(await plainFiles()).toEqual([".tmp/batch-dry-<id>/copy.bin"]);
+    expect(await plainFiles()).toEqual(["<private>/batch-dry-<id>/copy.bin"]);
     const locking = repo.lockProject(p.id);
     expect(await plainFiles()).toEqual([]);
     expect(await placeOf(name!)).toBe("held");
@@ -588,7 +604,7 @@ describe("FR-831, Bulk Import's dry scan at a lock", () => {
     const rmGo = gate();
     let name: string | undefined;
     fsHooks.beforeRm = async (path) => {
-      if (name !== undefined || !/[/\\]\.tmp[/\\]batch-dry-[^/\\]+$/u.test(path)) return;
+      if (name !== undefined || !/[/\\]ao-copies-[^/\\]+[/\\]batch-dry-[^/\\]+$/u.test(path)) return;
       name = basename(path);
       atRm.open();
       await rmGo.opened;
@@ -622,10 +638,10 @@ describe("FR-831, Bulk Import's dry scan at a lock", () => {
 
 // ---------- Ruling R928 Part 4 Q4: three findings in FR-825's real run, each shown by a probe before its mend ----------
 
-/** Every `.tmp/batch-*` entry of a real run (not a dry scan's). */
-const runDirs = async () => (await readdir(join(lib.root, ".tmp")).catch(() => [] as string[])).filter((n) => n.startsWith("batch-") && !n.startsWith("batch-dry-"));
-/** A real run's work folder (`<library>/.tmp/batch-<id>`), not the batch's record folder (`imports/batch-0001`). */
-const isRunDir = (path: string) => /[/\\]\.tmp[/\\]batch-(?!dry-)[^/\\]+$/u.test(path);
+/** Every `batch-*` entry of a real run (not a dry scan's), in the library's `.tmp` and in the private folder. */
+const runDirs = async () => [...(await entriesOf(join(lib.root, ".tmp"))), ...(await entriesOf(temp.copies()))].filter((n) => n.startsWith("batch-") && !n.startsWith("batch-dry-"));
+/** A real run's work folder (FR-826: `<private folder>/batch-<id>` for an encrypted project), not the batch's record folder (`imports/batch-0001`). */
+const isRunDir = (path: string) => /[/\\]ao-copies-[^/\\]+[/\\]batch-(?!dry-)[^/\\]+$/u.test(path);
 
 describe("FR-825's real run at a lock (Ruling R928 Part 4 Q4)", () => {
   it("P3 (design H point 3). a mkdir of the run's work folder that lands inside the lock's removal: no folder after workDir answers", async () => {
@@ -738,7 +754,7 @@ describe("FR-825's real run at a lock (Ruling R928 Part 4 Q4)", () => {
     };
     const h = await bulk.startBatch(p.id, adapter);
     await atRm.opened;
-    expect(await plainFiles()).toEqual([".tmp/batch-<id>/copy.bin"]);
+    expect(await plainFiles()).toEqual(["<private>/batch-<id>/copy.bin"]);
     const locking = repo.lockProject(p.id);
     expect(await plainFiles()).toEqual([]);
     expect(await placeOf(name!)).toBe("held");
@@ -818,7 +834,7 @@ describe("FR-825's real run at a lock (Ruling R928 Part 4 Q4)", () => {
     const suspended = h.suspend();
     go.open();
     await atRm.opened;
-    expect(await plainFiles()).toEqual([".tmp/batch-<id>/copy.bin"]);
+    expect(await plainFiles()).toEqual(["<private>/batch-<id>/copy.bin"]);
     const locking = repo.lockProject(p.id);
     expect(await plainFiles()).toEqual([]);
     await locking;

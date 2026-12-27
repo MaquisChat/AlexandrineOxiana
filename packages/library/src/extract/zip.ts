@@ -64,7 +64,7 @@ export async function openZip(path: string): Promise<SafeZip> {
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     if (/relative path|absolute path|invalid characters/iu.test(msg)) throw new UnsafeFileError("zip-path", "The archive contains a file name that points outside it");
-    throw new UnsafeFileError("zip-invalid", "The archive could not be read");
+    throw new UnsafeFileError("zip-invalid", ARCHIVE_NOT_READ);
   }
   if (zf.entryCount > ZIP_LIMITS.maxEntries) {
     zf.close();
@@ -92,7 +92,7 @@ export async function openZip(path: string): Promise<SafeZip> {
     if (e instanceof UnsafeFileError) throw e;
     const msg = e instanceof Error ? e.message : String(e);
     if (/relative path|absolute path|invalid characters/iu.test(msg)) throw new UnsafeFileError("zip-path", "The archive contains a file name that points outside it");
-    throw new UnsafeFileError("zip-invalid", "The archive could not be read");
+    throw new UnsafeFileError("zip-invalid", ARCHIVE_NOT_READ);
   }
 
   return {
@@ -214,6 +214,8 @@ export async function readArchiveEntry(src: ZipSource, name: string, maxBytes = 
     zf.close();
   }
 }
+/** What an archive that cannot be opened or unpacked is told as (the caller adds what became of it). */
+export const ARCHIVE_NOT_READ = "The archive could not be read";
 const SIZE_MISMATCH_REASON = "A file inside the archive is larger than it says it is";
 
 /**
@@ -237,7 +239,7 @@ export async function extractArchive(
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     if (/relative path|absolute path|invalid characters/iu.test(msg)) throw new UnsafeFileError("zip-path", PATH_REASON);
-    throw new UnsafeFileError("zip-invalid", "The archive could not be read");
+    throw new UnsafeFileError("zip-invalid", ARCHIVE_NOT_READ);
   }
   try {
     if (zf.entryCount > limits.maxEntries) throw new UnsafeFileError("zip-too-many-entries", `The archive has more than ${limits.maxEntries} files`);
@@ -336,7 +338,7 @@ export async function extractArchive(
     if (isDiskFull(e)) throw e; // R781: a full disk (creating a folder, opening a file) is the caller's condition too
     const msg = e instanceof Error ? e.message : String(e);
     if (/relative path|absolute path|invalid characters/iu.test(msg)) throw new UnsafeFileError("zip-path", PATH_REASON);
-    throw new UnsafeFileError("zip-invalid", "The archive could not be read");
+    throw new UnsafeFileError("zip-invalid", ARCHIVE_NOT_READ);
   } finally {
     zf.close();
   }

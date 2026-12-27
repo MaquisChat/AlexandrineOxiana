@@ -97,6 +97,7 @@ import { extractArchive } from "../extract/zip.js";
 import { USER_AGENT, retryAfterMs } from "../lookup/http.js";
 import { statfsFree } from "./sqlite-copy.js";
 import { NoRoomError, isDiskFull } from "./bulk/space.js";
+import { WorkFolderGoneError, goneInTrialScan } from "../tmp-registry.js";
 import { recordZoteroWebLibraryVersion, type Repo } from "../repo/repo.js";
 import { SecretStoreUnavailableError, getSecret, type SecretName } from "../secrets.js";
 import type { ImportSourceAdapter, ScanAnnotation, ScanContext, ScanFile, ScanItem } from "./bulk/scan.js";
@@ -686,6 +687,9 @@ export class ZoteroApi {
       await fsp.rm(target, { force: true });
       if (this.signal.aborted) throw this.signal.reason ?? err;
       if (isDiskFull(err)) throw err; // R436 a: a full disk while the file is written is the batch's condition too
+      // FR-826: so is a folder that is not there any more (the temporary place was cleared under the batch): the item
+      // is never brought in without its file for it.
+      if (!over && (await folderGone(dir))) throw new WorkFolderGoneError();
       return note(over ? ZOTERO_WEB_FILE_NOTES.tooLarge : ZOTERO_WEB_FILE_NOTES.failed);
     }
     if (!compressed) {
@@ -716,12 +720,17 @@ export class ZoteroApi {
       if (this.signal.aborted) throw this.signal.reason ?? err;
       // FR-701 (iv): a full disk while unpacking stops the batch too; the item is never brought in without its file.
       if (isDiskFull(err)) throw err;
+      // FR-826: and so does the download's folder gone meanwhile.
+      if (await folderGone(dir)) throw new WorkFolderGoneError();
       return note(ZOTERO_WEB_FILE_NOTES.failed);
     } finally {
       await fsp.rm(target, { force: true });
     }
   }
 }
+
+/** FR-826: whether a download's folder is not there any more (the system says so; anything else is not known to be gone). */
+const folderGone = (dir: string): Promise<boolean> => fsp.lstat(dir).then((st) => !st.isDirectory(), (err: NodeJS.ErrnoException) => err.code === "ENOENT");
 
 /** A download's folder and file name, by the platform's path rules (Windows separators included). */
 export function splitDownloadPath(dest: string, p: Pick<typeof nodePath, "dirname" | "basename"> = nodePath): { dir: string; name: string } {
@@ -1249,7 +1258,16 @@ async function* scanWeb(
   let pendingDownloads = 0;
   let filesOff = 0;
   let groupLinked = 0;
-  const work = join(await ctx.workDir(), "zotero-web");
+  let base: string;
+  try {
+    base = await ctx.workDir();
+  } catch (err) {
+    // FR-826: a trial scan whose work folder is gone answers as for any failure before its first item; a run stops.
+    if (!goneInTrialScan(ctx, err)) throw err;
+    yield failOn(err);
+    return;
+  }
+  const work = join(base, "zotero-web");
   await makeInside(dirname(work), work, 0o700);
   // Gone from Zotero: only items known here (an item never imported is neither content nor gone), and
   // only after every page was read (a failure has returned above). Decided here, before the items, from what the
@@ -1472,6 +1490,9 @@ async function* scanWeb(
     // FR-701 (iv), R436 a: too little room for a file (or a full disk while it is written) is the batch's condition: the
     // scan ends and the engine stops the batch, resumable; nothing of the item in hand was yielded.
     if (isDiskFull(err)) throw err;
+    // FR-826: so is the downloads' folder gone (the temporary place was cleared under the batch): never "unavailable",
+    // and never an item brought in without its file.
+    if (!ctx.dryRun && (err instanceof WorkFolderGoneError || (await folderGone(work)))) throw err instanceof WorkFolderGoneError ? err : new WorkFolderGoneError();
     // A refused key mid-scan (revoked while importing): the rest cannot be read.
     yield failOn(err);
     return;
