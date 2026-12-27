@@ -403,7 +403,10 @@ export const FIND_BOX = String.raw`(() => {
 
 /** Lets that box, and all around it, grow to the height of the text. Everything else keeps its size. */
 export const LIFT_BOX = String.raw`(() => {
-  const { box, root, body, up, flat, styleOf, put, rectOf, fullHeight, innerHeightOf } = ao;
+  const { box, root, body, up, flat, styleOf, put, rectOf, fullHeight, innerHeightOf, getter, method } = ao;
+  const [innerWidthOf, fullWidth, zoomOf] = ["clientWidth", "scrollWidth", "currentCSSZoom"].map(name => getter(Element, name));
+  const widthOf = getter(HTMLElement, "offsetWidth");
+  const stylesOf = method(Element, "computedStyleMap");
   if (!box) return;
   const around = [];
   for (let at = box; at; at = up(at)) around.push(at);
@@ -427,6 +430,20 @@ export const LIFT_BOX = String.raw`(() => {
     const values = { height: "auto", "max-height": "none" };
     if (style.contain !== "none") values.contain = "none";
     if (style.containerType === "size") values["container-type"] = "inline-size";
+    // A shift by a part of its own height would grow with it, and the print breaks its pages as if nothing were shifted:
+    // what an element is moved up or down becomes a place (below).
+    const shifted = el !== root && el !== body && (style.transform !== "none" || style.translate !== "none");
+    if (shifted) {
+      const [, , sideways] = style.transform.match(/^matrix\((1, 0, 0, 1, )(.+), .+\)$/) ?? [];
+      const part = String(stylesOf(el).get("transform")).includes("%") && el instanceof HTMLElement && widthOf(el);
+      if (sideways) values.transform = "translateX(" + (part ? sideways / part * 100 + "%" : sideways + "px") + ")";
+      else if (style.transform !== "none") values.transform = style.transform;
+      if (style.translate !== "none") values.translate = style.translate.match(/calc\(.*?\)(?= |$)|\S+/)[0] + " 0px";
+      if (style.position === "static" || style.position === "relative") {
+        Object.assign(values, { position: "relative", top: style.position === "static" ? "0px" : style.top, bottom: "auto" });
+        corrected.push([el, "top"]);
+      }
+    }
     if (el === root || el === body) {
       if (style.position === "fixed") Object.assign(values, { position: "static" });
     } else if (style.position === "fixed") {
@@ -438,17 +455,19 @@ export const LIFT_BOX = String.raw`(() => {
         "margin-top": style.marginTop, "margin-left": style.marginLeft, "margin-right": style.marginRight });
     } else if (style.position === "absolute") {
       Object.assign(values, { position: "absolute", top: style.top, bottom: "auto", "margin-top": style.marginTop }); // its margin can be worked out
-      // A shift by a part of its height would grow with it.
-      if (style.transform !== "none" || style.translate !== "none") corrected.push([el, "top"]);
-    } else if (/layout|paint|strict|content/.test(style.contain) && style.position === "static") {
+      if (shifted) corrected.push([el, "top"]);
+    } else if (style.position === "relative" && !shifted) {
+      Object.assign(values, { top: style.top, bottom: "auto" }); // it can be a part of the height around it
+    } else if (/layout|paint|strict|content/.test(style.contain) && style.position === "static" && !shifted) {
       // It holds what is placed in it, and must go on doing so without that.
       Object.assign(values, { position: "relative", top: "auto", right: "auto", bottom: "auto", left: "auto" });
     }
     // Wide things stay cut at the box's sides, as they were.
     if (el !== root && style.overflowY !== "visible") Object.assign(values, { "overflow-x": "clip", "overflow-y": "visible" });
-    if (row && /flex$/.test(row.display) && row.flexDirection.startsWith("column")) values.flex = "0 0 auto";
+    const column = row && /flex$/.test(row.display) && row.flexDirection.startsWith("column");
+    if (column) values.flex = "0 0 auto";
     // One that stood in the middle of a higher element, and now fills it.
-    else if (row && /(?:flex|grid)$/.test(row.display) && !/^(?:absolute|fixed)$/.test(style.position)) corrected.push([el, "margin-top"]);
+    if (row && /(?:flex|grid)$/.test(row.display) && !/^(?:absolute|fixed)$/.test(style.position)) corrected.push([el, "margin-top", column]);
     if (/grid$/.test(style.display)) values["grid-template-rows"] = style.gridTemplateRows.replace(/[\d.]+px/g, "minmax($&, auto)");
     return [el, values];
   });
@@ -464,22 +483,25 @@ export const LIFT_BOX = String.raw`(() => {
   for (const [el, height] of small) put(el, { height, "min-height": height, "max-height": height });
   for (const [el, values] of changes) put(el, values);
   if (placed.some(([, base]) => base === root) && getComputedStyle(root).position === "static") put(root, { position: "relative" });
-  const move = (el, name, by) => { if (Math.abs(by) > 0.5) put(el, { [name]: px(getComputedStyle(el).getPropertyValue(name)) + by + "px" }); };
-  for (const el of inward) {
+  const move = (el, name, by) => {
+    by /= zoomOf(el) || 1;
+    if (Math.abs(by) > 0.5) put(el, { [name]: px(getComputedStyle(el).getPropertyValue(name)) + by + "px" });
+  };
+  const putBack = () => { for (const el of inward) {
     const [was, is] = [seen.get(el), placeOf(el)];
     if (fixed.includes(el)) {
       move(el, "top", was.top - is.top);
       move(el, "left", was.left - is.left);
       continue;
     }
-    const [, name] = corrected.find(([each]) => each === el) ?? [];
+    const [, name, column] = corrected.find(([each]) => each === el) ?? [];
     const by = was.inside - is.inside;
     if (name === "top") move(el, name, by);
     else if (name && by > 0.5) {
-      put(el, { "align-self": "start" });
+      if (!column) put(el, { "align-self": "start" });
       move(el, name, was.inside - placeOf(el).inside);
     }
-  }
+  } };
   ao.stretch = room => { for (const [el, base, below] of placed) {
     const needed = (rectOf(el).bottom - rectOf(base).top) * room + below;
     if (rectOf(base).height >= needed) continue;
@@ -488,9 +510,15 @@ export const LIFT_BOX = String.raw`(() => {
       : ["paddingTop", "paddingBottom", "borderTopWidth", "borderBottomWidth"].reduce((sum, name) => sum + parseFloat(style[name]), 0);
     put(base, { "min-height": needed - edges + "px" });
   } };
+  // An element that grows moves what is centred in it, and what has moved needs room.
+  for (let i = 0; i < 2; i++) {
+    ao.stretch(1);
+    putBack();
+  }
   ao.stretch(1);
   // While the window is as wide as the sheet: each fixed one goes where the page itself puts it in such a window, beside
-  // what else stands there. Only a line that would stand off the sheet makes it narrower.
+  // what else stands there. Only a line that would stand off the sheet makes it narrower, and never narrower than what
+  // cannot be broken in it, such as a table, had in the window: then the browser prints the whole page smaller.
   ao.placeAgain = () => {
     if (!fixed.length) return;
     const lifted = around.map(el => [styleOf(el), styleOf(el)?.cssText]);
@@ -509,6 +537,19 @@ export const LIFT_BOX = String.raw`(() => {
       const is = rectOf(el);
       move(el, "width", right - left - (is.right - is.left));
       move(el, "left", left - rectOf(el).left);
+    }
+    for (const el of around.filter(each => there.get(each)?.width)) {
+      const inside = around.slice(0, around.indexOf(el) + 1).filter(each => styleOf(each));
+      const clip = inside.map(each => styleOf(each).cssText);
+      for (const each of inside) put(each, { "overflow-x": "visible" });
+      const cut = Math.max(0, ...inside.map(each => fullWidth(each) - innerWidthOf(each))) * (zoomOf(el) || 1);
+      const [was, is] = [seen.get(el), rectOf(el)];
+      const more = Math.min(cut, was.right - was.left - (is.right - is.left));
+      inside.forEach((each, i) => { styleOf(each).cssText = clip[i]; });
+      if (more > 1) {
+        move(el, "width", more);
+        move(el, "left", is.left - rectOf(el).left); // a shift by a part of its width has grown
+      }
     }
   };
 })()`;
