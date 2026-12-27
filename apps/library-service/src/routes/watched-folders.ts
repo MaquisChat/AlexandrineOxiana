@@ -745,8 +745,9 @@ export function registerWatchedFolders(app: FastifyInstance, ctx: Ctx): void {
     const fresh = await serial(state, async () => {
       const cur = watchOf(s, projectId, rec.id);
       // A folder whose call is still outstanding (A6): a second watch would only join the thread it holds. Its
-      // status already says so in the engine's words; nothing is started.
-      if (cur && !cur.stopped && stuck(cur.status())) return undefined;
+      // status already says so in the engine's words; nothing is started. When that call has ended, the status tells of it
+      // until the watch's next one answers: that one is given up on here, and so recorded (FR-1179).
+      if (cur && !cur.stopped && stuck(cur.status()) && folderCallOutstanding(dir)) return undefined;
       // Only this folder restarts: the engine needs no restart of the project's other watches.
       await stopOne(ctx, s, projectId, rec.id);
       return startOne(ctx, s, projectId, rec, dir);

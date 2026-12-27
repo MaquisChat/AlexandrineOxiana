@@ -28,7 +28,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { WATCH_REASONS, createLibrary, deviceDeps, type Deps, type FolderWatch, type LocationEnv, type WatchRegisterEntry, type WatchStatus } from "@ao/library";
+import { WATCH_REASONS, createLibrary, deviceDeps, noteFolderCallOutstanding, type Deps, type FolderWatch, type LocationEnv, type WatchRegisterEntry, type WatchStatus } from "@ao/library";
 import type { WatchedFolderSummary } from "@ao/shared";
 import { WATCH_ACT_CLOSED_TEXT } from "@ao/shared";
 import { buildPdf } from "../../../tests/fixtures/generate.mjs";
@@ -561,7 +561,8 @@ describe("set again, retry, remove", () => {
   it("retry on a stuck folder starts no second watch and says the engine's reason (A6)", async () => {
     await openNewLibrary();
     const pid = await newProject();
-    const wid = (await add(pid, await folder("Stuck"))).json.id as string;
+    const dir = await folder("Stuck");
+    const wid = (await add(pid, dir)).json.id as string;
     const s = svc!.state.session!;
     const real = s.watches.get(pid)!.find((w) => w.status().watchId === wid)!;
     await real.stop();
@@ -571,6 +572,10 @@ describe("set again, retry, remove", () => {
     const stop = vi.fn(async () => {});
     const stuck: FolderWatch = { ready: Promise.resolve(), stopped: false, stop, status: () => stuckStatus, problems: () => ({ total: 0, items: [] }), refreshChoices: async () => {}, setCollection: () => {}, rulesSaved: () => {}, presence: () => "unknown", origins: () => undefined };
     s.watches.set(pid, [stuck]);
+    // ... and that call as the engine records it, until it settles.
+    let settle: () => void = () => {};
+    noteFolderCallOutstanding(dir, new Promise<void>((r) => (settle = r)));
+    onTestFinished(() => settle());
     const r = await call({ method: "POST", url: `/projects/${pid}/watched-folders/${wid}/retry` });
     expect(r.status, r.body).toBe(200);
     expect(r.json).toMatchObject({ id: wid, state: "unreachable", reason });
@@ -1516,6 +1521,34 @@ describe("fix round 2 (R234)", () => {
     await until(async () => (await summary(pid, wid)).state === "watching", 10_000, "watching again, with no press");
     expect(svc!.state.session!.watches.get(pid)!.filter((w) => !w.stopped && w.status().watchId === wid)).toHaveLength(1);
     expect(holdFs.most).toBe(1);
+  }, 60_000);
+
+  it("I-A (FR-1179): the call that did not answer has ended and the watch's next one hangs: a retry records it, so set-folder makes no second call on the folder", async () => {
+    await start({ watchFsTimeoutMs: 400 });
+    await openNewLibrary();
+    const pid = await newProject();
+    const dir = await folder("Again");
+    const wid = (await add(pid, dir)).json.id as string;
+    await until(async () => (await summary(pid, wid)).state === "watching", 10_000, "watching");
+    const retry = () => call({ method: "POST", url: `/projects/${pid}/watched-folders/${wid}/retry` });
+    let endFirst: () => void = () => {};
+    let endNext: () => void = () => {};
+    Object.assign(holdFs, { path: await realpath(dir), from: 1, calls: 0, held: new Promise<void>((r) => (endFirst = r)) });
+    await retry();
+    await until(async () => holdFs.inFlight === 1, 5000, "the first call");
+    expect((await retry()).json).toMatchObject({ state: "unreachable", reason: notResponding });
+    // It ends, and the watch asks the folder again: this call hangs too, and the state still tells of the first one.
+    holdFs.held = new Promise<void>((r) => (endNext = r));
+    const before = holdFs.calls;
+    endFirst();
+    await until(async () => holdFs.calls > before && holdFs.inFlight === 1, 10_000, "the next call");
+    expect((await retry()).json).toMatchObject({ state: "unreachable", reason: notResponding });
+    const put = await call({ method: "PUT", url: `/projects/${pid}/watched-folders/${wid}/folder`, body: { grantId: grant(dir) } });
+    expect([put.status, put.json.error.message]).toEqual([409, notResponding]);
+    expect(holdFs.most).toBe(1);
+    holdFs.path = "";
+    endNext();
+    await until(async () => (await summary(pid, wid)).state === "watching", 10_000, "watching again");
   }, 60_000);
 
   it("I-B: an add whose governed write waits behind another change longer than the limit is awaited: 201 and watched; a second add of the folder meanwhile is refused after it", async () => {
