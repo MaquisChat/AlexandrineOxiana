@@ -1790,9 +1790,11 @@ Found 25 December 2026 UTC, by reading (`packages/library/src/repo/restore.ts:66
 
 Found with R1088 (point 5) and listed only now, 25 December 2026 UTC. If another library is opened in another window, a press on the page can reach a copy of the same project there. The rules are guarded since R1088. The destruction of raw data is being guarded on `wip/fr839-destroy-texts`. Left: the time zone, the protocol documents, "Back up now" and the certificates. Not repaired.
 
+**Checked in the code, 27 December 2026 UTC.** The destruction of raw data is guarded and joined (`860404107`). Left also: the switch "Transcribe captured audio and video automatically". For the certificates and the list of approval documents the gap is in a read, for the others in a change.
+
 ### FR-1014 — A lock misses three places where a readable copy can lie
 
-**(1) repaired 27 December 2026 UTC (R1178)**, `wip/fr1074-signins-outside` (the same fault as FR-826 (1)). (3) was repaired earlier: jobs of encrypted projects work in the private folder. (2) stays open.
+**(1) repaired 27 December 2026 UTC (R1178)**, `wip/fr1074-signins-outside` (the same fault as FR-826 (1)). (2) and (3) stay open; what a first mark here said of (3) was an error.
 
 Found 25 December 2026 UTC while the paper for decision 38 (b) was written; the coordinator read the first one in the code. (1) Before a viewing copy is made, the file is checked in `.tmp/worker-proxy-<id>/check.<ext>` (`packages/library/src/import/proxies.ts:344`), and a lock at that moment leaves it. (2) Find's working folder. (3) The two inboxes for files from the browser. All three are cleared later, at the next opening at the latest. Part of the work for decision 38 (b).
 
@@ -2302,6 +2304,8 @@ Found 25 December 2026 UTC, read in the code; no real comments file was looked a
 
 Found 25 December 2026 UTC, read in the code; nothing was run. (1) A comments file of more than 8 MiB is not read (`packages/library/src/capture/comment-original.ts:80, 140, 163`). (2) When one capture brings more than one list of comments for a source, every list gets the same time (`packages/library/src/capture/link-capture.ts:607-616`; the helper makes one list for each details file, `services/media-worker/ao_worker/download.py:557-569`). The app then cannot tell which is the newest and reads none (`comment-original.ts:169-185`). In both cases the search holds none of the source's comments and says nothing. The page of the source says only "The saved comments could not be read. The file is kept as it was." (`packages/shared/src/api/sources.ts:340`; `packages/library/src/capture/saved-comments.ts:12-31`), without the reason. (3) When the reading of a source's comments for the search fails, the error is dropped and the source is searchable without them (`packages/library/src/index/load.ts:135-145`). Outside a rebuild the reading also stops after 15 seconds (`load.ts:138`). No note is made. A researcher who searches the comments gets no hit from such a source and can take that to mean that nobody wrote the word. The longest lists are the first to pass the limit. Whether the real download tool gives several lists for a post with several videos was not tried. Listed. Not repaired.
 
+**Checked in the code, 27 December 2026 UTC.** (1) and (2) are ruled so (R1045 (1)); what is open is that nothing says so, which needs a sentence.
+
 ### FR-1098 — "Make saved pages searchable" can say "Finished" while the search says its index needs rebuilding
 
 Found 25 December 2026 UTC, read in the code; not run. The button's work writes one page after another into the search and does not wait while the search index is being rebuilt (`apps/library-service/src/routes/page-text.ts:64-130`). A rebuild counts a pass as disturbed when a write began during it, and then leaves its mark set (`packages/library/src/index/rebuild.ts:368, 465-466`; `packages/library/src/index/sink.ts:249-250`). After three disturbed passes it gives up (`rebuild.ts:843, 875-885`); FR-898 holds the same end for a long import. The button then ends with a sentence such as "Finished: 12 pages made searchable." (`packages/shared/src/api/sources.ts:295-296`), while every search says "Annotations and saved comments are not searchable yet: this library's search index needs rebuilding." and sends the person to the typed command `rebuild-index` (`packages/ui/src/components/SourceTable.tsx:77-81`; `packages/library/src/index/search.ts:183-186`). The mark stays until a later rebuild runs through undisturbed: at the next opening of the library (`rebuild.ts:807, 848-849`) or after "Rebuild library from folder" (`apps/library-service/src/routes/libraries.ts:682-688`), which the sentence does not name. A rebuild is not rare: by the code's own note every library with a project that is not encrypted rebuilds its index once, at its first opening after an update (`packages/library/src/index/changes.ts:11-16`). The person is sent to a typed command for something the app caused itself. How often the button's work really lasts through three passes was not measured. Listed. Not repaired; it is looked at with the repair of FR-898, which R1170 (7) allows.
@@ -2321,6 +2325,8 @@ Found 25 December 2026 UTC, read in the code. The passphrase is put around a pro
 ### FR-1102 — Changing many review entries at once reads the whole queue once for each entry
 
 Found 25 December 2026 UTC, read in the code; the sizes come from a reader's own small program, not from the app. "Select all" in the review queue and then "Set type", "Add tag" or "Move to collection" sends one request with every chosen entry, up to 10,000 (`packages/ui/src/screens/import/ReviewQueue.tsx:1168-1180, 1345-1357`; `apps/library-service/src/routes/review.ts:267-276`). Before anything is changed, the service looks each entry up, and each look-up reads the project's whole review file and takes every line of it apart (`packages/library/src/import/bulk/review.ts:95-96, 226`; `packages/library/src/repo/review.ts:479-483, 503-519`). All look-ups are started together. Certain from the code: the file is read once for each chosen entry, so with "Select all" the work grows with the square of the number of entries, and nothing limits how many readings run at once. Not measured in the app: the time and the memory this takes. A program that reads the same way took 1.2 seconds and 0.4 GB for 400 entries of 2 KB each, and 4.2 seconds and 1.4 GB for 800. From that, about 2,000 entries would need 8 to 9 GB; this number is worked out, not measured. The service could then run out of memory before any entry is changed; what the app does then was not tried. After the look-ups each source gets its own change and its own audit entry, one after another (`packages/library/src/import/bulk/review.ts:231-254`). Listed. Not repaired.
+
+**Checked in the code, 27 December 2026 UTC.** After the look-ups each source's change reads the whole review file once more, also when the source has no field in conflict (`packages/library/src/repo/review.ts:224`).
 
 ### FR-1103 — Tests of reference files and of the HTML cleaning give elapsed time a fixed limit and can fail on a busy machine
 
@@ -2472,6 +2478,8 @@ Found 25 December 2026 UTC, run with the real speech library. The app names the 
 
 Found 25 December 2026 UTC. (1) The made-up TikTok details say that a post is "public" (`packages/library/tests/fixtures/capture/tiktok-video.info.json`; `packages/library/tests/fixtures/fake-tools/yt-dlp:77`). The real tool says nothing about it, so the app stores "unknown" while the tests expect "public". (2) The stand-in gives two comments for a TikTok post (`fake-tools/yt-dlp:81-87`); the real tool gives none (FR-1015 (4)). (3) No test that runs by itself compares the app with the real yt-dlp or gallery-dl, and none does it offline with made-up answers. Three checks that a person must start do touch them: `packages/library/src/capture/live.smoke.test.ts` and `services/media-worker/scripts/live_check.py` (real yt-dlp, over the network), and `services/media-worker/packaging/smoke_test.py:1440-1458` (gallery-dl: its version and its list of sites only). That helped FR-1025 to FR-1036 stay hidden [think]. (The owner's D5 point 10 already asks about TikTok's "unknown".) Nothing in the product changes. Listed. Not repaired.
 
+**Checked in the code, 27 December 2026 UTC.** (1), (2) and the half of (3) on yt-dlp are repaired in the joined code. Left: the real gallery-dl.
+
 ### FR-1130 — Tests: one test of the app's own browser counts a dying process as alive
 
 Found 25 December 2026 UTC. `packages/library/src/capture/page-captures-browser.test.ts:97` failed in 3 of 48 runs, on old and new code. A process that was killed a moment ago still stands in the system's list. Tests only. Not repaired.
@@ -2500,9 +2508,13 @@ Found 25 December 2026 UTC. By the planner of FR-1111; run through the library a
 
 Found 25 December 2026 UTC. The repair of FR-1111 carries over the records of the computer that makes the split. Another computer that had also worked in the library has records of its own and writes the false entry there. Not repaired.
 
+**Checked in the code, 27 December 2026 UTC.** A checked plan ruled against building it from the mark in the shared folder (`docs/handoff/briefs/plans-r1173/split-records.md:133`).
+
 ### FR-1134 — A split does not take three settings to the library that stays
 
 Found 25 December 2026 UTC. By reading. Watched folders, approved import folders and the settings of the Zotero sync are kept under the library's number on this computer and are not carried over. Not repaired.
+
+**Checked in the code, 27 December 2026 UTC.** A fourth store belongs to it: the choices of watched folders and the history of the Zotero sync.
 
 ### FR-1135 — Copies of a library made by hand share one record of their audit logs
 
@@ -2588,6 +2600,8 @@ Found 25 December 2026 UTC. By the reviewers of FR-884 and FR-997. (1) A list th
 
 Found 25 December 2026 UTC. By the second reader of FR-1138's plan. The entry about the split does not reach the audit logs of the projects that stayed in the old library. It is so today. Goes with it: after two splits and a move of the rest, "Delete the old copy" leaves the folders of the projects that went first on the disk, and nothing says so (FR-655, WB6 M5). Not repaired.
 
+**Checked in the code, 27 December 2026 UTC.** The first half has one cause with FR-1105 (4): the entry waits under the number that went to the second new library, whose next opening writes it into its own log. The second half (folders that "Delete the old copy" leaves) needs a sentence.
+
 ### FR-1151 — After sleep, a computer can write into a library that another one has taken over
 
 **Repaired 26 and 27 December 2026 UTC** (R1177), `wip/fr1151-after-sleep`; what is left is FR-1188.
@@ -2637,6 +2651,8 @@ Found 25 and 26 December 2026 UTC. By the reviewers of FR-1011; older. `packages
 ### FR-1160 — What a merge of two sources still loses
 
 Found 25 and 26 December 2026 UTC. By the builder and the reviewers of FR-1011; older. The collections of the merged source, its case attributes and the details of its capture do not go along. Its comments are hidden, and one without a time of capture can stop the target's own from being shown (`comment-original.ts:169`). A consent whose signed form it was points to a file that is gone. A transcription that is running ends without a result. Not repaired.
+
+**Checked in the code, 27 December 2026 UTC.** Only the lost collections are met by a person and can be repaired without a question. Case attributes: no screen sets one, and the only one the app writes must not go along. Comments and the signed consent form: no ordinary path reaches a merge with them. The result of a transcription that is running is lost; the recording goes along and can be transcribed again.
 
 ### FR-1161 — A channel saved by its /channel/ address is lost to the app when its handle changes
 
@@ -2737,6 +2753,8 @@ Found 26 December 2026 UTC. What the plan of FR-1151 leaves: the computer sleeps
 **The first of the three repaired 27 December 2026 UTC (R1178)** on `wip/r1166-join` (`ecd58f694`). It was a fault of the app, not of the test: when the call that did not answer had ended and the next one hung as well, "Try again" did nothing and choosing the folder again made a second call on it. The test that failed on GitHub (runs 51917108608 and 52043847794) now has one beside it that shows this every time. The other two stay open.
 
 Found 26 December 2026 UTC. `watched-folders-routes.test.ts:1511` (400 in place of 409, run 51917108608), `helper-parent.test.ts` "reaps helpers when the service ends during output" (run 51949402605), and `page-captures-browser.test.ts:97` (counts a process that is still ending; 3 of 48 runs, old code too). They look like timing; no cause is proven.
+
+**Checked in the code, 27 December 2026 UTC.** `page-captures-browser.test.ts:97` is a fault of the test: a killed process is not gone in the same moment. GitHub skips this file. For `helper-parent.test.ts` no fault of the app was found by reading.
 
 ### FR-1180 — A join of two lists of highlights writes no line for a version it replaced
 
@@ -2839,6 +2857,8 @@ Collected 26 December 2026 UTC so that they are not lost. Not repaired; most wer
 6. The warning before an old copy of a split library is deleted does not name files with temporary names.
 7. A merge in the review keeps its two sources whole or merges them, but the import's journal does not say which.
 
+**Checked in the code, 27 December 2026 UTC.** (7) is closed: the line in the journal names the decision and the target, and is written in the same change as the merge. (4): the reachable harm is a false "failed" of a scheduled check when Resume is pressed just after a library move.
+
 ### FR-1191 — What stays of a half-written lock
 
 Found 27 December 2026 UTC in the reviews of FR-1068. Accepted for now.
@@ -2854,6 +2874,8 @@ Found 27 December 2026 UTC in the review of FR-989. When the chain is broken alr
 
 Found 27 December 2026 UTC in the review of FR-1074. Since the download tools work in the private folder of this computer, that disk can be full while the library's is not (`packages/library/src/capture/download-run.ts`). The download then ends with the sentence about a full disk, which does not say which disk. The check should look at both. Not repaired; needs no word.
 
+**Checked in the code, 27 December 2026 UTC.** The work disk holds one video at a time, so the limit of 10 GB is too high for it. A run of a channel pauses and can be resumed; only a single link ends.
+
 ### FR-1194 — Limits of completing a post that was saved in part
 
 Found 27 December 2026 UTC in the reviews of FR-1072.
@@ -2862,6 +2884,8 @@ Found 27 December 2026 UTC in the reviews of FR-1072.
 2. A post of which the platform refuses the rest for good is asked for again by every run and counts each time as saved in part or failed.
 3. The limit against a source that grows with each run works only when no file of that kind is recognised.
 
+**Checked in the code, 27 December 2026 UTC.** (2) is a choice between behaviours and waits for the owner. (3) is a hole in the limit, not its meaning.
+
 ### FR-1195 — Limits of the undo of imports
 
 Found 27 December 2026 UTC in the reviews of FR-1185. A folder that a person made in `Sources` holds a deletion record back until it is gone. Imports made earlier with "include deleted" did not note how often a deletion was recorded, so one goes back.
@@ -2869,3 +2893,11 @@ Found 27 December 2026 UTC in the reviews of FR-1185. A folder that a person mad
 ### FR-1196 — An empty place entry gives no notice
 
 Found 27 December 2026 UTC in the review of FR-1136. A place block in a photo that says it has no entries gives no warning in the reading tool, so it counts as no place. Nothing readable is in it.
+
+### FR-1197 — After a move that is refused, a stopped rebuild of the search index is not started again
+
+Found 27 December 2026 UTC by reading (`apps/library-service/src/state.ts:1206, 1220-1226`). The state stays at "rebuilding", so the banner stays and Find waits until the library is opened again or the index is rebuilt by hand. Not repaired.
+
+### FR-1198 — Other pages do not say which library they mean
+
+Found 27 December 2026 UTC with FR-1013 (R1088, point 5). Fieldwork records, attention marks, the audit log, Capture and the Library page send a project and no library. Each has its own form and its own way back; larger than FR-1013.
