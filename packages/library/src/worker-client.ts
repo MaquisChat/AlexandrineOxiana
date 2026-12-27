@@ -859,6 +859,12 @@ export class WorkerClient {
     // FR-828 point 4: the job's own process, once started (killed by the lock and a destruction, below); `release`: its
     // transcription slot, when a lock's bound passed before its exit (given back by the exit tail, at the exit).
     const ownRef: { proc?: JobProcess; release?: () => void } = {};
+    // FR-879: a job that runs in a process of its own takes its turn (one transcription at a time) BEFORE its input is
+    // decrypted: `turn` is its release, from the grant until the turn is handed to `runOwnProcess` (`turnHandedOver`),
+    // which gives it back, or leaves it to the exit tail. On every other way out it is given back below (finally).
+    const ownProcess = this.jobProcess !== undefined && OWN_PROCESS.has(job.type);
+    let turn: (() => void) | undefined;
+    let turnHandedOver = false;
     const onLock = () => {
       if (cut.at) return;
       cut.at = Date.now();
@@ -909,12 +915,42 @@ export class WorkerClient {
       // it runs again at the next unlock. FR-834: nor one whose input a destruction ended meanwhile.
       await endIfCut();
       checkCapture?.();
+      // Refused here, before any wait for a turn (FR-879): this needs no look at the input.
+      const inputKey = job.inputEncrypted ? dataKey : null;
+      if (job.inputEncrypted && !inputKey) throw new WorkerJobError("INPUT_NOT_DECRYPTABLE", "the input is encrypted but the project is not");
+      if (ownProcess) {
+        const callerStop = () => {
+          if (job.signal?.aborted) throw isInterrupt(job.signal) ? (job.signal.reason as JobInterruptedError) : new WorkerJobError("CANCELLED", "the job was cancelled");
+        };
+        // A lock or a destruction ended the wait, or came with the grant: the job ends as they end it (the caller's own
+        // abort, if it came too, first).
+        const endCut = async (): Promise<JobResult> => {
+          callerStop();
+          if (endedBy() === "destroy") throw new JobEndedByDestructionError();
+          return await this.cancelForLock(id, projectId, job);
+        };
+        // The process's own temporary folder (empty; removed with the work folder), made before the wait.
+        await privateDir(join(tmp, "tmp"));
+        // FR-879: the wait for the turn. Nothing of the input has been read: while the job waits there is no copy of it.
+        // The wait ends at a lock, a destruction, the caller's abort or the client's close.
+        try {
+          turn = await acquireSlot(AbortSignal.any([stop, this.ending.signal, ...(job.signal ? [job.signal] : [])]));
+        } catch {
+          if (stop.aborted) return await endCut();
+          callerStop();
+          throw new WorkerUnavailableError(CLOSED);
+        }
+        // Granted: every stop is checked again before the first byte is written (a lock in the same moment as the grant;
+        // a turn granted after the client's close began writes nothing and starts nothing: the job stays pending).
+        if (stop.aborted || endedBy()) return await endCut();
+        callerStop();
+        if (this.closed) throw new WorkerUnavailableError(CLOSED);
+      }
       let input = job.input;
-      if (job.inputEncrypted) {
-        if (!dataKey) throw new WorkerJobError("INPUT_NOT_DECRYPTABLE", "the input is encrypted but the project is not");
+      if (inputKey) {
         await privateDir(join(tmp, "in"));
         input = join(tmp, "in", basename(job.input).replace(/\.enc$/i, ""));
-        const getKey = (keyId: string) => (keyId === dataKey.keyId ? dataKey.key : undefined);
+        const getKey = (keyId: string) => (keyId === inputKey.keyId ? inputKey.key : undefined);
         // FR-825 (R852 4): the decryption ends at the lock (the copy's own stop, FR-780, lets go only of a source that
         // stopped answering; a large file read without pause would run on, holding the key): its stream is destroyed.
         await copyFileAtomic(job.input, input, {
@@ -935,9 +971,11 @@ export class WorkerClient {
       // FR-825 point 4: what is sent (never recorded): an encrypted project's transcription asks for its texts.
       const params = inMemory ? { ...(job.params ?? {}), returnText: true } : (job.params ?? {});
       let state: WorkerJobState;
-      if (this.jobProcess && OWN_PROCESS.has(job.type)) {
+      if (ownProcess) {
         // FR-828 point 4: the job runs in a process of its own; undefined: a lock or a destruction cut it.
-        const own = await this.runOwnProcess(id, projectId, job, { type: "audio.transcribe", input, output: workerOutput, params }, tmp, stop, lockStop, cut, ownRef, endedBy, checkCapture);
+        // FR-879: its turn goes with it (given back there, or by the exit tail).
+        turnHandedOver = true;
+        const own = await this.runOwnProcess(id, projectId, job, { type: "audio.transcribe", input, output: workerOutput, params }, tmp, turn!, stop, lockStop, cut, ownRef, endedBy, checkCapture);
         if (!own) {
           if (job.signal?.aborted) throw isInterrupt(job.signal) ? (job.signal.reason as JobInterruptedError) : new WorkerJobError("CANCELLED", "the job was cancelled");
           if (endedBy() === "destroy") throw new JobEndedByDestructionError();
@@ -1103,6 +1141,13 @@ export class WorkerClient {
       this.records.delete(id);
       this.dropKey(id);
       this.active.delete(id);
+      // FR-879: a turn taken and not handed to the job's process (the copy failed or was cut, a stop came after the
+      // grant) is given back here, once; and only after the work folder (the copy in it) is gone, so that the next
+      // job's copy does not begin beside it. (Removed as below; a folder left to a destruction is that destruction's.)
+      if (turn !== undefined && !turnHandedOver) {
+        if (!leftInPlace) await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
+        turn();
+      }
       // FR-825 (R852 1, 2): what took the place of a folder the lock removed stays, and its name held, while the worker
       // may still be writing (it did not say within the bound that the job ended): a tail, without the key, waits for it.
       if (leftInPlace) {
@@ -1190,9 +1235,11 @@ export class WorkerClient {
   }
 
   /**
-   * FR-828 point 4: runs a job in a process of its own (design FR-828 P4, D.1 steps 2 to 10). Waits for the slot (one
-   * transcription at a time; the wait ends at a lock, a destruction, the caller's abort or the client's close), then in
-   * ONE synchronous step checks every stop and starts the process, registered at once where the lock and a destruction
+   * FR-828 point 4: runs a job in a process of its own (design FR-828 P4, D.1 steps 2 to 10). It is handed the job's turn
+   * (`release`, FR-879: one transcription at a time; the caller waited for it before the input was decrypted, and made
+   * the process's temporary folder, `<tmp>/tmp`) and gives it back on every way out, or leaves it to the exit tail
+   * (`ownRef.release`) when a lock's bound passed before the exit. No `await` comes before its `try`. In
+   * ONE synchronous step it checks every stop and starts the process, registered at once where the lock and a destruction
    * kill it (`ownRef`). Reads its frames (`accepted` records the job running; a process whose `accepted` does not name its
    * own pid, or that sends any other frame the protocol does not allow, is killed at once; progress goes to `onProgress`), and awaits
    * its exit, at a lock only up to LOCK_CANCEL_BOUND_MS from the lock (`cut.ended` stays false: the place stays held).
@@ -1206,6 +1253,7 @@ export class WorkerClient {
     job: WorkerJob,
     request: JobProcessRequest,
     tmp: string,
+    release: () => void,
     stop: AbortSignal,
     lockStop: AbortSignal | undefined,
     cut: LockCut,
@@ -1216,16 +1264,7 @@ export class WorkerClient {
     const callerStop = () => {
       if (job.signal?.aborted) throw isInterrupt(job.signal) ? (job.signal.reason as JobInterruptedError) : new WorkerJobError("CANCELLED", "the job was cancelled");
     };
-    const tmpDir = join(tmp, "tmp"); // the process's own temporary folder (removed with the work folder)
-    await privateDir(tmpDir);
-    let release: () => void;
-    try {
-      release = await acquireSlot(AbortSignal.any([stop, this.ending.signal, ...(job.signal ? [job.signal] : [])]));
-    } catch {
-      if (stop.aborted) return undefined;
-      callerStop();
-      throw new WorkerUnavailableError(CLOSED);
-    }
+    const tmpDir = join(tmp, "tmp"); // the process's own temporary folder (made by the caller; removed with the work folder)
     let onCancel: (() => void) | undefined;
     let armBound: (() => void) | undefined;
     let boundTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1359,7 +1398,13 @@ export class WorkerClient {
       if (onCancel) job.signal?.removeEventListener("abort", onCancel);
       // One transcription at a time, always: a process the bound left alive keeps the slot until its exit (exit tail).
       if (boundWon) ownRef.release = release;
-      else release();
+      else {
+        // FR-879: the process is gone (or was never started), so nothing reads the unencrypted copy of the input any
+        // more: it goes before the turn does, so that the next job's copy does not begin beside it. A folder a lock or a
+        // destruction cut is theirs (the lock has removed it already).
+        if (!cut.at) await fsp.rm(join(tmp, "in"), { recursive: true, force: true }).catch(() => {});
+        release();
+      }
     }
   }
 
