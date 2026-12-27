@@ -324,6 +324,52 @@ describe("transcription as a job (Task 62)", () => {
     await until(async () => (await stateOf(pid, sid))?.status === "done");
   });
 
+  it("FR-1198: the request's own library closed and opened again while the handler waits for the media helper is still that library: the request goes on to the start, which finds the source let go by the close", async () => {
+    worker = await stubWorker();
+    const real = provider(worker);
+    let letAnswer!: () => void;
+    const held = new Promise<void>((r) => (letAnswer = r));
+    onTestFinished(() => letAnswer());
+    let asks = 0;
+    const slow: WorkerProvider = {
+      start: async () => ({
+        ...(await real.start()),
+        tools: {
+          catalogue: async () => {
+            asks++;
+            await held;
+            return { platform: "linux-x64", tools: [] };
+          },
+        } as unknown as WorkerToolsClient,
+      }),
+    };
+    await start({ worker: slow, autoStartWorker: false });
+    const { pid } = await library();
+    const sid = await audioSource(pid);
+    await svc!.state.ensureWorker();
+    await svc!.state.idle();
+    const first = svc!.state.requireSession();
+    const asked = call({ method: "POST", url: `/projects/${pid}/sources/${sid}/transcribe`, body: {} });
+    await until(() => asks === 1);
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    const opened = await call({ method: "POST", url: "/libraries/open", body: { path: join(tmp, "Lib") } });
+    expect(opened.status, opened.body).toBe(200);
+    // Another session, the same library.
+    expect(svc!.state.requireSession()).not.toBe(first);
+    expect(svc!.state.requireSession().lib.id).toBe(first.lib.id);
+    letAnswer();
+    const res = await asked;
+    // Not refused as another library's: the answer is the start's own, at the reservation the close dropped.
+    expect(res.status, res.body).toBe(409);
+    expect(res.json.error).toMatchObject({ code: "CONFLICT", reason: "TRANSCRIPTION_RUNNING" });
+    await svc!.state.idle();
+    expect(worker.runs).toEqual([]);
+    const again = await call({ method: "POST", url: `/projects/${pid}/sources/${sid}/transcribe`, body: {} });
+    expect(again.status, again.body).toBe(202);
+    worker.release();
+    await until(async () => (await stateOf(pid, sid))?.status === "done");
+  });
+
   it("the run can be cancelled: the worker stops, the job is recorded cancelled, and the source can be transcribed again", async () => {
     worker = await stubWorker();
     await start({ worker: provider(worker), autoStartWorker: false });
