@@ -500,11 +500,11 @@ describe("FR-1068: a lock file that is half there", () => {
   describe("the holder's heartbeat", () => {
     let mono: number;
     let lost: (LockInfo | null)[];
-    const beating = async () => {
+    const beating = async (more: Partial<Deps> = {}) => {
       mono = 0;
       lost = [];
       let tick!: () => Promise<void>;
-      const deps = mkDeps({ monotonic: () => mono, setInterval: (fn) => ((tick = fn as unknown as typeof tick), {}) });
+      const deps = mkDeps({ monotonic: () => mono, setInterval: (fn) => ((tick = fn as unknown as typeof tick), {}), ...more });
       expect((await acquireLock(root, deps)).acquired).toBe(true);
       const beat = startHeartbeat(root, deps, (h) => lost.push(h));
       return { beat, tick: () => tick(), own: await lockText() };
@@ -514,21 +514,119 @@ describe("FR-1068: a lock file that is half there", () => {
       mono += ms;
     };
 
-    it("leaves a young half lock alone and does not count it as a good check; an old one it writes over, as before", async () => {
-      const { beat, tick } = await beating();
-      await plantHalf(1_000);
-      pass(30_000);
-      await tick();
-      expect([await lockText(), lost]).toEqual([HALF, []]);
-      pass(30_001);
-      expect(beat.sure()).toBe(false); // the last good check is the taking's
-      pass(-30_001);
-      await plantHalf(3 * MIN);
-      await tick();
-      expect(JSON.parse(await lockText())).toMatchObject({ deviceId: "dev-B", heartbeatAt: new Date(now).toISOString() });
-      pass(LOCK_SURE_MS);
-      expect([beat.sure(), lost]).toEqual([true, []]);
+    /** Half a lock, or an empty file, put there now; from then on its age grows with the time that passes. */
+    const deliver = async (text = HALF) => {
+      const from = now;
+      await writeFile(lockFile(), text);
+      await setAge(0);
+      return async () => {
+        if ((await lockText()) === text) await setAge(now - from);
+      };
+    };
+
+    it("leaves a young half lock alone, neither sure nor lost; when it has grown old before its eyes, writes over it and goes on", async () => {
+      for (const text of [HALF, ""]) {
+        const { beat, tick } = await beating();
+        pass(1_000);
+        const grow = await deliver(text);
+        const seen: unknown[] = [];
+        for (let t = 30; t <= 300; t += 30) {
+          pass(t === 30 ? 29_000 : 30_000);
+          await grow();
+          await tick();
+          seen.push([t, beat.sure(), (await lockText()) === text]);
+        }
+        expect(seen).toEqual([30, 60, 90, 120, 150, 180, 210, 240, 270, 300].map((t) => [t, t <= 60 || t >= 150, t < 150]));
+        expect(lost).toEqual([]);
+        expect(JSON.parse(await lockText())).toMatchObject({ deviceId: "dev-B", heartbeatAt: new Date(now).toISOString() });
+        await beat.stop();
+      }
       expect(await probeLeftovers()).toEqual([]);
+    });
+
+    it("grown old, but another opener writes its lock directly after ours: lost to that one", async () => {
+      const { tick } = await beating();
+      const grow = await deliver();
+      for (let t = 30; t <= 120; t += 30) {
+        pass(30_000);
+        await grow();
+        await tick();
+      }
+      oncePlaced(async () => void (await plantLock(holderA(now))));
+      pass(30_000);
+      await grow();
+      await tick();
+      expect([lost, JSON.parse(await lockText())]).toEqual([[holderA(now)], holderA(now)]);
+    });
+
+    it("grown old while the computer slept, or gone meanwhile: lost, nothing written", async () => {
+      for (const then of ["slept", "gone"] as const) {
+        const { tick } = await beating();
+        const grow = await deliver();
+        for (let t = 30; t <= 90; t += 30) {
+          pass(30_000);
+          await grow();
+          await tick();
+        }
+        if (then === "gone") await rm(lockFile());
+        pass(then === "slept" ? 10 * MIN : 60_000);
+        if (then === "slept") await grow();
+        await tick();
+        expect(lost, then).toEqual([null]);
+        if (then === "slept") expect(await lockText()).toBe(HALF);
+        else await expect(lockText()).rejects.toMatchObject({ code: "ENOENT" });
+      }
+    });
+
+    it("a lock that cannot be read at one heartbeat is written anew, as before", async () => {
+      const { sleep } = _lockReadRetry;
+      _lockReadRetry.sleep = async () => {};
+      try {
+        const { beat, tick } = await beating();
+        pass(30_000);
+        let n = 6; // the look, and the one directly before the new lock goes to its place, each with its two repeats
+        vi.mocked(fsp.readFile).mockImplementation((async (p: unknown, ...rest: unknown[]) => {
+          if (String(p) === lockFile() && n-- > 0) throw Object.assign(new Error("EIO"), { code: "EIO" });
+          return (real.readFile as (...a: unknown[]) => unknown)(p, ...rest);
+        }) as typeof fsp.readFile);
+        await tick();
+        expect(JSON.parse(await lockText()).heartbeatAt).toBe(new Date(now).toISOString());
+        pass(LOCK_SURE_MS);
+        expect([beat.sure(), lost]).toEqual([true, []]);
+      } finally {
+        _lockReadRetry.sleep = sleep;
+      }
+    });
+
+    it("the drive does not say how old the half lock is: left alone at a heartbeat, and not lost after a gap", async () => {
+      for (const gap of [30_000, 10 * MIN]) {
+        const { beat, tick } = await beating({ lockAnswerMs: 300 });
+        await plantHalf(3 * MIN);
+        pass(gap);
+        let free!: () => void;
+        const silent = new Promise<void>((r) => (free = r));
+        vi.mocked(fsp.stat).mockImplementation((async (p: Parameters<typeof real.stat>[0]) => {
+          await silent;
+          return real.stat(p);
+        }) as typeof fsp.stat);
+        await tick();
+        expect([await lockText(), lost], String(gap)).toEqual([HALF, []]);
+        free();
+        vi.mocked(fsp.stat).mockImplementation(real.stat as typeof fsp.stat);
+        await beat.stop();
+        await vi.waitFor(async () => expect(await probeLeftovers()).toEqual([]));
+      }
+    });
+
+    it("a folder that refuses the probe and the lock: after a gap lost, as a lock that cannot be written", async () => {
+      const { tick } = await beating();
+      await plantHalf(1_000);
+      pass(10 * MIN);
+      vi.mocked(fsp.open).mockImplementation((async () => {
+        throw Object.assign(new Error("EROFS"), { code: "EROFS" });
+      }) as typeof real.open);
+      await tick();
+      expect([lost, await lockText()]).toEqual([[null], HALF]);
     });
 
     it("after a gap, a young half lock is no answer: not ours, not lost, not touched; whole again, it is judged", async () => {

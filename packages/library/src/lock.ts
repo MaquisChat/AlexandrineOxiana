@@ -302,6 +302,13 @@ export function startHeartbeat(
   };
   let lastOk = takenAt;
   const sure = () => within(lastOk, LOCK_SURE_MS);
+  /**
+   * FR-1068: the last look that found a young half lock and nothing else, with no gap since the last good check. While such
+   * looks follow one another the computer was awake throughout: the half lock may be written over once it is old. A gap
+   * (sleep, a silent drive) ends that, and the check after a gap decides.
+   */
+  let halfSeen: LockStamp | undefined;
+  const watched = () => halfSeen !== undefined && within(halfSeen, LOCK_SURE_MS);
   /** Two minutes since the last good check, by either clock. A wall clock that went back does not make it so: then the other one tells. */
   const overdue = () => {
     const n = stamp();
@@ -366,17 +373,23 @@ export function startHeartbeat(
     lose(l);
     return true;
   };
+  const settle = deps.settleMs ?? DEFAULT_SETTLE_MS;
+  const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  /** After a renewal: the lock as it is when another opener had time to write its own. */
+  const settledRead = async (until: number): Promise<Found | undefined> => {
+    if (settle > 0) await pause(settle);
+    return ask(() => readOnce(root), until);
+  };
   /**
    * FR-1151: the check after a gap. Another computer may have taken the library over, and may have left it again: a
    * lock that is gone is lost too, unless the whole folder is not there (a drive still coming back). A lock still ours
    * is renewed as `acquireLock` takes one: written, waited for, read again, since another opener may be taking it now.
    * What fails is tried again. A drive that does not answer in time leaves the lock in doubt (not `sure`, not lost): the
    * next step or heartbeat asks again. Failures count as loss once the last good check is two minutes old, as ever;
-   * half a lock written just now does not (FR-1068): it is no answer either.
+   * half a lock written just now does not (FR-1068): it is no answer either. Nor does one whose growing old was `watched`:
+   * the next heartbeat writes over it.
    */
   const recheck = async (): Promise<void> => {
-    const settle = deps.settleMs ?? DEFAULT_SETTLE_MS;
-    const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
     const until = limit();
     let last: Found = null;
     // Read once each time: this loop is itself the trying again.
@@ -398,8 +411,7 @@ export function startHeartbeat(
         const done = await renew(l, { ...l, heartbeatAt: new Date(at.wall).toISOString() }, at, until).catch(() => undefined);
         if (stopped || done === false) return;
         if (done) {
-          if (settle > 0) await pause(settle);
-          const after = await ask(() => readOnce(root), until);
+          const after = await settledRead(until);
           if (stopped || after === undefined || foreign(after)) return;
           last = after;
           if (after !== null && typeof after !== "string" && within(at, LOCK_SURE_MS)) {
@@ -412,23 +424,35 @@ export function startHeartbeat(
       await pause(settle > 0 ? 1_000 : 0);
     }
     if (stopped || !overdue()) return;
-    if (last === "corrupt" && (await youngHalf(limit())) !== false) return;
+    if (last === "corrupt" && (watched() || (await youngHalf(limit())) !== false)) return;
     if (!stopped) lose(null);
   };
   const tick = async () => {
-    if (!sure()) return recheck();
+    const wasSure = sure();
+    if (!wasSure && !watched()) return recheck();
     const at = stamp();
     const until = limit();
     try {
       const l = await ask(() => readLock(root), until);
       if (stopped || foreign(l)) return;
-      if (l === undefined || (l === "corrupt" && (await youngHalf(until)) !== false)) throw new Doubt();
+      if (l === undefined) throw new Doubt();
+      if (l === "corrupt") {
+        const young = await youngHalf(until);
+        if (young) halfSeen = at;
+        if (young !== false) throw new Doubt();
+      } else if (!wasSure) return recheck();
       const base = l === null || typeof l === "string" ? undefined : l;
       const nowIso = deps.clock().toISOString();
       const next: LockInfo = base
         ? { ...base, heartbeatAt: nowIso }
         : { deviceId: deps.deviceId, hostname: deps.hostname, pid: deps.pid, openedAt: nowIso, heartbeatAt: nowIso };
       if (!(await renew(l, next, at, until))) throw new Doubt();
+      if (!wasSure) {
+        // FR-1068: over a half lock watched growing old. Another opener may have judged it old at the same time.
+        const after = await settledRead(until);
+        if (stopped || foreign(after)) return;
+        if (!after || typeof after === "string" || !within(at, LOCK_SURE_MS)) throw new Doubt();
+      }
       lastOk = at;
     } catch (err) {
       if (stopped || (err instanceof Doubt && foreign(err.found))) return;
