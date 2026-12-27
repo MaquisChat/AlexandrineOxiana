@@ -1070,6 +1070,39 @@ describe("the old copy of a move", () => {
       expect([(answer as Error).message, all - counted(p.folder)]).toEqual(["EBUSY: resource busy or locked, unlink", 2]);
       expect((await entries(dest, p)).of).toMatchObject([{ filesDeleted: 2, rootRemoved: false, scope: "moved-projects-only" }]);
     });
+    it("stopped by a file that cannot be removed, asked with the move's token: the token is not put back, as before", async () => {
+      const { p, dest, press } = await split();
+      let n = 0;
+      w.before = (e) => {
+        if (inOld(p)(e) && ++n === 2) throw Object.assign(new Error("EBUSY: resource busy or locked, unlink"), { code: "EBUSY" });
+      };
+      expect(await press()).toBe("EBUSY");
+      w.before = undefined;
+      expect((await entries(dest, p)).of).toMatchObject([{ filesDeleted: 1 }]);
+      expect(await press()).toBe("InvalidConfirmTokenError");
+      expect((await entries(dest, p)).of.length).toBe(1);
+    });
+    it("stopped after a changed file was kept, with a file that was never part of the move: the entry counts both as they stood", async () => {
+      const { p, dest } = await split();
+      writeFileSync(at(p.folder, "added-since.txt"), "not part of the move");
+      const all = counted(p.folder);
+      const busy = Object.assign(new Error("EBUSY: resource busy or locked, unlink"), { code: "EBUSY" });
+      let changed: string | undefined;
+      let n = 0;
+      w.before = (e) => {
+        // The first file the deletion looks at is changed under it, so it is kept before anything is removed.
+        if (changed === undefined && e.name === "lstat" && e.path.startsWith(at(p.folder)) && !e.path.endsWith("MOVED.json") && statSync(e.path).isFile()) {
+          changed = e.path;
+          writeFileSync(e.path, `${readFileSync(e.path, "latin1")} changed since the move`, "latin1");
+        }
+        if (inOld(p)(e) && ++n === 2) throw busy;
+      };
+      const answer = await deleteOldCopy(root(), { confirm: true }, { deps: deps("A") }).catch((e: unknown) => e);
+      w.before = undefined;
+      expect(answer).toBe(busy);
+      expect([changed !== undefined && existsSync(changed), all - counted(p.folder)]).toEqual([true, 1]);
+      expect((await entries(dest, p)).of).toEqual([{ oldHint: "host-A:Lib", scope: "moved-projects-only", filesDeleted: 1, filesKept: 1, leftovers: 1, rootRemoved: false }]);
+    });
     it("the entry of a stopped deletion cannot be written: the answer is the stop, and the entry is recorded late, once", async () => {
       const { p, dest, press } = await split();
       const all = counted(p.folder);
@@ -1103,6 +1136,8 @@ describe("the old copy of a move", () => {
       h.go();
       expect(await o).toBe("SimulatedCrash");
       expect((await entries(dest, p)).of).toEqual([]);
+      // A process that died holds no token: the death does not put it back.
+      expect(await press()).toBe("InvalidConfirmTokenError");
     });
     it("the process dies in the middle: no entry is written for it", async () => {
       const { p, dest, press } = await split({}, false, true);

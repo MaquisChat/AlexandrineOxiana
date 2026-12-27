@@ -2146,6 +2146,7 @@ export async function deleteOldCopy(
    * removed, and then ends with the error that stopped it, unchanged: a failure of the entry never takes its place (the
    * entry then waits as a mark or on this computer, as ever), and its warnings go with the error. A simulated death of
    * the process writes nothing, and one met while the entry is written is passed on, as the process would end there.
+   * (No step of the deletion throws the repo's SimulatedCrash as the stopping error today; it is named for one that may.)
    */
   const stopped = async (err: unknown): Promise<never> => {
     if (filesDeleted > 0 && !(err instanceof SimulatedMoveCrash) && !(err instanceof SimulatedCrash)) {
@@ -2283,9 +2284,11 @@ export async function deleteOldCopy(
   }
   if (stop) {
     const { err } = stop;
-    // The token counts again only now, directly before the answer: pressed again meanwhile, one deletion runs.
-    await stopped(err).finally(() => {
-      if (err instanceof MoveNotAllowedError) used?.();
+    // The token counts again only now, directly before the answer: pressed again meanwhile, one deletion runs. Not
+    // when the entry's writing ended in a simulated death of the process: a process that died holds no token.
+    await stopped(err).catch((e: unknown) => {
+      if (e === err && err instanceof MoveNotAllowedError) used?.();
+      throw e;
     });
   }
   try {
