@@ -5,7 +5,7 @@
  * fresh store is written, and a device-level notice says so. Reading stays as it was: anything it
  * cannot read approves nothing (an import then asks again), and reading never writes.
  */
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -21,7 +21,7 @@ vi.mock("node:fs/promises", async (orig) => {
 });
 
 import { deviceNoticesIdle, readDeviceNotices } from "../device-notices.js";
-import { ApprovedFoldersUnreadableError, approvedFolders, rememberApprovedFolders } from "./approved-folders.js";
+import { ApprovedFoldersUnreadableError, approvedFolders, carryApprovedFolders, rememberApprovedFolders } from "./approved-folders.js";
 
 const FILE = "approved-import-folders.json";
 let dir: string;
@@ -101,4 +101,107 @@ describe("approved-import-folders.json", () => {
       expect((await readDeviceNotices(join(dir, "config"))).map((n) => n.kind)).toEqual(["approved-folders-list-set-aside"]);
     });
   }
+});
+
+describe("FR-1134: after a split, the library that stays keeps the folders approved for imports", () => {
+  const config = () => join(dir, "config");
+  const read = async () => JSON.parse(await readFile(cfg(FILE), "utf8")) as Record<string, string[]>;
+  const at = (id: string) => ({ id, appConfigDir: config() });
+
+  it("the list is copied as its stored words, and the library it came from keeps it; a second copy changes no byte", async () => {
+    await rememberApprovedFolders(at("L1"), [a, b]);
+    await writeFile(cfg(FILE), JSON.stringify({ ...(await read()), Other: ["/x/y"] }, null, 2));
+    const list = await approvedFolders(at("L1"));
+    await carryApprovedFolders(config(), "L1", "R1");
+    expect(await read()).toEqual({ L1: list, Other: ["/x/y"], R1: list });
+    const once = await snapshot();
+    await carryApprovedFolders(config(), "L1", "R1");
+    expect(await snapshot()).toEqual(once);
+    // What is approved later stays with the library it was approved for.
+    const c = join(dir, "C");
+    await mkdir(c);
+    await rememberApprovedFolders(at("L1"), [c]);
+    expect(await approvedFolders(at("R1"))).toEqual(list);
+  });
+
+  it("a link whose target changed since is not followed again, and a folder that is gone stays listed", async () => {
+    const link = join(dir, "Link");
+    await symlink(a, link);
+    const gone = join(dir, "gone", "folder");
+    await writeFile(cfg(FILE), JSON.stringify({ L1: [link, gone] }));
+    await rm(link);
+    await symlink(b, link);
+    await carryApprovedFolders(config(), "L1", "R1");
+    expect(await read()).toEqual({ L1: [link, gone], R1: [link, gone] });
+  });
+
+  it("the new number already has a list: what is missing is added; ids are only keys", async () => {
+    await writeFile(cfg(FILE), JSON.stringify({ L1: ["/a", "/b"], R1: ["/b", "/c"], constructor: ["/k"] }));
+    await carryApprovedFolders(config(), "L1", "R1");
+    await carryApprovedFolders(config(), "toString", "R1");
+    await carryApprovedFolders(config(), "constructor", "__proto__");
+    const now = await read();
+    expect(now.R1).toEqual(["/b", "/c", "/a"]);
+    expect(Object.entries(now).find(([k]) => k === "__proto__")?.[1]).toEqual(["/k"]);
+    expect(await approvedFolders(at("toString"))).toEqual([]);
+  });
+
+  it("a list that is nearly full takes only what still fits (1000 folders)", async () => {
+    const there = Array.from({ length: 998 }, (_, n) => `/there/${n}`);
+    await writeFile(cfg(FILE), JSON.stringify({ L1: ["/a", "/there/5", "/b", "/c", "/d"], R1: there }));
+    await carryApprovedFolders(config(), "L1", "R1");
+    const now = await read();
+    expect(now.R1).toEqual([...there, "/a", "/b"]);
+    expect(now.L1).toEqual(["/a", "/there/5", "/b", "/c", "/d"]);
+    const full = await snapshot();
+    await carryApprovedFolders(config(), "L1", "R1");
+    expect(await snapshot()).toEqual(full);
+  });
+
+  it.skipIf(process.platform === "win32")("what is written is the owner's alone (0600): by a copy, by remembering, and after a damaged file was set aside", async () => {
+    const mode = async () => (await stat(cfg(FILE))).mode & 0o777;
+    await rememberApprovedFolders(at("L1"), [a]);
+    expect(await mode()).toBe(0o600);
+    await rm(cfg(FILE));
+    await writeFile(cfg(FILE), JSON.stringify({ L1: ["/a"] }), { mode: 0o600 });
+    await carryApprovedFolders(config(), "L1", "R1");
+    expect(await mode()).toBe(0o600);
+    await rm(cfg(FILE));
+    await writeFile(cfg(FILE), JSON.stringify({ L1: ["/a", "relative"] }), { mode: 0o600 });
+    await carryApprovedFolders(config(), "L1", "R2");
+    expect((await read()).R2).toEqual(["/a"]);
+    expect(await mode()).toBe(0o600);
+  });
+
+  it("nothing stored (no file, or nothing for the library), or the same number: no file is made or rewritten", async () => {
+    await carryApprovedFolders(config(), "L1", "R1");
+    expect(await snapshot()).toEqual({});
+    await writeFile(cfg(FILE), JSON.stringify({ Other: ["/x/y"], L1: ["/a"] }));
+    const before = await snapshot();
+    await carryApprovedFolders(config(), "L9", "R1");
+    await carryApprovedFolders(config(), "L1", "L1");
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it("a damaged file is set aside with its notice, and the usable entries are copied", async () => {
+    const content = JSON.stringify({ L1: ["/a", "relative/folder"], Other: 5 });
+    await writeFile(cfg(FILE), content);
+    await carryApprovedFolders(config(), "L1", "R1");
+    const kept = (await readdir(config())).filter((n) => n.startsWith(`${FILE}.corrupt-`));
+    expect(kept).toHaveLength(1);
+    expect(await readFile(cfg(kept[0]!), "utf8")).toBe(content);
+    expect(await read()).toEqual({ L1: ["/a"], R1: ["/a"] });
+    await deviceNoticesIdle();
+    expect((await readDeviceNotices(config())).map((n) => n.kind)).toEqual(["approved-folders-list-set-aside"]);
+  });
+
+  it("a file that cannot be read: refused in plain words (no path), nothing written", async () => {
+    await writeFile(cfg(FILE), JSON.stringify({ L1: ["/a"] }));
+    const before = await snapshot();
+    io.failRead = FILE;
+    const err = await carryApprovedFolders(config(), "L1", "R1").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApprovedFoldersUnreadableError);
+    expect((err as Error).message).not.toContain(dir);
+    expect(await snapshot()).toEqual(before);
+  });
 });

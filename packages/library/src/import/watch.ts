@@ -120,7 +120,9 @@
  * Settings (R69): which folder is watched is an absolute path on this computer, so it is a device
  * setting (`<appConfigDir>/watched-folders.json`, by library id, project id and watch id, 0600 in a
  * 0700 folder), never stored in the library. project.json keeps only each watch's id and options (a
- * governed, audited change); another computer chooses its own folder with setWatchFolder. An
+ * governed, audited change); another computer chooses its own folder with setWatchFolder. After a
+ * split, the folders and choices of the projects that stayed go to the id their library has now
+ * (`carryWatchSettings`, FR-1134). An
  * unreadable settings file is moved aside (`watched-folders.unreadable-<time>.json`) with a warning,
  * never silently emptied.
  */
@@ -153,7 +155,7 @@ import { ATTACH_REASONS, NOT_DOWNLOADED_REASON, WATCHED_FOLDER_TOOL, createAttac
 import { newFileRequests, storeInputs } from "./common.js";
 import { proxyQueueFor, type ProxyQueue } from "./proxies.js";
 import { SIDECAR_EXTS } from "./sidecar.js";
-import { WatchedFoldersUnreadableError, reserveWatchDownload, getWatchChoices, getWatchDownloadCount, type WatchChoices, type WatchDownloadCount } from "./watch-choices.js";
+import { WatchedFoldersUnreadableError, carryWatchChoices, dropCarriedWatchChoices, reserveWatchDownload, getWatchChoices, getWatchDownloadCount, type WatchChoices, type WatchDownloadCount } from "./watch-choices.js";
 import { PROVIDER_NAMES, WATCH_LOCAL_BATCH, cloudProviderOf, contentState, fileKey, folderRuleRefusal, nameRule, type CloudProvider, type ContentPresence, type ContentState } from "./watch-local.js";
 
 /** Names never imported (moved to watch-local.ts so the two modules do not import each other; A2). */
@@ -3157,7 +3159,7 @@ export interface WatchSettingsDeps {
  * overwritten: `-n` when that name is taken), warns, and raises the device-level notice (Task 68).
  * When it cannot be set aside, nothing may be written over it: WatchedFoldersUnreadableError.
  */
-async function setAside(deps: WatchSettingsDeps): Promise<void> {
+async function setAside(deps: StoreDeps): Promise<void> {
   const dir = deps.lib.appConfigDir;
   const now = new Date();
   const stamp = now.toISOString().replace(/\.\d+Z$/u, "").replace(/[-:]/gu, "").replace("T", "-");
@@ -3172,13 +3174,17 @@ async function setAside(deps: WatchSettingsDeps): Promise<void> {
   await raiseDeviceNotice(dir, "watched-folders-list-set-aside", now);
 }
 
+/** What the list's own reading and writing need: where it is, and who hears that it was set aside. */
+type StoreDeps = { lib: Pick<Library, "appConfigDir"> } & Pick<WatchSettingsDeps, "onWarning">;
+
 let lock: Promise<unknown> = Promise.resolve();
-function updateStore(deps: WatchSettingsDeps, fn: (s: Store) => void): Promise<void> {
+/** One read-modify-write of the list. `fn` answering `false` changed nothing: nothing is written (a damaged file set aside is). */
+function updateStore(deps: StoreDeps, fn: (s: Store) => void | boolean): Promise<void> {
   const lib = deps.lib;
   const next = lock.then(async () => {
     const { store, corrupt } = await readStore(lib.appConfigDir); // re-read under the lock
     if (corrupt) await setAside(deps);
-    fn(store);
+    if (fn(store) === false && !corrupt) return;
     await fsp.mkdir(lib.appConfigDir, { recursive: true, mode: 0o700 });
     if (process.platform !== "win32") await fsp.chmod(lib.appConfigDir, 0o700).catch(() => {});
     await writeSmallFileAtomic(join(lib.appConfigDir, FILE), JSON.stringify(store, null, 2), { mode: 0o600 });
@@ -3306,6 +3312,64 @@ export async function listWatchedFolders(deps: WatchSettingsDeps, projectId: str
     const dir = own(watches, w.id);
     return { ...structuredClone(w), ...(dir ? { dir } : {}) };
   });
+}
+
+/**
+ * FR-1134: a split gives the library that stays a new id, and this computer's folders and choices are kept by library
+ * id. For the projects that stayed (`projectIds`) they go from the id the library had (`from`) to the id their library
+ * has now (`to`): a move, not a copy, so `from` — the id the moved library keeps — ends with nothing for a project it
+ * does not hold. Ids only: no project is opened and nothing on a drive is asked (the stored paths go as they are).
+ *
+ * Four writes at most, each one file under that file's own turn, none when nothing changes, in an order that never
+ * leaves an id with a watch's folder and without its choices (a pause must hold): the choices are copied; then, in one
+ * write, the folders are put under `to` and taken from `from`; then the choices are taken from `from`. A watch that
+ * already has a folder under `to` keeps folder and choices there (chosen there since); a folder another watch under
+ * `to` already has is not carried (one folder feeds one project). Cut anywhere, a second run finishes it and undoes
+ * nothing done under `to` since. A file that cannot be read or written ends the carry there (it throws; the move
+ * swallows it): the folder then shows as not set up, never as watched without its pause. Not part of the package's
+ * interface: the move calls it, after the old place has its new id.
+ *
+ * What it cannot tell, because it opens no project: a watch removed under `to` before this ran looks like one never set
+ * up there, so its stored folder and choices are carried all the same. Nothing reads them (the list and the start go
+ * by project.json), as nothing read them under `from` before. Two carried watches that hold one folder (records from
+ * before one folder fed one project) are both carried: which of them reads it is decided at the start by the watches'
+ * dates, as before the split, and choosing here by the order of the ids could hand the folder to the other project.
+ * A damaged file is set aside here as anywhere, but only its device notice tells of it: this path has no `onWarning`.
+ */
+export async function carryWatchSettings(appConfigDir: string, from: string, to: string, projectIds: string[]): Promise<void> {
+  if (from === to || projectIds.length === 0) return;
+  const deps: StoreDeps = { lib: { appConfigDir } };
+  const named = [...new Set(projectIds)];
+  const folderAt = (s: Store, libId: string, projectId: string, watchId: string) => own(own(own(s, libId) ?? {}, projectId) ?? {}, watchId);
+  // The folders are read outside the choices' turn (never one turn inside the other).
+  const { store: seen } = await readStore(appConfigDir);
+  const chosenThere = new Set<string>();
+  for (const projectId of named) for (const watchId of Object.keys(own(own(seen, to) ?? {}, projectId) ?? {})) chosenThere.add(`${projectId}\u0000${watchId}`);
+  await carryWatchChoices(deps, from, to, named, (projectId, watchId) => chosenThere.has(`${projectId}\u0000${watchId}`));
+  // Only now, with the choices in place: decided again on this turn's own reading.
+  await updateStore(deps, (s) => {
+    const mine = own(s, from);
+    if (!mine || !named.some((projectId) => Object.hasOwn(mine, projectId))) return false;
+    const taken = new Set<string>();
+    for (const watches of Object.values(own(s, to) ?? {})) for (const dir of Object.values(watches)) taken.add(dir);
+    for (const projectId of named) {
+      const watches = own(mine, projectId);
+      if (!watches) continue;
+      for (const [watchId, dir] of Object.entries(watches)) {
+        // Chosen there since (now, or when the choices were copied: then its choices were not), or another watch's folder there.
+        if (folderAt(s, to, projectId, watchId) !== undefined || chosenThere.has(`${projectId}\u0000${watchId}`) || taken.has(dir)) continue;
+        const projects = own(s, to) ?? (Object.create(null) as Record<string, Record<string, string>>);
+        const there = own(projects, projectId) ?? (Object.create(null) as Record<string, string>);
+        there[watchId] = dir;
+        projects[projectId] = there;
+        s[to] = projects;
+      }
+      delete mine[projectId];
+    }
+    if (Object.keys(mine).length === 0) delete s[from];
+    return true;
+  });
+  await dropCarriedWatchChoices(deps, from, named);
 }
 
 /** Starts every watched folder of the project that has a folder on this computer. */

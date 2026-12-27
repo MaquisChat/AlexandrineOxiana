@@ -44,6 +44,9 @@ import {
   sameFolder,
   type PendingOldCopy,
 } from "./old-copies.js";
+import { carryApprovedFolders } from "./import/approved-folders.js";
+import { carryWatchSettings } from "./import/watch.js";
+import { carryZoteroSync } from "./import/zotero-sync-settings.js";
 import { addKnownPath, registerLibrary } from "./registry.js";
 import { PathEscapeError } from "./repo/errors.js";
 import { assertContained } from "./repo/io.js";
@@ -1152,6 +1155,11 @@ export async function executeMove(lib: Library, destRoot: string, opts: MoveOpti
   // Until library.json carries the new id, nothing reads these records. A failure stops the move here.
   const remainingLibraryId = split ? newId() : undefined;
   if (remainingLibraryId) await records.carryOver(lib.id, remainingLibraryId, [...exclude, "*"]);
+  // FR-1134: the folders approved for imports were approved for the library as a whole, so the half that stays keeps them
+  // too: copied once, here, before that half exists, so that nothing approved for either half later reaches the other
+  // (a finishing does not copy again). A convenience: a list that cannot be read or written never stops a split, and the
+  // library that stays then asks again.
+  if (remainingLibraryId) await carryApprovedFolders(deps.appConfigDir, lib.id, remainingLibraryId).catch(() => {});
   // Durably, before the old copy is marked: the destination stays findable after any crash
   // (listUnfinishedMoves, Library.movedTo, and the registry's known paths).
   // A list that cannot be read stops the move here, before anything is switched (Task 68, ruling 1).
@@ -1791,6 +1799,15 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
   // until it is gone no opening of the new place writes such an entry off as a missing project's. No step of its own: it
   // runs again whenever the switch does, and finds nothing more to do.
   for (const at of stayed) await carryOutbox(deps.appConfigDir, j.libraryId, at.libraryId, at.projectIds);
+  // FR-1134: this computer's watched folders and their choices are kept by the library's number too: those of the projects
+  // that stayed go where the projects are now. Like the line above, no step of its own. Unlike it, a convenience: a file
+  // that cannot be read or written ends that carry (the folder then shows as not set up, never as watched without its
+  // pause) and never the switch, which a library left read-only would pay for. Nothing is said: no path may be.
+  for (const at of stayed) await carryWatchSettings(deps.appConfigDir, j.libraryId, at.libraryId, at.projectIds).catch(() => {});
+  // And its Zotero sync: the links (each with its pause and its unfinished batch) and the runs of the projects that stayed,
+  // the runs first, so that no link is where a back-off is not known. On its own, so that neither carry ends the other.
+  const carriedAt = deps.clock();
+  for (const at of stayed) await carryZoteroSync(deps.appConfigDir, j.libraryId, at.libraryId, at.projectIds, carriedAt).catch(() => {});
   await step("audit-move", () =>
     auditIn(dest, deps, { ...ctx, repo: ctx.destRepo }, sw.movedProjectIds, "library.move", sw.details, warnings, { expectId: j.libraryId, ignoreMoveJournal: true }),
   );

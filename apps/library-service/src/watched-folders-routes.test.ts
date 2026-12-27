@@ -1722,3 +1722,34 @@ describe("FR-845: after a save of the rules, the watched folders ask them again 
     expect([put.status, told], put.body).toEqual([200, ["first", "second"]]);
   }, 30_000);
 });
+
+describe("FR-1134: after a split, the watched folders of the projects that stayed go on at the old place", () => {
+  beforeEach(() => start());
+
+  it("a running folder and a paused one stay in a split; the old place opened again: the first is at work and brings in a new file, the second is paused and brings in none", async () => {
+    const path = await openNewLibrary();
+    const runs = await newProject(false, "Runs");
+    const rests = await newProject(false, "Rests");
+    await newProject(false, "Goes");
+    const [dirRuns, dirRests] = [await folder("Runs"), await folder("Rests")];
+    const widRuns = (await add(runs, dirRuns)).json.id as string;
+    const widRests = (await add(rests, dirRests)).json.id as string;
+    await until(async () => (await summary(runs, widRuns)).state === "watching" && (await summary(rests, widRests)).state === "watching", 10_000, "watching");
+    expect((await call({ method: "PATCH", url: `/projects/${rests}/watched-folders/${widRests}`, body: { paused: true } })).json).toMatchObject({ state: "paused" });
+    // The move's own lines name the new place: they are not among the answers checked for paths.
+    const moved = await svc!.app.inject({ method: "POST", url: "/libraries/move", headers: { ...auth, "content-type": "application/json" }, payload: JSON.stringify({ dest: join(tmp, "Moved"), excludeProjectIds: [runs, rests] }) });
+    expect(JSON.parse(moved.body.trim().split("\n").at(-1)!).done, moved.body).toBe(true);
+    const opened = await call({ method: "POST", url: "/libraries/open", body: { path } });
+    expect([opened.status, opened.json.mode], opened.body).toEqual([200, "read-write"]);
+    // A watch just started reads its choices before anything else and says "paused" once it has (as after any restart).
+    await until(async () => (await summary(rests, widRests)).state === "paused", 10_000, "paused again at the old place");
+    await until(async () => (await summary(runs, widRuns)).state === "watching", 10_000, "watching again at the old place");
+    expect((await summary(runs, widRuns)).place?.display).toBe(await realpath(dirRuns));
+    await pdf(join(dirRuns, "new.pdf"), "Put In After The Split");
+    await pdf(join(dirRests, "held.pdf"), "Held While Paused");
+    await until(async () => (await sourceIds(runs)).length === 1, 30_000, "the new file at the old place");
+    await new Promise((res) => setTimeout(res, 1500));
+    expect(await sourceIds(rests)).toEqual([]);
+    expect(await summary(rests, widRests)).toMatchObject({ state: "paused", choices: { paused: true } });
+  }, 90_000);
+});

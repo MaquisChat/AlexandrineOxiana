@@ -13,6 +13,7 @@ import {
   ZOTERO_SYNC_HISTORY_FILE,
   ZoteroSyncFileNewerError,
   ZoteroSyncFileUnreadableError,
+  carryZoteroSync,
   markZoteroSyncFullDone,
   pauseAllZoteroSyncLinks,
   pauseLink,
@@ -388,5 +389,226 @@ describe("R295 a: zoteroHistoryBackoff", () => {
   it("an unreadable date is ignored", () => {
     expect(zoteroHistoryBackoff([rec("not a date"), rec(T1)] as ZoteroSyncRun[])).toBe(Date.parse(T1));
     expect(zoteroHistoryBackoff([rec("not a date")] as ZoteroSyncRun[])).toBeUndefined();
+  });
+});
+
+describe("FR-1134: after a split, the links and the runs of the projects that stayed go to the number their library has now", () => {
+  const L = "lib-moved";
+  const R = "lib-stays";
+  /** After every record of runRec that the tests use, so a back-off "still running" must be named as such. */
+  const NOW = new Date(Date.UTC(2027, 2, 14));
+  const later = (hours: number) => new Date(NOW.getTime() + hours * 3_600_000).toISOString();
+  const raw = (name: string) => readFile(join(dir, name), "utf8").catch(() => null);
+  const both = async () => [await raw(ZOTERO_SYNC_FILE), await raw(ZOTERO_SYNC_HISTORY_FILE)];
+  const names = async () => (await readdir(dir)).sort();
+  const rawRuns = async (libraryId: string) => ((JSON.parse((await raw(ZOTERO_SYNC_HISTORY_FILE)) ?? '{"libraries":{}}') as { libraries: Record<string, ZoteroSyncRun[]> }).libraries[libraryId] ?? []).map((r) => r.id);
+  const ids = async (libraryId: string) => (await readZoteroSyncHistory(dir, libraryId)).map((r) => r.id);
+  const TAGS = { structure: "tags", duplicates: "skip" } as const;
+
+  it("a link of a named project goes whole, with its pause, fullDone, options and unfinished batch; the other stays; automatic and the interval arrive; a second call changes no byte", async () => {
+    await writeZoteroSyncSettings(dir, "other", settings([link("user:7", "q")]));
+    await writeZoteroSyncSettings(dir, L, settings([link("user:42", "p1"), link("group:9", "p2", { fullDone: true, options: TAGS })], { everyMinutes: 240 }));
+    await pauseLink(dir, L, "group:9", "undone");
+    await setZoteroSyncUnfinished(dir, L, "group:9", "p2", "batch-0003/x");
+    await carryZoteroSync(dir, L, R, ["p2"], NOW);
+    expect(await readZoteroSyncSettings(dir, R)).toEqual({
+      automatic: true,
+      everyMinutes: 240,
+      links: [{ ref: "group:9", projectId: "p2", paused: "undone", fullDone: true, options: TAGS, unfinished: "batch-0003/x" }],
+    });
+    expect(await readZoteroSyncSettings(dir, L)).toEqual(settings([link("user:42", "p1")], { everyMinutes: 240 }));
+    expect(await readZoteroSyncSettings(dir, "other")).toEqual(settings([link("user:7", "q")]));
+    if (process.platform !== "win32") expect((await stat(join(dir, ZOTERO_SYNC_FILE))).mode & 0o777).toBe(0o600);
+    // No history was stored: none is made.
+    expect(await names()).toEqual([ZOTERO_SYNC_FILE]);
+    const now = await both();
+    await carryZoteroSync(dir, L, R, ["p2"], NOW);
+    expect(await both()).toEqual(now);
+  });
+
+  it("the history: only the named project's records go, in their order, behind the records already there; an id is kept once; a back-off arrives; they are carried as stored", async () => {
+    await putZoteroSyncRun(dir, "other", runRec(77, { projectId: "q" }));
+    // Under L, newest first: 6 (p2) 5 (p1) 4 (p2) 3 (p1) 2 (p2, never ended) 1 (p1).
+    const { finishedAt: _f, ...open2 } = runRec(2, { projectId: "p2", outcome: "finished" });
+    runningZoteroSyncRuns.add(open2.id);
+    for (let n = 1; n <= 6; n++) await putZoteroSyncRun(dir, L, n === 2 ? open2 : runRec(n, { projectId: n % 2 ? "p1" : "p2", ...(n === 4 ? { backoffUntil: "2027-03-12T20:00:00.000Z" } : {}) }));
+    // R has a record of its own and, from an earlier attempt, run 6 already.
+    await putZoteroSyncRun(dir, R, runRec(6, { projectId: "p2" }));
+    await putZoteroSyncRun(dir, R, runRec(9001, { projectId: "p2" }));
+    // As after a restart: no run is going on in this process, so a reading would show run 2 as closed by the app.
+    runningZoteroSyncRuns.clear();
+    await carryZoteroSync(dir, L, R, ["p2"], NOW);
+    expect(await rawRuns(R)).toEqual(["run-9001", "run-0006", "run-0004", "run-0002"]);
+    expect(await rawRuns(L)).toEqual(["run-0005", "run-0003", "run-0001"]);
+    expect(await rawRuns("other")).toEqual(["run-0077"]);
+    expect(zoteroHistoryBackoff(await readZoteroSyncHistory(dir, R))).toBe(Date.parse("2027-03-12T20:00:00.000Z"));
+    expect(zoteroHistoryBackoff(await readZoteroSyncHistory(dir, L))).toBeUndefined();
+    // The run that never ended is in the file as it was written, not as a reading shows it.
+    const stored = (JSON.parse((await raw(ZOTERO_SYNC_HISTORY_FILE))!) as { libraries: Record<string, ZoteroSyncRun[]> }).libraries[R]!.find((r) => r.id === "run-0002");
+    expect(stored).toEqual(open2);
+    // No settings were stored: none are made.
+    expect(await names()).toEqual([ZOTERO_SYNC_HISTORY_FILE]);
+    const now = await both();
+    await carryZoteroSync(dir, L, R, ["p2"], NOW);
+    expect(await both()).toEqual(now);
+  });
+
+  it("the history stays at 200: the records already there first, then as many carried ones as fit", async () => {
+    const lib = (start: number, n: number): ZoteroSyncRun[] => Array.from({ length: n }, (_, i) => runRec(start + i, { projectId: "p2" }));
+    await writeFile(join(dir, ZOTERO_SYNC_HISTORY_FILE), JSON.stringify({ v: 1, libraries: { [L]: lib(1000, 100), [R]: lib(3000, 150) } }));
+    await carryZoteroSync(dir, L, R, ["p2"], NOW);
+    const there = await ids(R);
+    expect(there).toHaveLength(200);
+    expect(there).toEqual([...lib(3000, 150), ...lib(1000, 50)].map((r) => r.id));
+    expect(await ids(L)).toEqual([]);
+    expect(await names()).toEqual([ZOTERO_SYNC_HISTORY_FILE]);
+  });
+
+  it("the history is full where the projects stayed: a back-off still running arrives all the same, the oldest other records give way, and a second call changes no byte", async () => {
+    const own = Array.from({ length: 200 }, (_, i) => runRec(3000 + i, { projectId: "p9" }));
+    const b1 = runRec(1, { projectId: "p2", backoffUntil: "2027-03-13T11:00:00.000Z" }); // named, ran out
+    const b2 = runRec(2, { projectId: "p2", backoffUntil: later(2) }); // named, running
+    const b3 = runRec(3, { projectId: "p1", backoffUntil: later(5) }); // not named, running
+    await writeFile(join(dir, ZOTERO_SYNC_HISTORY_FILE), JSON.stringify({ v: 1, libraries: { [L]: [b3, b2, b1], [R]: own } }));
+    await writeZoteroSyncSettings(dir, L, settings([link("user:42", "p2")]));
+    await carryZoteroSync(dir, L, R, ["p2"], NOW);
+    expect(await rawRuns(R)).toEqual([...own.slice(0, 198).map((r) => r.id), "run-0003", "run-0002"]);
+    expect(await rawRuns(L)).toEqual(["run-0003", "run-0002"]);
+    const until = Date.parse(later(5));
+    expect([zoteroHistoryBackoff(await readZoteroSyncHistory(dir, L)), zoteroHistoryBackoff(await readZoteroSyncHistory(dir, R))]).toEqual([until, until]);
+    expect((await readZoteroSyncSettings(dir, R)).links).toEqual([link("user:42", "p2")]);
+    const now = await both();
+    await carryZoteroSync(dir, L, R, ["p2"], NOW);
+    expect(await both()).toEqual(now);
+    // Only a record of a project that is not named holds a back-off, and the history there is full: it is still copied.
+    await writeFile(join(dir, ZOTERO_SYNC_HISTORY_FILE), JSON.stringify({ v: 1, libraries: { [L]: [b3], [R]: own } }));
+    await carryZoteroSync(dir, L, R, ["p2"], NOW);
+    expect(await rawRuns(R)).toEqual([...own.slice(0, 199).map((r) => r.id), "run-0003"]);
+    expect(await rawRuns(L)).toEqual(["run-0003"]);
+  });
+
+  it("the history cannot be WRITTEN (another program holds its lock all along): the carry fails as a busy file does and the settings stay byte for byte", async () => {
+    await writeZoteroSyncSettings(dir, L, settings([link("user:42", "p2")]));
+    await putZoteroSyncRun(dir, L, runRec(1, { projectId: "p2", backoffUntil: later(2) }));
+    const before = await both();
+    // The look takes no lock and succeeds; the write waits its five seconds for a lock that stays taken.
+    const lock = join(dir, `${ZOTERO_SYNC_HISTORY_FILE}.lock`);
+    await writeFile(lock, JSON.stringify({ token: "c".repeat(32), at: new Date().toISOString() }), { mode: 0o600 });
+    try {
+      await expect(carryZoteroSync(dir, L, R, ["p2"], NOW)).rejects.toMatchObject({ name: "ZoteroSyncFileBusyError" });
+      expect(await both()).toEqual(before);
+      expect(JSON.parse(await readFile(lock, "utf8")).token).toBe("c".repeat(32));
+    } finally {
+      await rm(lock, { force: true });
+    }
+    // Once the lock is free the next call carries both.
+    await carryZoteroSync(dir, L, R, ["p2"], NOW);
+    expect(await ids(R)).toEqual(["run-0001"]);
+    expect((await readZoteroSyncSettings(dir, R)).links).toEqual([link("user:42", "p2")]);
+  }, 20_000);
+
+  it("a back-off still running is known to both halves, whatever its project; one that ran out goes with its project only", async () => {
+    await putZoteroSyncRun(dir, L, runRec(1, { projectId: "p1" }));
+    await putZoteroSyncRun(dir, L, runRec(2, { projectId: "p1", backoffUntil: "2027-03-13T10:00:00.000Z" })); // not named, ran out
+    await putZoteroSyncRun(dir, L, runRec(3, { projectId: "p2", backoffUntil: "2027-03-13T11:00:00.000Z" })); // named, ran out
+    await putZoteroSyncRun(dir, L, runRec(4, { projectId: "p2", backoffUntil: later(2) })); // named, running
+    await putZoteroSyncRun(dir, L, runRec(5, { projectId: "p1", backoffUntil: later(5) })); // not named, running
+    await carryZoteroSync(dir, L, R, ["p2"], NOW);
+    expect(await ids(R)).toEqual(["run-0005", "run-0004", "run-0003"]);
+    expect(await ids(L)).toEqual(["run-0005", "run-0004", "run-0002", "run-0001"]);
+    const until = Date.parse(later(5));
+    expect([zoteroHistoryBackoff(await readZoteroSyncHistory(dir, L)), zoteroHistoryBackoff(await readZoteroSyncHistory(dir, R))]).toEqual([until, until]);
+    const now = await both();
+    await carryZoteroSync(dir, L, R, ["p2"], NOW);
+    expect(await both()).toEqual(now);
+    // Exactly at its end a back-off holds nothing any more.
+    await putZoteroSyncRun(dir, "l3", runRec(8, { projectId: "p1", backoffUntil: NOW.toISOString() }));
+    await putZoteroSyncRun(dir, "l3", runRec(9, { projectId: "p2" }));
+    await carryZoteroSync(dir, "l3", "r3", ["p2"], NOW);
+    expect([await ids("l3"), await ids("r3")]).toEqual([["run-0008"], ["run-0009"]]);
+  });
+
+  it("the library that stays has settings of its own: they stay, a Zotero library linked there keeps that link, and no more than 20 links are ever written", async () => {
+    await writeZoteroSyncSettings(dir, R, settings([link("user:42", "p9", { fullDone: true })], { automatic: false, everyMinutes: 30 }));
+    await writeZoteroSyncSettings(dir, L, settings([link("user:42", "p2"), link("group:9", "p2"), link("group:8", "p1")], { everyMinutes: 240 }));
+    await pauseLink(dir, L, "user:42", "undone");
+    await carryZoteroSync(dir, L, R, ["p2"], NOW);
+    expect(await readZoteroSyncSettings(dir, R)).toEqual({ automatic: false, everyMinutes: 30, links: [link("user:42", "p9", { fullDone: true }), link("group:9", "p2")] });
+    expect(await readZoteroSyncSettings(dir, L)).toEqual(settings([link("group:8", "p1")], { everyMinutes: 240 }));
+
+    // 19 links there and two to come: one fits, the other stays where it was; 20 there: none goes, and nothing is written.
+    const many = (n: number) => Array.from({ length: n }, (_, i) => link(`group:${100 + i}`, "q"));
+    await writeZoteroSyncSettings(dir, "r19", settings(many(19)));
+    await writeZoteroSyncSettings(dir, "l19", settings([link("group:21", "p2"), link("user:5", "p1"), link("group:22", "p2")]));
+    await carryZoteroSync(dir, "l19", "r19", ["p2"], NOW);
+    expect((await readZoteroSyncSettings(dir, "r19")).links).toEqual([...many(19), link("group:21", "p2")]);
+    expect((await readZoteroSyncSettings(dir, "l19")).links).toEqual([link("user:5", "p1"), link("group:22", "p2")]);
+    const now = await both();
+    await carryZoteroSync(dir, "l19", "r19", ["p2"], NOW);
+    expect(await both()).toEqual(now);
+    // The file is one its own check takes: nothing was set aside, and the first library's settings are still read.
+    expect(await names()).toEqual([ZOTERO_SYNC_FILE]);
+    expect((await readZoteroSyncSettings(dir, R)).links).toHaveLength(2);
+  });
+
+  it("a carry cut between its two writes (the runs there, the link not yet) is finished by the next one", async () => {
+    await writeZoteroSyncSettings(dir, L, settings([link("user:42", "p2", { fullDone: true })]));
+    await pauseLink(dir, L, "user:42", "undone");
+    await putZoteroSyncRun(dir, R, runRec(1, { projectId: "p2" }));
+    await putZoteroSyncRun(dir, L, runRec(2, { projectId: "p1" }));
+    const history = await raw(ZOTERO_SYNC_HISTORY_FILE);
+    await carryZoteroSync(dir, L, R, ["p2"], NOW);
+    expect(await raw(ZOTERO_SYNC_HISTORY_FILE)).toBe(history);
+    expect((await readZoteroSyncSettings(dir, R)).links).toEqual([link("user:42", "p2", { fullDone: true, paused: "undone" })]);
+    expect((await readZoteroSyncSettings(dir, L)).links).toEqual([]);
+  });
+
+  it("nothing stored, no project named, the same number twice or a number the files refuse: no file is made and none is changed", async () => {
+    await carryZoteroSync(dir, L, R, ["p2"], NOW);
+    expect(await names()).toEqual([]);
+    await writeZoteroSyncSettings(dir, L, settings([link("user:42", "p2")]));
+    await putZoteroSyncRun(dir, L, runRec(1, { projectId: "p2" }));
+    const before = await both();
+    const files = await names();
+    await carryZoteroSync(dir, L, R, [], NOW);
+    await carryZoteroSync(dir, L, L, ["p2"], NOW);
+    await carryZoteroSync(dir, L, "not a number", ["p2"], NOW);
+    await carryZoteroSync(dir, "not a number", R, ["p2"], NOW);
+    await carryZoteroSync(dir, L, R, ["p-unknown"], NOW);
+    await carryZoteroSync(dir, "lib-unknown", R, ["p2"], NOW);
+    expect(await both()).toEqual(before);
+    expect(await names()).toEqual(files);
+  });
+
+  it("the history cannot be read, or was written by a newer version: the settings stay byte for byte, so no link goes where a back-off is not known", async () => {
+    await writeZoteroSyncSettings(dir, L, settings([link("user:42", "p2")]));
+    const before = await raw(ZOTERO_SYNC_FILE);
+    // A folder in the file's place: every reading fails.
+    await mkdir(join(dir, ZOTERO_SYNC_HISTORY_FILE));
+    await expect(carryZoteroSync(dir, L, R, ["p2"], NOW)).rejects.toBeInstanceOf(ZoteroSyncFileUnreadableError);
+    expect(await raw(ZOTERO_SYNC_FILE)).toBe(before);
+    await rm(join(dir, ZOTERO_SYNC_HISTORY_FILE), { recursive: true });
+    const newer = JSON.stringify({ v: 2, libraries: { [L]: [{ future: true }] } });
+    await writeFile(join(dir, ZOTERO_SYNC_HISTORY_FILE), newer);
+    await expect(carryZoteroSync(dir, L, R, ["p2"], NOW)).rejects.toBeInstanceOf(ZoteroSyncFileNewerError);
+    expect(await both()).toEqual([before, newer]);
+    expect(await names()).toEqual([ZOTERO_SYNC_HISTORY_FILE, ZOTERO_SYNC_FILE].sort());
+    // A history with damaged content is set aside, as on every reading, and starts empty: it holds no back-off, and the link goes.
+    await writeFile(join(dir, ZOTERO_SYNC_HISTORY_FILE), "{ damaged");
+    await carryZoteroSync(dir, L, R, ["p2"], NOW);
+    expect((await readZoteroSyncSettings(dir, R)).links).toEqual([link("user:42", "p2")]);
+    expect((await names()).filter((n) => n.includes(".unreadable-"))).toHaveLength(1);
+  });
+
+  it("settings written by a newer version are left byte for byte and are not set aside; the runs still go", async () => {
+    const newer = JSON.stringify({ v: 2, libraries: { [L]: { future: true } } });
+    await writeFile(join(dir, ZOTERO_SYNC_FILE), newer);
+    await putZoteroSyncRun(dir, L, runRec(1, { projectId: "p2" }));
+    const said: string[] = [];
+    await carryZoteroSync(dir, L, R, ["p2"], NOW, { onNewer: (n) => said.push(n) });
+    expect(await raw(ZOTERO_SYNC_FILE)).toBe(newer);
+    expect((await names()).filter((n) => n.includes(".unreadable-"))).toEqual([]);
+    expect(said).toEqual([ZOTERO_SYNC_FILE]);
+    expect([await ids(L), await ids(R)]).toEqual([[], ["run-0001"]]);
   });
 });
