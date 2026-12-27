@@ -19,6 +19,7 @@ import {
   registerLibrary,
   type Deps,
 } from "./index.js";
+import { markOffline, markOnline } from "./library.js";
 import { acquireLock } from "./lock.js";
 
 vi.mock("./fs/atomic.js", async (orig) => {
@@ -249,10 +250,31 @@ describe("lock", () => {
     expect((await openLibrary(root, depsB())).mode).toBe("read-only");
   });
 
-  it("an unparseable lock is stale", async () => {
+  it("FR-1068: an unparseable lock written just now opens read-only, no device named, and is left as it is; two minutes old it is stale", async () => {
     await createLibrary(root, "Mine", mkDeps());
     await writeFile(join(root, ".lock"), "garbage{");
+    await lockUntouchedFor(1_000);
+    const before = await snapshot(root);
+    const b = await openLibrary(root, depsB());
+    expect([b.mode, b.readOnlyReason, b.lockedBy]).toEqual(["read-only", "locked-by-other-device", undefined]);
+    await b.close();
+    expect((await snapshot(root)).filter((l) => !l.startsWith(`${root}:`))).toEqual(before.filter((l) => !l.startsWith(`${root}:`)));
+    expect(await readFile(join(root, ".lock"), "utf8")).toBe("garbage{");
+    await lockUntouchedFor(121_000);
     expect((await openLibrary(root, depsB())).mode).toBe("read-write");
+  });
+
+  it("FR-1068: back after the drive was out, with a half lock written just now: read-only, no device named, the lock as it is", async () => {
+    const lost: unknown[] = [];
+    await createLibrary(root, "Mine", mkDeps()).then((l) => l.close());
+    const a = await openLibrary(root, mkDeps(), { onLockLost: (h) => lost.push(h) });
+    await markOffline(a);
+    await writeFile(join(root, ".lock"), "garbage{");
+    await lockUntouchedFor(1_000);
+    await markOnline(a);
+    expect([a.mode, a.readOnlyReason, a.lockedBy, lost]).toEqual(["read-only", "locked-by-other-device", undefined, [null]]);
+    await a.close();
+    expect(await readFile(join(root, ".lock"), "utf8")).toBe("garbage{");
   });
 
   it("heartbeat every 30 s refreshes heartbeatAt; close stops it and removes lock", async () => {

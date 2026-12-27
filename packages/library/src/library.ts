@@ -400,7 +400,7 @@ export async function openLibraryInternal(
   let before = nearestHeld(claims.get(key));
   while (wanted() && before) {
     const onDisk = await readLock(root);
-    if (onDisk !== null && onDisk !== "corrupt" && onDisk.deviceId === deps.deviceId && onDisk.pid === deps.pid) {
+    if (onDisk !== null && typeof onDisk !== "string" && onDisk.deviceId === deps.deviceId && onDisk.pid === deps.pid) {
       await note(root, meta, deps);
       return readOnly("locked-by-other-device", undefined, onDisk);
     }
@@ -551,7 +551,7 @@ export async function openLibraryInternal(
       return;
     }
     if (!again.acquired || !mine()) {
-      lockLost(again.acquired ? null : again.holder);
+      lockLost(again.acquired ? null : (again.holder ?? null));
       return;
     }
     hb = last = startHeartbeat(root, deps, lockLost, takenAt);

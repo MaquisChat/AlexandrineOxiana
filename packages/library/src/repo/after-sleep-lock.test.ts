@@ -107,6 +107,16 @@ describe("taking, renewing and giving back the lock", () => {
     expect([new Set(r).size, r[0], (await log(p)).ok]).toEqual([1, "saved", true]);
     expect(n).toBeLessThanOrEqual(3); // looked at, looked at again directly before the new one goes to its place, and after
   });
+  it("FR-1068: after waking, the lock file is half there: refused, not lost, not touched; whole again, the next change is saved", async () => {
+    const p = await start(); const A = await computer("A"); await sleep10();
+    const own = readFileSync(lockFile(), "utf8"); const half = own.slice(0, 30);
+    writeFileSync(lockFile(), half); utimesSync(lockFile(), new Date(Date.now() - 1_000), new Date(Date.now() - 1_000));
+    const first = await said(note(A.repo, p, "a"));
+    expect(first).toMatch(/^ReadOnlyLibraryError:/);
+    expect([A.lib.mode, w.lost, readFileSync(lockFile(), "utf8")]).toEqual(["read-write", [], half]);
+    writeFileSync(lockFile(), own);
+    expect([await said(note(A.repo, p, "b")), (await log(p)).ok]).toEqual(["saved", true]);
+  });
   it("the wall clock set back alone: saved", async () => {
     const p = await start(); const A = await computer("A"); w.kit.clock.now = new Date(w.kit.clock.now.getTime() - 3_600_000);
     expect([await said(note(A.repo, p, "A")), A.lib.mode]).toEqual(["saved", "read-write"]);

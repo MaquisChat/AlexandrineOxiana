@@ -15,7 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("node:fs/promises", async (orig) => {
   const actual = await orig<typeof import("node:fs/promises")>();
-  return { ...actual, open: vi.fn(actual.open), stat: vi.fn(actual.stat) };
+  return { ...actual, open: vi.fn(actual.open), stat: vi.fn(actual.stat), readFile: vi.fn(actual.readFile), rename: vi.fn(actual.rename) };
 });
 import * as fsp from "node:fs/promises";
 const real = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
@@ -24,7 +24,7 @@ import type { Deps } from "./deps.js";
 import { isTempNameOf } from "./fs/atomic.js";
 import { createLibrary, openLibrary, type Library } from "./library.js";
 import { KeyRing } from "./crypto/keys.js";
-import { LockNotWritableError, STALE_MS, acquireLock, peekLock, type LockInfo } from "./lock.js";
+import { LOCK_SURE_MS, LockNotWritableError, STALE_MS, _lockReadRetry, acquireLock, peekLock, readLock, startHeartbeat, type LockInfo } from "./lock.js";
 import { openTestRepo } from "./repo/testing.js";
 
 const MIN = 60_000;
@@ -89,6 +89,8 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.mocked(fsp.open).mockImplementation(real.open);
   vi.mocked(fsp.stat).mockImplementation(real.stat as typeof fsp.stat);
+  vi.mocked(fsp.readFile).mockImplementation(real.readFile);
+  vi.mocked(fsp.rename).mockImplementation(real.rename);
   await rm(tmp, { recursive: true, force: true });
 });
 
@@ -195,10 +197,8 @@ describe("FR-815 (R817): a lock of another device is stale by time only when the
     expect(probesMade()).toEqual([]);
   });
 
-  it("no lock, our own lock, and a corrupt lock: no probe is made", async () => {
+  it("no lock and our own lock: no probe is made", async () => {
     expect(await acquireLock(root, mkDeps())).toEqual({ acquired: true });
-    expect(await acquireLock(root, mkDeps())).toEqual({ acquired: true });
-    await writeFile(lockFile(), "garbage{");
     expect(await acquireLock(root, mkDeps())).toEqual({ acquired: true });
     expect(probesMade()).toEqual([]);
   });
@@ -322,7 +322,7 @@ describe("R819: the times that are not one clock's, and the holder named", () =>
     expect(await probeLeftovers()).toEqual([]);
   });
 
-  it("Minor 2: refused by the file system's time, then the lock is gone or corrupt: round the loop again, as for a lock that vanished", async () => {
+  it("Minor 2: refused by the file system's time, then the lock is gone or half there: round the loop again; gone is taken, half there and just written is left (FR-1068)", async () => {
     for (const after of ["gone", "corrupt"] as const) {
       await plantLock(holderA(now - 10 * MIN));
       let once = true;
@@ -335,8 +335,9 @@ describe("R819: the times that are not one clock's, and the holder named", () =>
         }
         return s;
       }) as typeof fsp.stat);
-      expect(await acquireLock(root, mkDeps()), after).toEqual({ acquired: true });
-      expect(JSON.parse(await readFile(lockFile(), "utf8")).deviceId, after).toBe("dev-B");
+      expect(await acquireLock(root, mkDeps()), after).toEqual({ acquired: after === "gone" });
+      if (after === "gone") expect(JSON.parse(await readFile(lockFile(), "utf8")).deviceId).toBe("dev-B");
+      else expect(await readFile(lockFile(), "utf8")).toBe("garbage{");
     }
     expect(await probeLeftovers()).toEqual([]);
   });
@@ -366,5 +367,186 @@ describe("FR-815 (R817): a probe left behind by an opener that died", () => {
     await openTestRepo(lib, ring, { clock: () => new Date(now), tz: "UTC", actor: "tester", scryptN: 2 ** 10 });
     expect(await readdir(root)).not.toContain(probe);
     ring.clear();
+  });
+});
+
+/**
+ * FR-1068 (fault 24): a lock file of which a sync program has only half delivered the content. The engine writes its own
+ * lock to a temporary file and renames it, so half content comes from outside: another computer may hold the library.
+ */
+describe("FR-1068: a lock file that is half there", () => {
+  const HALF = JSON.stringify(holderA(0)).slice(0, 40);
+  const plantHalf = async (ageMs: number) => {
+    await writeFile(lockFile(), HALF);
+    await setAge(ageMs);
+  };
+  const lockText = () => real.readFile(lockFile(), "utf8");
+  /** Runs `after` when the code under test has put a new lock in its place, the first time only. */
+  const oncePlaced = (after: () => Promise<void>) => {
+    let once = true;
+    vi.mocked(fsp.rename).mockImplementation(async (from, to) => {
+      await real.rename(from, to);
+      if (String(to) === lockFile() && once) {
+        once = false;
+        await after();
+      }
+    });
+  };
+
+  it("one second old: not taken, no holder named, its bytes and its time as they were, no probe left", async () => {
+    await plantHalf(1_000);
+    const before = (await real.stat(lockFile())).mtimeMs;
+    expect(await acquireLock(root, mkDeps())).toEqual({ acquired: false });
+    expect([await lockText(), (await real.stat(lockFile())).mtimeMs]).toEqual([HALF, before]);
+    expect(await probeLeftovers()).toEqual([]);
+  });
+
+  it("three minutes old: taken over, as before", async () => {
+    await plantHalf(3 * MIN);
+    expect(await acquireLock(root, mkDeps())).toEqual({ acquired: true });
+    expect(JSON.parse(await lockText()).deviceId).toBe("dev-B");
+    expect(await probeLeftovers()).toEqual([]);
+  });
+
+  it("whole after the one settling time it is waited for: its holder is named; a stale one is judged by the usual rules", async () => {
+    for (const [holder, ageMs, taken] of [[holderA(now), 1_000, false], [holderA(now - 10 * MIN), 10 * MIN, true]] as const) {
+      await plantHalf(1_000);
+      let arrived: Promise<unknown> | undefined;
+      vi.mocked(fsp.open).mockImplementation(((p: Parameters<typeof real.open>[0], ...rest: unknown[]) => {
+        // The probe is made as the half lock is judged: the rest of the lock comes 30 ms later, within the wait.
+        if (String(p).startsWith(join(root, "library.json"))) arrived ??= new Promise((r) => setTimeout(r, 30)).then(() => plantLock(holder, ageMs));
+        return (real.open as (...a: unknown[]) => ReturnType<typeof real.open>)(p, ...rest);
+      }) as typeof real.open);
+      expect(await acquireLock(root, mkDeps({ settleMs: 300 }))).toEqual(taken ? { acquired: true } : { acquired: false, holder });
+      await arrived;
+    }
+  });
+
+  it("still half after it: the wait is not made a second time", async () => {
+    await plantHalf(1_000);
+    const timer = vi.spyOn(globalThis, "setTimeout");
+    try {
+      expect(await acquireLock(root, mkDeps({ settleMs: 37 }))).toEqual({ acquired: false });
+      expect(timer.mock.calls.filter(([, ms]) => ms === 37)).toHaveLength(1);
+    } finally {
+      timer.mockRestore();
+    }
+  });
+
+  it("an old half lock, and a new one arrives directly before ours goes to its place: left alone", async () => {
+    await plantHalf(3 * MIN);
+    vi.mocked(fsp.open).mockImplementation((async (p: Parameters<typeof real.open>[0], ...rest: unknown[]) => {
+      if (isTempNameOf(basename(String(p)), ".lock")) await setAge(1_000);
+      return (real.open as (...a: unknown[]) => ReturnType<typeof real.open>)(p, ...rest);
+    }) as typeof real.open);
+    expect(await acquireLock(root, mkDeps())).toEqual({ acquired: false });
+    expect(await lockText()).toBe(HALF);
+  });
+
+  it("half there after this opening itself wrote the lock: written once more, as before", async () => {
+    oncePlaced(() => plantHalf(1_000));
+    expect(await acquireLock(root, mkDeps())).toEqual({ acquired: true });
+    expect(JSON.parse(await lockText()).deviceId).toBe("dev-B");
+  });
+
+  describe("a lock file that cannot be read is told from one that is half there", () => {
+    /** The first `n` readings of the lock fail. */
+    const failReads = (n: number) => {
+      vi.mocked(fsp.readFile).mockImplementation((async (p: unknown, ...rest: unknown[]) => {
+        if (String(p) === lockFile() && n-- > 0) throw Object.assign(new Error("EIO"), { code: "EIO" });
+        return (real.readFile as (...a: unknown[]) => unknown)(p, ...rest);
+      }) as typeof fsp.readFile);
+    };
+    let waits: number[];
+    const { sleep } = _lockReadRetry;
+    beforeEach(() => {
+      waits = [];
+      _lockReadRetry.sleep = async (ms) => void waits.push(ms);
+    });
+    afterEach(() => {
+      _lockReadRetry.sleep = sleep;
+    });
+
+    it("read again after 200 and 600 ms, then 'unread'; half content is 'corrupt' at once", async () => {
+      await plantLock(holderA(now));
+      failReads(2);
+      expect(await readLock(root)).toEqual(holderA(now));
+      expect(waits).toEqual([200, 600]);
+      failReads(3);
+      expect(await readLock(root)).toBe("unread");
+      waits = [];
+      await plantHalf(1_000);
+      expect(await readLock(root)).toBe("corrupt");
+      expect(waits).toEqual([]);
+    });
+
+    it("one failure, then a good reading: the holder is named, and a free library is taken", async () => {
+      const raw = await plantLock(holderA(now));
+      failReads(1);
+      expect(await acquireLock(root, mkDeps())).toEqual({ acquired: false, holder: holderA(now) });
+      expect(await lockText()).toBe(raw);
+      await rm(lockFile());
+      failReads(1);
+      expect(await acquireLock(root, mkDeps())).toEqual({ acquired: true });
+    });
+
+    it("never readable: taken over, as before", async () => {
+      await plantLock(holderA(now));
+      failReads(6); // the judging and the look directly before the new lock goes to its place
+      expect(await acquireLock(root, mkDeps())).toEqual({ acquired: true });
+    });
+  });
+
+  describe("the holder's heartbeat", () => {
+    let mono: number;
+    let lost: (LockInfo | null)[];
+    const beating = async () => {
+      mono = 0;
+      lost = [];
+      let tick!: () => Promise<void>;
+      const deps = mkDeps({ monotonic: () => mono, setInterval: (fn) => ((tick = fn as unknown as typeof tick), {}) });
+      expect((await acquireLock(root, deps)).acquired).toBe(true);
+      const beat = startHeartbeat(root, deps, (h) => lost.push(h));
+      return { beat, tick: () => tick(), own: await lockText() };
+    };
+    const pass = (ms: number) => {
+      now += ms;
+      mono += ms;
+    };
+
+    it("leaves a young half lock alone and does not count it as a good check; an old one it writes over, as before", async () => {
+      const { beat, tick } = await beating();
+      await plantHalf(1_000);
+      pass(30_000);
+      await tick();
+      expect([await lockText(), lost]).toEqual([HALF, []]);
+      pass(30_001);
+      expect(beat.sure()).toBe(false); // the last good check is the taking's
+      pass(-30_001);
+      await plantHalf(3 * MIN);
+      await tick();
+      expect(JSON.parse(await lockText())).toMatchObject({ deviceId: "dev-B", heartbeatAt: new Date(now).toISOString() });
+      pass(LOCK_SURE_MS);
+      expect([beat.sure(), lost]).toEqual([true, []]);
+      expect(await probeLeftovers()).toEqual([]);
+    });
+
+    it("after a gap, a young half lock is no answer: not ours, not lost, not touched; whole again, it is judged", async () => {
+      for (const then of ["own", "another's", "still half, now old"] as const) {
+        const { beat, tick, own } = await beating();
+        pass(10 * MIN);
+        await plantHalf(1_000);
+        await beat.confirm();
+        expect([beat.sure(), lost, await lockText()], then).toEqual([false, [], HALF]);
+        if (then === "own") await writeFile(lockFile(), own);
+        else if (then === "another's") await plantLock(holderA(now));
+        else await setAge(3 * MIN);
+        await tick();
+        expect([beat.sure(), lost], then).toEqual(then === "own" ? [true, []] : [false, [then === "another's" ? holderA(now) : null]]);
+        await beat.stop();
+        await rm(lockFile(), { force: true });
+      }
+      expect(await probeLeftovers()).toEqual([]);
+    });
   });
 });

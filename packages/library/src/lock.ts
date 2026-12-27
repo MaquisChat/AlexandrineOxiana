@@ -24,7 +24,7 @@ const LOCK_ANSWER_MS = 30_000;
 /** How often a check after a gap asks again (a second apart) before it gives up. */
 const RECHECKS = 20;
 
-type Found = LockInfo | null | "corrupt";
+type Found = LockInfo | null | "corrupt" | "unread";
 /** What was judged is not what is there now (`found`), or this check may not write any more. Nothing was written. */
 class Doubt extends Error {
   constructor(readonly found?: Found) {
@@ -33,11 +33,13 @@ class Doubt extends Error {
 }
 /**
  * FR-1151: read once more when the new lock lies ready beside the old one: what was judged (`seen`) must still be there, or
- * another opener or holder wrote in between.
+ * another opener or holder wrote in between. FR-1068: two half locks look alike, so one of just now is told by its age,
+ * unless this opening may write over it all the same (`anyHalf`).
  */
-const stillThere = async (root: string, seen: Found): Promise<void> => {
+const stillThere = async (root: string, seen: Found, anyHalf = false): Promise<void> => {
   const now = await readLock(root);
   if (JSON.stringify(now) !== JSON.stringify(seen)) throw new Doubt(now);
+  if (now === "corrupt" && !anyHalf && !(await writtenLongAgo(root))) throw new Doubt(now);
 };
 const lockPath = (root: string) => join(root, ".lock");
 
@@ -53,14 +55,17 @@ function isLockInfo(v: unknown): v is LockInfo {
   );
 }
 
-/** Returns the lock, null if absent, or "corrupt" if it cannot be parsed. */
-export async function readLock(root: string): Promise<LockInfo | null | "corrupt"> {
+/**
+ * One reading of the lock: null if absent, "corrupt" if it is there but not whole, "unread" if it could not be read
+ * (FR-1068). Our own lock is renamed into its place whole, so half a lock comes from outside: a sync program that has not
+ * delivered the rest of another computer's lock yet.
+ */
+async function readOnce(root: string): Promise<Found> {
   let raw: string;
   try {
     raw = await readFile(lockPath(root), "utf8");
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
-    return "corrupt";
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? null : "unread";
   }
   try {
     const v: unknown = JSON.parse(raw);
@@ -68,6 +73,23 @@ export async function readLock(root: string): Promise<LockInfo | null | "corrupt
   } catch {
     return "corrupt";
   }
+}
+
+/** FR-1068: the waits before a lock file that could not be read is read again; `sleep` is replaced by tests. */
+const READ_AGAIN_MS = [200, 600];
+export const _lockReadRetry = {
+  sleep: (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)),
+};
+
+/** `readOnce`, and once more after each wait while the lock file cannot be read. */
+export async function readLock(root: string): Promise<LockInfo | null | "corrupt" | "unread"> {
+  let found = await readOnce(root);
+  for (const wait of READ_AGAIN_MS) {
+    if (found !== "unread") break;
+    await _lockReadRetry.sleep(wait);
+    found = await readOnce(root);
+  }
+  return found;
 }
 
 const isOurs = (l: LockInfo, deps: Deps) => l.deviceId === deps.deviceId && l.pid === deps.pid;
@@ -142,7 +164,7 @@ async function writtenLongAgo(root: string): Promise<boolean> {
  */
 export async function peekLock(root: string, deps: Deps): Promise<LockInfo | null> {
   const l = await readLock(root);
-  if (l === null || l === "corrupt" || isOurs(l, deps) || isStale(l, deps)) return null;
+  if (l === null || typeof l === "string" || isOurs(l, deps) || isStale(l, deps)) return null;
   return l;
 }
 
@@ -155,24 +177,41 @@ export class LockNotWritableError extends Error {
 
 export const NOT_WRITABLE_CODES = new Set(["EACCES", "EROFS", "EPERM"]);
 
-/** `stillMine` (FR-975): asked just before the lock is written; an opening that gave way in this process writes nothing. */
+/**
+ * `stillMine` (FR-975): asked just before the lock is written; an opening that gave way in this process writes nothing.
+ * FR-1068: `holder` is missing when the lock there is half of one, written just now: nobody can be named yet.
+ */
 export async function acquireLock(
   root: string,
   deps: Deps,
   stillMine: () => boolean = () => true,
-): Promise<{ acquired: true } | { acquired: false; holder: LockInfo }> {
+): Promise<{ acquired: true } | { acquired: false; holder?: LockInfo }> {
   // Attempt twice: if the lock vanishes during the settle window (its holder
   // released it), try once more instead of giving up.
   let last: LockInfo | undefined;
+  const settle = deps.settleMs ?? DEFAULT_SETTLE_MS;
+  const settled = () => (settle > 0 ? new Promise((r) => setTimeout(r, settle)) : undefined);
+  /** This opening has put its own lock in its place: half a lock there now is written over, as before FR-1068. */
+  let wrote = false;
+  let waited = false;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const existing = await readLock(root);
-    if (existing !== null && existing !== "corrupt" && !isOurs(existing, deps)) {
+    let existing = await readLock(root);
+    if (existing === "corrupt" && !wrote && !(await writtenLongAgo(root))) {
+      // FR-1068: half a lock, written just now: the rest may be on its way. Waited for once; still half, it stays.
+      if (!waited) {
+        waited = true;
+        await settled();
+        existing = await readLock(root);
+      }
+      if (existing === "corrupt") return { acquired: false };
+    }
+    if (existing !== null && typeof existing !== "string" && !isOurs(existing, deps)) {
       // Another's lock that the clock calls stale is taken over only when the file system's clock agrees (FR-815).
       if (!isStale(existing, deps)) return { acquired: false, holder: existing };
       if (!deadHere(existing, deps) && !(await writtenLongAgo(root))) {
-        // R819 3: written just now: name the holder there now; a lock gone or corrupt meanwhile goes round again.
+        // R819 3: written just now: name the holder there now; a lock gone or half there meanwhile goes round again.
         const there = await readLock(root);
-        if (there !== null && there !== "corrupt" && !isOurs(there, deps)) return { acquired: false, holder: there };
+        if (there !== null && typeof there !== "string" && !isOurs(there, deps)) return { acquired: false, holder: there };
         last = existing;
         continue;
       }
@@ -188,11 +227,13 @@ export async function acquireLock(
     last = mine;
     if (!stillMine()) return { acquired: false, holder: mine };
     try {
-      await writeFileAtomic(lockPath(root), JSON.stringify(mine), { [beforePlace]: () => stillThere(root, existing) });
+      await writeFileAtomic(lockPath(root), JSON.stringify(mine), { [beforePlace]: () => stillThere(root, existing, wrote) });
+      wrote = true;
     } catch (err) {
       if (err instanceof Doubt) {
         // Judged anew; the second time, the one who is there now is named.
-        if (err.found && err.found !== "corrupt" && !isOurs(err.found, deps)) last = err.found;
+        if (err.found === "corrupt") last = undefined;
+        else if (err.found && typeof err.found !== "string" && !isOurs(err.found, deps)) last = err.found;
         continue;
       }
       if (NOT_WRITABLE_CODES.has((err as NodeJS.ErrnoException).code ?? "")) {
@@ -202,14 +243,13 @@ export async function acquireLock(
     }
     // Two devices may take over at once; the last writer wins. Wait, re-read,
     // and only proceed if the lock is still ours.
-    const settle = deps.settleMs ?? DEFAULT_SETTLE_MS;
-    if (settle > 0) await new Promise((r) => setTimeout(r, settle));
+    await settled();
     const after = await readLock(root);
-    if (after === null || after === "corrupt") continue;
+    if (after === null || typeof after === "string") continue;
     if (!isOurs(after, deps)) return { acquired: false, holder: after };
     return { acquired: true };
   }
-  return { acquired: false, holder: last! };
+  return { acquired: false, ...(last ? { holder: last } : {}) };
 }
 
 /** FR-1151: the time by the wall clock and by the one that only goes forward: one may stand still in sleep, the other may be set. */
@@ -314,9 +354,15 @@ export function startHeartbeat(
     givenUp = !done;
     return done === true;
   };
+  /**
+   * FR-1068: half a lock, written just now: perhaps another computer's, still on its way. It says nothing yet, neither that
+   * the lock is ours nor that it is lost, and is left as it is. Undefined: no answer in time. A folder that refuses the
+   * probe refuses our lock too: not young, so that goes on as a lock that cannot be written.
+   */
+  const youngHalf = (until: number): Promise<boolean | undefined> => ask(() => writtenLongAgo(root).then((old) => !old, () => false), until);
   /** The lock is another's: lost. True when it was. */
   const foreign = (l: Found | undefined): boolean => {
-    if (!l || l === "corrupt" || isOurs(l, deps)) return false;
+    if (!l || typeof l === "string" || isOurs(l, deps)) return false;
     lose(l);
     return true;
   };
@@ -325,33 +371,38 @@ export function startHeartbeat(
    * lock that is gone is lost too, unless the whole folder is not there (a drive still coming back). A lock still ours
    * is renewed as `acquireLock` takes one: written, waited for, read again, since another opener may be taking it now.
    * What fails is tried again. A drive that does not answer in time leaves the lock in doubt (not `sure`, not lost): the
-   * next step or heartbeat asks again. Failures count as loss once the last good check is two minutes old, as ever.
+   * next step or heartbeat asks again. Failures count as loss once the last good check is two minutes old, as ever;
+   * half a lock written just now does not (FR-1068): it is no answer either.
    */
   const recheck = async (): Promise<void> => {
     const settle = deps.settleMs ?? DEFAULT_SETTLE_MS;
     const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
     const until = limit();
+    let last: Found = null;
+    // Read once each time: this loop is itself the trying again.
     for (let n = 0; n < RECHECKS && !stopped; n++) {
       const at = stamp();
-      const l = await ask(() => readLock(root), until);
+      const l = await ask(() => readOnce(root), until);
       if (stopped || l === undefined || foreign(l)) return;
+      last = l;
       if (l === null) {
         const folder = await ask(() => stat(join(root, "library.json")).then(() => true, () => false), until);
         if (stopped || folder === undefined) return;
         if (folder) {
           // Looked at once more: the drive may have come back between the two looks.
-          const again = await ask(() => readLock(root), until);
+          const again = await ask(() => readOnce(root), until);
           if (stopped || again === undefined || foreign(again)) return;
           if (again === null) return lose(null);
         }
-      } else if (l !== "corrupt") {
+      } else if (typeof l !== "string") {
         const done = await renew(l, { ...l, heartbeatAt: new Date(at.wall).toISOString() }, at, until).catch(() => undefined);
         if (stopped || done === false) return;
         if (done) {
           if (settle > 0) await pause(settle);
-          const after = await ask(() => readLock(root), until);
+          const after = await ask(() => readOnce(root), until);
           if (stopped || after === undefined || foreign(after)) return;
-          if (after !== null && after !== "corrupt" && within(at, LOCK_SURE_MS)) {
+          last = after;
+          if (after !== null && typeof after !== "string" && within(at, LOCK_SURE_MS)) {
             lastOk = at;
             return;
           }
@@ -360,7 +411,9 @@ export function startHeartbeat(
       if (performance.now() >= until) break;
       await pause(settle > 0 ? 1_000 : 0);
     }
-    if (!stopped && overdue()) lose(null);
+    if (stopped || !overdue()) return;
+    if (last === "corrupt" && (await youngHalf(limit())) !== false) return;
+    if (!stopped) lose(null);
   };
   const tick = async () => {
     if (!sure()) return recheck();
@@ -369,8 +422,8 @@ export function startHeartbeat(
     try {
       const l = await ask(() => readLock(root), until);
       if (stopped || foreign(l)) return;
-      if (l === undefined) throw new Doubt();
-      const base = l === null || l === "corrupt" ? undefined : l;
+      if (l === undefined || (l === "corrupt" && (await youngHalf(until)) !== false)) throw new Doubt();
+      const base = l === null || typeof l === "string" ? undefined : l;
       const nowIso = deps.clock().toISOString();
       const next: LockInfo = base
         ? { ...base, heartbeatAt: nowIso }
@@ -410,7 +463,7 @@ export function startHeartbeat(
 /** Removes the lock only if it is still ours, and (FR-975) `free` says that no newer opening of this process relies on it. */
 export async function releaseLock(root: string, deps: Deps, free: () => boolean = () => true): Promise<void> {
   const l = await readLock(root);
-  if (l === null || l === "corrupt" || !isOurs(l, deps) || !free()) return;
+  if (l === null || typeof l === "string" || !isOurs(l, deps) || !free()) return;
   try {
     await unlink(lockPath(root));
   } catch (err) {

@@ -257,7 +257,7 @@ export async function attentionWarnings(root: string, projectRel: string, blocke
 export async function holdsLock(lib: Library): Promise<boolean> {
   if (lib.mode !== "read-write" || isClosed(lib)) return false;
   const l = await readLock(lib.root).catch(() => null);
-  return l !== null && l !== "corrupt" && l.deviceId === lib.deviceId;
+  return l !== null && typeof l !== "string" && l.deviceId === lib.deviceId;
 }
 
 // ---- device-local outbox (R154 e) ----------------------------------------------------------------
