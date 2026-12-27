@@ -403,7 +403,7 @@ export const FIND_BOX = String.raw`(() => {
 
 /** Lets that box, and all around it, grow to the height of the text. Everything else keeps its size. */
 export const LIFT_BOX = String.raw`(() => {
-  const { box, root, body, up, flat, styleOf, put, rectOf, fullHeight, innerHeightOf, getter, method } = ao;
+  const { box, root, body, up, flat, styleOf, put, rectOf, fullHeight, innerHeightOf, getter, method, isVisible, kids, typeOf } = ao;
   const [innerWidthOf, fullWidth, zoomOf] = ["clientWidth", "scrollWidth", "currentCSSZoom"].map(name => getter(Element, name));
   const widthOf = getter(HTMLElement, "offsetWidth");
   const stylesOf = method(Element, "computedStyleMap");
@@ -415,10 +415,14 @@ export const LIFT_BOX = String.raw`(() => {
   const px = value => parseFloat(value) || 0;
   // The outermost first: where each stands inside the next one, and in the window.
   const inward = [...around].reverse().filter(el => el !== root && el !== body);
+  const scrolledBy = getter(Element, "scrollTop");
   const placeOf = el => {
     const { left, right, top } = rectOf(el);
-    return { left, right, top, inside: top - rectOf(up(el)).top };
+    return { left, right, top, inside: top - rectOf(up(el)).top + scrolledBy(up(el)) };
   };
+  // What a part hides at its side, as an open window has it, nobody misses.
+  const wide = el => fullWidth(el) - innerWidthOf(el);
+  const hides = new Set(around.filter(el => wide(el) > 1 && /^(?:hidden|clip)$/.test(getComputedStyle(el).overflowX)));
   const own = new Map(around.map(el => [el, styleOf(el)?.cssText ?? ""]));
   const seen = new Map(inward.map(el => [el, placeOf(el)]));
   const fixed = [];
@@ -432,7 +436,7 @@ export const LIFT_BOX = String.raw`(() => {
     if (style.containerType === "size") values["container-type"] = "inline-size";
     // A shift by a part of its own height would grow with it, and the print breaks its pages as if nothing were shifted:
     // what an element is moved up or down becomes a place (below).
-    const shifted = el !== root && el !== body && (style.transform !== "none" || style.translate !== "none");
+    const shifted = el !== root && el !== body && (!/^(?:none|matrix\(1, 0, 0, 1, .+, 0\))$/.test(style.transform) || / /.test(style.translate));
     if (shifted) {
       const [, , sideways] = style.transform.match(/^matrix\((1, 0, 0, 1, )(.+), .+\)$/) ?? [];
       const part = String(stylesOf(el).get("transform")).includes("%") && el instanceof HTMLElement && widthOf(el);
@@ -466,8 +470,11 @@ export const LIFT_BOX = String.raw`(() => {
     if (el !== root && style.overflowY !== "visible") Object.assign(values, { "overflow-x": "clip", "overflow-y": "visible" });
     const column = row && /flex$/.test(row.display) && row.flexDirection.startsWith("column");
     if (column) values.flex = "0 0 auto";
-    // One that stood in the middle of a higher element, and now fills it.
-    if (row && /(?:flex|grid)$/.test(row.display) && !/^(?:absolute|fixed)$/.test(style.position)) corrected.push([el, "margin-top", column]);
+    // One that stood in the middle of a higher element, and now fills it. In a column with something above it, all of it
+    // goes to the top together.
+    const under = column && [...kids(outer)].slice(0, [...kids(outer)].indexOf(el)).some(each => typeOf(each) === 1 && rectOf(each).height &&
+      !/^(?:absolute|fixed)$/.test(getComputedStyle(each).position));
+    if (row && !under && /(?:flex|grid)$/.test(row.display) && !/^(?:absolute|fixed)$/.test(style.position)) corrected.push([el, "margin-top", column]);
     if (/grid$/.test(style.display)) values["grid-template-rows"] = style.gridTemplateRows.replace(/[\d.]+px/g, "minmax($&, auto)");
     return [el, values];
   });
@@ -538,13 +545,20 @@ export const LIFT_BOX = String.raw`(() => {
       move(el, "width", right - left - (is.right - is.left));
       move(el, "left", left - rectOf(el).left);
     }
+    // A page read from right to left is printed from its right edge on: there a wider pane would lose the ends of its lines.
+    if (getComputedStyle(root).direction === "rtl" || getComputedStyle(box).direction === "rtl") return;
+    const beside = flat(root).filter(el => !around.includes(el) && /^(?:absolute|fixed)$/.test(getComputedStyle(el).position) && isVisible(el, { visibilityProperty: true }));
     for (const el of around.filter(each => there.get(each)?.width)) {
+      if (around.slice(0, around.indexOf(el) + 1).some(each => hides.has(each))) continue;
       const inside = around.slice(0, around.indexOf(el) + 1).filter(each => styleOf(each));
       const clip = inside.map(each => styleOf(each).cssText);
       for (const each of inside) put(each, { "overflow-x": "visible" });
-      const cut = Math.max(0, ...inside.map(each => fullWidth(each) - innerWidthOf(each))) * (zoomOf(el) || 1);
+      const cut = Math.max(0, ...inside.map(wide)) * (zoomOf(el) || 1);
       const [was, is] = [seen.get(el), rectOf(el)];
-      const more = Math.min(cut, was.right - was.left - (is.right - is.left));
+      // As far as nothing stands beside it.
+      const within = new Set(flat(el));
+      const next = Math.min(...beside.filter(each => !within.has(each)).map(rectOf).filter(at => at.right > at.left && at.bottom > is.top && at.left >= is.right - 1 && at.left < innerWidth - 1).map(at => at.left));
+      const more = Math.min(cut, was.right - was.left - (is.right - is.left), next - is.right);
       inside.forEach((each, i) => { styleOf(each).cssText = clip[i]; });
       if (more > 1) {
         move(el, "width", more);
