@@ -509,6 +509,19 @@ describe("Library screen", () => {
     expect(await screen.findByText(/Transcribing recordings 40\/100/)).toBeTruthy();
   });
 
+  it("progress of making saved pages or earlier comments searchable draws no line of background work", async () => {
+    server.use(...libraryHandlers({ events: [
+      { type: "job.progress", data: { kind: "page-text", jobId: "p1", projectId: "p1", done: 1, total: 2, finished: false } },
+      { type: "job.progress", data: { kind: "comment-text", jobId: "c1", projectId: "p1", done: 1, total: 2, finished: false } },
+      { type: "job.progress", data: { kind: "transcription", jobId: "j1", done: 40, total: 100, finished: false } },
+    ] }));
+    renderLibrary();
+    // The events arrive in order: once the last one is drawn, the two before it have been passed over.
+    expect(await screen.findByText(/Transcribing recordings 40\/100/)).toBeTruthy();
+    expect(screen.queryByText(/1\/2/)).toBeNull();
+    expect(screen.queryByText(/Working/)).toBeNull();
+  });
+
   it("D8: while the index is rebuilt, the source list says so instead of showing an empty library, and fills in when it is ready", async () => {
     const rebuilding = { state: "rebuilding", done: 0, total: 0 };
     let calls = 0;
