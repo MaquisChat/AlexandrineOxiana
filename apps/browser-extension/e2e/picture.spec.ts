@@ -434,6 +434,20 @@ test("pictures in the text that arrive when they have been passed already: no ro
   await page.close();
 });
 
+test("pictures without a size that all arrive in one moment, above the window and in it: no row is missing (FR-1079)", async () => {
+  const svg = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"/>')}`;
+  serve(
+    // The third part begins at row 29, the last one before a picture.
+    "/late-together",
+    `<!doctype html><title>Late</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}#c{height:100vh;overflow-y:auto}p{margin:0;height:50px}img{display:block}</style><div id="c">${Array.from({ length: 16 }, (_, i) => `${Array.from({ length: 6 }, (_, j) => `<p style="background:rgb(${6 * i + j},66,66)">Row</p>`).join("")}<img>`).join("")}</div>
+    <script>let done=false;addEventListener("scroll",()=>{if(scrollY<1400||done)return;done=true;setTimeout(()=>document.querySelectorAll("img").forEach(i=>{i.src="${svg}"}),30)})</script>`,
+  );
+  const page = await open(`${SITE}/late-together`);
+  const { columns } = await read(await capture(`${SITE}/late-together`), 1000);
+  expect(Array.from({ length: 96 }, (_, i) => at(columns[0]!, `${i},66,66`).reduce((sum, [from, to]) => sum + to! - from!, 0)).filter((height) => height !== 50)).toEqual([]);
+  await page.close();
+});
+
 test("a message that comes during the picture, to which the chat scrolls: every message that stood there is in the picture once (FR-1079)", async () => {
   serve(
     "/live-end",
