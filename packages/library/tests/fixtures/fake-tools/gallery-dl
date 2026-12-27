@@ -94,7 +94,10 @@ if (args.includes("--cookies-from-browser")) {
   // FAKE_NO_SIGN_IN: the browser's store holds no sign-in of this site; it goes on without
   console.error(`[cookies][info] Extracted ${process.env.FAKE_NO_SIGN_IN ? 0 : 1} cookies from Firefox`);
 }
+/** With --verbose the real tool writes, in a trace, the fault that ends it: its last line. */
+const trace = (fault) => (args.includes("--verbose") ? console.error(`[instagram][debug] \nTraceback (most recent call last):\n    raise exc\ngallery_dl.exception.${fault}`) : undefined);
 if (mode === "login") {
+  trace("AbortExtraction: HTTP redirect to login page (https://www.instagram.com/accounts/login/)");
   console.error("[instagram][error] HTTP redirect to login page (https://www.instagram.com/accounts/login/)");
   process.exit(4);
 }
@@ -116,11 +119,12 @@ function waitsFourTimes() {
 function slowDown(address) {
   waitsFourTimes();
   console.error(`[instagram][error] HttpError: '429 Too Many Requests' for '${address}'`);
+  trace(`HttpError: '429 Too Many Requests' for '${address}'`);
   process.exit(4);
 }
 /** The profile's own page does not come: it ends with a fault of its own that names no cause; only --verbose names it, at the end of a trace. */
 function stumble(cause) {
-  if (args.includes("--verbose")) console.error(`[instagram][debug] \nTraceback (most recent call last):\n    raise exc\ngallery_dl.exception.HttpError: ${cause}`);
+  trace(`HttpError: ${cause}`);
   console.error("[instagram][error] An unexpected error occurred: UnboundLocalError - cannot access local variable 'page' where it is not associated with a value. Please run gallery-dl again with the --verbose flag, copy its output and report this issue on https://codeberg.org/mikf/gallery-dl/issues .");
   process.exit(5);
 }
@@ -188,8 +192,9 @@ function profileRun(prof) {
   // As with the real tool, the names of a post's files do not sort in its order.
   const fileOf = (it, n) => `${it.id}_${(n * 7) % 10}${n}.jpg`;
   const kind = (it) => (video(it) && !it.ownSound ? "reel" : "post");
+  // `user`: the person, which the tool adds in a list; there it also names the list ("posts", "reels") in place of "post".
   const meta = (it, user) => ({
-    category: "instagram", subcategory: "post", post_shortcode: it.id, shortcode: it.id, post_id: `3${it.id.length}000`, likes: 7, liked: true, pinned: it.pinned ? [9990001] : [], description: it.caption,
+    category: "instagram", subcategory: user ? (it.listing ?? "posts") : "post", post_shortcode: it.id, shortcode: it.id, post_id: `3${it.id.length}000`, likes: 7, liked: true, pinned: it.pinned ? [9990001] : [], description: it.caption,
     ...(it.place ? placeOf(it.place) : {}),
     username: prof.handle, fullname: prof.displayName, owner_id: "9990001", ...(it.timestamp === undefined ? {} : { post_date: date(it.timestamp), date: date(it.timestamp) }), type: kind(it), count: it.ownSound ? 2 : (it.count ?? 1),
     ...((it.count ?? 1) > 1 ? { sidecar_media_id: `3${it.id.length}000`, sidecar_shortcode: it.id } : {}), video_url: video(it) ? "https://scontent.example/v.mp4?_nc_ht=SECRET&oh=1&oe=2" : null,

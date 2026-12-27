@@ -1752,7 +1752,7 @@ describe("FR-1034: the signed-in person and the place of a post", () => {
       stored.push((await details(sf))[0]!, sf.source.provenance.platformSnapshot as Record<string, unknown>);
     }
     expect(await holding(words)).toEqual([]);
-    for (const ig of stored.slice(0, 2)) expect(ig).toMatchObject({ likes: 42, tags: ["rivers", "markets"] });
+    for (const ig of stored.slice(0, 2)) expect(ig).toMatchObject({ likes: 42, tags: ["#markets", "#rivers"] });
     for (const tt of stored.slice(2)) expect(tt).toMatchObject({ stats: { diggCount: 10, collectCount: 5 }, author: { uniqueId: "fake.dancer" } });
   });
 
