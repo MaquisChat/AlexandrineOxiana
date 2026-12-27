@@ -11,6 +11,7 @@ import { isId } from "@ao/core/ids";
 import { SERVICE_NO_ANSWER, type ApiClient } from "../api/client";
 import { FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, readWithin } from "../api/firstRead";
 import { libraryApi, type CurrentLibrary, type LibraryEntry, type LibraryList } from "../api/library";
+import { namingLibrary } from "../api/oneLibrary";
 import { toolsApi } from "../api/tools";
 import { FirstUseTools } from "../components/FirstUseTools";
 import { UserText } from "../components/UserText";
@@ -145,6 +146,20 @@ function LibraryFlow({ client, loc, firstReadMs }: { client: ApiClient; loc: App
     };
   }, [api, viewOf, reopeningId, view, firstReadMs]);
 
+  /**
+   * FR-1198: the open library's page gets an api of its own, whose every request of the library names the library
+   * shown; the service refuses such a request when another library is open, before anything of that one is read or
+   * changed. A refusal asks the page that api was made for to leave (`leave`, which the page fills in while it is
+   * shown), and the page's `onClosed` then makes this route look at the libraries again. One api for as long as one
+   * library is shown. The chooser, "Library not found", "Switch library" and this route's own looks keep the plain `api`.
+   */
+  const shownId = view.kind === "library" ? view.current.libraryId : undefined;
+  const page = useMemo(() => {
+    if (shownId === undefined) return undefined;
+    const leave: { current: (() => void) | null } = { current: null };
+    return { api: libraryApi(namingLibrary(client, { library: () => shownId, refused: () => leave.current?.() })), leave };
+  }, [client, shownId]);
+
   const opened = (current: CurrentLibrary) => setView({ kind: "library", current });
   const chooser = () => {
     // A project of the library that was open means nothing to the next one.
@@ -200,7 +215,8 @@ function LibraryFlow({ client, loc, firstReadMs }: { client: ApiClient; loc: App
       return (
         <Library
           key={view.current.libraryId}
-          api={api}
+          api={page?.api ?? api}
+          {...(page ? { leave: page.leave } : {})}
           current={view.current}
           firstReadMs={firstReadMs}
           navigate={navigate}

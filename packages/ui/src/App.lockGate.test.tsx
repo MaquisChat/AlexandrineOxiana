@@ -15,7 +15,7 @@ import { navigate } from "./navigation";
 import { READER_STATES } from "./screens/Reader";
 import { DEFAULT_APPEARANCE } from "./theme/appearance";
 import { transcriptService } from "./test/msw-transcripts";
-import { BASE, CURRENT_RW, libraryHandlers, server, TOKEN, url, useMockService } from "./test/service";
+import { BASE, CURRENT_RW, LIBRARIES, libraryHandlers, server, TOKEN, url, useMockService } from "./test/service";
 
 useMockService();
 
@@ -43,7 +43,8 @@ const enc = new TextEncoder();
 const frame = (type: string, data: unknown) => enc.encode(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
 
 /** GET /events: every stream opens with the library's state and stays open; `emit` pushes a frame on each. */
-function eventStreams(o: { firstState?: boolean } = {}) {
+/** `firstState`: false for none; a function for the state each stream begins with (the library open then). */
+function eventStreams(o: { firstState?: boolean | (() => unknown) } = {}) {
   const open = new Set<ReadableStreamDefaultController<Uint8Array>>();
   // Kept: Node's Request passes the caller's abort on through a weak reference.
   const held: Request[] = [];
@@ -65,7 +66,7 @@ function eventStreams(o: { firstState?: boolean } = {}) {
         start(c) {
           ctl = c;
           open.add(c);
-          if (o.firstState !== false) c.enqueue(frame("library.state", OPEN_STATE));
+          if (o.firstState !== false) c.enqueue(frame("library.state", typeof o.firstState === "function" ? o.firstState() : OPEN_STATE));
         },
         cancel() {
           open.delete(ctl);
@@ -300,7 +301,11 @@ it("Library names projects unlocked or added in another window without changing 
 });
 
 it("Library drops a late notice list across library changes and hides the notice at the lock press", async () => {
-  const events = eventStreams();
+  // FR-1198: the service has one library open at a time, and says the same one on the stream and to GET /libraries (a
+  // state of another library makes the page leave and the route look at the libraries again).
+  const second = { ...pageState, libraryId: "lib-2", name: "Second library" };
+  let openNow: typeof pageState = pageState;
+  const events = eventStreams({ firstState: () => openNow });
   const user = userEvent.setup();
   let release!: () => void;
   const held = new Promise<void>(done => { release = done; });
@@ -308,23 +313,30 @@ it("Library drops a late notice list across library changes and hides the notice
     .mockImplementationOnce(async () => HttpResponse.json({ projects: [project(SEALED, "Clinic interviews", true)] }))
     .mockImplementationOnce(async () => { await held; return HttpResponse.json({ projects: [project(SEALED, "Old name", true)] }); });
   server.use(
-    events.handler, http.get(url("/projects"), list), ...appearance(), ...libraryHandlers(),
+    events.handler, http.get(url("/projects"), list), ...appearance(),
+    http.get(url("/libraries"), () => HttpResponse.json({ ...LIBRARIES, current: { libraryId: openNow.libraryId, name: openNow.name, mode: openNow.mode } })),
+    ...libraryHandlers(),
     http.post(url("/projects/:id/lock"), () => HttpResponse.json({ unlocked: false })),
     http.get(url("/zotero/sync"), () => new HttpResponse(null, { status: 404 })),
   );
   window.history.replaceState(null, "", "/");
   render(<App service={{ baseUrl: BASE, token: TOKEN }} />);
-  const lock = await screen.findByRole("button", { name: "Lock project" });
+  await screen.findByRole("button", { name: "Lock project" });
   await waitFor(() => expect(events.active()).toBeGreaterThan(1));
   act(() => events.emit("library.state", pageState));
   await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
-  act(() => events.emit("library.state", { ...pageState, libraryId: "lib-2", name: "Second library" }));
+  openNow = second;
+  act(() => events.emit("library.state", second));
   await screen.findByRole("heading", { name: "Second library" });
+  openNow = pageState;
   act(() => events.emit("library.state", pageState));
+  await screen.findByRole("heading", { name: pageState.name });
   await screen.findByText("Current name");
   await act(async () => release());
-  expect(screen.getByText(pageSentence).closest('[role="status"]')?.querySelector('[dir="auto"]')?.textContent).toBe("Current name");
-  await user.click(lock);
+  await waitFor(() => expect(screen.getByText(pageSentence).closest('[role="status"]')?.querySelector('[dir="auto"]')?.textContent).toBe("Current name"));
+  expect(screen.queryByText("Old name")).toBeNull();
+  // The page was made anew for the library that came back, so the button is that page's.
+  await user.click(screen.getByRole("button", { name: "Lock project" }));
   expect(screen.queryByText(pageSentence)).toBeNull();
 });
 
