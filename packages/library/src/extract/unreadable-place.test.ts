@@ -300,6 +300,37 @@ describe("files read by the real tool", () => {
     });
   });
 
+  // FR-1136 (3): the place a photo shows is a place too, though never the one where it was taken.
+  describe("a file with only a destination", () => {
+    const dest = (latRef: "N" | "S", lonRef: "E" | "W", lat = GOOD_LAT, lon = GOOD_LON): PlaceBlock => ({ dest: { lat, latRef, lon, lonRef } });
+    const xmp = (lat: string, lon: string): PlaceBlock => ({ xmp: { lat: "", lon: "", written: ` exif:GPSDestLatitude="${lat}" exif:GPSDestLongitude="${lon}"/>` } });
+
+    it.each<[string, PlaceBlock, object]>([
+      ["a good one", dest("N", "E"), LOCATED],
+      ["south west", dest("S", "W"), LOCATED],
+      ["on the equator", dest("N", "E", ZERO), LOCATED],
+      ["only its latitude", { dest: { lat: GOOD_LAT, latRef: "N" } }, LOCATED],
+      ["beside a place of nothing", { ...dest("N", "E"), lat: NOTHING, latRef: "N", lon: NOTHING, lonRef: "W" }, LOCATED],
+      ["in XMP", xmp("51,25.4903N", "0,40.4137W"), LOCATED],
+      ["half readable", dest("N", "W", HALF_LAT, HALF_LON), UNREAD],
+      ["half readable, south", dest("S", "W", HALF_LAT, HALF_LON), UNREAD],
+      ["in XMP, digits beside undef", xmp("51 25.4903 undef", ""), UNREAD],
+      ["all parts 0/0", dest("N", "E", NOTHING, NOTHING), NO_PLACE],
+      ["all parts 0/0, south west", dest("S", "W", NOTHING, NOTHING), NO_PLACE],
+      ["0 and 0", dest("N", "E", ZERO, ZERO), NO_PLACE],
+      ["in XMP, both empty", xmp("", ""), NO_PLACE],
+    ])("%s", async (name, place, expected) => {
+      const media = await read(`dest ${name}`, place);
+      expect(said(media)).toEqual(expected);
+      expect(media.gps).toBeUndefined();
+    });
+
+    it("beside a good place nothing changes", async () => {
+      const own = { lat: GOOD_LAT, latRef: "N", lon: GOOD_LON, lonRef: "E" } as const;
+      expect(await read("own and dest", { ...own, ...dest("S", "W", HALF_LAT) })).toEqual(await read("own alone", own));
+    });
+  });
+
   it("a readable place stays one", async () => {
     const media = await read("good", { lat: GOOD_LAT, latRef: "N", lon: GOOD_LON, lonRef: "E" });
     expect(media.gps).toEqual({ lat: 51.5, lon: 13.4 });

@@ -42,6 +42,8 @@ export interface PlaceBlock {
   latRef?: "N" | "S" | "";
   lon?: Dms | string;
   lonRef?: "E" | "W" | "";
+  /** The place the photo shows (the destination), each with its reference. */
+  dest?: { lat?: Dms; latRef?: "N" | "S"; lon?: Dms; lonRef?: "E" | "W" };
   /** Altitude, time stamp and date stamp too. */
   timeAndAltitude?: boolean;
   /** A place in the photo's XMP too, as its text is written there. */
@@ -64,6 +66,10 @@ export function placePhoto(place?: PlaceBlock, word = "photo"): Buffer {
   if (place?.lat) gps.push(coordinate(2, place.lat));
   if (place?.lonRef !== undefined) gps.push([3, 2, place.lonRef.length + 1, ascii(place.lonRef)]);
   if (place?.lon) gps.push(coordinate(4, place.lon));
+  if (place?.dest?.latRef) gps.push([19, 2, 2, ascii(place.dest.latRef)]);
+  if (place?.dest?.lat) gps.push(coordinate(20, place.dest.lat));
+  if (place?.dest?.lonRef) gps.push([21, 2, 2, ascii(place.dest.lonRef)]);
+  if (place?.dest?.lon) gps.push(coordinate(22, place.dest.lon));
   if (place?.timeAndAltitude) {
     gps.push([5, 1, 1, Buffer.from([0])], [6, 5, 1, rationals([[120, 1]])]);
     gps.push([7, 5, 3, rationals([[10, 1], [20, 1], [30, 1]])], [29, 2, 11, ascii("2024:07:14")]);

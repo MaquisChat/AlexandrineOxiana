@@ -80,6 +80,8 @@ const PLACE_TAG = /^(?:City|Sub-?location|Province-?State|State|Country|Country-
 
 /** The tags that name the file's own place in numbers: latitude, longitude, or both in one position (FR-1106). */
 const COORDINATE_TAGS = ["GPSLatitude", "GPSLongitude", "GPSPosition", "GPSCoordinates"] as const;
+/** The tags that name the place a photo shows (its destination). A place too, never the one where the photo was taken (FR-1136). */
+const DESTINATION_TAGS = ["GPSDestLatitude", "GPSDestLongitude"] as const;
 
 /** `tzSource` when the zone is one that the file states in an entry of its own; every other source is a guess of the reader's. */
 const STATED_ZONE = /^(?:TimeZone|TimeZoneOffset|OffsetTimeOriginal|OffsetTimeDigitized)(?: |$)/u;
@@ -154,6 +156,9 @@ export function mediaFromTags(t: Partial<Tags> & Record<string, unknown>): Media
     }
   }
 
+  // A destination alone is a place that is named, not the file's own: kept as "there is one", without its numbers (FR-1136).
+  if (!m.gps && DESTINATION_TAGS.some((k) => /[1-9]/u.test(String(t[k] ?? "")))) m.locationText = true;
+
   const duration = num(t.Duration);
   if (duration !== undefined && duration > 0) m.durationSec = duration;
   const width = num(t.ImageWidth);
@@ -191,15 +196,28 @@ async function placeUnreadIn(path: string, tags: Record<string, unknown>, placeU
   const dropped =
     !COORDINATE_TAGS.some((k) => tags[k] !== undefined) && Array.isArray(tags.warnings) && tags.warnings.some((w) => /GPSL(?:atitude|ongitude)/u.test(String(w)));
   if (!placeUnread && !dropped) return false;
-  const found = Object.entries((await readCoordinates(path)) ?? {});
+  return holdsUnreadNumber(path, COORDINATE_TAGS, dropped);
+}
+
+/**
+ * The second look itself, at `names`. `zeroIsNone`: the first answer had no number but 0 in them, so a file that shows only
+ * 0 holds no place.
+ */
+async function holdsUnreadNumber(path: string, names: typeof COORDINATE_TAGS | typeof DESTINATION_TAGS, zeroIsNone: boolean): Promise<boolean> {
+  const found = Object.entries((await readCoordinates(path, names)) ?? {});
   // The tool's own Composite values are made from the others: their 0 or empty value says nothing, any other number does.
   if (found.some(([k, t]) => k.startsWith("Composite:") && numbersIn(String(t.val ?? "")).some((n) => n !== 0))) return true;
   const emptyXmp = found.filter(([k, t]) => k.startsWith("XMP") && String(t.val ?? "").trim() === "").length;
-  if (emptyXmp > 0 && !(await xmpHoldsNoNumber(path, emptyXmp))) return true;
+  if (emptyXmp > 0 && !(await xmpHoldsNoNumber(path, emptyXmp, names === DESTINATION_TAGS))) return true;
   const states = new Set(found.filter(([k]) => !k.startsWith("Composite:")).map(([k, t]) => coordinateState(k, t)));
-  if (states.size === 0) return !dropped || found.length === 0;
+  if (states.size === 0) return !zeroIsNone || found.length === 0;
   if (states.size > 1) return true;
-  return states.has("place") || (states.has("zero") && !dropped);
+  return states.has("place") || (states.has("zero") && !zeroIsNone);
+}
+
+/** Whether the file names a destination that could not be read (asked when no place was found): as for its own place, the tool gives nothing, or 0. */
+async function destinationUnreadIn(path: string, tags: Record<string, unknown>): Promise<boolean> {
+  return DESTINATION_TAGS.some((k) => tags[k] !== undefined && tags[k] !== null) && holdsUnreadNumber(path, DESTINATION_TAGS, true);
 }
 
 /**
@@ -244,7 +262,7 @@ export async function extractExif(path: string, opts: { embedded?: boolean } = {
     if ((tags.Error != null && String(tags.Error).trim() !== "") || (Array.isArray(errors) && errors.length > 0)) return { media: { readFailed: true } };
     const media = mediaFromTags(tags);
     const { placeUnread, ...rest } = media;
-    const unread = (await placeUnreadIn(path, tags, placeUnread === true)) || (!rest.gps && !rest.locationText && (await placeBlockDamaged(path, tags)));
+    const unread = (await placeUnreadIn(path, tags, placeUnread === true)) || (!rest.gps && !rest.locationText && ((await placeBlockDamaged(path, tags)) || (await destinationUnreadIn(path, tags))));
     return { media: unread ? { ...rest, placeUnread: true } : rest };
   } catch {
     return { media: { readFailed: true } };
@@ -285,15 +303,15 @@ export async function readLocationTags(path: string): Promise<Record<string, unk
 }
 
 /**
- * Every coordinate tag of a file with its value and, for an EXIF place, the fractions as they stand in the file (`rat`),
+ * Every tag of a file named in `names` (coordinates) with its value and, for an EXIF place, the fractions as they stand in the file (`rat`),
  * or null when it cannot be read. The groups 3 and 4 in the names keep the points of a track and repeated tags apart.
  */
-async function readCoordinates(path: string): Promise<Record<string, { val?: unknown; rat?: unknown }> | null> {
+async function readCoordinates(path: string, names: readonly string[]): Promise<Record<string, { val?: unknown; rat?: unknown }> | null> {
   try {
-    const readArgs = ["-G1:3:4", "-a", "-n", "-ee", "-l", "-api", "SaveBin", ...COORDINATE_TAGS.map((t) => `-${t}`), "-Error"];
+    const readArgs = ["-G1:3:4", "-a", "-n", "-ee", "-l", "-api", "SaveBin", ...names.map((t) => `-${t}`), "-Error"];
     const tags = (await exiftool().readRaw(path, { readArgs })) as unknown as Record<string, unknown>;
     if ((Array.isArray(tags.errors) && tags.errors.length > 0) || Object.keys(tags).some((k) => /(?:^|:)Error$/u.test(k))) return null;
-    return Object.fromEntries(Object.entries(tags).filter(([k]) => COORDINATE_TAGS.some((t) => k.endsWith(`:${t}`)))) as Record<string, { val?: unknown; rat?: unknown }>;
+    return Object.fromEntries(Object.entries(tags).filter(([k]) => names.some((t) => k.endsWith(`:${t}`)))) as Record<string, { val?: unknown; rat?: unknown }>;
   } catch {
     return null;
   }
@@ -311,17 +329,19 @@ async function readWarnings(path: string): Promise<string[] | null> {
 }
 
 /**
- * Whether the file's XMP, as it is written there, holds no digit in any latitude or longitude. The tool gives an empty value
+ * Whether the file's XMP, as it is written there, holds no digit in any latitude or longitude (of its own place or of its destination). The tool gives an empty value
  * also for "51 25.4903 undef": it drops the whole text for the word undef or inf. `empty` is how many empty values it gave;
  * XMP that cannot be read as text, or shows fewer coordinates than that, may hold a number (fail closed).
  */
-async function xmpHoldsNoNumber(path: string, empty: number): Promise<boolean> {
+async function xmpHoldsNoNumber(path: string, empty: number, destination: boolean): Promise<boolean> {
   try {
     const tags = (await exiftool().readRaw(path, { readArgs: ["-G1:3:4", "-a", "-ee", "-b", "-XMP"] })) as unknown as Record<string, unknown>;
     const xmp = Object.entries(tags).filter(([k]) => k.endsWith(":XMP")).map(([, v]) => String(v)).join("\n");
     // As an attribute (exif:GPSLatitude="...") or as an element (<exif:GPSLatitude>...</exif:GPSLatitude>). A drone writes
     // Gps for GPS, and one maker Longtitude.
-    const said = [...xmp.matchAll(/:GPSL(?:at|ongt?)itude\s*=\s*(?:"([^"]*)"|'([^']*)')|<([^\s<>/]*:GPSL(?:at|ongt?)itude)((?:\s[^>]*)?(?:\/>|>[\s\S]*?<\/(?=\3\s*>)))/giu)];
+    const name = destination ? "GPSDestL(?:at|ong)itude" : "GPSL(?:at|ongt?)itude";
+    const written = new RegExp(String.raw`:${name}\s*=\s*(?:"([^"]*)"|'([^']*)')|<([^\s<>/]*:${name})((?:\s[^>]*)?(?:\/>|>[\s\S]*?<\/(?=\3\s*>)))`, "giu");
+    const said = [...xmp.matchAll(written)];
     // Of an element everything counts but its own name, which may have a digit in its prefix. A digit is one in any alphabet.
     return said.length >= empty && !said.some((m) => /\p{Nd}/u.test(m[1] ?? m[2] ?? m[4] ?? m[0]));
   } catch {
