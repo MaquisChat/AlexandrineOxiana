@@ -350,6 +350,24 @@ describe("FR-755 (R578 (1)): opening the new place of an unfinished move finishe
     await assertWholeAtNewPlace(path, pid, dest);
   });
 
+  it("FR-1143: a .DS_Store copied with the project and rewritten by the Finder at the new place does not hold the finishing back: read-write, no warning of files that differ", async () => {
+    await start();
+    const { path, pid, dest } = await libraryWithSources();
+    const folder = (await readdir(join(path, "Projects")))[0]!;
+    for (const d of [join("Projects", folder), join("Projects", folder, "Sources")]) await writeFile(join(path, d, ".DS_Store"), "one");
+    moveSeams.crashAfter = "close-source";
+    expect(lastLine(await move(dest)).error.reason).toBe(MOVE_NOT_FINISHED_REASON);
+    await restart();
+    expect(await readFile(join(dest, "Projects", folder, "Sources", ".DS_Store"), "utf8")).toBe("one");
+    await writeFile(join(dest, "Projects", folder, ".DS_Store"), "two");
+    await rm(join(dest, "Projects", folder, "Sources", ".DS_Store"));
+    const r = await call({ method: "POST", url: "/libraries/open", body: { path: dest } });
+    expect([r.json.mode, r.json.readOnlyReason]).toEqual(["read-write", undefined]);
+    expect(kindsNow()).toEqual(["move-finished-at-opening"]);
+    expect(await readFile(join(dest, "Projects", folder, ".DS_Store"), "utf8")).toBe("two");
+    await assertWholeAtNewPlace(path, pid, dest);
+  });
+
   it("R583 M4: a damaged journal: read-only, and the words say the app cannot finish it", async () => {
     const { dest } = await stoppedAfter("close-source");
     await writeFile(join(dest, ".move-journal.json"), "{ damaged");

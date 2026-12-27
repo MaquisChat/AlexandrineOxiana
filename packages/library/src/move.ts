@@ -1318,13 +1318,14 @@ export async function finishMoveAt(destRoot: string, deps: Deps, opts: { tz?: st
   // log (a project's, and the library's own, R599 M-1) must begin with exactly what was verified, followed only by the
   // finishing's own lines; and the new place's audit logs must show no fault to a check that writes nothing (empty,
   // shortened, chain broken, head not anchored).
+  // FR-1143: the Finder's own files, which the record holds too, are no difference at either place.
   const verified = (await readVerifiedHashes(rec)).files;
-  const differ = await notMatching(dest, verified, (rel) => (rel === "library.json" ? "present" : AUDIT_LOG.test(rel) ? "begins" : "same"));
+  const differ = await besidesFinderFiles(dest, await notMatching(dest, verified, (rel) => (rel === "library.json" ? "present" : AUDIT_LOG.test(rel) ? "begins" : "same")));
   for (const where of await auditFaultsAt(dest, deps)) if (!differ.some((rel) => rel.startsWith(where))) differ.push(where);
   if (differ.length > 0) {
     const oldWhole =
       (await fsp.stat(rec.oldRoot).then(() => true, () => false)) &&
-      (await notMatching(rec.oldRoot, verified, (rel) => (rel === "library.json" || rel === INDEX_FILE || SPLIT_MADE.has(rel) ? "present" : "same"))).length === 0;
+      (await besidesFinderFiles(rec.oldRoot, await notMatching(rec.oldRoot, verified, (rel) => (rel === "library.json" || rel === INDEX_FILE || SPLIT_MADE.has(rel) ? "present" : "same")))).length === 0;
     throw new MoveFinishRefusedError("files-differ", `${differ.length} file(s) at the new place no longer match the move's check`, { count: differ.length, oldRoot: rec.oldRoot, oldWhole });
   }
   // The old copy's lock first, when it is to be marked again: refused before anything else is written anywhere; released
@@ -1359,6 +1360,26 @@ const sourceChanged = (rec: PendingOldCopy) =>
   new MoveFinishRefusedError("source-changed", "Projects not yet marked as moved were changed in the library they came from", { oldRoot: rec.oldRoot });
 
 /**
+ * The Finder's own file by its whole name (FINDER_FILES), or the companion `._…` it has on some drives: no work of a
+ * person, and rewritten by macOS whenever its folder is looked at. `rel` is a library-relative path with `/`.
+ */
+const finderOwn = (rel: string): boolean => FINDER_FILES.has(basename(rel).replace(/^\._/, ""));
+
+/**
+ * FR-1143: `bad` (what notMatching found under `root`) without the Finder's own files that are a plain file there now, or
+ * not there at all: changed, emptied or taken away since the move verified them, they are no difference. A link, a folder
+ * or anything else of that name stays one, and so does a name that cannot be looked at for another reason than its absence.
+ */
+async function besidesFinderFiles(root: string, bad: string[]): Promise<string[]> {
+  const out: string[] = [];
+  for (const rel of bad) {
+    const harmless = finderOwn(rel) && (await fsp.lstat(abs(root, rel)).then((st) => st.isFile(), (err: NodeJS.ErrnoException) => err.code === "ENOENT"));
+    if (!harmless) out.push(rel);
+  }
+  return out;
+}
+
+/**
  * A split marked part-way: the moved projects not yet marked could have been opened and changed in the old library; with
  * `every`, the marked ones too (that library is still open for writing here since before the marks, and takes work in
  * them). Their files there that are no longer what was copied, or, all of them being so, the ones that came since, laid by
@@ -1372,7 +1393,7 @@ async function changedSinceCopied(rec: PendingOldCopy, j: Journal, every = false
   const asked: string[] = [];
   for (const f of j.switch!.movedFolders) if (every || !((await projectMarkedBy(rec, j, f)) || (await leftLater(rec, j, f)))) asked.push(f);
   const verified = (await readVerifiedHashes(rec)).files;
-  const work = (rel: string) => !FINDER_FILES.has(basename(rel).replace(/^\._/, ""));
+  const work = (rel: string) => !finderOwn(rel);
   const bad = await notMatching(rec.oldRoot, Object.fromEntries(Object.entries(verified).filter(([rel]) => work(rel) && asked.some((f) => rel.startsWith(`${f}/`)))), () => "same");
   if (bad.length > 0) return bad;
   for (const f of asked) {
