@@ -3,7 +3,7 @@
  * Everything else a bulk edit does is as it was: all entries are checked before anything is written, each source has
  * its own governed and audited change, and a conflict that no entry lists is still queued. Synthetic data only.
  */
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { newId, recheckSourceFile, type FieldEvidence, type Project, type SourceDraft, type SourceFile } from "@ao/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -99,6 +99,12 @@ describe("a bulk edit of the review queue (FR-1102)", () => {
     const wrongKind = await refused(verification!);
     expect(wrongKind).toBeInstanceOf(BatchRefusedError);
     expect(wrongKind!.message).toBe("This review entry is not an import item; it is reviewed with the source's verification.");
+    // A decided entry of another kind: what is said is still that it is not an import item.
+    const file = join(kit.lib.root, p.folder, "review", "pending.jsonl");
+    const lines = (await readFile(file, "utf8")).trim().split("\n").map((l) => JSON.parse(l) as { id: string; status: string });
+    await writeFile(file, lines.map((l) => `${JSON.stringify(l.id === verification ? { ...l, status: "resolved" } : l)}\n`).join(""));
+    expect((await projectReviewEntries(kit.repo, p.id)).find((e) => e.id === verification)!.status).toBe("resolved");
+    expect((await refused(verification!))!.message).toBe(wrongKind!.message);
     // The entries are looked at before the collection is.
     await expect(bulkEditReview(kit.repo, p.id, [a!, missing], { collectionId: newId() })).rejects.toThrow(none!.message);
     expect(await Promise.all(good.map((s) => kit.repo.getSource(p.id, s.source.id)))).toEqual(before);
@@ -131,7 +137,6 @@ describe("a bulk edit of the review queue (FR-1102)", () => {
     ];
     // As an older build could leave it: the conflict in the source's record, and in no entry.
     const file = join(kit.lib.root, ...s.source.folder.split("/"), "source.json");
-    const { writeFile } = await import("node:fs/promises");
     const raw = JSON.parse(await readFile(file, "utf8")) as SourceFile;
     const next = recheckSourceFile({ ...(await kit.repo.getSource(p.id, s.source.id)), fieldEvidence: evidence }, {});
     expect(next.verification["/title"]?.status).toBe("conflict");

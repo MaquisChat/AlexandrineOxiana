@@ -877,6 +877,8 @@ describe("the collections of the reviewed source go along (FR-1160)", () => {
     const own = await plain(p, PAGE, { collectionIds: [b, c] });
     await mergedFrom(p, BATCH, own.source.id, [a, b]);
     expect(await inNow(p, own.source.id)).toEqual([b, c, a]);
+    // The record tells what the merge added from what it found: neither lists the other's.
+    expect((await journalOf(p)).find((e) => e.decision === "merge")!.merge).toMatchObject({ addedCollectionIds: [a], found: { collectionIds: [b] } });
     expect(await undoBatch(kit.repo, p.id, BATCH)).toMatchObject({ revertedMerges: 1, kept: [] });
     expect(settled(await kit.repo.getSource(p.id, own.source.id))).toEqual(settled(own));
     expect((await kit.repo.verifyAudit(p.id)).ok).toBe(true);
@@ -943,6 +945,19 @@ describe("the collections of the reviewed source go along (FR-1160)", () => {
     expect(await tags()).toEqual([tag]);
     await rewrite(p, order[0]!, older);
     await undoBatch(kit.repo, p.id, order[1]!);
+    expect(settled(await kit.repo.getSource(p.id, own.source.id))).toEqual(settled(own));
+  });
+
+  it("a kind of part that only a later build records does not stop the undo of a merge that moved on", async () => {
+    const p = await makeProject(kit, OPEN_GOV);
+    const own = await plain(p, PAGE);
+    const middle = await waiting(p, PAGE, {}, { batch: BATCH2 });
+    await batchOf(p, middle.source.id, BATCH2);
+    await mergedFrom(p, BATCH, middle.source.id, [await collection(p, "A")]);
+    await mergeInto(p, middle.source.id, own.source.id);
+    await rewrite(p, BATCH2, (m) => { m.found = { ...(m.found as object), partsOfALaterBuild: ["x"] }; });
+    expect((await undoBatch(kit.repo, p.id, BATCH)).kept).toMatchObject([{ sourceId: own.source.id }]);
+    expect((await undoBatch(kit.repo, p.id, BATCH2)).kept).toEqual([]);
     expect(settled(await kit.repo.getSource(p.id, own.source.id))).toEqual(settled(own));
   });
 

@@ -312,7 +312,8 @@ function stillThere(m: MergeRecord, sf: SourceFile): MergeRecord {
     reviewIds: () => true,
     collectionIds: (id) => source.collectionIds.includes(id),
   };
-  const found = m.found && (Object.fromEntries(Object.entries(m.found).map(([k, ids]) => [k, ids.filter(has[k as keyof SharedParts])])) as unknown as SharedParts);
+  // A kind of part that only a later build records is not known here, and nothing here asks for it.
+  const found = m.found && (Object.fromEntries(Object.entries(m.found).filter(([k]) => k in has).map(([k, ids]) => [k, ids.filter(has[k as keyof SharedParts])])) as unknown as SharedParts);
   const { addedSessionId, ...rest } = m;
   return {
     ...rest,
