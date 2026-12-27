@@ -1013,7 +1013,10 @@ export function createProfileCapture(core: CaptureCore) {
     if (profileSourceId && pseudonymize) {
       const id = profileSourceId;
       const key = (await repo.getSource(projectId, id)).source.creators.map(creatorKey).find(Boolean);
-      if (key) names.splice(0, 1, key);
+      // A playlist takes its source's key in place of the maker's of today (FR-1006). A channel puts it first and keeps
+      // today's key behind it: a creator changed by hand has no code (codes are given when a source is first written).
+      if (key && isPlaylist) names.splice(0, 1, key);
+      else if (key && key !== names[0]) names.unshift(key);
       // A playlist's folder ends in the id of its source; a channel's is its code alone (`codedFolder`).
       if (isPlaylist) ownFolder = (await foldersThere()).find((n) => n.endsWith(`-${id}`));
     }

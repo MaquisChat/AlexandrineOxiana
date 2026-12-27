@@ -511,6 +511,59 @@ describe("a channel saved by its lasting address keeps its folder when its handl
     expect(await marked()).toEqual([]);
   });
 
+  it("with codes, the creator of the channel's own source was changed by hand and has no code: the code of today's handle is still found, as before FR-1161", async () => {
+    await coded();
+    await site(channel(videos(3, 2, 1)));
+    const first = await run(BY_ID);
+    expect(first.said).toEqual({ ...done, created: 3 });
+    await repo.updateSource(project, first.profileSourceId!, { creators: [{ literal: "Fake Channel Official", role: "channel", handle: "@fakechannelofficial" }] } as never);
+    await site(channel(videos(4, 3, 2, 1)));
+    const second = await run(BY_ID);
+    expect([second.said, second.duplicates, second.profileSourceId]).toEqual([{ ...done, created: 1 }, 0, first.profileSourceId]);
+    expect([await folders(), await collections()]).toEqual([["youtube-P-001"], ["Profile: P-001"]]);
+    expect(Object.keys((await recordOf("youtube-P-001")).knownPosts).sort()).toEqual(videos(1, 2, 3, 4).map((v) => v.id));
+  });
+
+  it("an address with a handle, and a playlist without codes, are not looked up by address when their record is found, and open no other folder's record", async () => {
+    await site(channel(videos(13, 12, 11), { handle: "othermaker", displayName: "Other Maker" }));
+    expect((await run("https://www.youtube.com/@othermaker")).said).toEqual({ ...done, created: 3 });
+    const others = repo.listSourceIds(project);
+    await site(channel(videos(3, 2, 1)), playlist("PLfakeCooking01", "Cooking", videos(1, 2)));
+    for (const url of [CHANNEL, list("PLfakeCooking01")]) expect((await run(url)).said.status).toBe("completed");
+    const got = vi.spyOn(repo, "getSource");
+    try {
+      for (const url of [CHANNEL, list("PLfakeCooking01")]) {
+        got.mockClear();
+        reads.length = 0;
+        expect((await run(url)).said).toEqual(done);
+        expect(got.mock.calls.length).toBeGreaterThan(0); // the seam sees the run's reads
+        expect(got.mock.calls.map((a) => a[1]).filter((id) => others.includes(id))).toEqual([]);
+        expect(reads.filter((p) => /youtube-othermaker[\\/]profile\.json/.test(p))).toEqual([]);
+      }
+    } finally {
+      got.mockRestore();
+    }
+  });
+
+  it("with codes, a run by the lasting address opens no other profile's record, not even when its own folder has no record", async () => {
+    await coded();
+    await site(channel(videos(13, 12, 11), { handle: "othermaker", displayName: "Other Maker" }));
+    expect((await run("https://www.youtube.com/@othermaker")).said).toEqual({ ...done, created: 3 });
+    expect(await folders()).toEqual(["youtube-P-001"]);
+    await site(channel(videos(3, 2, 1)));
+    const theirs = () => reads.filter((p) => /youtube-P-001[\\/]profile\.json/.test(p));
+    reads.length = 0;
+    const first = await run(BY_ID);
+    expect(first.said).toEqual({ ...done, created: 3 });
+    expect([await folders(), theirs()]).toEqual([["youtube-P-001", "youtube-P-002"], []]);
+    // The channel's source is there, its folder is not: the folder is named by the code again, never searched for.
+    await rm(join(dir(), "youtube-P-002"), { recursive: true });
+    reads.length = 0;
+    const second = await run(BY_ID);
+    expect([second.said.status, second.profileSourceId]).toEqual(["completed", first.profileSourceId]);
+    expect([await folders(), theirs()]).toEqual([["youtube-P-001", "youtube-P-002"], []]);
+  });
+
   /** A second folder whose record names the same source, as a library doubled by this fault has it. */
   const double = async (folder: string, from: string, lastCapturedAt: string) => {
     const record = { ...(await recordOf(from)), lastCapturedAt };
