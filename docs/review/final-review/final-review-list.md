@@ -1084,6 +1084,8 @@ Found 9 December 2026 by FR-893's design proposal (decision 6). The sink's `stam
 
 ### FR-898 — After the limit of three passes is reached while changes keep coming, the index stays marked until the next start (accepted outcome of FR-893's mend; an improvement for the owner's choice)
 
+**Repaired 27 December 2026 UTC (R1179)**, `wip/fr0898-index-rebuilds-after-work`: the service rebuilds a marked index by itself once no index write has begun for 30 seconds. Limits: FR-1202.
+
 Ruled 9 December 2026 (R991, D-6). With FR-893's mend a pass during which the sink wrote is followed by another pass, at most three in all. If changes keep coming through all three (a long import that begins right after a library is moved, for example), the index stays marked "stale": the search goes on saying what it says during a rebuild, and the list can miss the newest changes, until the app is started again or "Rebuild library from folder" is used. Before the mend the same case left the list and the search silently wrong. An automatic rebuild once the work has stopped would close it; it needs a rule for "stopped" in the service and is not part of FR-893.
 
 **25 December 2026 UTC (R1170 (7), R1171).** The repair no longer waits for the owner's choice: an automatic rebuild once the work has stopped changes no word. The button "Make saved pages searchable" can end in the same state (FR-1098).
@@ -1220,6 +1222,8 @@ Reported 16 December 2026 UTC (R1095; found in the review of R1094). The basis a
 
 ### FR-923 — Other screens' "Try again" may not hand focus to the page's
 
+**Repaired 27 December 2026 UTC (R1179)**, `wip/fr0852-small-screen-repairs`.
+
 Reported 16 December 2026 UTC (R1095; noted by the builder of "Try again", not shown by a test). When a screen's own "Try again" goes away because the page's sentence takes over, the rules screen now moves focus to the page's "Try again" (R1094). The `/import` route gives its "Try again" no button reference, so the paste screen's hand-over may have nowhere to go. On `/governance`, the audit log and fieldwork screens do not hand focus over at all. Focus could then fall to the page body. Unchecked.
 
 ### FR-924 — A failed restore can leave the search index counting as current while sources are missing
@@ -1237,6 +1241,8 @@ Reported 16 December 2026 UTC (found in the review of the FR-917 repair). FR-917
 Reported 16 December 2026 UTC (found in the review of the FR-917 repair). Since FR-917, the capture buttons are off while the library is closed or being replaced, with no sentence saying why. Showing a reason needs new words, so it is the owner's decision.
 
 ### FR-927 — A held "use my browser session" answer is not cleared when the library is replaced
+
+**Repaired 27 December 2026 UTC (R1179)**, `wip/fr0852-small-screen-repairs`.
 
 Reported 16 December 2026 UTC (found in the review of the FR-914, FR-915 and FR-917 repairs; already so before them). In `Capture.tsx`, `ackBusy` and `ackRunning` are not reset when the screen clears its draft for a replaced library. If the confirmation's request never settles, its dialog could stay busy. Not seen in a test. Not repaired yet.
 
@@ -1283,6 +1289,8 @@ Reported 16 December 2026 UTC (both reviewers of the FR-919 repair; already so b
 Reported 16 December 2026 UTC (both reviewers of the FR-919 repair; already so before it). When the project list got no answer while the route's read of the libraries is out, "The library service could not be reached." and "The rules could not be loaded." show together. Before FR-919 this lasted; now it ends when the read finds no library change.
 
 ### FR-934 — Focus can fall to the page when the rules page withdraws a focused "Try again"
+
+**First half repaired 27 December 2026 UTC (R1179)**, `wip/fr0852-small-screen-repairs`. The second half is left on purpose.
 
 Reported 16 December 2026 UTC (both reviewers of the FR-919 repair; already so before it, related to FR-923). When a refusal naming another library withdraws the screen's "Try again" while it has focus, and the page's sentence does not take over, focus falls to the page body. When "Try again" is offered again, focus is not given back to it.
 
@@ -1788,11 +1796,15 @@ Found 25 December 2026 UTC, by reading (`packages/library/src/repo/restore.ts:66
 
 ### FR-1013 — Requests of the Governance page do not say which library they mean
 
+**Repaired 27 December 2026 UTC (R1179)**, `wip/fr1013-governance-names-library`: the time zone, the approval documents, a backup, the certificates and the automatic transcription switch name their library. The other pages: FR-1198.
+
 Found with R1088 (point 5) and listed only now, 25 December 2026 UTC. If another library is opened in another window, a press on the page can reach a copy of the same project there. The rules are guarded since R1088. The destruction of raw data is being guarded on `wip/fr839-destroy-texts`. Left: the time zone, the protocol documents, "Back up now" and the certificates. Not repaired.
 
 **Checked in the code, 27 December 2026 UTC.** The destruction of raw data is guarded and joined (`860404107`). Left also: the switch "Transcribe captured audio and video automatically". For the certificates and the list of approval documents the gap is in a read, for the others in a change.
 
 ### FR-1014 — A lock misses three places where a readable copy can lie
+
+**(2) repaired 27 December 2026 UTC (R1179)**, `wip/fr1014-find-private-copies`: Find's readable copy of an encrypted project lies in the private folder of this computer and is gone when the lock has returned. Of (3): a file from the browser that is arriving, and one of the sign-in window that is being taken, are removed at the lock. Left of (3): a file in the sign-in window's inbox that nobody has begun to take (it does not say whose it is).
 
 **(1) repaired 27 December 2026 UTC (R1178)**, `wip/fr1074-signins-outside` (the same fault as FR-826 (1)). (2) and (3) stay open; what a first mark here said of (3) was an error.
 
@@ -2168,6 +2180,8 @@ Found 25 December 2026 UTC, run offline. The app says "Wait a while, then try ag
 
 ### FR-1073 — Picture tool: a refused reel ends the list, and three small points
 
+**(4) repaired 27 December 2026 UTC (R1179)**, `wip/fr1193-download-leftovers`: a project that hides places and is not encrypted can be exported with its pictures. (2) is question G19.
+
 Found 25 December 2026 UTC, run offline. (1) One reel that Instagram lists but refuses ends the list at that place in every run; the screen says "Finished". (2) The picture of a profile is not kept, only an address that no longer works; whether pictures of persons are kept is the owner's. (3) A post without a caption gets no title and waits in the review queue (being repaired with FR-1036). (4) The export of a project without encryption is refused as soon as it holds a picture (before FR-841 gets a screen).
 
 **25 December 2026 UTC (R1172).** (1): that such a list no longer ends as plain "Finished" is ordered on `wip/fr1033-picture-tool`. That the list goes on past the reel needs a newer tool or another way.
@@ -2308,6 +2322,8 @@ Found 25 December 2026 UTC, read in the code; nothing was run. (1) A comments fi
 
 ### FR-1098 — "Make saved pages searchable" can say "Finished" while the search says its index needs rebuilding
 
+**Repaired 27 December 2026 UTC (R1179)** with FR-898: the follow-up rebuild repairs the result.
+
 Found 25 December 2026 UTC, read in the code; not run. The button's work writes one page after another into the search and does not wait while the search index is being rebuilt (`apps/library-service/src/routes/page-text.ts:64-130`). A rebuild counts a pass as disturbed when a write began during it, and then leaves its mark set (`packages/library/src/index/rebuild.ts:368, 465-466`; `packages/library/src/index/sink.ts:249-250`). After three disturbed passes it gives up (`rebuild.ts:843, 875-885`); FR-898 holds the same end for a long import. The button then ends with a sentence such as "Finished: 12 pages made searchable." (`packages/shared/src/api/sources.ts:295-296`), while every search says "Annotations and saved comments are not searchable yet: this library's search index needs rebuilding." and sends the person to the typed command `rebuild-index` (`packages/ui/src/components/SourceTable.tsx:77-81`; `packages/library/src/index/search.ts:183-186`). The mark stays until a later rebuild runs through undisturbed: at the next opening of the library (`rebuild.ts:807, 848-849`) or after "Rebuild library from folder" (`apps/library-service/src/routes/libraries.ts:682-688`), which the sentence does not name. A rebuild is not rare: by the code's own note every library with a project that is not encrypted rebuilds its index once, at its first opening after an update (`packages/library/src/index/changes.ts:11-16`). The person is sent to a typed command for something the app caused itself. How often the button's work really lasts through three passes was not measured. Listed. Not repaired; it is looked at with the repair of FR-898, which R1170 (7) allows.
 
 ### FR-1099 — No screen shows the legal basis that was written into a source
@@ -2324,6 +2340,8 @@ Found 25 December 2026 UTC, read in the code. The passphrase is put around a pro
 
 ### FR-1102 — Changing many review entries at once reads the whole queue once for each entry
 
+**Repaired 27 December 2026 UTC (R1179)**, `wip/fr1102-review-merge-small`: the queue is read once for a bulk edit.
+
 Found 25 December 2026 UTC, read in the code; the sizes come from a reader's own small program, not from the app. "Select all" in the review queue and then "Set type", "Add tag" or "Move to collection" sends one request with every chosen entry, up to 10,000 (`packages/ui/src/screens/import/ReviewQueue.tsx:1168-1180, 1345-1357`; `apps/library-service/src/routes/review.ts:267-276`). Before anything is changed, the service looks each entry up, and each look-up reads the project's whole review file and takes every line of it apart (`packages/library/src/import/bulk/review.ts:95-96, 226`; `packages/library/src/repo/review.ts:479-483, 503-519`). All look-ups are started together. Certain from the code: the file is read once for each chosen entry, so with "Select all" the work grows with the square of the number of entries, and nothing limits how many readings run at once. Not measured in the app: the time and the memory this takes. A program that reads the same way took 1.2 seconds and 0.4 GB for 400 entries of 2 KB each, and 4.2 seconds and 1.4 GB for 800. From that, about 2,000 entries would need 8 to 9 GB; this number is worked out, not measured. The service could then run out of memory before any entry is changed; what the app does then was not tried. After the look-ups each source gets its own change and its own audit entry, one after another (`packages/library/src/import/bulk/review.ts:231-254`). Listed. Not repaired.
 
 **Checked in the code, 27 December 2026 UTC.** After the look-ups each source's change reads the whole review file once more, also when the source has no field in conflict (`packages/library/src/repo/review.ts:224`).
@@ -2339,6 +2357,8 @@ Found 25 December 2026 UTC by the two reviewers of FR-986's repair (`wip/fr986-e
 **25 December 2026 UTC (R1172).** (1) has a checked plan: the same page is the same tab under the same address, without the part after "#" unless whole pages are kept there. Accepted: a page that changes its own address in another way can be saved a second time while the app's answer is awaited, as before FR-986.
 
 ### FR-1105 — After a move was finished, a change recorded late is not always announced, and four smaller points of the same repair
+
+**(4) repaired 27 December 2026 UTC (R1179)**, `wip/fr1105-split-waiting-entries`. Limits: FR-1200.
 
 **(5) repaired 27 December 2026 UTC (R1178)**, `wip/fr989-audit-after-failure`.
 
@@ -2476,11 +2496,15 @@ Found 25 December 2026 UTC, run with the real speech library. The app names the 
 
 ### FR-1129 — Tests: the stand-ins of the download tools promise things that TikTok does not give, and no ordinary test runs the real tools
 
+**(3) for TikTok picture posts repaired 27 December 2026 UTC (R1179)**, `wip/fr1179-steady-tests-real-picture-tool`: the real gallery-dl runs offline in the tests. Left: Instagram.
+
 Found 25 December 2026 UTC. (1) The made-up TikTok details say that a post is "public" (`packages/library/tests/fixtures/capture/tiktok-video.info.json`; `packages/library/tests/fixtures/fake-tools/yt-dlp:77`). The real tool says nothing about it, so the app stores "unknown" while the tests expect "public". (2) The stand-in gives two comments for a TikTok post (`fake-tools/yt-dlp:81-87`); the real tool gives none (FR-1015 (4)). (3) No test that runs by itself compares the app with the real yt-dlp or gallery-dl, and none does it offline with made-up answers. Three checks that a person must start do touch them: `packages/library/src/capture/live.smoke.test.ts` and `services/media-worker/scripts/live_check.py` (real yt-dlp, over the network), and `services/media-worker/packaging/smoke_test.py:1440-1458` (gallery-dl: its version and its list of sites only). That helped FR-1025 to FR-1036 stay hidden [think]. (The owner's D5 point 10 already asks about TikTok's "unknown".) Nothing in the product changes. Listed. Not repaired.
 
 **Checked in the code, 27 December 2026 UTC.** (1), (2) and the half of (3) on yt-dlp are repaired in the joined code. Left: the real gallery-dl.
 
 ### FR-1130 — Tests: one test of the app's own browser counts a dying process as alive
+
+**Repaired 27 December 2026 UTC (R1179)**, `wip/fr1179-steady-tests-real-picture-tool`.
 
 Found 25 December 2026 UTC. `packages/library/src/capture/page-captures-browser.test.ts:97` failed in 3 of 48 runs, on old and new code. A process that was killed a moment ago still stands in the system's list. Tests only. Not repaired.
 
@@ -2594,9 +2618,13 @@ Found 25 December 2026 UTC. By the reviewers of FR-980. (1) A start that is stop
 
 ### FR-1149 — Four older faults on the project list and on a source's page
 
+**(1), (2) and (4) repaired 27 December 2026 UTC (R1179)**, `wip/fr0852-small-screen-repairs`. (3) is open. Leftovers: FR-1204.
+
 Found 25 December 2026 UTC. By the reviewers of FR-884 and FR-997. (1) A list that was asked for while a project was locked and answered after it was unlocked shows "Locked" until the next list. (2) After "Try again" a late answer can draw over a newer one. (3) Two changes sent together are drawn in the order of their answers. (4) A project that only a late list tells of is shown as open although it is locked, until the first refusal. No data is lost. Not repaired.
 
 ### FR-1150 — When an earlier split is finished after a later one, its entry misses the projects that stayed
+
+**First half repaired 27 December 2026 UTC (R1179)**, `wip/fr1105-split-waiting-entries`. Limits: FR-1200. The second half is question G19.
 
 Found 25 December 2026 UTC. By the second reader of FR-1138's plan. The entry about the split does not reach the audit logs of the projects that stayed in the old library. It is so today. Goes with it: after two splits and a move of the rest, "Delete the old copy" leaves the folders of the projects that went first on the disk, and nothing says so (FR-655, WB6 M5). Not repaired.
 
@@ -2649,6 +2677,8 @@ Found 25 and 26 December 2026 UTC. By the reviewers of FR-1011; older. `packages
 **26 December 2026 UTC (R1175).** Repaired with FR-1011: every text of a source with several files is found.
 
 ### FR-1160 — What a merge of two sources still loses
+
+**The collections repaired 27 December 2026 UTC (R1179)**, `wip/fr1102-review-merge-small`; undo takes them off again. Limit: FR-1201.
 
 Found 25 and 26 December 2026 UTC. By the builder and the reviewers of FR-1011; older. The collections of the merged source, its case attributes and the details of its capture do not go along. Its comments are hidden, and one without a time of capture can stop the target's own from being shown (`comment-original.ts:169`). A consent whose signed form it was points to a file that is gone. A transcription that is running ends without a result. Not repaired.
 
@@ -2750,6 +2780,8 @@ Found 26 December 2026 UTC. What the plan of FR-1151 leaves: the computer sleeps
 
 ### FR-1179 — Three tests that failed once on GitHub or a busy machine
 
+**27 December 2026 UTC (R1179)**, `wip/fr1179-steady-tests-real-picture-tool`: the page capture test gives a killed browser time to end (FR-1130), and the helper test says why it failed. The cause of the helper test's one failure on GitHub is still unknown; that part stays open.
+
 **The first of the three repaired 27 December 2026 UTC (R1178)** on `wip/r1166-join` (`ecd58f694`). It was a fault of the app, not of the test: when the call that did not answer had ended and the next one hung as well, "Try again" did nothing and choosing the folder again made a second call on it. The test that failed on GitHub (runs 51917108608 and 52043847794) now has one beside it that shows this every time. The other two stay open.
 
 Found 26 December 2026 UTC. `watched-folders-routes.test.ts:1511` (400 in place of 409, run 51917108608), `helper-parent.test.ts` "reaps helpers when the service ends during output" (run 51949402605), and `page-captures-browser.test.ts:97` (counts a process that is still ending; 3 of 48 runs, old code too). They look like timing; no cause is proven.
@@ -2813,6 +2845,8 @@ Left, small:
 
 ### FR-1188 — What is left of a computer that sleeps during a move
 
+**(1), (8) and (9) repaired in part 27 December 2026 UTC (R1179)**, `wip/fr1188-lock-giveback`: once the old place is marked, a silent old drive does not hold up the answer of a move; a job whose outcome is stored is not run again in the same run of the app; the old copy's lock is not taken from another step that takes it in the same moment. What is left: FR-1199.
+
 Found 26 December 2026 UTC in the building and the reviews of FR-1151. **Points about data repaired 27 December 2026 UTC**, `wip/fr1188-lock-before-writes` and `wip/fr1188-stopped-split`: the remaining writes (backups' list, job journals, run lists, the later look at a destruction, citation styles, attention marks) ask for the lock directly before they write; the deletion of the old copy has a heartbeat of its own, asks before each file, and can be asked again after a stop; a job whose outcome is stored is recorded as done once a silent drive answers, and a lock or a close waits for that two seconds at most; finishing a stopped split sees files laid by hand or by a synced folder, counts only its own marks, and compares also while the library is still open here. No word changed.
 
 Left:
@@ -2845,6 +2879,8 @@ Found 26 December 2026 UTC in real browsers, in the reviews of FR-1078, FR-1079 
 
 ### FR-1190 — Older small leftovers from the reviews of 25 and 26 December
 
+**(4) repaired 27 December 2026 UTC (R1179)**, `wip/fr1193-download-leftovers`: a scheduled check halted by a library move records no false end.
+
 **(3) repaired 27 December 2026 UTC (R1178)**, `wip/fr1185-undo-stopped`.
 
 Collected 26 December 2026 UTC so that they are not lost. Not repaired; most were found by reading.
@@ -2872,11 +2908,15 @@ Found 27 December 2026 UTC in the review of FR-989. When the chain is broken alr
 
 ### FR-1193 — A download looks for free space only on the library's disk
 
+**Repaired 27 December 2026 UTC (R1179)**, `wip/fr1193-download-leftovers`. Which disk is full is not said: question B3.
+
 Found 27 December 2026 UTC in the review of FR-1074. Since the download tools work in the private folder of this computer, that disk can be full while the library's is not (`packages/library/src/capture/download-run.ts`). The download then ends with the sentence about a full disk, which does not say which disk. The check should look at both. Not repaired; needs no word.
 
 **Checked in the code, 27 December 2026 UTC.** The work disk holds one video at a time, so the limit of 10 GB is too high for it. A run of a channel pauses and can be resumed; only a single link ends.
 
 ### FR-1194 — Limits of completing a post that was saved in part
+
+**(3) repaired 27 December 2026 UTC (R1179)**, `wip/fr1193-download-leftovers`: a post that never comes whole cannot grow with each run. (2) is question G19.
 
 Found 27 December 2026 UTC in the reviews of FR-1072.
 
@@ -2896,8 +2936,43 @@ Found 27 December 2026 UTC in the review of FR-1136. A place block in a photo th
 
 ### FR-1197 — After a move that is refused, a stopped rebuild of the search index is not started again
 
+**Repaired 27 December 2026 UTC (R1179)** with FR-898.
+
 Found 27 December 2026 UTC by reading (`apps/library-service/src/state.ts:1206, 1220-1226`). The state stays at "rebuilding", so the banner stays and Find waits until the library is opened again or the index is rebuilt by hand. Not repaired.
 
 ### FR-1198 — Other pages do not say which library they mean
 
 Found 27 December 2026 UTC with FR-1013 (R1088, point 5). Fieldwork records, attention marks, the audit log, Capture and the Library page send a project and no library. Each has its own form and its own way back; larger than FR-1013.
+
+### FR-0852 and others — Small screen repairs of 27 December
+
+**Repaired 27 December 2026 UTC (R1179)**, `wip/fr0852-small-screen-repairs`: FR-852 (6) and FR-847 (7) (no empty band under the Library header), FR-883 (a) and (b) (the menu on a destroyed file's line keeps the focus and opens at the click). Not checked on a Mac.
+
+### FR-826 — state after R1179
+
+(1) repaired with FR-1074 (R1178). (2), Find's folder: repaired 27 December 2026 UTC (R1179), `wip/fr1014-find-private-copies`. (3), Bulk Import, its trial scan and the Zotero sync: open, planned next. The same work folder also holds a readable copy of the Zotero or Calibre database.
+
+### FR-1199 — What is left of FR-1188 after the lock give-back
+
+Listed 27 December 2026 UTC (R1179). (1) After a split, the step that writes the split's audit entry opens the old library again, so the answer of a split still waits for a silent old drive; so does the error answer when the mark is written and the journal at the new place then fails. (2) After a quit or a crash between storing a transcript and recording its job as done, or when another computer takes the library over then, the job runs once more. Closing it needs a mark in the library's records: a question for the owner, with another change of the records. (3) A removal of the lock file already handed to a drive that needs more than 1.5 seconds for it can still remove a lock taken meanwhile, until the next heartbeat. Not repaired.
+
+### FR-1200 — Limits of carrying waiting audit entries over a split
+
+Listed 27 December 2026 UTC (R1179), by the reviewers of FR-1105 (4). (1) Split 1 is cut, split 2 is made, and split 1 is finished while the old place cannot be reached: the entries of projects that stayed through both wait under the number that now belongs to split 2's new place, whose next opening writes them off as a missing project. (2) Both splits are cut and split 1 is finished first: the entry is recorded once, but no opening shows the "recorded late" notice. (3) Entries go to the split's own number when the old folder's `library.json` is gone, or when a project taken by a third split has no readable folder in the old place. Rare; not repaired.
+
+### FR-1201 — A Zotero update records nothing for a tag or collection that is already there
+
+Listed 27 December 2026 UTC (R1179), by the reviewers of FR-1160. A review merge of import 1 adds a collection (or a tag). A later Zotero update finds the source in it already and records nothing. Undoing import 1 then takes it off, although Zotero has it there. Not repaired.
+
+### FR-1202 — Limits of the search index that rebuilds itself
+
+Listed 27 December 2026 UTC (R1179), by the reviewers of FR-898. (1) After any rebuild the list of sources returns to its first 100 rows, now also after one the service starts by itself while a person reads. (2) A follow-up rebuild that fails is not tried again until the next opening or a rebuild by hand; where it failed before it changed anything, nothing is said. (3) No test holds that an opening without an index, whose rebuild a refused move stopped and whose follow-up then fails, says "failed". Not repaired.
+
+### FR-1203 — Tests the second looks of 27 December found missing
+
+Listed 27 December 2026 UTC (R1179). Find's private copies: several second guards are untested (the checks after a file was taken and after its type was read, the browser route's check after the last piece, the sign-in window's file when the lock came first), and the ten tries of the place holder were not tried on Windows or a slow network drive. Undo: an import undone earlier that left a collection to a later merge. Scheduled checks: three of the four paused states are written into the journal by the test itself. Tests only.
+
+### FR-1204 — Two leftovers on the Library screen
+
+Listed 27 December 2026 UTC (R1179), by the builder of FR-1149's repair. (1) A project unlocked on this screen and then locked in another window is not shown locked by a new project list alone; the next refused read corrects it. (2) An older list can still bring back older names, or leave out a project that a newer list named. Older than the repair. Not repaired.
+
