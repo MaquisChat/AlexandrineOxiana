@@ -27,7 +27,6 @@ import type { RunHooks } from "./profile-capture.js";
 import type { ProfileEntry } from "./profile-snapshot.js";
 import { FAKE_TOOLS_DIR, startToolWorker, type ToolWorker } from "./testing.js";
 import { ownTempPlace, type OwnTempPlace } from "../working-copies-testing.js";
-import { undoBatch } from "../import/bulk/undo.js";
 
 const FAST = 2 ** 10;
 const GOV = `identifiability:
