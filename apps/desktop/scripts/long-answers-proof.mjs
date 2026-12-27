@@ -341,8 +341,16 @@ export function parseArgs(argv) {
   return o;
 }
 
+/**
+ * The time limits. The workflow gives the step 8 minutes: two slow tools (swiftc, codesign) and the
+ * window's whole time must fit into it, or the step is killed before a line is written. The window
+ * gives up by itself after 200 seconds; the limit here is for a window that hangs.
+ */
+export const TOOL_LIMIT_MS = 100000;
+export const WINDOW_LIMIT_MS = 230000;
+
 function tool(name, args) {
-  const r = spawnSync(name, args, { encoding: "utf8", timeout: 240000 });
+  const r = spawnSync(name, args, { encoding: "utf8", timeout: TOOL_LIMIT_MS });
   if (r.error) throw new Error(`${name} could not be started: ${r.error.code ?? r.error.message}`);
   if (r.status !== 0) throw new Error(`${name} ended with ${r.status ?? r.signal}: ${(r.stderr || r.stdout || "").trim().slice(-2000)}`);
   return (r.stdout ?? "").trim();
@@ -397,7 +405,7 @@ async function measure(opts, hold) {
   tool("swiftc", ["-swift-version", "5", "-target", "arm64-apple-macos15.0", "-o", program, SWIFT]);
   tool("codesign", ["--force", "--sign", "-", join(hold.root, "LongAnswersProof.app")]);
   const csp = JSON.parse(readFileSync(TAURI_CONF, "utf8")).app.security.csp;
-  const ran = await runWindow(program, { AO_PROOF_PAGE: page, AO_PROOF_CSP: csp }, 230000, hold);
+  const ran = await runWindow(program, { AO_PROOF_PAGE: page, AO_PROOF_CSP: csp }, WINDOW_LIMIT_MS, hold);
   const printed = ran.out.split("\n");
   const last = (prefix) => printed.filter((l) => l.startsWith(prefix)).at(-1)?.slice(prefix.length);
   let message = null;
@@ -410,13 +418,18 @@ async function measure(opts, hold) {
   return { lines, errors };
 }
 
-async function main() {
-  const opts = parseArgs(process.argv.slice(2));
+/**
+ * The whole run: measures, cleans up (also after an error), prints the lines and returns the exit
+ * code, 0 when the measurement is usable and 1 when it is not. `measure` and `print` can be replaced,
+ * so that the exit code and the cleanup can be tested off a Mac.
+ */
+export async function run(argv, { measure: measureWith = measure, print = (l) => console.log(l) } = {}) {
+  const opts = parseArgs(argv);
   const hold = { child: null, standIns: null, root: null };
   let lines = [];
   let errors = [];
   try {
-    ({ lines, errors } = await measure(opts, hold));
+    ({ lines, errors } = await measureWith(opts, hold));
   } catch (e) {
     errors = [e?.message ?? String(e)];
   } finally {
@@ -425,7 +438,7 @@ async function main() {
     if (hold.root) quiet(() => rmSync(hold.root, { recursive: true, force: true }));
   }
   for (const e of errors) lines.push(plain(`late-answers: NOT USABLE: ${e}`));
-  for (const l of lines) console.log(l);
+  for (const l of lines) print(l);
   if (opts.out) {
     try {
       writeFileSync(opts.out, `${lines.join("\n")}\n`);
@@ -437,7 +450,7 @@ async function main() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().then(
+  run(process.argv.slice(2)).then(
     (code) => process.exit(code),
     (e) => {
       console.error(`long-answers-proof: ${e?.message ?? e}`);

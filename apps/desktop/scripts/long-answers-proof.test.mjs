@@ -1,13 +1,15 @@
 // FR-1071, part 1: the proof that runs on GitHub's Mac machines (long-answers-proof.mjs, its window in
 // ../macos/long-answers-proof.swift, its workflow .github/workflows/mac-long-answers.yml). The window
-// itself needs a Mac; what is tested here is the stand-in service, the result lines and the workflow.
+// itself needs a Mac; what is tested here is the stand-in service, the result lines, the workflow, the
+// exit code and the cleanup (with a stand-in for the measurement), and the text of the Mac path.
 import assert from "node:assert/strict";
 import { after, describe, it } from "node:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { connect } from "node:net";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CASES, formatLines, infoPlist, pageScript, startStandIns } from "./long-answers-proof.mjs";
+import { CASES, formatLines, infoPlist, pageScript, run, startStandIns, TOOL_LIMIT_MS, WINDOW_LIMIT_MS } from "./long-answers-proof.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = join(HERE, "..", "..", "..");
@@ -18,12 +20,14 @@ const UNIT = 10;
 
 /**
  * A reader with the Mac's rule, on a raw socket: it gives up when `idle` units pass without one byte.
- * Resolves with { outcome: "answered" | "cut", units, head, body }.
+ * Resolves with { outcome: "answered" | "cut", units, firstAt, head, body }; firstAt is when the first
+ * byte came, or null.
  */
 function ask(port, name, { idle = 60, method = "POST", headers = {} } = {}) {
   return new Promise((resolve) => {
     const started = Date.now();
     const chunks = [];
+    let firstAt = null;
     const socket = connect(port, "127.0.0.1");
     let timer;
     const done = (outcome) => {
@@ -31,7 +35,7 @@ function ask(port, name, { idle = 60, method = "POST", headers = {} } = {}) {
       socket.destroy();
       const raw = Buffer.concat(chunks).toString("utf8");
       const split = raw.indexOf("\r\n\r\n");
-      resolve({ outcome, units: (Date.now() - started) / UNIT, head: split < 0 ? raw : raw.slice(0, split), body: split < 0 ? "" : raw.slice(split + 4) });
+      resolve({ outcome, units: (Date.now() - started) / UNIT, firstAt, head: split < 0 ? raw : raw.slice(0, split), body: split < 0 ? "" : raw.slice(split + 4) });
     };
     const arm = () => {
       clearTimeout(timer);
@@ -45,6 +49,7 @@ function ask(port, name, { idle = 60, method = "POST", headers = {} } = {}) {
       arm();
     });
     socket.on("data", (d) => {
+      firstAt ??= (Date.now() - started) / UNIT;
       chunks.push(d);
       arm();
     });
@@ -75,7 +80,7 @@ describe("the stand-in service, read with the Mac's rule (no byte for 60: give u
   const all = async () => {
     if (results) return results;
     standIns = await startStandIns({ unit: UNIT });
-    const names = ["control", "a", "b", "c", "c2", "d"];
+    const names = CASES.map((c) => c.name);
     const got = await Promise.all(names.map((n) => ask(standIns.ports[n], n, { headers: POST_HEADERS })));
     results = Object.fromEntries(names.map((n, i) => [n, got[i]]));
     return results;
@@ -147,11 +152,31 @@ describe("the stand-in service, read with the Mac's rule (no byte for 60: give u
     assert.equal(lines.length, 9, "seven empty lines, the JSON line, and the end");
   });
 
+  it("d sends its head at once, as the stream repair does; b and c send theirs with the first beat at 20", async () => {
+    const r = await all();
+    assert.ok(r.d.firstAt !== null && r.d.firstAt < 15, `d at ${r.d.firstAt}`);
+    for (const n of ["b", "c", "c2"]) assert.ok(r[n].firstAt >= 20 && r[n].firstAt < 40, `${n} at ${r[n].firstAt}`);
+    assert.equal(r.a.firstAt, null);
+  });
+
+  it("e: the same silence until 90 as a, so that only the page's way of asking differs; this reader cuts it at 60", async () => {
+    const r = (await all()).e;
+    assert.equal(r.outcome, "cut");
+    assert.ok(r.units >= 60 && r.units < 90, `at ${r.units}`);
+    assert.equal(r.head, "");
+    const { name: _a, ask: askA, ...a } = CASES.find((c) => c.name === "a");
+    const { name: _e, ask: askE, ...e } = CASES.find((c) => c.name === "e");
+    assert.deepEqual(e, a, "the stand-in treats e exactly as a");
+    assert.ok(e.answerAt > 60);
+    assert.deepEqual([askA, askE], ["fetch", "xhr"]);
+  });
+
   it("the stand-in saw the reader leave a and b before their answers, and not the others", async () => {
     await all();
     const seen = standIns.seen();
     assert.equal(seen.a.length, 1);
     assert.ok(seen.a[0].leftAt >= 55 && seen.a[0].leftAt < 90, JSON.stringify(seen.a));
+    assert.ok(seen.e[0].leftAt >= 55 && seen.e[0].leftAt < 90, JSON.stringify(seen.e));
     assert.ok(seen.b[0].leftAt >= 75 && seen.b[0].leftAt < 150, JSON.stringify(seen.b));
     for (const n of ["control", "c", "c2", "d"]) assert.equal(seen[n][0].leftAt, null, n);
   });
@@ -389,6 +414,121 @@ describe("the window's program (macos/long-answers-proof.swift), as far as its t
   it("prints the lines the Node program reads", () => {
     const text = swift();
     for (const prefix of ["late-answers-webkit: ", "late-answers-page: ", "late-answers-window: "]) assert.ok(text.includes(prefix), prefix);
+  });
+  it("listens under the name the page posts to", () => {
+    const name = /messageHandlers\.(\w+)\.postMessage/.exec(pageScript({}))?.[1];
+    assert.equal(name, "proof");
+    assert.ok(swift().includes(`userContentController.add(self, name: "${name}")`));
+  });
+});
+
+describe("the Mac path of the program, as far as it can be checked off a Mac", () => {
+  const code = () =>
+    readFileSync(join(HERE, "long-answers-proof.mjs"), "utf8")
+      .split("\n")
+      .filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l))
+      .join("\n");
+
+  it("puts the program inside the bundle's Contents/MacOS, compiles it for arm64 and macOS 15, signs the bundle and starts that same program", () => {
+    const text = code();
+    assert.ok(text.includes('const contents = join(hold.root, "LongAnswersProof.app", "Contents");'));
+    assert.ok(text.includes('writeFileSync(join(contents, "Info.plist"), infoPlist());'));
+    assert.ok(text.includes('const program = join(contents, "MacOS", PROGRAM);'));
+    assert.equal((text.match(/\bprogram = /g) ?? []).length, 1, "one place only");
+    assert.ok(text.includes('tool("swiftc", ["-swift-version", "5", "-target", "arm64-apple-macos15.0", "-o", program, SWIFT]);'));
+    assert.ok(text.includes('tool("codesign", ["--force", "--sign", "-", join(hold.root, "LongAnswersProof.app")]);'));
+    assert.match(text, /await runWindow\(program, \{ AO_PROOF_PAGE: page, AO_PROOF_CSP: csp \}, WINDOW_LIMIT_MS, hold\)/);
+    assert.ok(text.indexOf('tool("swiftc"') < text.indexOf('tool("codesign"') && text.indexOf('tool("codesign"') < text.indexOf("await runWindow(program"));
+  });
+
+  it("two slow tools and the window's whole time stay inside the step's time limit, and the window gives up before it is killed", () => {
+    const step = /timeout-minutes: (\d+)\n\s+run: node apps\/desktop\/scripts\/long-answers-proof\.mjs /.exec(readFileSync(join(REPO, ".github", "workflows", "mac-long-answers.yml"), "utf8"))?.[1];
+    assert.ok(step, "the step has a limit of its own");
+    assert.ok(2 * TOOL_LIMIT_MS + WINDOW_LIMIT_MS <= Number(step) * 60000 - 30000, `${2 * TOOL_LIMIT_MS + WINDOW_LIMIT_MS} ms against ${step} min`);
+    assert.ok(TOOL_LIMIT_MS >= 90000, "a compile takes under a minute; leave it room");
+    assert.ok(WINDOW_LIMIT_MS > 200000, "the window gives up by itself after 200 s");
+    assert.ok(code().includes("spawnSync(name, args, { encoding: \"utf8\", timeout: TOOL_LIMIT_MS })"));
+  });
+
+  describe("run, with a stand-in for the measurement", () => {
+    const usable = { lines: ["late-answers: macOS x, WebKit y, image z", "late-answers: control answered after 45 s, asked 1 time(s)"], errors: [] };
+    const go = async (measure, argv = []) => {
+      const printed = [];
+      const code = await run(argv, { measure, print: (l) => printed.push(l) });
+      return { code, printed };
+    };
+
+    it("ends with 0 when the measurement is usable, and prints its lines", async () => {
+      const { code, printed } = await go(async () => usable);
+      assert.equal(code, 0);
+      assert.deepEqual(printed, usable.lines);
+    });
+
+    it("ends with 1 when the measurement names an error, and says so after the lines", async () => {
+      const { code, printed } = await go(async () => ({ lines: [...usable.lines], errors: ["case c was not measured"] }));
+      assert.equal(code, 1);
+      assert.deepEqual(printed, [...usable.lines, "late-answers: NOT USABLE: case c was not measured"]);
+    });
+
+    it("ends with 1 when the measurement fails, kills the window, closes the stand-ins and removes the folder", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "ao-proof-test-"));
+      try {
+        let root;
+        let killed = null;
+        let closed = 0;
+        const { code, printed } = await go(
+          async (opts, hold) => {
+            assert.equal(opts.dir, dir);
+            root = mkdtempSync(join(opts.dir, "ao-long-answers-"));
+            hold.root = root;
+            hold.child = { kill: (signal) => (killed = signal) };
+            hold.standIns = { close: async () => void (closed += 1) };
+            throw new Error("swiftc ended with 1: no such module");
+          },
+          ["--dir", dir],
+        );
+        assert.equal(code, 1);
+        assert.deepEqual(printed, ["late-answers: NOT USABLE: swiftc ended with 1: no such module"]);
+        assert.equal(killed, "SIGKILL");
+        assert.equal(closed, 1);
+        assert.ok(root && !existsSync(root), "the folder is gone");
+        assert.ok(existsSync(dir), "and only that folder");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("removes the folder after a usable measurement too", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "ao-proof-test-"));
+      try {
+        let root;
+        const { code } = await go(
+          async (opts, hold) => {
+            root = mkdtempSync(join(opts.dir, "ao-long-answers-"));
+            hold.root = root;
+            return usable;
+          },
+          ["--dir", dir],
+        );
+        assert.equal(code, 0);
+        assert.ok(root && !existsSync(root));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("off a Mac the real measurement ends with 1 and leaves nothing behind", { skip: process.platform === "darwin" }, async () => {
+      const dir = mkdtempSync(join(tmpdir(), "ao-proof-test-"));
+      try {
+        const printed = [];
+        assert.equal(await run(["--dir", dir], { print: (l) => printed.push(l) }), 1);
+        assert.equal(printed.length, 1);
+        assert.match(printed[0], /^late-answers: NOT USABLE: /);
+        assert.deepEqual(readdirSync(dir), []);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 });
 
