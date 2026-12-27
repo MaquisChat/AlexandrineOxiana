@@ -221,6 +221,21 @@ async function destinationUnreadIn(path: string, tags: Record<string, unknown>):
 }
 
 /**
+ * Whether a 0 of the tool stands for a value the file does not hold: it makes 0 of an empty value with the reference S or W,
+ * and exiftool-vendored then writes N or E for it, so the reference cannot tell (FR-1136). A true 0 is a number in the file
+ * (a tiny one counts: the wrapper rounds to six decimals). A film's place, and one that only the tool's own Composite values
+ * give, has no entry for the axis alone and is no such 0. A second reading that fails cannot confirm the 0 (fail closed).
+ */
+async function zeroIsMadeUp(path: string, gps: { lat: number; lon: number }): Promise<boolean> {
+  if ((gps.lat === 0) === (gps.lon === 0)) return false;
+  const found = await readCoordinates(path, COORDINATE_TAGS);
+  if (!found) return true;
+  const axis = gps.lat === 0 ? ":GPSLatitude" : ":GPSLongitude";
+  const own = Object.entries(found).filter(([k]) => k.endsWith(axis) && !k.startsWith("Composite:"));
+  return own.length > 0 && !own.some(([, { val }]) => Math.abs(num(val) ?? 1) < 1e-6);
+}
+
+/**
  * The tool's warnings that say that the EXIF place block, or an entry in it, is damaged (FR-1136), such as "Bad GPS directory",
  * "Bad GPSInfo SubDirectory start", "Suspicious GPS offset for GPSLatitude", "Error reading value for GPS entry 2, ID 0x0002
  * GPSLatitude" and "Wrong format (string) for IFD0 0x8825 GPSInfo". A block that is named twice was read the first time.
@@ -262,6 +277,10 @@ export async function extractExif(path: string, opts: { embedded?: boolean } = {
     if ((tags.Error != null && String(tags.Error).trim() !== "") || (Array.isArray(errors) && errors.length > 0)) return { media: { readFailed: true } };
     const media = mediaFromTags(tags);
     const { placeUnread, ...rest } = media;
+    if (rest.gps && (await zeroIsMadeUp(path, rest.gps))) {
+      const { gps: _madeUp, ...others } = rest;
+      return { media: { ...others, placeUnread: true } };
+    }
     const unread = (await placeUnreadIn(path, tags, placeUnread === true)) || (!rest.gps && !rest.locationText && ((await placeBlockDamaged(path, tags)) || (await destinationUnreadIn(path, tags))));
     return { media: unread ? { ...rest, placeUnread: true } : rest };
   } catch {

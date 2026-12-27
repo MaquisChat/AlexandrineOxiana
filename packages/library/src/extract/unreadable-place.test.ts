@@ -331,6 +331,46 @@ describe("files read by the real tool", () => {
     });
   });
 
+  // FR-1136: the tool gives 0 for an empty value with S or W.
+  describe("one coordinate is 0", () => {
+    it.each<[string, PlaceBlock]>([
+      ["longitude nothing, west", { lat: GOOD_LAT, latRef: "N", lon: NOTHING, lonRef: "W" }],
+      ["longitude half readable, west", { lat: GOOD_LAT, latRef: "S", lon: HALF_LON, lonRef: "W" }],
+      ["latitude nothing, south", { lat: NOTHING, latRef: "S", lon: GOOD_LON, lonRef: "E" }],
+      ["latitude half readable, south", { lat: HALF_LAT, latRef: "S", lon: GOOD_LON, lonRef: "W" }],
+    ])("%s: no place is made up, it could not be read", async (name, place) => {
+      const media = await read(`made up ${name}`, place);
+      expect(media.gps).toBeUndefined();
+      expect(said(media)).toEqual(UNREAD);
+    });
+
+    it.each<[string, PlaceBlock, { lat: number; lon: number }]>([
+      ["latitude, south", { lat: ZERO, latRef: "S", lon: GOOD_LON, lonRef: "E" }, { lat: 0, lon: 13.4 }],
+      ["latitude, north", { lat: ZERO, latRef: "N", lon: GOOD_LON, lonRef: "W" }, { lat: 0, lon: -13.4 }],
+      ["longitude, west", { lat: GOOD_LAT, latRef: "S", lon: ZERO, lonRef: "W" }, { lat: -51.5, lon: 0 }],
+      ["longitude, east", { lat: GOOD_LAT, latRef: "N", lon: ZERO, lonRef: "E" }, { lat: 51.5, lon: 0 }],
+      ["a hand's breadth south of the equator", { lat: [[0, 1], [0, 1], [1, 1000]], latRef: "S", lon: GOOD_LON, lonRef: "E" }, { lat: 0, lon: 13.4 }],
+      ["in XMP", { xmp: { lat: "51,30N", lon: "0,0W" } }, { lat: 51.5, lon: 0 }],
+    ])("a true 0 stays a place: %s", async (name, place, gps) => {
+      const media = await read(`true 0 ${name}`, place);
+      expect(media.gps!.lat).toBeCloseTo(gps.lat, 5);
+      expect(media.gps!.lon).toBeCloseTo(gps.lon, 5);
+      expect(said(media)).toEqual(LOCATED);
+    });
+
+    it.each<[string, Parameters<typeof placeFilm>[1]]>([
+      ["in its position", { keys: "+00.0000-074.0445/" }],
+      ["in a loci box, which the tool gives only through its own values", { loci: [0, -74.0445] }],
+    ])("a film on the equator, %s, stays located", async (name, place) => {
+      const path = join(tmp, `equator-${name.replace(/\W+/gu, "-")}.mov`);
+      await writeFile(path, placeFilm("mov", place));
+      const { media } = await extractMetadata(path, "video/quicktime");
+      expect(Math.abs(media!.gps!.lat)).toBe(0);
+      expect(media!.gps!.lon).toBeCloseTo(-74.0445, 3);
+      expect(said(media!, "video/quicktime")).toEqual(LOCATED);
+    });
+  });
+
   it("a readable place stays one", async () => {
     const media = await read("good", { lat: GOOD_LAT, latRef: "N", lon: GOOD_LON, lonRef: "E" });
     expect(media.gps).toEqual({ lat: 51.5, lon: 13.4 });
