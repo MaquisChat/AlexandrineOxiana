@@ -451,7 +451,8 @@ export interface BackupRun {
   error?: string;
 }
 
-const actor = (): string => {
+/** The person at this computer, as the audit log names them. */
+export const actor = (): string => {
   try {
     return userInfo().username;
   } catch {

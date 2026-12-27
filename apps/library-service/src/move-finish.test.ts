@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, renameSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { acquireLock, deviceDeps, openLibrary, releaseLock, type Deps } from "@ao/library";
@@ -633,6 +633,35 @@ describe("FR-755 (R583 I1): a split move (some projects stay behind) that fails 
     const b = await run(false);
     expect(await readFile(join(b.f.path, "Backups", "backups-manifest.json"), "utf8")).toBe(b.before);
     expect((await manifestOf(b.f.path)).map((x) => x.file).sort()).toEqual([b.studyBackup, b.keptBackup].sort());
+  });
+
+  it("FR-1105 (5): the entries of a split and of deleting the old copy name the person at this computer, whether or not a library is open then", async () => {
+    const person = userInfo().username;
+    expect(person).not.toBe("local-user");
+    /** Who the project's log at `root` names for `action`, one name per entry. */
+    const namedIn = async (root: string, name: string, action: string) => {
+      const dir = join(root, "Projects", name, "audit");
+      const lines = (await Promise.all((await readdir(dir)).sort().map((n) => readFile(join(dir, n), "utf8")))).join("").split("\n");
+      return lines.filter((l) => l).map((l) => JSON.parse(l) as { action: string; actor: string }).filter((e) => e.action === action).map((e) => e.actor);
+    };
+    for (const openThen of [true, false]) {
+      const f = await splitLibrary();
+      const done = lastLine(await move(f.dest, [f.kept]));
+      expect(done.done, JSON.stringify(done)).toBe(true);
+      expect(await namedIn(f.dest, "Study", "library.move")).toEqual([person]);
+      expect(await namedIn(f.dest, "Field", "library.move")).toEqual([person]);
+      expect(await namedIn(f.path, "Kept", "library.split")).toEqual([person]);
+      if (!openThen) expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+      const r = await call({ method: "POST", url: "/libraries/move/delete-old", body: { token: done.result.confirmToken } });
+      expect(r.status, r.body).toBe(200);
+      expect(await namedIn(f.dest, "Study", "library.old-copy-deleted")).toEqual([person]);
+      expect(await namedIn(f.dest, "Field", "library.old-copy-deleted")).toEqual([person]);
+      await svc!.close();
+      svc = undefined;
+      await rm(tmp, { recursive: true, force: true });
+      tmp = await mkdtemp(join(tmpdir(), "ao-move-finish-"));
+      deps = { ...deviceDeps(join(tmp, "config")), settleMs: 0 };
+    }
   });
 
   it("R590 N3: a moved project's mark removed by hand after the journal recorded it (the reviewer's C): not finished, the words say the app cannot finish it", async () => {
