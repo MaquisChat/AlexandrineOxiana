@@ -1029,7 +1029,12 @@ export class WorkerClient {
           }
         }
         // FR-1188: its outcome is stored: no answer about the lock for a moment must not record the job as failed.
-        await holdsLibraryOnceAnswered(repoLibrary(this.repo));
+        // A lock, a destruction or a close waits for that answer within the bound only: then the job is left as a crash
+        // leaves it (pending), and its key goes.
+        if (!(await settledWithin(holdsLibraryOnceAnswered(repoLibrary(this.repo)), AbortSignal.any([stop, this.ending.signal]), LOCK_CANCEL_BOUND_MS))) {
+          this.records.delete(id);
+          throw new WorkerUnavailableError("the library's drive did not answer in time");
+        }
         await this.transition(id, "done", undefined, false, false);
         return result;
       });
@@ -1663,6 +1668,23 @@ export class WorkerClient {
       // FR-837 (R896 3): a work folder a destruction had set aside is overwritten before it is removed.
       if (isStaleWorkDir(n) && !this.active.has(n.slice("worker-".length))) await removeStaleEntry(join(dir, n));
     }
+  }
+}
+
+/** Waits for `p`; once `stop` is aborted, for `ms` more at most. False when it was not settled by then. */
+async function settledWithin(p: Promise<unknown>, stop: AbortSignal, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let begin = () => {};
+  const late = new Promise<false>((resolve) => {
+    begin = () => void (timer ??= setTimeout(() => resolve(false), ms));
+  });
+  if (stop.aborted) begin();
+  else stop.addEventListener("abort", begin, { once: true });
+  try {
+    return await Promise.race([p.then(() => true), late]);
+  } finally {
+    stop.removeEventListener("abort", begin);
+    clearTimeout(timer);
   }
 }
 

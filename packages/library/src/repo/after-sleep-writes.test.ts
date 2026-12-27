@@ -24,7 +24,7 @@ import { attentionSeams, markForSetAside, moveOutboxIntoProject, readOutbox, rem
 import { recordOrMark, removeProjectAttention, writeProjectAttention } from "./repo.js";
 import { openTestRepo, seams } from "./testing.js";
 import type { RepoCore } from "./state.js";
-import { FAST, OPEN_GOV, PASS, REFUSED, SOON, at, cleanUp, computer, deps, gate, holdAt, holder, lockFile, lockOfB, makeProject, openLib, root, said, silent, sleep10, soon, start, text, w, type Call } from "./sleep-test-kit.js";
+import { FAST, OPEN_GOV, PASS, REFUSED, SOON, at, cleanUp, computer, deps, gate, holdAt, holder, lockFile, lockOfB, makeProject, openLib, root, said, silent, sleep10, soon, start, text, w, wait, type Call } from "./sleep-test-kit.js";
 
 const env = { homeDir: "/nowhere", platform: "linux", mounts: [{ path: "/", removable: false, network: false }] } as never;
 const coreOf = (r: unknown) => (r as { core: RepoCore }).core;
@@ -416,6 +416,7 @@ describe("the jobs' journal", () => {
     const token = "stub-token-0123456789";
     const worker = await stubWorker(async (job) => {
       mkdirSync(job.body.output, { recursive: true });
+      writeFileSync(join(job.body.output, "t.json"), "{}");
       return { status: "done", result: { output: job.body.output, meta: {} } };
     }, { token, closers });
     const dir = at(".tmp", "test-files");
@@ -451,6 +452,48 @@ describe("the jobs' journal", () => {
     end();
     await closing;
     expect(text(journal(p)).trim().split("\n").map((l) => (JSON.parse(l) as JobRecord).status)).toEqual(["queued", "running"]);
+  });
+  /** A job of an encrypted project whose outcome is stored, waiting for an answer about the lock. */
+  async function waitsForAnswer() {
+    const p = await start(true);
+    const A = await computer("A", SOON);
+    await A.repo.unlockProject(p.id, PASS);
+    const { c, job } = await client(A);
+    let end = () => {};
+    const stored = gate();
+    const finish = async () => {
+      await sleep10();
+      end = silent();
+      stored.go();
+    };
+    const o = said(c.submit(p.id, { ...(job as object), finish } as never));
+    await Promise.race([stored.at, o]);
+    await wait(50);
+    const keys = [...(c as unknown as { keys: Map<string, { key: Uint8Array }> }).keys.values()];
+    expect(keys.map((k) => k.key.some((x) => x !== 0))).toEqual([true]);
+    return { p, A, c, o, end: () => end(), wiped: () => keys.every((k) => k.key.every((x) => x === 0)) };
+  }
+  const lines = (p: Project) => text(journal(p)).trim().split("\n").length;
+  it("the same, and its project is locked meanwhile: within the bound the job is left unfinished and its key is gone", async () => {
+    const { p, A, o, end, wiped } = await waitsForAnswer();
+    A.repo.lockProject(p.id);
+    expect([await soon(o), wiped()]).toEqual(["ProjectLockedError:", true]);
+    end();
+    await wait(300);
+    expect(lines(p)).toBe(2);
+  });
+  it("the same, and its project is locked, but the drive answers soon after: done", async () => {
+    const { p, A, o, end, wiped } = await waitsForAnswer();
+    A.repo.lockProject(p.id);
+    setTimeout(end, 300);
+    expect([await soon(o), wiped(), lines(p)]).toEqual(["saved", true, 3]);
+  });
+  it("the same, and the client is closed first, as the app does: the close does not wait for the drive", async () => {
+    const { p, c, o, end, wiped } = await waitsForAnswer();
+    expect([await soon(c.close().then(() => "closed")), await soon(o), wiped()]).toEqual(["closed", "WorkerUnavailableError:", true]);
+    end();
+    await wait(300);
+    expect(lines(p)).toBe(2);
   });
   it("a job whose id was chosen before: the same", async () => {
     const { p, A } = await journalled();
@@ -708,7 +751,7 @@ describe("the old copy of a move", () => {
     const del = (more = {}) => deleteOldCopy(root(), { confirm: true }, { deps: deps("A", { ...over, ...beat }), ...more } as never).then((r) => ({ deleted: r.filesDeleted, kept: r.kept }), (e: Error & { code?: string }) => e.code);
     /** As the service asks for it: with the move's own token, which counts once. */
     const press = () => deleteOldCopy(root(), m.confirmToken).then((r) => ({ kept: r.kept, leftovers: r.leftovers, warnings: r.warnings, rootRemoved: r.rootRemoved }), (e: Error & { code?: string }) => e.code ?? e.name);
-    return { p, dest, del, press, beats };
+    return { p, q, dest, del, press, beats };
   }
   const inOld = (p: Project) => (e: Call) => e.name === "unlink" && e.path.startsWith(at(p.folder));
 
@@ -868,7 +911,7 @@ describe("the old copy of a move", () => {
     expect([await del({ remainingRepo: A.repo }), existsSync(at(p.folder))]).toEqual([expect.objectContaining({ kept: [] }), false]);
   });
   it("the library that stayed is closed here in the middle, and another computer opens it: nothing more is deleted, and it can be asked again", async () => {
-    const { p, del, press } = await split();
+    const { p, q, del, press } = await split();
     const A = await computer("A");
     const h = holdAt(inOld(p), "after");
     const o = del({ remainingRepo: A.repo });
@@ -876,6 +919,7 @@ describe("the old copy of a move", () => {
     await A.lib.close();
     expect(await holdsLibrary(A.lib)).toBe(false);
     lockOfB();
+    expect(await said(createRun(A.repo, q.id, "run-1", { url: "https://example.org/c", options: {} } as never))).toBe("ReadOnlyLibraryError:");
     const was = files(p.folder);
     h.go();
     expect([await o, holder(), files(p.folder)]).toEqual(["old-copy-taken", "dev-B", was]);
