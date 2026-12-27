@@ -166,6 +166,8 @@ export interface RunHooks {
   beforeItem?(e: ProfileEntry): Promise<"go" | "pause" | "stop" | "pause-disk">;
   /** Told each final outcome, never a post put back. */
   afterItem?(e: ListedEntry, out: CaptureOutcome): Promise<void>;
+  /** Told of a post the project knew whose source is gone when its turn comes: it is no longer the run's to take (FR-1072). `asked`: something was asked of the platform for it. */
+  leftOut?(e: ListedEntry, asked: boolean): Promise<void>;
   /** Does one wait of the growing schedule; "pause" or "stop" ends the run, the post in hand not reported. */
   wait?(ms: number, why: RunWaitWhy): Promise<"go" | "pause" | "stop">;
 }
@@ -1216,7 +1218,7 @@ export function createProfileCapture(core: CaptureCore) {
     let stopped = false;
     /** The last post ended with a lost connection (a second one in a row waits instead, with hooks). */
     let lastLost = false;
-    const total = fresh.length + unlisted.length;
+    let total = fresh.length + unlisted.length;
     const told = async (e: ListedEntry, out: CaptureOutcome) => {
       report.items.push(out);
       await hooks?.afterItem?.(e, out);
@@ -1226,6 +1228,11 @@ export function createProfileCapture(core: CaptureCore) {
       } catch {
         // a progress callback must not stop the run
       }
+    };
+    /** FR-1072: a known post whose source the person deleted since: it does not come back, as in any later run. */
+    const leaveOut = async (e: ListedEntry, asked: boolean) => {
+      total--;
+      await hooks?.leftOut?.(e, asked);
     };
     const countEdit = async (sid: string, e: ListedEntry) => {
       const edit = await recordEdit(projectId, sid, e, platform, tool, opts, check, signal);
@@ -1246,6 +1253,11 @@ export function createProfileCapture(core: CaptureCore) {
         }
       }
       const existing = await core.findExisting(projectId, platform, e.id);
+      const knownPost = Object.hasOwn(knownBefore, e.id);
+      if (knownPost && !existing) {
+        await leaveOut(e, false);
+        continue;
+      }
       const part = existing ? await inPart(e) : undefined;
       if (part) {
         // The person's edit is looked at first, as for every known post: the new details hold the new words already.
@@ -1268,7 +1280,7 @@ export function createProfileCapture(core: CaptureCore) {
         report.failed++;
         await save([], { key: e.id, outcome: out.status, errorCode: e.unread });
       } else {
-        const got = await captureWithBackoff(projectId, platform, e, opts, item, backOff, () => hooked && lastLost);
+        const got = await captureWithBackoff(projectId, platform, e, opts, { ...item, knownPost }, backOff, () => hooked && lastLost);
         if ("ended" in got) {
           // The post in hand is put back: not reported, tried again by the next run.
           if (got.ended === "give-up") gaveUp(got.why);
@@ -1286,6 +1298,11 @@ export function createProfileCapture(core: CaptureCore) {
         if (hooked && out.status === "failed" && putBack(out)) {
           stopped = true;
           break;
+        }
+        if (knownPost && out.status === "failed" && !(await core.findExisting(projectId, platform, e.id))) {
+          await leaveOut(e, true); // deleted while it was asked for
+          resetWaits();
+          continue;
         }
         // Whether this run made the source is what its own record says: an undo deletes what the batch names as created.
         const older =

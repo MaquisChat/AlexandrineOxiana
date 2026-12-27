@@ -45,7 +45,7 @@ import { dropStoredCopies } from "../stored-copies.js";
 import { decryptBytes, encryptBytes, kindFor, makeInside } from "../repo/io.js";
 import { addLocatedDetails, addMissingFiles, authorizeProcessing, createSourcePreAuthorized, projectDataKey, projectPolicy, projectStampNow, repoClock, repoLibrary, wouldRefuse, type Repo } from "../repo/repo.js";
 import { LibraryClosedError, PolicyDeniedError, ProjectLockedError, isLockedRefusal } from "../repo/errors.js";
-import type { PostFiles } from "../repo/assets.js";
+import { originalsOfPost, type PostFiles } from "../repo/assets.js";
 import { freshComments, pageLabel, type SourceInputFile } from "../repo/sources.js";
 import { DEFAULT_SPEECH_MODEL } from "@ao/shared";
 import { WorkerJobError, WorkerToolError, WorkerUnavailableError, type JobResult, type WorkerClient } from "../worker-client.js";
@@ -120,6 +120,8 @@ export interface ItemContext {
   /** Also download the post's comments (stored as a separate `platform-comments` original). */
   includeComments: boolean;
   metadataOnly: boolean;
+  /** FR-1072: the project knew the post before the run. Only its source is completed: without one (deleted meanwhile) nothing is downloaded or created. */
+  knownPost?: boolean;
   /** The run was ended from outside (Task 63 I3): a download that comes back then is discarded. */
   cancelled?: () => boolean;
   /** Aborted when the run is ended: the worker job in flight is asked to stop (N5). */
@@ -253,7 +255,7 @@ function pictureStory(c: ClassifiedUrl): ClassifiedUrl | undefined {
  */
 function songOfPictures(sf: SourceFile, c: ClassifiedUrl): boolean {
   const { identifiers, provenance } = sf.source;
-  const media = sf.assets.filter((a) => a.role === "original" && ["audio", "video", "image"].includes(a.kind));
+  const media = originalsOfPost(sf).filter((a) => ["audio", "video", "image"].includes(a.kind));
   if (identifiers.platform !== "tiktok" || provenance.captureMethod !== "downloader") return false;
   if (!media.length || media.some((a) => a.kind !== "audio" || a.metadata?.requestedQuality === "audio")) return false;
   const said = provenance.platformSnapshot;
@@ -502,7 +504,7 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
     }
     const songOnly = songOfPictures(sf, c);
     if (sf.source.availability.status !== "incomplete" && !(songOnly && opts.quality !== "audio")) return undefined;
-    const originals = sf.assets.filter((a) => a.role === "original");
+    const originals = originalsOfPost(sf);
     const media = originals.filter((a) => a.kind !== "platform-metadata" && a.kind !== "thumbnail");
     if (media.length && media.every((a) => a.status === "destroyed")) return undefined;
     const { provenance } = sf.source;
@@ -698,6 +700,7 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
     /** FR-1072: the post is there, saved in part: it is downloaded again, and what is missing is added to its source. */
     let rest = existing ? await savedInPart(projectId, existing, c, opts, item?.metadataOnly === true) : undefined;
     if (existing && !rest && !opts.refreshIfExists) return { url, status: "duplicate", sourceId: existing };
+    if (!existing && item?.knownPost) return failed(url, "CAPTURE_FAILED");
 
     /**
      * The same link once more, by another address: what it leads to is a picture post of TikTok (by the post's own address,
@@ -883,9 +886,12 @@ export function createLinkCapture(deps: LinkCaptureDeps): LinkCapture {
       let added: Asset[] | undefined;
       let sf: SourceFile;
       if (existing) {
-        const filesOfPost = inputs.filter((f) => media.includes(f.path) || thumbs.includes(f.path));
+        const filesOfPost = inputs.filter((f) => media.includes(f.path) || thumbs.includes(f.path)).map((f) => ({ ...f, kind: f.kind ?? kindFor(extOf(f.path)) }));
+        /** A post's song, and the only recording (or its preview) of a post that came whole; the pictures of a highlight are exchanged, so there it tells nothing. */
+        const one = (path: string, kind: string) =>
+          (tool === "gallery-dl" && AUDIO_EXT.has(extOf(path))) || (!incomplete && c.kind !== "story-highlight" && kind !== "image" && filesOfPost.filter((f) => f.kind === kind).length === 1);
         const got = await addRest(projectId, existing, {
-          files: filesOfPost.map(({ path, kind, metadata }) => ({ path, kind: kind ?? kindFor(extOf(path)), ext: extOf(path), one: tool === "gallery-dl" && AUDIO_EXT.has(extOf(path)), ...(metadata ? { metadata } : {}), ...enc })),
+          files: filesOfPost.map(({ path, kind, metadata }) => ({ path, kind, ext: extOf(path), one: one(path, kind), ...(metadata ? { metadata } : {}), ...enc })),
           details: stored,
           at,
           work,

@@ -2224,6 +2224,46 @@ describe("FR-1072: a post that was saved in part is completed by a later run of 
     expect(await byPost(p.id, PART)).toEqual(now);
   });
 
+  it("a picture that the person put on the source stands in for none of the post's: the missing one comes", async () => {
+    const { p, sf } = await first();
+    const mine = join(tmp, "mine.jpg");
+    await writeFile(mine, "fake my photo M");
+    await repo.addOriginalAsset(p.id, sf.source.id, { fromPath: mine, kind: "image", ext: "jpg", label: "image added" });
+    await setProfile(three());
+    expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ duplicates: 1, incomplete: 0 });
+    expect(await pictures(await byPost(p.id, PART))).toEqual(["1", "2", "3", "M"]);
+  });
+
+  it.each([
+    ["before its turn", igId(13), 0],
+    ["while it downloads", PART, 0],
+    ["while the run waits after a slow-down", PART, 1],
+  ])("the person deletes its source %s: it does not come back, and is no failure", async (_when, at, slow) => {
+    const { p, sf } = await first();
+    await setProfile(withNew(three()));
+    if (slow) await setProfile({ ...withNew(three()), rateLimitAfter: 1 });
+    const w = await startToolWorker({ beforeCapture: async (j) => void (!slow && j.input.includes(at) && (await repo.deleteSource(p.id, sf.source.id))) });
+    closers.push(() => w.close());
+    if (slow) process.env.FAKE_TOOL_MODE = "ratelimit";
+    const c = createLinkCapture({
+      repo, worker: new WorkerClient({ repo, worker: w, index: { db: handle.db }, pollMs: 5 }), index: handle,
+      sleep: async () => {
+        if (!repo.listSourceIds(p.id).includes(sf.source.id)) return;
+        delete process.env.FAKE_TOOL_MODE;
+        await repo.deleteSource(p.id, sf.source.id);
+      },
+    });
+    const progress: Array<[number, number]> = [];
+    const r = await c.captureProfile(p.id, IG_PROFILE, { transcribe: false }, (done, total) => progress.push([done, total]));
+    expect(r).toMatchObject({ status: "completed", created: 1, duplicates: 0, incomplete: 0, failed: 0 });
+    expect(r.items.map((o) => o.status)).toEqual(["created"]);
+    expect(progress).toEqual([[1, 2]]);
+    expect(await byPost(p.id, PART)).toBeUndefined();
+    // Nor by a later run, as for every post that was deleted.
+    expect(await capture.captureProfile(p.id, IG_PROFILE, { transcribe: false })).toMatchObject({ created: 0 });
+    expect(await byPost(p.id, PART)).toBeUndefined();
+  });
+
   it("slowed down before it comes: the run pauses, the source stays as it was, and the next run completes it", async () => {
     const { p, sf } = await first();
     await setProfile({ ...three(), rateLimitAfter: 0 });

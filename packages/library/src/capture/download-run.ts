@@ -384,6 +384,12 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
         await write(() => recordRunItem(repo, projectId, runId, e.id, { status: "done", ...(out.sourceId ? { sourceId: out.sourceId } : {}) }));
         if (queued !== undefined) ctl.onQueuedForTranscription?.(queued);
       },
+      leftOut: async (e, asked) => {
+        inHand = undefined;
+        told.add(e.id);
+        lastNoDownload = !asked;
+        await write(() => recordRunItem(repo, projectId, runId, e.id, { status: "cancelled" }));
+      },
       wait: async (ms, why) => {
         await write(() => setRunState(repo, projectId, runId, "waiting", { wait: { ms, why } }));
         await sleep(ms, wake);

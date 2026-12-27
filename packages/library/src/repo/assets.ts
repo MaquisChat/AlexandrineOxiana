@@ -533,7 +533,7 @@ export async function addOriginalInTx(core: RepoCore, tx: Tx, sourceId: string, 
 
 /** What the platform gave of a post that the project has in part (`completePost`). */
 export interface PostFiles {
-  /** The post's files as the post shows them, the thumbnails after them; `one`: a post has one of this kind, so a second is the same in another form. */
+  /** The post's files as the post shows them, the thumbnails after them; `one`: the post has one of this kind, so the one its source got from it before is the same in another form. */
   files: Array<{ path: string; kind: string; ext: string; encrypted?: boolean; metadata?: Asset["metadata"]; one?: boolean }>;
   /** The post's details of today, a new dated original. */
   details: OriginalAssetInput;
@@ -559,15 +559,25 @@ async function ownSha256(tx: Tx, path: string, encrypted: boolean): Promise<stri
 }
 
 /**
+ * The originals that came from the post itself: those its source was made with, which the provenance names, and those that
+ * `completePost` added, which say when they were captured. A file that a person put on the source is not one of them,
+ * whatever its kind: it stands in for nothing of the post.
+ */
+export function originalsOfPost(sf: SourceFile): Asset[] {
+  return sf.assets.filter((a) => a.role === "original" && (Object.hasOwn(sf.source.provenance.fileHashes, a.id) || a.metadata?.capturedAt !== undefined));
+}
+
+/**
  * FR-1072: adds to a post's source the files it does not hold, each in its place among those it holds, and the details of
  * today: ONE governed, audited change, which reads the source itself, so what a person did meanwhile stays, and the same
  * post asked for twice gives one set of files. The files that are there, and everything else of the source, are not touched.
  *
- * A file is known by its SHA-256, a destroyed one by the hash its record keeps: neither is stored again. Where the platform
- * gives a file in other bytes than before, the hash does not tell:
- * - of a whole post, a source that holds as many files of a kind as the post has lacks none of that kind;
- * - else, when the source has a destroyed file that is not among those that came, one of the new files may be that one.
- *   None of the kind is stored then, and `unsure` says that the post is still in part.
+ * A file is known by its SHA-256, a destroyed one by the hash its record keeps: neither is stored again. Any other is stored:
+ * where the platform gives a file in other bytes than before, it is there twice rather than that one is missing. But:
+ * - when the source has a destroyed file of the post that is not among those that came, one of the new files may be that
+ *   one. None of the kind is stored then, and `unsure` says that the post is still in part;
+ * - of a post that never comes whole, a kind of which nothing that came is known and of which an earlier completion
+ *   added as many files already is not stored once more: else the source would grow with each run.
  */
 export async function completePost(core: RepoCore, projectId: string, sourceId: string, post: PostFiles): Promise<{ added: Asset[]; unsure: boolean }> {
   core.assertWritable();
@@ -582,20 +592,24 @@ export async function completePost(core: RepoCore, projectId: string, sourceId: 
     async (tx) => {
       const before = await readSourceFile(core, st, sourceId);
       const originals = before.assets.filter((a) => a.role === "original");
+      const ofPost = originalsOfPost(before);
       const came: Array<PostFiles["files"][number] & { sha256: string; asset?: string }> = [];
       for (const f of post.files) {
         const sha256 = await ownSha256(tx, f.path, f.encrypted === true);
-        const held = originals.find((a) => a.sha256 === sha256) ?? (f.one ? originals.find((a) => a.kind === f.kind) : undefined);
+        const held = originals.find((a) => a.sha256 === sha256) ?? (f.one ? ofPost.find((a) => a.kind === f.kind) : undefined);
         came.push({ ...f, sha256, ...(held ? { asset: held.id } : {}) });
       }
       let unsure = false;
       const wanted = came.filter((f, i) => {
         if (f.asset || came.findIndex((x) => x.sha256 === f.sha256) < i) return false;
-        const held = originals.filter((a) => a.kind === f.kind);
-        if (post.whole && held.length >= came.filter((x) => x.kind === f.kind).length) return false;
-        if (!held.some((a) => a.status === "destroyed" && !came.some((x) => x.asset === a.id))) return true;
-        unsure = true;
-        return false;
+        const held = ofPost.filter((a) => a.kind === f.kind);
+        const unknown = held.filter((a) => !came.some((x) => x.asset === a.id));
+        if (unknown.some((a) => a.status === "destroyed")) {
+          unsure = true;
+          return false;
+        }
+        const addedSince = held.filter((a) => !Object.hasOwn(before.source.provenance.fileHashes, a.id));
+        return post.whole || unknown.length < held.length || addedSince.length < came.filter((x) => x.kind === f.kind).length;
       });
       if (!wanted.length && !post.keepDetails && (!post.whole || unsure)) return { added: [], unsure };
 
@@ -618,7 +632,7 @@ export async function completePost(core: RepoCore, projectId: string, sourceId: 
       };
       const added: Asset[] = [];
       for (const f of wanted) {
-        const asset = await copy(f.path, folderName.replace(/ \(\d+\)$/, ""), f.ext, f.kind, f.encrypted === true, f.metadata);
+        const asset = await copy(f.path, folderName.replace(/ \(\d+\)$/, ""), f.ext, f.kind, f.encrypted === true, { ...f.metadata, capturedAt: tx.at }); // how `originalsOfPost` knows it
         f.asset = asset.id;
         added.push(asset);
       }
