@@ -33,6 +33,7 @@ import { useLeaveSignal } from "../components/leaveSignals";
 import { isProjectLocked, libraryApi, type Collection, type LibraryState, type ProjectSummary } from "../api/library";
 import { libraryFolderOf } from "../api/sourceWait";
 import { formatSize } from "../api/tools";
+import { namingLibrary } from "../api/oneLibrary";
 import { watchedFoldersApi, watchStatusOf } from "../api/watchedFolders";
 import { DialogShell } from "../components/ReasonDialog";
 import { UserText } from "../components/UserText";
@@ -167,8 +168,22 @@ export function WatchedFoldersRoute({ client, loc, firstReadMs, streamOpenMs, st
 // ---------------------------------------------------------------------------------------------
 
 export function WatchedFolders({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS }: { client: ApiClient; projectId: string; firstReadMs?: number; streamOpenMs?: number; streamQuietMs?: number }) {
-  const api = useMemo(() => watchedFoldersApi(client), [client]);
-  const lib = useMemo(() => libraryApi(client), [client]);
+  /**
+   * The open library, as the service last named it: another one opening in its place is a fresh start. None after a
+   * close, or after a refusal (FR-1209) until the stream names one.
+   */
+  const libraryId = useRef<string | undefined>(undefined);
+  /** FR-1209: what a refusal for another library does; filled while the screen is shown. */
+  const otherLibrary = useRef<((named: string) => void) | null>(null);
+  /**
+   * FR-1209: every request of the library names the library this screen holds, so the service refuses one made after
+   * another library took its place unheard, before anything of that one is read or changed. Made once for the client
+   * (new api objects would make the first reads repeat); the event stream keeps the plain client. The unlock form and
+   * the record panel get `lib` and are covered with it.
+   */
+  const named = useMemo(() => namingLibrary(client, { library: () => libraryId.current, refused: (id) => otherLibrary.current?.(id) }), [client]);
+  const api = useMemo(() => watchedFoldersApi(named), [named]);
+  const lib = useMemo(() => libraryApi(named), [named]);
   const shell = desktopShell();
   const ids = useId();
 
@@ -217,8 +232,8 @@ export function WatchedFolders({ client, projectId, firstReadMs = FIRST_READ_TIM
     noLibraryRef.current = v;
     setNoLibraryState(v);
   };
-  /** The open library, as the service last named it: another one opening in its place is a fresh start. */
-  const libraryId = useRef<string | undefined>(undefined);
+  /** Moves on each time the library is let go of (closed, another opened, a refusal): an answer about the library from before is not taken. */
+  const left = useRef(0);
 
   const foldersRef = useRef<WatchedFolderSummary[]>([]);
   const alive = useRef(true);
@@ -325,6 +340,7 @@ export function WatchedFolders({ client, projectId, firstReadMs = FIRST_READ_TIM
    */
   const forgetLibrary = useCallback(() => {
     gen.current++;
+    left.current++;
     relisting.current = null;
     gone.current.clear();
     acting.current.clear();
@@ -409,10 +425,12 @@ export function WatchedFolders({ client, projectId, firstReadMs = FIRST_READ_TIM
       (r) => alive.current && setProject(r.projects.find((p) => p.id === projectId)),
       () => {},
     );
+    const leftAtLoad = left.current;
     sideRead((signal) => lib.libraries.list({ signal })).then(
       (r) => {
         if (!alive.current || !r.current) return;
-        libraryId.current ??= r.current.libraryId;
+        // FR-1209: an answer from before the library was let go of would put the library that went back.
+        if (leftAtLoad === left.current) libraryId.current ??= r.current.libraryId;
         setReadOnly(r.current.mode !== "read-write");
       },
       () => {},
@@ -420,7 +438,26 @@ export function WatchedFolders({ client, projectId, firstReadMs = FIRST_READ_TIM
     refreshCollections();
   }, [lib, projectId, relist, refreshCollections, sideRead]);
 
-  // ---- live updates: watch.status of this project, and the library's mode ----
+  /**
+   * FR-1209: a request named for the library held here was refused because another one is open. The screen takes the way
+   * it takes when the stream says so: nothing of the library that went stays, and what is open is read afresh. The
+   * library is let go of first, so those reads name none. This runs before the refused request's own handler, which then
+   * finds `gen` moved on and writes nothing. A refusal for a library the screen has already left changes nothing.
+   */
+  useEffect(() => {
+    otherLibrary.current = (id) => {
+      if (id !== libraryId.current) return;
+      libraryId.current = undefined;
+      forgetLibrary();
+      setNoLibrary(false);
+      void relist();
+      refreshCollections();
+    };
+    return () => {
+      otherLibrary.current = null;
+    };
+  }, [forgetLibrary, relist, refreshCollections]);
+
   useEffect(() => {
     const ac = new AbortController();
     let retry: ReturnType<typeof setTimeout> | undefined;
