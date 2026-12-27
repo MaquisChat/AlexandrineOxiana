@@ -206,12 +206,12 @@ const nearestHeld = (claim: Claim | undefined): Claim | undefined => {
 
 /** FR-1188: folders (with this computer's id) whose lock file a step of this process holds for itself (deleting an old copy), and how often. */
 const lockInUse = new Map<string, number>();
-/** FR-1188, package-internal: until the returned call, no handle that closes here takes the folder's lock file away. */
-export async function keepLockFile(root: string, deps: Pick<Deps, "deviceId">): Promise<() => void> {
+/** FR-1188, package-internal: until the returned call, no handle that closes here takes the folder's lock file away. That call says whether no other step holds it. */
+export async function keepLockFile(root: string, deps: Pick<Deps, "deviceId">): Promise<() => boolean> {
   const key = `${deps.deviceId} ${await realpath(root).catch(() => resolve(root))}`;
-  const count = (by: number) => void lockInUse.set(key, (lockInUse.get(key) ?? 0) + by);
+  const count = (by: number) => lockInUse.set(key, (lockInUse.get(key) ?? 0) + by).get(key);
   count(1);
-  return () => count(-1);
+  return () => count(-1) === 0;
 }
 
 /** FR-1188, package-internal: a handle of this process has the folder's lock (a lock file that names us can be a leftover). */

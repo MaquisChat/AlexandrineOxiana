@@ -1618,8 +1618,8 @@ async function acquireOldCopyLock(oldRoot: string, deps: Deps, inUse: () => Erro
     },
     async release() {
       await beat.stop();
-      letGo();
-      if (await openForWriting(oldRoot)) return; // the library there was opened here meanwhile: the lock is its own now
+      // Another step here still has the folder, or the library there was opened here meanwhile: the lock is theirs now.
+      if (!letGo() || (await openForWriting(oldRoot))) return;
       await releaseLock(oldRoot, deps);
     },
   };

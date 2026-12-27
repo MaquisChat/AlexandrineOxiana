@@ -928,6 +928,17 @@ describe("the old copy of a move", () => {
     h.go();
     expect([await o, existsSync(at(p.folder)), holder()]).toEqual([expect.objectContaining({ kept: [] }), false, "none"]);
   });
+  it("two deletions at once: the one that ends first leaves the lock to the other", async () => {
+    const { p, del } = await split();
+    const h = holdAt(inOld(p));
+    const first = del();
+    expect(await Promise.race([h.there.then(() => "there"), first])).toBe("there");
+    await del();
+    expect(holder()).toBe("dev-A");
+    h.go();
+    await first;
+    expect([existsSync(at(p.folder)), holder()]).toEqual([false, "none"]);
+  });
   it("the library that stayed is opened here in the middle: it has the lock when the deletion has ended", async () => {
     const { p, del } = await split();
     const h = holdAt(inOld(p), "after");
