@@ -9,7 +9,8 @@
  * `rememberApprovedFolders`, which Bulk Import calls for `approveOutside.rememberFolders` and audits
  * (without the paths). Only absolute paths are accepted; the store is read into a null-prototype
  * object (a library id such as `__proto__` is just a key), and each read-modify-write runs under an
- * in-process lock and re-reads the file first (R70).
+ * in-process lock and re-reads the file first (R70). After a split the library that stays has a new id: the move copies
+ * the list to it once, as stored, before the switch (`carryApprovedFolders`, FR-1134); both halves keep it.
  *
  * The registry's rule (Task 68 fix round 1, found by its wider search): reading approves nothing it
  * cannot read (an import then asks again) and never writes; a change refuses on a read error other
@@ -81,6 +82,25 @@ export async function approvedFolders(lib: Pick<Library, "id" | "appConfigDir">)
 
 let lock: Promise<unknown> = Promise.resolve();
 
+/** Writes the store (under the lock, after its re-read); a damaged file is kept aside first, with the notice. */
+async function writeStore(appConfigDir: string, store: Store, damaged: boolean): Promise<void> {
+  await fsp.mkdir(appConfigDir, { recursive: true });
+  if (damaged) {
+    // Kept aside (never deleted, never overwritten), and only then a fresh store; never silent.
+    const now = new Date();
+    const stamp = now.toISOString().replace(/\.\d+Z$/u, "").replace(/[-:]/gu, "").replace("T", "-");
+    let name = `${FILE}.corrupt-${stamp}`;
+    for (let n = 1; await fsp.lstat(join(appConfigDir, name)).then(() => true, () => false); n++) name = `${FILE}.corrupt-${stamp}-${n}`;
+    try {
+      await fsp.rename(join(appConfigDir, FILE), join(appConfigDir, name));
+    } catch {
+      throw new ApprovedFoldersUnreadableError();
+    }
+    await raiseDeviceNotice(appConfigDir, "approved-folders-list-set-aside", now);
+  }
+  await writeSmallFileAtomic(join(appConfigDir, FILE), JSON.stringify(store, null, 2), { mode: 0o600 });
+}
+
 /** Adds absolute folders (stored as real paths) to the library's approved folders; returns how many were new. */
 export function rememberApprovedFolders(lib: Pick<Library, "id" | "appConfigDir">, folders: string[]): Promise<number> {
   const next = lock.then(async () => {
@@ -97,22 +117,35 @@ export function rememberApprovedFolders(lib: Pick<Library, "id" | "appConfigDir"
     }
     if (!added) return 0;
     store[lib.id] = list;
-    await fsp.mkdir(lib.appConfigDir, { recursive: true });
-    if (damaged) {
-      // Kept aside (never deleted, never overwritten), and only then a fresh store; never silent.
-      const now = new Date();
-      const stamp = now.toISOString().replace(/\.\d+Z$/u, "").replace(/[-:]/gu, "").replace("T", "-");
-      let name = `${FILE}.corrupt-${stamp}`;
-      for (let n = 1; await fsp.lstat(join(lib.appConfigDir, name)).then(() => true, () => false); n++) name = `${FILE}.corrupt-${stamp}-${n}`;
-      try {
-        await fsp.rename(join(lib.appConfigDir, FILE), join(lib.appConfigDir, name));
-      } catch {
-        throw new ApprovedFoldersUnreadableError();
-      }
-      await raiseDeviceNotice(lib.appConfigDir, "approved-folders-list-set-aside", now);
-    }
-    await writeSmallFileAtomic(join(lib.appConfigDir, FILE), JSON.stringify(store, null, 2), { mode: 0o600 });
+    await writeStore(lib.appConfigDir, store, damaged);
     return added;
+  });
+  lock = next.catch(() => {});
+  return next;
+}
+
+/**
+ * FR-1134: a split gives the library that stays a new id (`to`); the folders approved for the library as a whole
+ * (`from`) are approved for that half too. The stored paths are copied as they are: none is resolved again (a link
+ * changed since would approve another place) and nothing on a drive is asked. `from` keeps its list, so what is
+ * approved for either half afterwards stays with that half. Nothing stored for `from`: nothing is written. Not part of
+ * the package's interface: the move calls it once, before the old place has the new id.
+ */
+export function carryApprovedFolders(appConfigDir: string, from: string, to: string): Promise<void> {
+  const next = lock.then(async () => {
+    if (from === to) return;
+    const { store, damaged } = await readStoreStrict(appConfigDir); // re-read under the lock
+    const list = [...own(store, to)];
+    let added = 0;
+    for (const f of own(store, from)) {
+      if (!list.includes(f) && list.length < MAX_FOLDERS) {
+        list.push(f);
+        added++;
+      }
+    }
+    if (!added) return;
+    store[to] = list;
+    await writeStore(appConfigDir, store, damaged);
   });
   lock = next.catch(() => {});
   return next;

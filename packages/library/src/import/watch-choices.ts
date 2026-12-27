@@ -8,7 +8,8 @@
  * R178 a; watch.ts `readStore`): a missing file means the defaults; a file that cannot be read refuses
  * (WatchedFoldersUnreadableError) and nothing is written on its strength; damaged content (not JSON, the wrong shape,
  * a record this app cannot use) is kept aside as `watched-folder-choices.json.corrupt-<stamp>` with a warning and the
- * device notice `watched-folder-choices-set-aside`, and the defaults apply.
+ * device notice `watched-folder-choices-set-aside`, and the defaults apply. After a split, the records of the projects
+ * that stayed go, whole, to the number their library has now (`carryWatchChoices`, FR-1134).
  *
  * Besides the three choices, each record keeps the engine's count for "Download and import them":
  *   - `confirmation`: grows by one each time the researcher confirms a size (`setWatchChoices` with `confirmedBytes`,
@@ -48,6 +49,8 @@ export interface WatchDownloadCount {
 }
 
 interface Stored extends WatchChoices, WatchDownloadCount {}
+/** What the file's own reading and writing need: where it is, and who hears that it was set aside. */
+type FileDeps = { lib: Pick<WatchSettingsDeps["lib"], "appConfigDir"> } & Pick<WatchSettingsDeps, "onWarning">;
 type Store = Record<string, Record<string, Record<string, Stored>>>;
 
 const RECORD_KEYS = ["confirmation", "confirmedBytes", "fetchedBytes", "notDownloaded", "paused"];
@@ -118,7 +121,7 @@ async function readStore(dir: string): Promise<{ store: Store; damaged: boolean 
 }
 
 /** Keeps the damaged file aside (never deleted or overwritten), warns, raises the notice; when it cannot, nothing may be written over it. */
-async function setAside(deps: WatchSettingsDeps): Promise<void> {
+async function setAside(deps: FileDeps): Promise<void> {
   const dir = deps.lib.appConfigDir;
   const now = new Date();
   const stamp = now.toISOString().replace(/\.\d+Z$/u, "").replace(/[-:]/gu, "").replace("T", "-");
@@ -140,7 +143,7 @@ function inTurn<T>(step: () => Promise<T>): Promise<T> {
   turn = run.catch(() => undefined);
   return run;
 }
-function update<T>(deps: WatchSettingsDeps, fn: (s: Store) => { write: boolean; out: T }): Promise<T> {
+function update<T>(deps: FileDeps, fn: (s: Store) => { write: boolean; out: T }): Promise<T> {
   const dir = deps.lib.appConfigDir;
   return inTurn(async () => {
     const { store, damaged } = await readStore(dir); // read again in this turn
@@ -244,5 +247,48 @@ export async function removeWatchChoices(deps: WatchSettingsDeps, projectId: str
     if (!watches || !Object.hasOwn(watches, watchId)) return { write: false, out: undefined };
     delete watches[watchId];
     return { write: true, out: undefined };
+  });
+}
+
+/**
+ * FR-1134, for `carryWatchSettings` (watch.ts) only: after a split, the records of the projects that stayed are copied,
+ * whole, from the library's number to the number their library has now — the pause, the choice, the agreed size and
+ * the engine's count together and unchanged (never through `setWatchChoices`, which would count a new confirmation).
+ * A watch that already has a record under `to`, or that `chosenThere` names (it has a folder under `to`: the
+ * researcher chose there since), keeps what it has there. `from` keeps its records until `dropCarriedWatchChoices`.
+ * One turn, one write, and none when nothing is copied.
+ */
+export function carryWatchChoices(deps: FileDeps, from: string, to: string, projectIds: string[], chosenThere: (projectId: string, watchId: string) => boolean): Promise<void> {
+  return update(deps, (s) => {
+    let write = false;
+    for (const projectId of new Set(projectIds)) {
+      const watches = own(own(s, from), projectId);
+      if (!watches) continue;
+      for (const watchId of Object.keys(watches)) {
+        if (own(own(own(s, to), projectId), watchId) || chosenThere(projectId, watchId)) continue;
+        const projects = own(s, to) ?? (Object.create(null) as Record<string, Record<string, Stored>>);
+        const there = own(projects, projectId) ?? (Object.create(null) as Record<string, Stored>);
+        there[watchId] = { ...watches[watchId]! };
+        projects[projectId] = there;
+        s[to] = projects;
+        write = true;
+      }
+    }
+    return { write, out: undefined };
+  });
+}
+
+/** FR-1134: the last step of that carry: `from` keeps no record of a project it does not hold any more. */
+export function dropCarriedWatchChoices(deps: FileDeps, from: string, projectIds: string[]): Promise<void> {
+  return update(deps, (s) => {
+    const projects = own(s, from);
+    let write = false;
+    for (const projectId of projectIds) {
+      if (!projects || !Object.hasOwn(projects, projectId)) continue;
+      delete projects[projectId];
+      write = true;
+    }
+    if (write && Object.keys(projects!).length === 0) delete s[from];
+    return { write, out: undefined };
   });
 }

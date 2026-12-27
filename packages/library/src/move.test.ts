@@ -28,6 +28,9 @@ import {
   planMove,
 } from "./move.js";
 import { acquireLock, releaseLock } from "./lock.js";
+import { approvedFolders, rememberApprovedFolders } from "./import/approved-folders.js";
+import { addWatchedFolder, listWatchedFolders, removeWatchedFolder, setWatchFolder } from "./import/watch.js";
+import { getWatchChoices, reserveWatchDownload, setWatchChoices } from "./import/watch-choices.js";
 import "./consent-docs.js"; // its hook of an opening (R117 I5) is registered only when the module is loaded
 import { backupProject, backupSeams, listBackups, pruneBackups, restoreBackup } from "./export/backup.js";
 import { exportBibliography } from "./export/bibliography.js";
@@ -5312,6 +5315,242 @@ describe("FR-1105 (4), FR-1150: after a split, what waits on this computer reach
     expect(await hashes(join(src(), "Projects"))).toEqual(before);
     expect(await kept(other)).toEqual([]);
     expect((await kept(f.id2)).map(([id]) => id)).toEqual([f.stay.C!.id, f.stay.C!.id, f.stay.D!.id, f.stay.D!.id].sort());
+  });
+
+  describe("FR-1134: this computer's watched folders, their choices and the folders approved for imports reach the library that stays", () => {
+    const FOLDERS = "watched-folders.json";
+    const CHOICES = "watched-folder-choices.json";
+    const APPROVED = "approved-import-folders.json";
+    const stored = async <T>(file: string): Promise<Record<string, T>> => JSON.parse(await readFile(join(config(), file), "utf8").catch(() => "{}")) as Record<string, T>;
+    type ByProject<T> = Record<string, Record<string, T>>;
+    /** What the three files hold under a library's number: its projects' folders, its projects' choices, its approved folders. */
+    const under = async (libraryId: string) => ({
+      folders: (await stored<ByProject<string>>(FOLDERS))[libraryId] ?? {},
+      choices: (await stored<ByProject<unknown>>(CHOICES))[libraryId] ?? {},
+      approved: (await stored<string[]>(APPROVED))[libraryId] ?? [],
+    });
+    const bytes = async () => Promise.all([FOLDERS, CHOICES, APPROVED].map((n) => readFile(join(config(), n), "utf8").catch(() => null)));
+    const inbox = async (n: string) => {
+      await mkdir(at(n), { recursive: true });
+      return realpath(at(n));
+    };
+
+    /**
+     * A and B go, C stays (and further projects named in `more`). A has a watched folder; each project that stays has one,
+     * paused, with a download agreed to and partly used; two folders are approved for imports.
+     */
+    async function withFolders(more: string[] = []) {
+      const f = await fixture();
+      const d = { repo: f.repo, lib: f.lib };
+      const stay: Record<string, { id: string; folder: string; watch: string; dir: string }> = {};
+      for (const n of ["C", ...more]) {
+        const p = await addProject(f.repo, n);
+        const dir = await inbox(`Inbox-${n}`);
+        const watch = (await addWatchedFolder(d, p.id, dir)).id;
+        await setWatchChoices(d, p.id, watch, { paused: true, notDownloaded: "download", confirmedBytes: 4096 });
+        expect(await reserveWatchDownload(d, p.id, watch, 1, 1000, false)).toMatchObject({ reserved: true });
+        stay[n] = { ...p, watch, dir };
+      }
+      const dirA = await inbox("Inbox-A");
+      const watchA = (await addWatchedFolder(d, f.a.id, dirA)).id;
+      const approved = [await inbox("Approved-1"), await inbox("Approved-2")];
+      await rememberApprovedFolders(f.lib, approved);
+      return { ...f, stay, c: stay.C!, dirA, watchA, approved, id1: f.lib.id, before: await under(f.lib.id) };
+    }
+    type Kit = Awaited<ReturnType<typeof withFolders>>;
+    const RECORD = { paused: true, notDownloaded: "download", confirmedBytes: 4096, confirmation: 1, fetchedBytes: 1000 };
+
+    /** The library at `root` shows project `n`'s folder, paused, with the count as it was; the number that went away holds nothing of it. */
+    async function assertCarried(f: Kit, root: string, n = "C") {
+      const p = f.stay[n]!;
+      const x = await opened(root);
+      const d = { repo: x.repo, lib: x.lib };
+      expect(await listWatchedFolders(d, p.id), n).toMatchObject([{ id: p.watch, dir: p.dir }]);
+      expect(await getWatchChoices(d, p.id, p.watch), n).toEqual({ paused: true, notDownloaded: "download", confirmedBytes: 4096 });
+      const there = await under(x.lib.id);
+      expect([there.folders[p.id], there.choices[p.id]], n).toEqual([{ [p.watch]: p.dir }, { [p.watch]: RECORD }]);
+      const left = await under(f.id1);
+      expect([left.folders[p.id], left.choices[p.id]], n).toEqual([undefined, undefined]);
+      await x.lib.close();
+      return x.lib.id;
+    }
+    /** The moved library keeps its own project's folder and the approvals, under the number it always had. */
+    async function assertMovedKept(f: Kit) {
+      const n1 = await opened(at("N1"));
+      expect(n1.lib.id).toBe(f.id1);
+      expect(await listWatchedFolders({ repo: n1.repo, lib: n1.lib }, f.a.id)).toMatchObject([{ id: f.watchA, dir: f.dirA }]);
+      expect(await approvedFolders(n1.lib)).toEqual(f.approved);
+      expect((await under(f.id1)).folders).toEqual({ [f.a.id]: { [f.watchA]: f.dirA } });
+      await n1.lib.close();
+    }
+
+    it("a split: the old place, opened again, has the folder, its pause and its count, and the approved folders; the moved library keeps its own; nothing under the old number names a project that stayed", async () => {
+      const f = await withFolders();
+      const done = await take(f, "N1", ["A", "B"]);
+      expect([done.verified, done.warnings]).toEqual([true, []]);
+      const rest = await assertCarried(f, src());
+      expect(rest).not.toBe(f.id1);
+      expect((await under(rest)).approved).toEqual(f.approved);
+      const old = await opened(src());
+      expect(await approvedFolders(old.lib)).toEqual(f.approved);
+      await old.lib.close();
+      await assertMovedKept(f);
+      expect((await under(f.id1)).choices).toEqual({});
+      // No path of this computer went into either library or the move's records.
+      for (const root of [src(), at("N1")]) {
+        for (const rel of await walkFiles(root)) {
+          const text = await readFile(join(root, rel), "latin1");
+          for (const dir of [f.c.dir, f.dirA, ...f.approved]) expect(text.includes(dir), rel).toBe(false);
+        }
+      }
+      // Later openings change nothing.
+      const now = await bytes();
+      await visit(at("N1"));
+      await visit(src());
+      expect(await bytes()).toEqual(now);
+    });
+
+    for (const cut of ["mark-old", "register", "close-source", "audit-split", "audit-move"] as const) {
+      for (const between of [false, true]) {
+        it(`the split cut after "${cut}"${between ? ", the old place opened in between" : ""}, then finished: the same end`, async () => {
+          const f = await withFolders();
+          moveSeams.crashAfter = cut;
+          await expect(take(f, "N1", ["A", "B"])).rejects.toBeInstanceOf(SimulatedMoveCrash);
+          await f.lib.close();
+          // Before the old place has its new number nothing may be carried there; after "audit-split" it has been.
+          const rest = await numberOf(src());
+          expect((await under(rest)).folders).toEqual(cut === "audit-move" ? { [f.c.id]: { [f.c.watch]: f.c.dir } } : {});
+          if (between) await visit(src());
+          expect((await finishMoveAt(at("N1"), mkDeps()))?.verified).toBe(true);
+          expect(await assertCarried(f, src())).toBe(rest);
+          expect((await under(rest)).approved).toEqual(f.approved);
+          await assertMovedKept(f);
+          const now = await bytes();
+          expect(await finishMoveAt(at("N1"), mkDeps())).toBeUndefined();
+          expect(await bytes()).toEqual(now);
+        });
+      }
+    }
+
+    it('cut after "switching-journal" (nothing was switched): the library keeps everything under its number, as before', async () => {
+      const f = await withFolders();
+      moveSeams.crashAfter = "switching-journal";
+      await expect(take(f, "N1", ["A", "B"])).rejects.toBeInstanceOf(SimulatedMoveCrash);
+      await f.lib.close();
+      expect(await numberOf(src())).toBe(f.id1);
+      const { approved: _a, ...kept1 } = await under(f.id1);
+      expect(kept1).toEqual({ folders: f.before.folders, choices: f.before.choices });
+      expect((await under(f.id1)).approved).toEqual(f.approved);
+      const x = await opened(src());
+      expect(await listWatchedFolders({ repo: x.repo, lib: x.lib }, f.c.id)).toMatchObject([{ id: f.c.watch, dir: f.c.dir }]);
+      expect(await getWatchChoices({ repo: x.repo, lib: x.lib }, f.c.id, f.c.watch)).toMatchObject({ paused: true });
+      expect(await approvedFolders(x.lib)).toEqual(f.approved);
+    });
+
+    it("cut, and the researcher sets the watch up anew at the old place before the split is finished: what she chose there stays, the old number's entry goes", async () => {
+      const f = await withFolders();
+      moveSeams.crashAfter = "close-source";
+      await expect(take(f, "N1", ["A", "B"])).rejects.toBeInstanceOf(SimulatedMoveCrash);
+      await f.lib.close();
+      const old = await opened(src());
+      const chosen = await inbox("Chosen-Since");
+      await setWatchFolder({ repo: old.repo, lib: old.lib }, f.c.id, f.c.watch, chosen);
+      await old.lib.close();
+      expect((await finishMoveAt(at("N1"), mkDeps()))?.verified).toBe(true);
+      const there = await under(old.lib.id);
+      expect([there.folders, there.choices]).toEqual([{ [f.c.id]: { [f.c.watch]: chosen } }, {}]);
+      const left = await under(f.id1);
+      expect([left.folders[f.c.id], left.choices]).toEqual([undefined, {}]);
+    });
+
+    it("a folder removed at the old place after the split is not brought back by a later finishing", async () => {
+      const f = await withFolders();
+      moveSeams.crashAfter = "audit-move";
+      await expect(take(f, "N1", ["A", "B"])).rejects.toBeInstanceOf(SimulatedMoveCrash);
+      await f.lib.close();
+      const old = await opened(src());
+      await removeWatchedFolder({ repo: old.repo, lib: old.lib }, f.c.id, f.c.watch);
+      await old.lib.close();
+      expect((await finishMoveAt(at("N1"), mkDeps()))?.verified).toBe(true);
+      expect((await under(old.lib.id)).folders).toEqual({ [f.c.id]: {} });
+      expect((await under(f.id1)).folders[f.c.id]).toBeUndefined();
+    });
+
+    it("a folder approved for the moved library after the cut does not reach the library that stays, and one approved there does not reach the moved one", async () => {
+      const f = await withFolders();
+      moveSeams.crashAfter = "mark-old";
+      await expect(take(f, "N1", ["A", "B"])).rejects.toBeInstanceOf(SimulatedMoveCrash);
+      await f.lib.close();
+      const rest = await numberOf(src());
+      const later = await inbox("Approved-Later");
+      const there = await inbox("Approved-There");
+      await rememberApprovedFolders({ id: f.id1, appConfigDir: config() }, [later]);
+      await rememberApprovedFolders({ id: rest, appConfigDir: config() }, [there]);
+      expect((await finishMoveAt(at("N1"), mkDeps()))?.verified).toBe(true);
+      expect([(await under(rest)).approved, (await under(f.id1)).approved]).toEqual([[...f.approved, there], [...f.approved, later]]);
+    });
+
+    it("two splits, the first finished last: the project that stayed through both has its folder under the present number, the one the second split took under that library's number", async () => {
+      const f = await withFolders(["D"]);
+      moveSeams.crashAfter = "close-source";
+      await expect(take(f, "N1", ["A", "B"])).rejects.toBeInstanceOf(SimulatedMoveCrash);
+      await f.lib.close();
+      const id2 = await numberOf(src());
+      await takeNext("N2", ["C"]);
+      const id3 = await numberOf(src());
+      expect(new Set([f.id1, id2, id3]).size).toBe(3);
+      // The second split had nothing of this computer's to carry yet: all of it still waits under the first number.
+      expect([(await under(id2)).folders, (await under(id3)).folders]).toEqual([{}, {}]);
+      expect((await finishMoveAt(at("N1"), mkDeps()))?.verified).toBe(true);
+      expect(await assertCarried(f, at("N2"), "C")).toBe(id2);
+      expect(await assertCarried(f, src(), "D")).toBe(id3);
+      expect([(await under(id2)).folders, (await under(id3)).folders]).toEqual([{ [f.c.id]: { [f.c.watch]: f.c.dir } }, { [f.stay.D!.id]: { [f.stay.D!.watch]: f.stay.D!.dir } }]);
+      // Both halves of the second split, and the first's new place, keep what was approved for the undivided library.
+      expect([(await under(id2)).approved, (await under(id3)).approved]).toEqual([f.approved, f.approved]);
+      await assertMovedKept(f);
+    });
+
+    for (const file of [CHOICES, FOLDERS, APPROVED]) {
+      it(`${file} cannot be read during the split: the split finishes, the new place opens for writing, and no folder is carried without its choices`, async () => {
+        const f = await withFolders();
+        // A folder in the file's place: every reading fails. What it held is put back afterwards.
+        const kept = await readFile(join(config(), file), "utf8");
+        await rm(join(config(), file));
+        await mkdir(join(config(), file));
+        const done = await take(f, "N1", ["A", "B"]);
+        expect([done.verified, done.warnings]).toEqual([true, []]);
+        expect(await readdir(at("N1"))).not.toContain(".move-journal.json");
+        await rm(join(config(), file), { recursive: true });
+        await writeFile(join(config(), file), kept);
+        const n1 = await opened(at("N1"));
+        await n1.lib.close();
+        const rest = await numberOf(src());
+        const there = await under(rest);
+        if (file === APPROVED) {
+          // The library that stays asks again; the watched folder and its pause are there.
+          expect(there.approved).toEqual([]);
+          await assertCarried(f, src());
+        } else {
+          // Not set up at the old place, as before this repair; never a folder without its pause.
+          expect(there.folders).toEqual({});
+          expect((await under(f.id1)).folders[f.c.id]).toEqual({ [f.c.watch]: f.c.dir });
+          expect(there.approved).toEqual(f.approved);
+          const old = await opened(src());
+          expect((await listWatchedFolders({ repo: old.repo, lib: old.lib }, f.c.id)).map((w) => w.dir)).toEqual([undefined]);
+        }
+      });
+    }
+
+    it("a move of the whole library leaves the three files byte for byte", async () => {
+      const f = await withFolders();
+      const before = await bytes();
+      expect(before.every((b) => b !== null)).toBe(true);
+      expect((await executeMove(f.lib, at("N1"), { deps: mkDeps(), env })).verified).toBe(true);
+      expect(await bytes()).toEqual(before);
+      const n1 = await opened(at("N1"));
+      expect(n1.lib.id).toBe(f.id1);
+      expect(await listWatchedFolders({ repo: n1.repo, lib: n1.lib }, f.c.id)).toMatchObject([{ id: f.c.watch, dir: f.c.dir }]);
+    });
   });
 });
 
