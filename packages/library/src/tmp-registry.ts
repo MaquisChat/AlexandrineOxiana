@@ -33,20 +33,29 @@ export function isStaleWorkDir(name: string): boolean {
  * removed and an empty file takes its place, so that nothing a late writer still writes there (it may make the folders
  * again, `mkdir -p`) lands under the library's folder; its name is held (`heldTemp`). Synchronous on purpose: when
  * `lockProject` has returned, nothing of the folder is left in the clear.
+ *
+ * FR-1014: a file call of another thread of this process may put a file into the folder in the very moment of its removal,
+ * which then fails on a folder that is no longer empty. While the place is still taken it is therefore tried again, a few
+ * times and with no wait: such a call is a single one, and is over by the next try.
  */
 export function holdPlace(path: string): void {
   heldTemp.add(basename(path));
-  try {
-    rmSync(path, { recursive: true, force: true });
-  } catch {
-    // (on Windows a file a writer holds open cannot be removed: see the report of FR-825)
-  }
-  try {
-    writeFileSync(path, "", { flag: "wx", mode: 0o600 });
-  } catch {
-    // already taken (the removal failed): nothing more can be done here
+  for (let tries = 0; tries < HOLD_TRIES; tries++) {
+    try {
+      rmSync(path, { recursive: true, force: true });
+    } catch {
+      // (on Windows a file a writer holds open cannot be removed: see the report of FR-825)
+    }
+    try {
+      writeFileSync(path, "", { flag: "wx", mode: 0o600 });
+      return;
+    } catch (err) {
+      // Another reason than a place still taken (there is no folder above it): nothing more can be done here.
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") return;
+    }
   }
 }
+const HOLD_TRIES = 10;
 
 /**
  * FR-825: the writer a held place waited for has stopped: the empty file is removed (a folder in its place, which only
