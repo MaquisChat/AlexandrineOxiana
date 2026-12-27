@@ -95,6 +95,9 @@ describe("backupsReading (FR-770)", () => {
   });
 });
 
+/** FR-807 (1): the stamp the screen passes is `eventInstant` of @ao/core (this package depends on nothing); its like, for these tests. */
+const UTC = (at: string): string => `${at} UTC`;
+
 describe("certificateReadingText (FR-770, R705): the plain-text reading that is copied", () => {
   it("says what was destroyed and when, the backups sentences with their dates in order, the file as the screen shows it, and the last line", () => {
     const text = certificateReadingText({
@@ -106,13 +109,13 @@ describe("certificateReadingText (FR-770, R705): the plain-text reading that is 
         { verified: true, content: { at: "2026-12-02T10:15:01.000Z", backups: { status: "pending" } } },
         { verified: true, content: { at: "2026-12-04T09:00:00.000Z", backups: { status: "kept-offsite" } } },
       ],
-    });
+    }, UTC);
     expect(text).toBe(
       [
-        "2 files destroyed on 2026-12-02T10:15:00.000Z by Dr. Nadia حداد.",
-        "2026-12-02T10:15:00.000Z — Backups holding them: at least one listed backup that may still hold them is still there.",
-        "2026-12-02T10:15:01.000Z — Backups holding them: at least one listed backup is still to be removed; the app will try again.",
-        "2026-12-04T09:00:00.000Z — Backups holding them: the app cannot tell how they stand. (kept-offsite)",
+        "2 files destroyed on 2026-12-02T10:15:00.000Z UTC by Dr. Nadia حداد.",
+        "2026-12-02T10:15:00.000Z UTC — Backups holding them: at least one listed backup that may still hold them is still there.",
+        "2026-12-02T10:15:01.000Z UTC — Backups holding them: at least one listed backup is still to be removed; the app will try again.",
+        "2026-12-04T09:00:00.000Z UTC — Backups holding them: the app cannot tell how they stand. (kept-offsite)",
         "Saved as Projects/Field/retention/destruction-2026-12-02 1015.json",
         "This certificate matches the project's audit log.",
         "This is a reading of the certificate, not the certificate itself.",
@@ -129,15 +132,15 @@ describe("certificateReadingText (FR-770, R705): the plain-text reading that is 
         verified: false,
         amendments: [],
         problem: "The destruction certificate \"destruction-2026-12-02 1015.json\" is not the file the audit log recorded at the destruction: it was changed afterwards.",
-      }).split("\n"),
+      }, UTC).split("\n"),
     ).toEqual([
-      "1 file destroyed on 2026-12-02T10:15:00.000Z by ana.",
-      "2026-12-02T10:15:00.000Z — Backups holding them: no listed backup held these files.",
+      "1 file destroyed on 2026-12-02T10:15:00.000Z UTC by ana.",
+      "2026-12-02T10:15:00.000Z UTC — Backups holding them: no listed backup held these files.",
       "Saved as Projects/Field/retention/destruction-2026-12-02 1015.json",
       "The destruction certificate \"destruction-2026-12-02 1015.json\" is not the file the audit log recorded at the destruction: it was changed afterwards.",
       "This is a reading of the certificate, not the certificate itself.",
     ]);
-    expect(certificateReadingText({ certificateFile: "Projects/Field/retention/destruction-2026-12-02 1015.json", verified: false, amendments: [] }).split("\n")).toEqual([
+    expect(certificateReadingText({ certificateFile: "Projects/Field/retention/destruction-2026-12-02 1015.json", verified: false, amendments: [] }, UTC).split("\n")).toEqual([
       "Saved as Projects/Field/retention/destruction-2026-12-02 1015.json",
       "This certificate is not confirmed by the project's audit log. It may come from an older version of the app, or the file may have been put in the folder by hand.",
       "This is a reading of the certificate, not the certificate itself.",
@@ -145,10 +148,10 @@ describe("certificateReadingText (FR-770, R705): the plain-text reading that is 
   });
 
   it("the destruction line is the screen's: its parts put together around the researcher's name", () => {
-    expect(destroyedParts({ at: "2026-12-02T10:15:00.000Z", actor: "ana", assets: [{}, {}, {}] })).toEqual({ before: "3 files destroyed on 2026-12-02T10:15:00.000Z by ", actor: "ana", after: "." });
-    expect(destroyedParts({ at: "2026-12-02T10:15:00.000Z", assets: [] })).toBeUndefined();
-    expect(backupsLineText({ at: "2026-12-02T10:15:00.000Z", text: "Backups holding them: the app cannot tell how they stand.", unknownCode: "x" })).toBe(
-      "2026-12-02T10:15:00.000Z — Backups holding them: the app cannot tell how they stand. (x)",
+    expect(destroyedParts({ at: "2026-12-02T10:15:00.000Z", actor: "ana", assets: [{}, {}, {}] }, UTC)).toEqual({ before: "3 files destroyed on 2026-12-02T10:15:00.000Z UTC by ", actor: "ana", after: "." });
+    expect(destroyedParts({ at: "2026-12-02T10:15:00.000Z", assets: [] }, UTC)).toBeUndefined();
+    expect(backupsLineText({ at: "2026-12-02T10:15:00.000Z", text: "Backups holding them: the app cannot tell how they stand.", unknownCode: "x" }, UTC)).toBe(
+      "2026-12-02T10:15:00.000Z UTC — Backups holding them: the app cannot tell how they stand. (x)",
     );
   });
 });
@@ -166,7 +169,7 @@ describe("FR-770 fix round (R706)", () => {
     expect(certificateStanding({ verified: true })).toEqual({ kind: "verified", text: VERIFIED });
     expect(certificateStanding({ verified: false })).toEqual({ kind: "unconfirmed", text: UNCONFIRMED });
     expect(certificateStanding({ verified: false, problem: "The files disagree." })).toEqual({ kind: "problem", text: "The files disagree." });
-    const read = (c: { verified: boolean; problem?: string }) => certificateReadingText({ certificateFile: "P/retention/destruction-2026-12-02 1015.json", amendments: [], ...c }).split("\n");
+    const read = (c: { verified: boolean; problem?: string }) => certificateReadingText({ certificateFile: "P/retention/destruction-2026-12-02 1015.json", amendments: [], ...c }, UTC).split("\n");
     expect(read({ verified: true })).toEqual(["Saved as P/retention/destruction-2026-12-02 1015.json", VERIFIED, CERTIFICATE_READING_TEXT.notTheCertificate]);
     expect(read({ verified: false })).toEqual(["Saved as P/retention/destruction-2026-12-02 1015.json", UNCONFIRMED, CERTIFICATE_READING_TEXT.notTheCertificate]);
     const problem = read({ verified: false, problem: "The files disagree." });
@@ -175,7 +178,7 @@ describe("FR-770 fix round (R706)", () => {
 
   it("R709: before any verification has answered (verified absent, no problem) there is no standing line, on the screen or in the copy", () => {
     expect(certificateStanding({})).toBeUndefined();
-    const lines = certificateReadingText({ certificateFile: "P/retention/x.json", amendments: [] }).split("\n");
+    const lines = certificateReadingText({ certificateFile: "P/retention/x.json", amendments: [] }, UTC).split("\n");
     expect(lines).toEqual(["Saved as P/retention/x.json", CERTIFICATE_READING_TEXT.notTheCertificate]);
     expect(certificateStanding({ problem: "The files disagree." })).toEqual({ kind: "problem", text: "The files disagree." });
   });
@@ -197,7 +200,7 @@ describe("FR-770 fix round (R706)", () => {
       verified: false,
       problem: "An amendment was changed afterwards.",
       amendments: [{ verified: false, content: { at: "2026-12-03T00:00:00.000Z", backups: { status: "deleted" } } }],
-    });
+    }, UTC);
     expect(text).not.toContain("2026-12-03");
     expect(text).not.toContain(backupsStatusText("deleted"));
   });
@@ -214,7 +217,7 @@ describe("FR-770 fix round (R706)", () => {
     expect(lines[2]!.text).toBe(backupsStatusText(""));
     expect(lines[2]!.unknownCode).toBe('{"at":"2026-12-04T00:00:00.000Z","oldCopies":{"status":"deleted"}}'.slice(0, 60) + "…");
     expect(lines[3]!.unknownCode).toBe(`${"x".repeat(60)}…`);
-    expect(backupsLineText(lines[1]!)).toBe("2026-12-03T00:00:00.000Z — Backups holding them: the app cannot tell how they stand. (7)");
+    expect(backupsLineText(lines[1]!, UTC)).toBe("2026-12-03T00:00:00.000Z UTC — Backups holding them: the app cannot tell how they stand. (7)");
   });
 
   it("Minor 6: a certificate that came with a restored project says so, on the screen's line and in the copied reading", () => {
@@ -225,15 +228,69 @@ describe("FR-770 fix round (R706)", () => {
       verified: true,
       inheritedFrom: "0190f0f0-0000-7000-8000-000000000009",
       amendments: [],
-    }).split("\n");
+    }, UTC).split("\n");
     expect(text).toEqual([
-      `1 file destroyed on ${AT} by ana.`,
+      `1 file destroyed on ${AT} UTC by ana.`,
       INHERITED,
-      `${AT} — ${backupsStatusText("none")}`,
+      `${AT} UTC — ${backupsStatusText("none")}`,
       "Saved as P/retention/x.json",
       VERIFIED,
       CERTIFICATE_READING_TEXT.notTheCertificate,
     ]);
     expect(text.join("\n")).not.toContain("0190f0f0-0000-7000-8000-000000000009");
+  });
+});
+
+describe("FR-807 (1), decision 37 (c): a certificate's times are written by the stamp the caller gives", () => {
+  const mark = (at: string): string => `[${at}]`;
+  const certificate = { at: "2026-12-02T10:15:00.000Z", actor: "2026-12-02T10:15:00.000Z", assets: [{}, {}], backups: { status: "pending" } };
+  const entry = {
+    certificateFile: "P/retention/destruction-2026-12-02T10:15:00.000Z.json",
+    certificate,
+    original: certificate,
+    verified: false,
+    problem: "Changed after 2026-12-02T10:15:00.000Z.",
+    inheritedFrom: "0190f0f0-0000-7000-8000-000000000009",
+    amendments: [{ verified: true, content: { at: "2026-12-04T09:00:00.000Z", backups: { status: "2026-12-05T00:00:00.000Z" } } }],
+  };
+
+  it("every time goes through it, and nothing else does: not the actor, the file, the problem or an unknown code, even where they look like a time", () => {
+    const seen: string[] = [];
+    const text = certificateReadingText(entry, (at) => (seen.push(at), mark(at)));
+    expect(text.split("\n")).toEqual([
+      "2 files destroyed on [2026-12-02T10:15:00.000Z] by 2026-12-02T10:15:00.000Z.",
+      "This certificate comes from the project this one was restored from.",
+      `[2026-12-02T10:15:00.000Z] — ${backupsStatusText("pending")}`,
+      `[2026-12-04T09:00:00.000Z] — ${backupsStatusText("")} (2026-12-05T00:00:00.000Z)`,
+      "Saved as P/retention/destruction-2026-12-02T10:15:00.000Z.json",
+      "Changed after 2026-12-02T10:15:00.000Z.",
+      CERTIFICATE_READING_TEXT.notTheCertificate,
+    ]);
+    expect(seen).toEqual(["2026-12-02T10:15:00.000Z", "2026-12-02T10:15:00.000Z", "2026-12-04T09:00:00.000Z"]);
+  });
+
+  it("the word belongs to the part before the researcher's name, right after the time", () => {
+    expect(destroyedParts(certificate, mark)).toEqual({ before: "2 files destroyed on [2026-12-02T10:15:00.000Z] by ", actor: "2026-12-02T10:15:00.000Z", after: "." });
+    expect(destroyedParts({ ...certificate, assets: [{}] }, UTC)!.before).toBe("1 file destroyed on 2026-12-02T10:15:00.000Z UTC by ");
+  });
+
+  it("a backups line with no time calls no stamp and starts with its sentence", () => {
+    const seen: string[] = [];
+    expect(backupsLineText({ text: backupsStatusText("none") }, (at) => (seen.push(at), mark(at)))).toBe(backupsStatusText("none"));
+    expect(backupsLineText({ at: "", text: backupsStatusText("none") }, (at) => (seen.push(at), mark(at)))).toBe(backupsStatusText("none"));
+    expect(seen).toEqual([]);
+    expect(backupsLineText({ at: "2026-12-02T10:15:00.000Z", text: backupsStatusText("none"), unknownCode: "x" }, mark)).toBe(`[2026-12-02T10:15:00.000Z] — ${backupsStatusText("none")} (x)`);
+  });
+
+  it("the stamp is required: each function names it as its second parameter", () => {
+    expect(destroyedParts.length).toBe(2);
+    expect(backupsLineText.length).toBe(2);
+    expect(certificateReadingText.length).toBe(2);
+  });
+
+  it("what the stamp returns is written as returned (a text it leaves alone stays as the file has it)", () => {
+    const asIs = (at: string): string => at;
+    expect(destroyedParts({ at: "last Tuesday", actor: "ana", assets: [{}] }, asIs)!.before).toBe("1 file destroyed on last Tuesday by ");
+    expect(backupsLineText({ at: "last Tuesday", text: backupsStatusText("none") }, asIs)).toBe(`last Tuesday — ${backupsStatusText("none")}`);
   });
 });

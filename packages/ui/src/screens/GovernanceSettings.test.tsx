@@ -575,10 +575,12 @@ describe("Governance settings", () => {
       status: "deleted",
     });
     expect(linesOf(cert)).toEqual([
-      ["2026-11-11T09:30:00.000Z", "2026-11-11T09:30:00.000Z", "2026-11-11T09:30:00.000Z — Backups holding them: at least one listed backup that may still hold them is still there."],
-      ["2026-11-11T09:30:02.000Z", "2026-11-11T09:30:02.000Z", "2026-11-11T09:30:02.000Z — Backups holding them: at least one listed backup is still to be removed; the app will try again."],
-      ["2026-11-12T08:00:00.000Z", "2026-11-12T08:00:00.000Z", "2026-11-12T08:00:00.000Z — Backups holding them: none is left that holds them; the app removed each one that did."],
+      ["2026-11-11T09:30:00.000Z", "2026-11-11T09:30:00.000Z UTC", "2026-11-11T09:30:00.000Z UTC — Backups holding them: at least one listed backup that may still hold them is still there."],
+      ["2026-11-11T09:30:02.000Z", "2026-11-11T09:30:02.000Z UTC", "2026-11-11T09:30:02.000Z UTC — Backups holding them: at least one listed backup is still to be removed; the app will try again."],
+      ["2026-11-12T08:00:00.000Z", "2026-11-12T08:00:00.000Z UTC", "2026-11-12T08:00:00.000Z UTC — Backups holding them: none is left that holds them; the app removed each one that did."],
     ]);
+    // FR-807 (1): the first line, straight after the destruction, says UTC after its time too (the same reading as in the list).
+    expect(cert.textContent).toContain("1 file destroyed on 2026-11-11T09:30:00.000Z UTC by ");
     for (const code of ["unknown-pending", "pending", "deleted"]) expect(cert.textContent).not.toMatch(new RegExp(`(^|[^-\\w])${code}([^-\\w]|$)`));
     // The researcher's name is outside text, shown with UserText; nothing of it is logged.
     expect(within(cert).getByText("Dr. Nadia ‏حداد").getAttribute("dir")).toBe("auto");
@@ -596,15 +598,15 @@ describe("Governance settings", () => {
       const cert = await destroyAndShow({ certificate: certAt(status), original: certAt("pending"), amendments: [amendment(1, "2026-11-13T10:00:00.000Z", status)], status });
       const lines = linesOf(cert);
       expect(lines).toHaveLength(2);
-      expect(lines[0]![2]).toBe("2026-11-11T09:30:00.000Z — Backups holding them: at least one listed backup is still to be removed; the app will try again.");
-      expect(lines[1]![2]).toBe(`2026-11-13T10:00:00.000Z — ${sentence}`);
+      expect(lines[0]![2]).toBe("2026-11-11T09:30:00.000Z UTC — Backups holding them: at least one listed backup is still to be removed; the app will try again.");
+      expect(lines[1]![2]).toBe(`2026-11-13T10:00:00.000Z UTC — ${sentence}`);
     });
   }
 
   it("FR-770 (R704 6): a code this version does not know (a newer build's) is shown as itself beside the existing sentence", async () => {
     const cert = await destroyAndShow({ certificate: certAt("pending"), original: certAt("pending"), amendments: [amendment(1, "2026-11-13T10:00:00.000Z", "kept-offsite")], status: "pending" });
     const lines = linesOf(cert);
-    expect(lines[1]![2]).toBe("2026-11-13T10:00:00.000Z — Backups holding them: the app cannot tell how they stand. (kept-offsite)");
+    expect(lines[1]![2]).toBe("2026-11-13T10:00:00.000Z UTC — Backups holding them: the app cannot tell how they stand. (kept-offsite)");
     const code = within(cert).getByText("kept-offsite");
     expect(code.getAttribute("dir")).toBe("auto");
     expect(code.closest("code")).not.toBeNull();

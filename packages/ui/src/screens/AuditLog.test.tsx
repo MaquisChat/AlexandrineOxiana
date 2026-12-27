@@ -181,8 +181,11 @@ describe("Task 50 (R154 b, d): late entries, attention marks, the library's audi
     render(<AuditLog api={makeApi()} projectId={PID} />);
     const table = await screen.findByRole("table", { name: "Audit events" });
     const cell = within(table).getAllByRole("row")[1]!;
-    expect(cell.textContent).toMatch(/Happened 2026-11-02T08:00:00.000Z/);
-    expect(cell.textContent).toMatch(/recorded late on 2026-11-09T10:00:00.000Z/);
+    // FR-807 (1): each of the two moments is followed by the word, and nothing else about the cell changes.
+    expect(within(cell).getAllByRole("cell")[1]!.textContent).toBe(
+      "Happened 2026-11-02T08:00:00.000Z UTC; recorded late on 2026-11-09T10:00:00.000Z UTC by dev-B — the action was interrupted and may not have finished",
+    );
+    expect(within(cell).getByText("2026-11-02T08:00:00.000Z UTC").getAttribute("dir")).toBe("auto");
     expect(cell.textContent).toMatch(/by dev-B/);
     expect(cell.textContent).toMatch(/may not have finished/);
   });
@@ -216,6 +219,12 @@ describe("Task 50 (R154 b, d): late entries, attention marks, the library's audi
     expect(items).toHaveLength(4);
     expect(items[0]!.textContent).toMatch(/not recorded in the audit log/);
     expect(items[0]!.textContent).toMatch(/library\.relink/);
+    // FR-807 (1): the moment of each mark says UTC, inside the same outside-text element.
+    expect(items[0]!.textContent).toContain("A change (library.relink) on 2026-11-02T08:00:00.000Z UTC was not recorded in the audit log yet; it was interrupted");
+    expect(within(items[0]!).getByText("2026-11-02T08:00:00.000Z UTC").getAttribute("dir")).toBe("auto");
+    expect(items[1]!.textContent).toContain("A file restored on 2026-11-03T08:00:00.000Z UTC could not be made private to you on this disk.");
+    expect(items[2]!.textContent).not.toContain("UTC");
+    expect(items[3]!.textContent).toContain("A change (library.reconnect) on 2026-11-04T08:00:00.000Z UTC is kept on this computer");
     expect(items[1]!.textContent).toMatch(/could not be made private/);
     expect(items[2]!.textContent).toMatch(/An unrecognised item in the attention folder: abc 2\.json/);
     expect(within(items[2]!).getByText("abc 2.json").getAttribute("dir")).toBe("auto");
@@ -299,18 +308,74 @@ describe("Task 50 (R154 b, d): late entries, attention marks, the library's audi
     await user.click(await screen.findByRole("button", { name: "Show the library's audit log" }));
     const table = await screen.findByRole("table", { name: "Library audit events" });
     const rows = within(table).getAllByRole("row").slice(1);
+    // FR-807 (1): the "When" column of the library's table says UTC after each time.
+    expect(rows.map((r) => within(r).getAllByRole("cell")[1]!.textContent)).toEqual(["2026-11-09T10:00:00.000Z UTC", "2026-11-08T10:00:00.000Z UTC", "2026-11-07T10:00:00.000Z UTC"]);
     expect(rows[0]!.textContent).toMatch(/A project named .*evil.* was asked for/);
     expect(rows[0]!.textContent).toMatch(/Denied: Governance requires encryption at rest/);
     expect(rows[0]!.textContent).toMatch(/Further identical refusals that day are not listed/);
     expect(within(rows[0]!).getAllByText((_t, el) => el?.getAttribute("dir") === "auto" && (el.textContent ?? "").includes("evil")).length).toBeGreaterThanOrEqual(1);
     expect(rows[1]!.textContent).toMatch(/A mark was set aside/);
-    expect(rows[1]!.textContent).toMatch(/not recorded in the audit log \(library\.relink, 2026-11-02T08:00:00\.000Z\)/);
+    expect(rows[1]!.textContent).toMatch(/not recorded in the audit log \(library\.relink, 2026-11-02T08:00:00\.000Z UTC\)/);
     expect(rows[1]!.textContent).toMatch(/Reason: Recorded on paper/);
     expect(rows[2]!.textContent).toMatch(/Setting a mark aside was asked for/);
     expect(rows[2]!.textContent).not.toMatch(/A mark was set aside/);
     expect(rows[2]!.textContent).toMatch(/unrecognised item in the attention folder: abc 2\.json/);
     await user.click(screen.getByRole("button", { name: "Verify the library's audit log" }));
     expect((await screen.findByText(/2 events — hash chain intact/)).textContent).toBeTruthy();
+  });
+});
+
+describe("FR-807 (1), decision 37 (c): the audit log says UTC beside its times", () => {
+  it("the When column of the project's table: the stored text, then the word; the other columns as before", async () => {
+    serveAudit(3, 3);
+    render(<AuditLog api={makeApi()} projectId={PID} pageSize={3} />);
+    const table = await screen.findByRole("table", { name: "Audit events" });
+    const rows = within(table).getAllByRole("row").slice(1);
+    expect(rows.map((r) => within(r).getAllByRole("cell")[1]!.textContent)).toEqual(["2026-11-04T10:00:00.000Z UTC", "2026-11-03T10:00:00.000Z UTC", "2026-11-02T10:00:00.000Z UTC"]);
+    expect(rows.map((r) => within(r).getAllByRole("cell")[0]!.textContent)).toEqual(["3", "2", "1"]);
+    expect(within(table).getAllByRole("columnheader").map((h) => h.textContent)).toContain("When");
+    expect(table.textContent!.match(/UTC/g)).toHaveLength(3);
+  });
+
+  it("a time that is not a whole instant ending in Z is shown as written, without the word: both tables, a late entry, a mark, a set-aside", async () => {
+    const odd = ["2026-11-02", "2026-11-02T08:00:00+01:00", "not a time", "2026-11-02T08:00:00.000Z\nUTC"];
+    server.use(
+      http.get(url(`/projects/${PID}/audit`), () =>
+        HttpResponse.json({
+          events: [
+            { ...ev(4), at: "2026-11-09T10:00:00+01:00" },
+            { ...ev(3), at: "2026-11-09", details: { recordedLate: { occurredAt: "not a time" } } },
+            { ...ev(2), at: "2026-11-09T10:00:00.000Z", details: { recordedLate: {} } },
+            { ...ev(1), at: "2026-11-09T10:00:00.000Z", action: "set-aside", decision: { result: "allow" }, details: { op: "attention.set-aside", reason: "r", mark: { kind: "audit-unrecorded", record: { action: "a", occurredAt: 20261102 } } } },
+            { ...ev(0), at: "2026-11-09T10:00:00.000Z", action: "set-aside", decision: { result: "allow" }, details: { op: "attention.set-aside", reason: "r", mark: { kind: "audit-unrecorded", record: { action: "a" } } } },
+          ],
+          total: 5,
+        }),
+      ),
+      http.get(url(`/projects/${PID}/attention`), () => HttpResponse.json({ marks: odd.map((occurredAt, i) => ({ id: `m${i}`, kind: "audit-unrecorded", action: "library.relink", occurredAt, canSetAside: true })) })),
+      http.get(url("/libraries/audit"), () => HttpResponse.json({ events: [{ seq: 1, at: "2026-11-09 10:00", actor: "ana", device: "dev-A", action: "store", decision: { result: "allow" }, details: {} }], total: 1 })),
+    );
+    const user = userEvent.setup();
+    render(<AuditLog api={makeApi()} projectId={PID} pageSize={5} />);
+    const table = await screen.findByRole("table", { name: "Audit events" });
+    const rows = within(table).getAllByRole("row").slice(1);
+    const when = rows.map((r) => within(r).getAllByRole("cell")[1]!.textContent);
+    expect(when[0]).toBe("2026-11-09T10:00:00+01:00");
+    expect(when[1]).toBe("Happened not a time; recorded late on 2026-11-09");
+    expect(when[2]).toBe("Happened ?; recorded late on 2026-11-09T10:00:00.000Z UTC");
+    expect(rows[3]!.textContent).toContain("a change not recorded in the audit log (a, 20261102). Reason: r");
+    expect(rows[4]!.textContent).toContain("a change not recorded in the audit log (a, ?). Reason: r");
+    const items = within(await screen.findByRole("region", { name: "Needs attention" })).getAllByRole("listitem");
+    expect(items).toHaveLength(4);
+    for (const [i, at] of odd.slice(0, 3).entries()) {
+      expect(items[i]!.textContent).toContain(`A change (library.relink) on ${at} was not recorded in the audit log yet.`);
+      expect(items[i]!.textContent).not.toContain("UTC");
+    }
+    // A second line is not made part of an instant: the text is as the file has it (its own "UTC" is the file's).
+    expect(items[3]!.textContent).toContain("on 2026-11-02T08:00:00.000Z\nUTC was not recorded");
+    await user.click(await screen.findByRole("button", { name: "Show the library's audit log" }));
+    const library = await screen.findByRole("table", { name: "Library audit events" });
+    expect(within(within(library).getAllByRole("row")[1]!).getAllByRole("cell")[1]!.textContent).toBe("2026-11-09 10:00");
   });
 });
 
@@ -337,10 +402,10 @@ describe("N3, N8: set-asides in the project's log; stale answers and double clic
     render(<AuditLog api={makeApi()} projectId={PID} />);
     const table = await screen.findByRole("table", { name: "Audit events" });
     const row = within(table).getAllByRole("row")[1]!;
-    expect(row.textContent).toMatch(/2026-11-09T10:00:00.000Z/);
+    expect(within(row).getAllByRole("cell")[1]!.textContent).toBe("2026-11-09T10:00:00.000Z UTC");
     expect(row.textContent).toMatch(/ana/);
     expect(row.textContent).toMatch(/A mark was set aside/);
-    expect(row.textContent).toMatch(/could not be made private \(library\.relink, 2026-11-03T08:00:00\.000Z\)/);
+    expect(row.textContent).toMatch(/could not be made private \(library\.relink, 2026-11-03T08:00:00\.000Z UTC\)/);
     expect(row.textContent).toMatch(/Reason: Recorded on paper/);
   });
 

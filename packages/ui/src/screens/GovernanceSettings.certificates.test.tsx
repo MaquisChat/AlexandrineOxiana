@@ -8,6 +8,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { eventInstant } from "@ao/core/dates";
 import { certificateReadingText } from "@ao/shared";
 import { makeApi, server, url, useMsw } from "../test/msw-governance";
 import { GovernanceSettings } from "./GovernanceSettings";
@@ -123,11 +124,11 @@ describe("the project's destruction certificates (FR-770, R705)", () => {
     expect(first!.getAttribute("aria-labelledby")).toBeTruthy();
     expect(within(first!).getByRole("heading").textContent).toBe("Destruction certificate destruction-2026-12-02 1015.json");
     expect(within(second!).getByRole("heading").textContent).toBe("Destruction certificate destruction-2026-03-01 0800.json");
-    expect(first!.textContent).toContain("1 file destroyed on 2026-12-02T10:15:00.000Z by Dr. Ana Ruiz.");
-    expect(lines(first!)).toEqual([`2026-12-02T10:15:00.000Z — ${PENDING}`, `2026-12-02T10:15:00.000Z — ${DELETED}`]);
+    expect(first!.textContent).toContain("1 file destroyed on 2026-12-02T10:15:00.000Z UTC by Dr. Ana Ruiz.");
+    expect(lines(first!)).toEqual([`2026-12-02T10:15:00.000Z UTC — ${PENDING}`, `2026-12-02T10:15:00.000Z UTC — ${DELETED}`]);
     expect(first!.textContent).toContain(`Saved as ${DIR}/destruction-2026-12-02 1015.json`);
-    expect(second!.textContent).toContain("2 files destroyed on 2026-03-01T08:00:00.000Z by د. نادية حداد.");
-    expect(lines(second!)).toEqual([`2026-03-01T08:00:00.000Z — ${DELETED}`]);
+    expect(second!.textContent).toContain("2 files destroyed on 2026-03-01T08:00:00.000Z UTC by د. نادية حداد.");
+    expect(lines(second!)).toEqual([`2026-03-01T08:00:00.000Z UTC — ${DELETED}`]);
     // Outside text through UserText.
     expect(within(second!).getByText("د. نادية حداد").getAttribute("dir")).toBe("auto");
   });
@@ -251,21 +252,47 @@ describe("the project's destruction certificates (FR-770, R705)", () => {
     expect(writeText).toHaveBeenCalledTimes(1);
     expect(writeText.mock.calls[0]![0]).toBe(
       [
-        "1 file destroyed on 2026-12-02T10:15:00.000Z by Dr. Ana Ruiz.",
-        `2026-12-02T10:15:00.000Z — ${PENDING}`,
-        `2026-12-02T10:15:00.000Z — ${DELETED}`,
+        "1 file destroyed on 2026-12-02T10:15:00.000Z UTC by Dr. Ana Ruiz.",
+        `2026-12-02T10:15:00.000Z UTC — ${PENDING}`,
+        `2026-12-02T10:15:00.000Z UTC — ${DELETED}`,
         `Saved as ${DIR}/destruction-2026-12-02 1015.json`,
         VERIFIED,
         LAST,
       ].join("\n"),
     );
-    expect(writeText.mock.calls[0]![0]).toBe(certificateReadingText(TODAY));
+    expect(writeText.mock.calls[0]![0]).toBe(certificateReadingText(TODAY, eventInstant));
+    expect(writeText.mock.calls[0]![0].split("\n")[0]).toBe("1 file destroyed on 2026-12-02T10:15:00.000Z UTC by Dr. Ana Ruiz.");
     expect(within(items()[1]!).queryByText("The reading was copied.")).toBeNull();
     writeText.mockRejectedValueOnce(new Error("denied"));
     await user.click(copyOlder);
     await within(items()[1]!).findByText("The reading could not be copied. Select it and copy it by hand.");
     expect(writeText.mock.calls[1]![0]).toBe(
-      ["2 files destroyed on 2026-03-01T08:00:00.000Z by د. نادية حداد.", `2026-03-01T08:00:00.000Z — ${DELETED}`, `Saved as ${DIR}/destruction-2026-03-01 0800.json`, UNCONFIRMED, LAST].join("\n"),
+      ["2 files destroyed on 2026-03-01T08:00:00.000Z UTC by د. نادية حداد.", `2026-03-01T08:00:00.000Z UTC — ${DELETED}`, `Saved as ${DIR}/destruction-2026-03-01 0800.json`, UNCONFIRMED, LAST].join("\n"),
+    );
+  });
+
+  it("FR-807 (1): a certificate whose times are not whole instants ending in Z shows and copies them as written, without the word", async () => {
+    const odd = {
+      ...TODAY,
+      original: { ...TODAY_ORIGINAL, at: "2026-12-02 10:15" },
+      certificate: { ...TODAY.certificate, at: "2026-12-02 10:15" },
+      amendments: [{ ...TODAY.amendments[0]!, content: { ...TODAY_AMENDMENT, at: "2026-12-02T11:15:00+01:00" } }],
+    };
+    serve(PID, () => HttpResponse.json({ certificates: [odd] }));
+    render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+    await waitFor(() => expect(items()).toHaveLength(1));
+    const item = items()[0]!;
+    expect(item.textContent).toContain("1 file destroyed on 2026-12-02 10:15 by Dr. Ana Ruiz.");
+    expect(lines(item)).toEqual([`2026-12-02 10:15 — ${PENDING}`, `2026-12-02T11:15:00+01:00 — ${DELETED}`]);
+    expect([...item.querySelectorAll("time")].map((t) => t.getAttribute("datetime"))).toEqual(["2026-12-02 10:15", "2026-12-02T11:15:00+01:00"]);
+    expect(item.textContent).not.toContain("UTC");
+    const user = userEvent.setup();
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    await user.click(within(item).getByRole("button", { name: /Copy the reading/ }));
+    await within(item).findByText("The reading was copied.");
+    expect(writeText.mock.calls[0]![0]).toBe(
+      ["1 file destroyed on 2026-12-02 10:15 by Dr. Ana Ruiz.", `2026-12-02 10:15 — ${PENDING}`, `2026-12-02T11:15:00+01:00 — ${DELETED}`, `Saved as ${DIR}/destruction-2026-12-02 1015.json`, VERIFIED, LAST].join("\n"),
     );
   });
 
@@ -274,13 +301,13 @@ describe("the project's destruction certificates (FR-770, R705)", () => {
     serve(PID, () => HttpResponse.json({ certificates: [newer] }));
     render(<GovernanceSettings api={makeApi()} projectId={PID} />);
     await waitFor(() => expect(items()).toHaveLength(1));
-    expect(lines(items()[0]!)[1]).toBe("2026-12-02T10:15:00.000Z — Backups holding them: the app cannot tell how they stand. (kept-offsite)");
+    expect(lines(items()[0]!)[1]).toBe("2026-12-02T10:15:00.000Z UTC — Backups holding them: the app cannot tell how they stand. (kept-offsite)");
     const user = userEvent.setup();
     const writeText = vi.fn(async (_text: string) => {});
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
     await user.click(within(items()[0]!).getByRole("button", { name: /^Copy the reading/ }));
     await within(items()[0]!).findByText("The reading was copied.");
-    expect(writeText.mock.calls[0]![0].split("\n")[2]).toBe("2026-12-02T10:15:00.000Z — Backups holding them: the app cannot tell how they stand. (kept-offsite)");
+    expect(writeText.mock.calls[0]![0].split("\n")[2]).toBe("2026-12-02T10:15:00.000Z UTC — Backups holding them: the app cannot tell how they stand. (kept-offsite)");
   });
   // ---- R706 (the fix round) ----
 
@@ -393,7 +420,7 @@ describe("the project's destruction certificates (FR-770, R705)", () => {
     serve(PID, () => HttpResponse.json({ certificates: [tampered] }));
     render(<GovernanceSettings api={makeApi()} projectId={PID} />);
     await waitFor(() => expect(items()).toHaveLength(1));
-    expect(lines(items()[0]!)).toEqual([`2026-12-02T10:15:00.000Z — ${PENDING}`]);
+    expect(lines(items()[0]!)).toEqual([`2026-12-02T10:15:00.000Z UTC — ${PENDING}`]);
     expect(items()[0]!.textContent).not.toContain(DELETED);
     expect(within(items()[0]!).getByText(problem)).toBeTruthy();
   });
@@ -608,8 +635,13 @@ describe("the project's destruction certificates (FR-770, R705)", () => {
     expect(path.closest("code")).not.toBeNull();
     const times = item.querySelectorAll("time");
     expect(times).toHaveLength(2);
-    for (const t of times) expect(t.querySelector("[dir=auto]")?.textContent).toBe("2026-12-02T10:15:00.000Z");
-    expect(within(item).getByText("1 file destroyed on 2026-12-02T10:15:00.000Z by", { exact: false }).getAttribute("dir")).toBe("auto");
+    // FR-807 (1): a person reads the time with the word; the machine-read attribute keeps the stored value.
+    for (const t of times) {
+      expect(t.querySelector("[dir=auto]")?.textContent).toBe("2026-12-02T10:15:00.000Z UTC");
+      expect(t.textContent).toBe("2026-12-02T10:15:00.000Z UTC");
+      expect(t.getAttribute("datetime")).toBe("2026-12-02T10:15:00.000Z");
+    }
+    expect(within(item).getByText("1 file destroyed on 2026-12-02T10:15:00.000Z UTC by", { exact: false }).getAttribute("dir")).toBe("auto");
     expect(within(item).getByText(TODAY_ORIGINAL.notice).getAttribute("dir")).toBe("auto");
   });
 

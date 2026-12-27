@@ -170,18 +170,22 @@ export const CERTIFICATE_READING_TEXT = {
 /**
  * What was destroyed and when, as the screen says it ("2 files destroyed on {at} by {actor}."), in parts around the
  * researcher's name (shown apart, as outside text). Undefined when the certificate does not give its time, its actor
- * and its list of files.
+ * and its list of files. `stamp` writes the time as a person reads it (FR-807 (1): `eventInstant` of @ao/core, which
+ * says "UTC" after it; this package depends on nothing, so the caller gives it, and must).
  */
-export function destroyedParts(certificate: unknown): { before: string; actor: string; after: string } | undefined {
+export function destroyedParts(certificate: unknown, stamp: (at: string) => string): { before: string; actor: string; after: string } | undefined {
   const c = objectOf(certificate);
   if (typeof c.at !== "string" || typeof c.actor !== "string" || !Array.isArray(c.assets)) return undefined;
   const n = c.assets.length;
-  return { before: `${n === 1 ? "1 file destroyed" : `${n} files destroyed`} on ${c.at} by `, actor: c.actor, after: "." };
+  return { before: `${n === 1 ? "1 file destroyed" : `${n} files destroyed`} on ${stamp(c.at)} by `, actor: c.actor, after: "." };
 }
 
-/** One line of `backupsReading` as plain text: "{at} — {sentence}", and " ({code})" for a code this version does not know. */
-export function backupsLineText(line: BackupsReadingLine): string {
-  return `${line.at ? `${line.at} — ` : ""}${line.text}${line.unknownCode ? ` (${line.unknownCode})` : ""}`;
+/**
+ * One line of `backupsReading` as plain text: "{at} — {sentence}", and " ({code})" for a code this version does not
+ * know. `stamp` writes the time, as for `destroyedParts`.
+ */
+export function backupsLineText(line: BackupsReadingLine, stamp: (at: string) => string): string {
+  return `${line.at ? `${stamp(line.at)} — ` : ""}${line.text}${line.unknownCode ? ` (${line.unknownCode})` : ""}`;
 }
 
 /** One certificate as the list of the project's certificates gives it (`GET …/retention/certificates`), or as a destruction answers. */
@@ -219,13 +223,14 @@ export function certificateStanding(c: Pick<CertificateForReading, "verified" | 
  * FR-770 (R705 b, R706): the plain-text reading of a certificate that "Copy the reading" copies: what was destroyed and
  * when; that it came with a restored project, when it did; the backups sentences with their dates, in order; the file as
  * the screen shows it; its standing (certificateStanding), when a verification has answered; and, last, that this is a reading and not the certificate.
+ * `stamp` writes each time, as on the screen (FR-807 (1)).
  */
-export function certificateReadingText(c: CertificateForReading): string {
-  const d = destroyedParts(c.certificate ?? c.original);
+export function certificateReadingText(c: CertificateForReading, stamp: (at: string) => string): string {
+  const d = destroyedParts(c.certificate ?? c.original, stamp);
   return [
     ...(d ? [`${d.before}${d.actor}${d.after}`] : []),
     ...(c.inheritedFrom ? [CERTIFICATE_READING_TEXT.inherited] : []),
-    ...backupsReading(c.original ?? c.certificate, c.amendments).map(backupsLineText),
+    ...backupsReading(c.original ?? c.certificate, c.amendments).map((line) => backupsLineText(line, stamp)),
     `${CERTIFICATE_READING_TEXT.savedAs} ${c.certificateFile}`,
     ...(certificateStanding(c) ? [certificateStanding(c)!.text] : []),
     CERTIFICATE_READING_TEXT.notTheCertificate,

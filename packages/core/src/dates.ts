@@ -7,6 +7,8 @@
  * with the word "UTC" (`eventStamp`, `eventDay`). So a date that carries "UTC" is UTC; a date without it is the
  * project's day (its time zone, else the computer's: R160 as amended, `dateRuleZone`). The one exception is a source
  * folder's date (`eventDayForFolderName`): the bare UTC day, as the folder name's own form has no room for the word.
+ * Where a screen shows a stored instant whole (the audit log, a destruction certificate), the text stays as stored and
+ * the word follows it (`eventInstant`, FR-807 (1)).
  */
 import { dateRuleZone } from "./model/project.js";
 
@@ -46,6 +48,23 @@ export function eventStamp(at: Date | string): string {
 export function eventDay(at: Date | string): string {
   const [day, , ...word] = eventStamp(at).split(" ");
   return [day, ...word].join(" ");
+}
+
+/** A whole ISO instant in UTC, as the app stores one: to the second, up to nine digits after it, and "Z". */
+const STORED_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/;
+
+/**
+ * A stored instant shown whole (the audit log, a destruction certificate): the text as it is, then the word,
+ * `2026-12-03T08:43:12.123Z UTC`. Nothing is rewritten, so two events of one minute stay told apart by their seconds.
+ * Some of these texts come from files a person could have altered, so a text is called UTC only when it is one: a
+ * whole instant ending in "Z" that names a real day and time. Anything else is returned as written. Never throws.
+ */
+export function eventInstant(at: string): string {
+  if (typeof at !== "string" || !STORED_INSTANT.test(at)) return at;
+  const ms = Date.parse(at);
+  // A day or an hour the calendar does not have (30 February, hour 24) can still parse, as another moment: not called UTC.
+  if (Number.isNaN(ms) || new Date(ms).toISOString().slice(0, 19) !== at.slice(0, 19)) return at;
+  return `${at} UTC`;
 }
 
 /** The bare UTC day, `YYYY-MM-DD`, used only for a source folder's date when no issued date is known. */

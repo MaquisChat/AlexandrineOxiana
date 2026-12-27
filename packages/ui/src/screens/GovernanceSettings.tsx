@@ -19,7 +19,7 @@
  * is read for it (R686: a box drawn without its value could show a wrong one); unlocked, it appears and reads as usual.
  */
 import { captureBasis } from "@ao/core/blank";
-import { dateRuleZone, dayIn } from "@ao/core/dates";
+import { dateRuleZone, dayIn, eventInstant } from "@ao/core/dates";
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { isAlias, isMap, isScalar, isSeq, type Document } from "yaml";
@@ -2080,14 +2080,14 @@ function CertificateReading({ entry, focus, checking }: { entry: CertificateEntr
     if (focus) heading.current?.focus();
   }, [focus]);
   const c = entry.certificate ?? entry.original;
-  const destroyed = destroyedParts(c);
+  const destroyed = destroyedParts(c, eventInstant);
   const notice = c?.notice;
   const standing = certificateStanding(entry);
   const copy = async () => {
     let said = CERTIFICATE_READING_TEXT.copied;
     try {
       if (!navigator.clipboard?.writeText) throw new Error("no clipboard");
-      await navigator.clipboard.writeText(certificateReadingText(entry));
+      await navigator.clipboard.writeText(certificateReadingText(entry, eventInstant));
     } catch {
       said = CERTIFICATE_READING_TEXT.copyFailed;
     }
@@ -2113,7 +2113,7 @@ function CertificateReading({ entry, focus, checking }: { entry: CertificateEntr
             {line.at ? (
               <>
                 <time dateTime={line.at}>
-                  <UserText>{line.at}</UserText>
+                  <UserText>{eventInstant(line.at)}</UserText>
                 </time>{" "}
                 —{" "}
               </>
