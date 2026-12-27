@@ -475,7 +475,7 @@ async function rebuildOnce(
     try {
       settle();
       await opts.afterSwap?.();
-      result.errors.push(...(await reloadUnlocked(handle, root, keyRing, opts.reloadProject)));
+      result.errors.push(...(await reloadUnlocked(handle, root, keyRing, hold, opts.reloadProject)));
     } finally {
       loaded();
     }
@@ -516,7 +516,7 @@ async function rebuildOnce(
       }
       if (handle.isOpen) {
         // the new connection has no in-memory content; errors ride along on the thrown error
-        const reloadErrors = await reloadUnlocked(handle, root, keyRing, opts.reloadProject);
+        const reloadErrors = await reloadUnlocked(handle, root, keyRing, hold, opts.reloadProject);
         if (err !== null && typeof err === "object") (err as { reloadErrors?: unknown }).reloadErrors = reloadErrors;
       }
     }
@@ -543,6 +543,7 @@ async function reloadUnlocked(
   handle: IndexHandle,
   root: string,
   keyRing: KeyRing,
+  hold: Hold,
   reload: typeof indexUnlockedProject = indexUnlockedProject,
 ): Promise<Array<{ folder: string; message: string }>> {
   const errors: Array<{ folder: string; message: string }> = [];
@@ -556,7 +557,7 @@ async function reloadUnlocked(
     const d = e.data;
     if (!d || !d.project.encryption.enabled || !projectKey(d, keyRing)) continue;
     try {
-      errors.push(...(await reload(handle.db, root, keyRing, d.project.id)).errors);
+      errors.push(...(await reload(handle.db, root, keyRing, d.project.id, hold)).errors);
     } catch (err) {
       errors.push({ folder: e.rel, message: err instanceof Error ? err.message : String(err) });
     }

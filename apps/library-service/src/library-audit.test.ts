@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { acquireLock, deviceDeps, restoreBackup, type Deps } from "@ao/library";
+import { MoveNotAllowedError, acquireLock, deviceDeps, restoreBackup, type Deps } from "@ao/library";
 import { toApiError } from "./errors.js";
 import { createService, type LibraryService } from "./server.js";
 
@@ -225,6 +225,11 @@ describe("N1 (R154 e): nothing is written into a library another device holds, o
     const outbox = await readdir(join(tmp, "config", "attention-outbox"));
     expect(outbox).toHaveLength(1);
   }, 60_000);
+
+  it("FR-1188: an old copy opened elsewhere in the middle of its deletion is not said to be a move refused, nor that nothing was changed", () => {
+    const e = toApiError(new MoveNotAllowedError("old-copy-taken", "The old copy is open on a device; close it there first"));
+    expect([e.status, e.code, e.message, e.reason]).toEqual([409, "CONFLICT", "Something changed in the meantime.", undefined]);
+  });
 });
 
 describe("a refused restore (Task 50b): recorded where the audit screen reads, and answered in plain words", () => {

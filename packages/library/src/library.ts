@@ -761,6 +761,14 @@ export async function holdsLibrary(lib: Library): Promise<boolean> {
 export async function holdLibrary(lib: Pick<Library, "mode" | "readOnlyReason">): Promise<void> {
   if (!(await holdsLibrary(lib as Library))) throw new ReadOnlyLibraryError(lib.readOnlyReason);
 }
+/**
+ * `holdsLibrary` for a step that others wait on, which must not end half done (FR-1188): a drive that gives no answer is
+ * asked again until it does. False only once the lock is lost or the library is closed.
+ */
+export async function holdsLibraryOnceAnswered(lib: Library): Promise<boolean> {
+  while (!(await holdsLibrary(lib))) if (isClosed(lib) || lockLost(lib) || lib.mode !== "read-write") return false;
+  return true;
+}
 /** FR-1151, package-internal: a change or an opening was left unfinished for want of an answer: the handle turns read-only. */
 export function giveUpLock(lib: Library): void {
   controls.get(lib)?.giveUp?.();

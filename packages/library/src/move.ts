@@ -24,9 +24,9 @@ import { MOVE_FOLDER_STALE_COPY_TEXT, MOVE_FOLDER_UNFINISHED_TEXT } from "@ao/sh
 import { scrubPaths } from "./app-settings.js";
 import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
-import { beforePlace, copyFileAtomic, writeFileAtomic } from "./fs/atomic.js";
+import { beforePlace, copyFileAtomic, isTempNameOf, removeTempFilesOf, writeFileAtomic } from "./fs/atomic.js";
 import { checkpointTruncate, INDEX_FILE, type IndexHandle } from "./index/db.js";
-import { FINDER_FILES, MOVED_MARKER, MOVE_JOURNAL, entriesBesidesFinderFiles, holdLibrary, holdsLibrary, isClosed, lockLost, lockSure, movedAwayKey, openLibraryInternal, projectIdIn, projectMovedAway, type Library, type LibraryJson } from "./library.js";
+import { FINDER_FILES, MOVED_MARKER, MOVE_JOURNAL, entriesBesidesFinderFiles, holdLibrary, holdsLibrary, holdsLibraryOnceAnswered, isClosed, lockLost, lockSure, movedAwayKey, openLibraryInternal, projectIdIn, projectMovedAway, type Library, type LibraryJson } from "./library.js";
 import { classifyLocation, type Location, type LocationEnv } from "./location.js";
 import { acquireLock, lockStamp, peekLock, readLock, releaseLock, startHeartbeat } from "./lock.js";
 import {
@@ -82,6 +82,8 @@ export type MoveRefusal =
   | "unreadable-project"
   | "name-collision"
   | "old-copy-in-use"
+  /** deleteOldCopy: another computer opened the old copy while it was being deleted; what is left stays (FR-1188). */
+  | "old-copy-taken"
   /** finishMoveAt: the library's new place is open on another computer. */
   | "in-use"
   /** deleteOldCopy: the move of this old copy has not finished (its journal is still at the new place, R583 M2). */
@@ -90,7 +92,7 @@ export type MoveRefusal =
   | "newer-format"
   | "nothing-to-complete";
 
-/** The move may not start (or the old copy may not be deleted now); nothing was changed. */
+/** The move may not start (or the old copy may not be deleted now); nothing was changed ("old-copy-taken" aside). */
 export class MoveNotAllowedError extends Error {
   override name = "MoveNotAllowedError";
   constructor(
@@ -1512,6 +1514,8 @@ export async function oldCopyMarkedFor(destRoot: string, oldRoot: string, deps: 
 interface OldCopyLock {
   /** Awaited directly before each write into the old copy: throws unless the lock is surely ours still (asleep since, it is asked again). */
   held(): Promise<void>;
+  /** The same for work that must not end half done: no answer is asked again until there is one. False: the lock is lost. */
+  heldOnceAnswered(): Promise<boolean>;
   release(): Promise<void>;
 }
 
@@ -1544,6 +1548,10 @@ async function acquireOldCopyLock(oldRoot: string, deps: Deps, inUse: () => Erro
       await beat.confirm();
       if (lost) throw inUse();
       if (!beat.sure()) throw new MoveFinishRefusedError("old-copy-unreachable", "The old copy gives no answer about its lock", { oldRoot });
+    },
+    async heldOnceAnswered() {
+      while (!lost && !beat.sure()) await beat.confirm();
+      return !lost;
     },
     async release() {
       await beat.stop();
@@ -1915,10 +1923,13 @@ export async function deleteOldCopy(
   let deps: Deps;
   let tz = opts.tz;
   let actor = opts.actor;
+  /** The token taken out while the deletion runs; put back when it is stopped part-way, so that it can be asked again. */
+  let used: (() => void) | undefined;
   if (typeof auth === "string") {
     const t = tokens.get(auth);
     if (!t) throw new InvalidConfirmTokenError("unknown");
     deps = t.deps;
+    used = () => void tokens.set(auth, t);
     tz ??= t.tz;
     actor ??= t.actor;
     rec = await getPendingOldCopy(deps, t.pendingId);
@@ -1958,11 +1969,12 @@ export async function deleteOldCopy(
   const openHere = opts.remainingRepo && resolve(repoLibrary(opts.remainingRepo).root) === root ? repoLibrary(opts.remainingRepo) : undefined;
   /**
    * FR-1188: awaited directly before each step that changes the old folder. Asleep since the last one, another computer may
-   * have opened the library that stayed there: then the deletion ends here, as one that fails part-way does.
+   * have opened the library that stayed there: then the deletion ends here. A drive that gives no answer is waited for, as
+   * the deletion of a file on it would wait.
    */
   const stillHeld = async () => {
-    if (own) return own.held();
-    if (openHere ? !(await holdsLibrary(openHere)) : !(await lockOfThisProcess(root, deps))) throw inUse();
+    const held = own ? own.heldOnceAnswered() : openHere ? holdsLibraryOnceAnswered(openHere) : lockOfThisProcess(root, deps);
+    if (!(await held)) throw new MoveNotAllowedError("old-copy-taken", inUse().message);
   };
   if (typeof auth === "string") tokens.delete(auth);
 
@@ -2001,7 +2013,8 @@ export async function deleteOldCopy(
     // Folders moved away by an earlier move were deliberately not part of this one: left untouched, reported apart.
     const movedAway = rec.split ? [] : (rec.movedAway ?? []);
     const scan = await scanOldCopy(root, rec.split ? rec.movedFolders : [""], movedAway);
-    const unverified = [...scan.files.filter((rel) => !ignorable.has(rel) && !(rel in hashes.files)), ...scan.unreadable].sort();
+    // Nor are the lock's own temporary files (the heartbeat may be writing one now); one left by a crash goes at the end.
+    const unverified = [...scan.files.filter((rel) => !ignorable.has(rel) && !isTempNameOf(rel, ".lock") && !(rel in hashes.files)), ...scan.unreadable].sort();
     movedAwayKept = scan.movedAwayPresent;
     leftovers = unverified.slice(0, 50);
     if (scan.unreadable.length > 0) {
@@ -2091,9 +2104,13 @@ export async function deleteOldCopy(
       if (unmatched === 1) warnings.push("1 backup in the old library's Backups folder could not be matched to a project and was left where it is.");
       else if (unmatched > 1) warnings.push(`${unmatched} backups in the old library's Backups folder could not be matched to a project and were left where they are.`);
     }
+  } catch (err) {
+    if (err instanceof MoveNotAllowedError) used?.();
+    throw err;
   } finally {
     await own?.release().catch(() => {});
   }
+  if (!rec.split && kept.length === 0 && leftovers.length === 0) await removeTempFilesOf(join(root, ".lock")).catch(() => {});
   if (!rec.split) rootRemoved = await fsp.rmdir(root).then(() => true, () => false);
   // R772 M1 (a): the library that stayed, when it is open here, forgets the moved backups just removed and the moved
   // projects' notes, through its own writer (never written from here). Not open here (the usual case: the service holds

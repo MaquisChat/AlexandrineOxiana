@@ -42,8 +42,11 @@ export interface IndexSink {
    * manifest-level fields (R30). Optional; absent means nothing to drop.
    */
   purgeProject?(projectId: string): void;
-  /** Called after an encrypted project was unlocked so its content can be indexed again. Optional. */
-  projectUnlocked?(projectId: string): void | Promise<void>;
+  /**
+   * Called after an encrypted project was unlocked so its content can be indexed again; in a read-only library too. `hold`
+   * (FR-1188) is awaited directly before anything is written into the library: it throws without the lock. Optional.
+   */
+  projectUnlocked?(projectId: string, hold: () => Promise<void>): void | Promise<void>;
   /**
    * Empties the index's write-ahead log into its file (`wal_checkpoint(TRUNCATE)`), so that what was just removed from
    * the index is in no byte of its files (FR-833, R868 1): a busy log is tried again (three tries, 200 ms apart); if it

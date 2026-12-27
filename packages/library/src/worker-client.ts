@@ -55,7 +55,7 @@ import {
 import { NotFoundError, PolicyDeniedError, ProjectLockedError } from "./repo/errors.js";
 import { activeTemp, heldTemp, holdPlace, isStaleWorkDir, releasePlace } from "./tmp-registry.js";
 import { holdRemoveAndOwn } from "./lock-overwrites.js";
-import { closingSignal, holdLibrary, isClosed, onClose, type Library } from "./library.js";
+import { closingSignal, holdLibrary, holdsLibraryOnceAnswered, isClosed, onClose, type Library } from "./library.js";
 import { beingDestroyed, enterJob, removeStaleEntry, setAsideAndHold, type JobHandle } from "./destroy-jobs.js";
 import { shredPath } from "./fs/shred.js";
 import { encryptBytes, makeInside } from "./repo/io.js";
@@ -1028,6 +1028,8 @@ export class WorkerClient {
             throw err;
           }
         }
+        // FR-1188: its outcome is stored: no answer about the lock for a moment must not record the job as failed.
+        await holdsLibraryOnceAnswered(repoLibrary(this.repo));
         await this.transition(id, "done", undefined, false, false);
         return result;
       });

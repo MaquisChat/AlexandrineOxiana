@@ -139,7 +139,7 @@ it.each([
   ["indexProject", () => sink.indexProject(project)],
   ["indexLockedProject", () => sink.indexLockedProject!(project, [])],
   ["indexReviewItem", () => sink.indexReviewItem!(row())],
-  ["projectUnlocked", () => sink.projectUnlocked!(project.id)],
+  ["projectUnlocked", () => sink.projectUnlocked!(project.id, async () => {})],
 ] as const)("%s makes a single CLI pass dirty", async (_name, write) => {
   const result = await pass({ beforeRename: async () => { await write(); } });
   expect(result.dirty).toBe(true);
@@ -426,7 +426,7 @@ it.each(["close", "destruction"] as const)("a held unlock lease lets %s discard 
     await lease.held;
     return load(db);
   }));
-  const load = sink.projectUnlocked!(project.id);
+  const load = sink.projectUnlocked!(project.id, async () => {});
   const controller = new AbortController();
   const rebuilding = pass({ signal: controller.signal }).catch((err: unknown) => err);
   await Promise.race([atDrain.held, rebuilding]);

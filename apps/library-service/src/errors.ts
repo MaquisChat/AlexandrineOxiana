@@ -230,6 +230,8 @@ export function toApiError(err: unknown): ApiError {
   if (err instanceof MoveNotAllowedError) {
     // Changes still being written are a passing conflict, not a rule (R106).
     if (err.code === "pending-writes") return new ApiError(409, "CONFLICT", "Some changes are still being written. Try the move again in a moment.");
+    // FR-1188: another computer opened the old copy while it was being deleted: part of it is gone, so not a refusal.
+    if (err.code === "old-copy-taken") return new ApiError(409, "CONFLICT", "Something changed in the meantime.");
     if (err.code === "move-unfinished") return new ApiError(409, "CONFLICT", err.message);
     return new ApiError(403, "POLICY_DENIED", "The library cannot be moved there.", err.message);
   }

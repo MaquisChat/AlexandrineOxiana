@@ -25,6 +25,7 @@ import {
   wrapKey,
   type WrappedKey,
 } from "../crypto/keys.js";
+import { holdLibrary } from "../library.js";
 import { AuditStore } from "./audit-store.js";
 import { appendLibraryRefusal } from "./library-audit.js";
 import { appendChanges } from "./changelog-store.js";
@@ -332,7 +333,7 @@ async function finishUnlock(
   // Overtaken by a lock: no reload (a reload a lock cuts short ends as a locked project's, R404), and locked.
   if (overtaken()) throw new ProjectLockedError(projectId);
   try {
-    await core.index.projectUnlocked?.(projectId);
+    await core.index.projectUnlocked?.(projectId, () => holdLibrary(core.library));
   } catch (error) {
     core.indexErrors.push({ op: "project.unlock", error });
   }

@@ -38,7 +38,7 @@ export const w: {
 } = { kit: undefined as never, libs: [], ticks: new Map(), lost: [], mono: undefined, before: undefined, after: undefined, afterRename: undefined, beforeFsync: undefined };
 
 const real = { ...fspDefault } as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
-for (const name of ["open", "rename", "readFile", "truncate", "stat", "lstat", "unlink", "rm"]) {
+for (const name of ["open", "rename", "readFile", "truncate", "stat", "lstat", "link", "unlink", "rm"]) {
   (fspDefault as unknown as Record<string, unknown>)[name] = async (...a: unknown[]) => {
     const call = { name, path: String(name === "rename" ? a[1] : a[0]) };
     const held = w.before?.(call);

@@ -273,7 +273,7 @@ it("an unlock reload cannot use a key still admitted to a running change", async
   const { p } = await post(true);
   kit.ring.markLocking(p.encryption.keyId!, () => true);
   sink.purgeProject!(p.id);
-  const result = await indexUnlockedProject(handle.db, kit.lib.root, kit.ring, p.id);
+  const result = await indexUnlockedProject(handle.db, kit.lib.root, kit.ring, p.id, async () => {});
   expect(hits("Oldword")).toEqual([]);
   expect(result).toEqual({ indexed: 0, errors: [] });
 });

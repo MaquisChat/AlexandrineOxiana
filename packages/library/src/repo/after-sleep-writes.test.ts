@@ -1,26 +1,30 @@
 /** FR-1188: the writes into the library that a change's own checks do not cover: each asks for the lock directly before it. */
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Project } from "@ao/core";
 import { addCustomStyle, bundleAvailable } from "../citation/custom-styles.js";
 import { KeyRing } from "../crypto/keys.js";
-import { MOVED_AWAY_RECORD, backupProject, backupSeams, forgetRecordedMovedAwayBackups, listBackups, recordMovedAwayBackups } from "../export/backup.js";
+import { MOVED_AWAY_RECORD, backupProject, backupSeams, forgetRecordedMovedAwayBackups, listBackups, recordMovedAwayBackups, setRetentionRetry } from "../export/backup.js";
 import { addSource, makeKit } from "../export/test-kit.js";
 import { tempPathFor } from "../fs/atomic.js";
-import { openIndex } from "../index/db.js";
+import { IndexHandle, openIndex } from "../index/db.js";
+import { rebuildIndex } from "../index/rebuild.js";
+import { createIndexSink } from "../index/sink.js";
 import { appendJobRecords, claimJobRecord, compactJobJournal, markLegacyJobs, upgradeLegacyJobs, type JobRecord } from "../job-journal.js";
-import { createRun } from "../lists/run-journal.js";
-import { setTranscriptionListState } from "../lists/transcription-list.js";
+import { createRun, discardRun, recordRunItem, requeueFailedItems, setRunItems, setRunState, setRunTitle } from "../lists/run-journal.js";
+import { addToTranscriptionList, markTranscriptionEntry, readTranscriptionList, setTranscriptionListState, stopTranscriptionList } from "../lists/transcription-list.js";
 import { MOVE_JOURNAL, holdLibrary, holdsLibrary } from "../library.js";
 import { deleteOldCopy, executeMove, finishMoveAt, moveSeams } from "../move.js";
+import { reconnect } from "../reconnect.js";
 import { destroyRaw, recordOldCopyDeleted, resumeDestruction } from "../retention.js";
-import { WorkerClient } from "../worker-client.js";
+import { WorkerClient, cancelPendingJob } from "../worker-client.js";
 import { stubWorker } from "../worker-testing.js";
-import { markForSetAside, readOutbox, removeAttention, settleAttention, writeAttention, type AttentionRecord } from "./attention.js";
-import { removeProjectAttention, writeProjectAttention } from "./repo.js";
+import { attentionSeams, markForSetAside, moveOutboxIntoProject, readOutbox, removeAttention, settleAttention, writeAttention, writeOutbox, type AttentionRecord } from "./attention.js";
+import { recordOrMark, removeProjectAttention, writeProjectAttention } from "./repo.js";
+import { openTestRepo, seams } from "./testing.js";
 import type { RepoCore } from "./state.js";
-import { OPEN_GOV, REFUSED, SOON, at, cleanUp, computer, deps, gate, holdAt, holder, lockOfB, makeProject, root, said, silent, sleep10, start, text, w, type Call } from "./sleep-test-kit.js";
+import { FAST, OPEN_GOV, PASS, REFUSED, SOON, at, cleanUp, computer, deps, gate, holdAt, holder, lockFile, lockOfB, makeProject, openLib, root, said, silent, sleep10, soon, start, text, w, type Call } from "./sleep-test-kit.js";
 
 const env = { homeDir: "/nowhere", platform: "linux", mounts: [{ path: "/", removable: false, network: false }] } as never;
 const coreOf = (r: unknown) => (r as { core: RepoCore }).core;
@@ -70,7 +74,8 @@ const UNTOUCHED = { answer: REFUSED, same: true };
 
 afterEach(async () => {
   for (const c of closers.splice(0)) await c();
-  backupSeams.crashAt = backupSeams.beforeCommit = moveSeams.fail = undefined;
+  backupSeams.crashAt = backupSeams.beforeCommit = backupSeams.stateWrite = moveSeams.fail = undefined;
+  attentionSeams.failRestrict = seams.failAuditAppendFor = undefined;
   await cleanUp();
 });
 
@@ -159,6 +164,43 @@ describe("the backups' own files", () => {
     writeFileSync(at(LIST), "not a list");
     const r = await asleepIn("Backups", (e) => e.name === "open" && e.path.includes("backups-manifest.json.tmp-"), () => listBackups(A.repo, p.id));
     expect(r).toEqual({ answer: "saved", same: true }); // a reading: its answer stands
+  });
+  const RETRY = { firstFailedAt: "2026-11-10T09:00:00.000Z", lastRecordedAt: "2026-11-10T09:00:00.000Z", attemptsSinceRecord: 1 };
+  it("the notes, gone when the last one goes: the other's file is not taken away, nor a folder made for a first one", async () => {
+    await start();
+    const A = await computer("A");
+    await setRetentionRetry(A.repo, "a", RETRY);
+    backupSeams.stateWrite = async () => {
+      await sleep10();
+      lockOfB();
+    };
+    const was = files("Backups");
+    expect([await said(setRetentionRetry(A.repo, "a", undefined, { dropIfEmpty: true })), files("Backups")]).toEqual([REFUSED, was]);
+    backupSeams.stateWrite = undefined;
+    await A.lib.close();
+    await sleep10();
+    const C = await computer("C");
+    rmSync(at("Backups"), { recursive: true });
+    await sleep10();
+    lockOfB();
+    expect([await said(setRetentionRetry(C.repo, "a", RETRY)), existsSync(at("Backups"))]).toEqual([REFUSED, false]);
+  });
+  it("a finished archive, on a drive without hard links: it does not get its name there", async () => {
+    const p = await start();
+    const A = await computer("A");
+    let tried = false;
+    const h = holdAt((e) => tried && e.name === "rename" && e.path === at(STATE), "after"); // its record says that it is named now
+    w.before = (e) => {
+      if (e.name !== "link") return;
+      tried = true;
+      throw Object.assign(new Error("no links"), { code: "ENOTSUP" });
+    };
+    const o = said(backupProject(A.repo, p.id, { locationEnv: env }));
+    await taken(h, o);
+    const named = () => Object.keys(files("Backups")).filter((n) => n.endsWith(".zip"));
+    expect(named()).toEqual([]);
+    h.go();
+    expect([await o, named()]).toEqual([REFUSED, []]);
   });
   it("the record of moved backups to forget: not put there without the lock", async () => {
     const { A, made } = await backedUp();
@@ -313,6 +355,62 @@ describe("the jobs' journal", () => {
     }
   });
 
+  /** Such jobs of an encrypted project, met at its unlock; `other`: the library is open on another computer already. */
+  async function older(other = false) {
+    const p = await start(true);
+    if (other) lockOfB();
+    const lib = await openLib("A");
+    const ring = new KeyRing();
+    const handle = new IndexHandle(root());
+    closers.push(() => handle.close());
+    handle.db.prepare("INSERT INTO jobs (id, project_id, kind, status, payload_json, created_at) VALUES ('old', ?, 'ocr', 'done', '{}', '2026-11-01T00:00:00.000Z')").run(p.id);
+    markLegacyJobs(handle.db);
+    const repo = await openTestRepo(lib, ring, { clock: () => w.kit.clock.now, tz: "UTC", actor: "tester", scryptN: FAST, index: createIndexSink(handle, { root: root(), keyRing: ring }) });
+    const load = handle.loadOnLiveDb.bind(handle);
+    /** Runs once the unlock is recorded, as the index begins to read the project. */
+    const asItReads = (fn: () => Promise<void>) => (handle.loadOnLiveDb = (async (f: never) => (await fn(), load(f))) as never);
+    return { p, lib, ring, handle, repo, asItReads };
+  }
+  it("the same at the unlock of an encrypted project: asleep before it, asleep in it, or the library was open elsewhere from the start", async () => {
+    const before = await older();
+    await sleep10();
+    lockOfB();
+    await before.repo.unlockProject(before.p.id, PASS);
+    expect([before.lib.mode, text(journal(before.p))]).toEqual(["read-only", "GONE"]);
+    await cleanUp();
+
+    const during = await older();
+    during.asItReads(async () => {
+      await sleep10();
+      lockOfB();
+    });
+    await during.repo.unlockProject(during.p.id, PASS);
+    expect([during.lib.mode, text(journal(during.p))]).toEqual(["read-only", "GONE"]);
+    await cleanUp();
+
+    const elsewhere = await older(true);
+    await elsewhere.repo.unlockProject(elsewhere.p.id, PASS);
+    expect([elsewhere.lib.mode, text(journal(elsewhere.p))]).toEqual(["read-only", "GONE"]);
+    // Kept for a computer that may write.
+    expect(elsewhere.handle.db.prepare("SELECT id FROM jobs").all()).toEqual([{ id: "old" }]);
+  });
+  it("asleep in the unlock, and nobody else came: they are carried over", async () => {
+    const { p, repo, asItReads } = await older();
+    asItReads(sleep10);
+    await repo.unlockProject(p.id, PASS);
+    expect(text(journal(p))).not.toBe("GONE");
+    expect(text(journal(p)).trim().split("\n").length).toBe(1);
+  });
+  it("the same as the index is built anew", async () => {
+    const { p, lib, ring, handle, repo, asItReads } = await older();
+    asItReads(() => Promise.reject(new Error("not read"))); // the unlock leaves them, so that the building meets them
+    await repo.unlockProject(p.id, PASS);
+    await sleep10();
+    lockOfB();
+    await said(rebuildIndex(handle, ring, lib));
+    expect(text(journal(p))).toBe("GONE");
+  });
+
   /** A worker client on A's library, and a job for it. */
   async function client(A: Computer) {
     const token = "stub-token-0123456789";
@@ -323,8 +421,37 @@ describe("the jobs' journal", () => {
     const dir = at(".tmp", "test-files");
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "in.txt"), "input");
-    return { c: new WorkerClient({ repo: A.repo, worker, pollMs: 5 } as never), job: { type: "audio.transcribe", input: join(dir, "in.txt"), inputEncrypted: false, output: join(dir, "out"), params: {} } as never };
+    return { worker, c: new WorkerClient({ repo: A.repo, worker, pollMs: 5 } as never), job: { type: "audio.transcribe", input: join(dir, "in.txt"), inputEncrypted: false, output: join(dir, "out"), params: {} } as never };
   }
+  it("a job that ended while the drive gives no answer about the lock: recorded as done once it answers, never as failed", async () => {
+    const p = await start();
+    const A = await computer("A", SOON);
+    const { c, job } = await client(A);
+    let stored = 0;
+    const finish = async () => {
+      stored++;
+      await sleep10();
+      setTimeout(silent(), 500);
+    };
+    expect(await said(c.submit(p.id, { ...(job as object), finish } as never))).toBe("saved");
+    expect([stored, text(journal(p)).trim().split("\n").map((l) => (JSON.parse(l) as JobRecord).status)]).toEqual([1, ["queued", "running", "done"]]);
+  });
+  it("the same, and the library is closed meanwhile: the wait ends, and the job stays unfinished", async () => {
+    const p = await start();
+    const A = await computer("A", SOON);
+    const { c, job } = await client(A);
+    let end = () => {};
+    let closing: Promise<void> | undefined;
+    const finish = async () => {
+      await sleep10();
+      end = silent();
+      setTimeout(() => (closing = A.lib.close()), 50);
+    };
+    expect(await soon(said(c.submit(p.id, { ...(job as object), finish } as never)))).toBe("ReadOnlyLibraryError:");
+    end();
+    await closing;
+    expect(text(journal(p)).trim().split("\n").map((l) => (JSON.parse(l) as JobRecord).status)).toEqual(["queued", "running"]);
+  });
   it("a job whose id was chosen before: the same", async () => {
     const { p, A } = await journalled();
     const { c, job } = await client(A);
@@ -350,6 +477,60 @@ describe("the jobs' journal", () => {
     await sleep10();
     const C = await computer("C");
     expect(await asleepIn(p.folder, reading(p), () => setTranscriptionListState(C.repo, p.id, "paused"), "after")).toEqual(UNTOUCHED);
+  });
+  const RUN = { url: "https://example.org/c", options: {} } as never;
+  const LIST_ACTS: Array<[string, (A: Computer, p: Project, entry: string, sourceId: string) => Promise<unknown>]> = [
+    ["the videos of a run", (A, p) => setRunItems(A.repo, p.id, "run-1", [{ postId: "b", url: "https://example.org/b" }])],
+    ["one video's outcome", (A, p) => recordRunItem(A.repo, p.id, "run-1", "a", { status: "done" })],
+    ["failed videos tried again", (A, p) => requeueFailedItems(A.repo, p.id, "run-1")],
+    ["a run's state", (A, p) => setRunState(A.repo, p.id, "run-1", "paused")],
+    ["a run's title", (A, p) => setRunTitle(A.repo, p.id, "run-1", "A title")],
+    ["a run put away", (A, p) => discardRun(A.repo, p.id, "run-1")],
+    ["a recording for the list", (A, p, _entry, sourceId) => addToTranscriptionList(A.repo, p.id, [{ sourceId }])],
+    ["an entry of the list", (A, p, entry) => markTranscriptionEntry(A.repo, p.id, entry, { status: "done" })],
+    ["the list stopped", (A, p) => stopTranscriptionList(A.repo, p.id)],
+    ["a waiting job cancelled", (A, p) => cancelPendingJob(A.repo, p.id, "one")],
+  ];
+  it.each(LIST_ACTS)("%s: the same", async (name, act) => {
+    w.kit = await makeKit("ao-1188-");
+    const p = await makeProject(w.kit, OPEN_GOV, false, "P1");
+    const recording = async (title: string) => {
+      const f = join(w.kit.tmp, `${title}.mp3`);
+      writeFileSync(f, `sound of ${title}`);
+      return (await addSource(w.kit, p, { type: "interview", title, files: [{ path: f, role: "original", handling: "copy" }] })).source.id;
+    };
+    const [listed, other] = [await recording("One"), await recording("Two")];
+    await w.kit.lib.close();
+    const A = await computer("A");
+    await appendJobRecords(root(), p.folder, null, [rec(p, "one", "queued")]);
+    await createRun(A.repo, p.id, "run-1", RUN);
+    await setRunItems(A.repo, p.id, "run-1", [{ postId: "a", url: "https://example.org/a" }]);
+    await recordRunItem(A.repo, p.id, "run-1", "a", { status: "failed", errorCode: "FAILED" });
+    await addToTranscriptionList(A.repo, p.id, [{ sourceId: listed }]);
+    const entry = (await readTranscriptionList(A.repo, p.id)).pending[0]!.entryId;
+    expect(await asleepIn(`${p.folder}/jobs`, reading(p), () => act(A, p, entry, other), "after"), name).toEqual(UNTOUCHED);
+  });
+  it.each([["before the jobs are taken up", 1], ["after it", 2]])("the journal made smaller at an opening, %s: it does not take the place of the other's", async (_name, nth) => {
+    const { p, A, hold } = await journalled();
+    const outside = { type: "ocr", input: "/elsewhere/a.jpg", output: ".tmp/a", params: {} };
+    await appendJobRecords(root(), p.folder, null, [{ ...rec(p, "two", "queued"), job: outside } as never], hold); // a journal that is made smaller whatever its size
+    const { c } = await client(A);
+    let n = 0;
+    expect((await asleepIn(p.folder, (e) => e.name === "open" && e.path.includes("journal.jsonl.tmp-") && ++n === nth, () => c.resumePending())).same).toBe(true);
+  });
+  it("jobs an older version kept in the index, as an opening takes up the jobs: the same", async () => {
+    const { p, A } = await journalled();
+    const db = openIndex(root());
+    closers.push(() => void db.close());
+    db.prepare("INSERT INTO jobs (id, project_id, kind, status, payload_json, created_at) VALUES ('old', ?, 'ocr', 'done', '{}', '2026-11-01T00:00:00.000Z')").run(p.id);
+    markLegacyJobs(db);
+    const { worker } = await client(A);
+    const c = new WorkerClient({ repo: A.repo, worker, pollMs: 5, index: { db } } as never);
+    const was = text(journal(p));
+    await sleep10();
+    lockOfB();
+    await said(c.resumePending());
+    expect(text(journal(p))).toBe(was);
   });
   it("asleep, and nobody else came: the line is written", async () => {
     const { p, hold } = await journalled();
@@ -421,6 +602,67 @@ describe("marks that need attention", () => {
     expect([await said(removeAttention(root(), p.folder, ID, () => core.holdLock())), await said(aside!.remove())]).toEqual([REFUSED, REFUSED]);
     expect([files(p.folder), existsSync(at(p.folder, "attention-set-aside"))]).toEqual([was, false]);
   });
+  it("put aside, asleep between the folder for it and the move: the other's mark stands", async () => {
+    const p = await start();
+    const A = await computer("A");
+    const core = coreOf(A.repo);
+    await writeAttention(root(), p.folder, mark);
+    const aside = (await markForSetAside(core, core.state(p.id), ID))!;
+    const folder = at(p.folder, "attention-set-aside");
+    expect(await asleepIn(p.folder, (e) => e.path === folder && existsSync(folder), aside.remove, "after")).toEqual(UNTOUCHED);
+  });
+  it("settled already: the mark in the other's library is not taken away", async () => {
+    const p = await start();
+    const A = await computer("A");
+    const core = coreOf(A.repo);
+    await writeAttention(root(), p.folder, mark);
+    await sleep10();
+    lockOfB();
+    const was = files(p.folder);
+    const logged = [{ details: { attentionId: ID } }] as never;
+    expect([await said(settleAttention(core, core.state(p.id), logged, mark.occurredAt)), files(p.folder)]).toEqual([REFUSED, was]);
+  });
+  it.each(["settling it does not work", "nothing can be settled now"])("a mark kept on this computer, and %s: it is not put into the other's library, and stays here", async (how) => {
+    w.kit = await makeKit("ao-1188-");
+    const p = await makeProject(w.kit, OPEN_GOV, false, "P1");
+    const f = join(w.kit.tmp, "a.pdf");
+    writeFileSync(f, "a file");
+    const sf = await addSource(w.kit, p, { title: "Harbour ledgers", files: [{ path: f, role: "original", handling: "copy" }] });
+    await w.kit.lib.close();
+    const A = await computer("A");
+    const core = coreOf(A.repo);
+    await writeOutbox(A.lib.appConfigDir, A.lib.id, p.id, { ...mark, sourceIds: [sf.source.id] } as AttentionRecord);
+    attentionSeams.failRestrict = true;
+    await sleep10();
+    lockOfB();
+    const was = files(p.folder);
+    await said(how.startsWith("settling") ? settleAttention(core, core.state(p.id), [], mark.occurredAt) : moveOutboxIntoProject(core, core.state(p.id)));
+    expect([files(p.folder), (await readOutbox(A.lib.appConfigDir, A.lib.id)).map((e) => e.record.id)]).toEqual([was, [ID]]);
+  });
+  it("an event that could not be recorded, asleep as its mark is written: it is kept on this computer", async () => {
+    const p = await start();
+    const A = await computer("A");
+    seams.failAuditAppendFor = p.id;
+    const r = await asleepIn(`${p.folder}/attention`, (e) => e.name === "open" && e.path.includes("/attention/"), () => recordOrMark(A.repo, p.id, "library.relink", {}));
+    expect(r).toEqual({ answer: "saved", same: true });
+    expect((await readOutbox(A.lib.appConfigDir, A.lib.id)).map((e) => e.projectId)).toEqual([p.id]);
+  });
+  it("a library found again whose projects do not open: the same", async () => {
+    const p = await start();
+    const D = deps("A");
+    const id = w.kit.lib.id;
+    let first = true;
+    const opts = {
+      get actor() {
+        if (!first) return "tester";
+        first = false;
+        throw new Error("the projects do not open");
+      },
+    };
+    const r = await asleepIn(`${p.folder}/attention`, (e) => e.name === "open" && e.path.includes("/attention/"), async () => void w.libs.push((await reconnect(root(), id, D, opts)).library));
+    expect(r).toEqual({ answer: "saved", same: true });
+    expect((await readOutbox(D.appConfigDir, id)).map((e) => e.projectId)).toEqual([p.id]);
+  });
   it("the permissions of a source's files are not changed there", async () => {
     w.kit = await makeKit("ao-1188-");
     const p = await makeProject(w.kit, OPEN_GOV, false, "P1");
@@ -441,15 +683,16 @@ describe("marks that need attention", () => {
 });
 
 describe("the old copy of a move", () => {
-  /** A split of P1 (P2 stays), finished; the old copy of P1 can be deleted. */
-  async function split(over = {}) {
+  /** A split of P1 (P2 stays), or with `whole` a move of both, finished; the old copy can be deleted. */
+  async function split(over = {}, whole = false, backup = false) {
     w.kit = await makeKit("ao-1188-");
     const p = await makeProject(w.kit, OPEN_GOV, false, "P1");
     const q = await makeProject(w.kit, OPEN_GOV, false, "P2");
     await w.kit.lib.close();
     const A = await computer("A");
+    if (backup) await backupProject(A.repo, p.id, { locationEnv: env });
     const dest = join(w.kit.tmp, "Moved");
-    await executeMove(A.lib, dest, { env, deps: deps("A"), sourceRepo: A.repo, excludeProjectIds: [q.id] } as never);
+    const m = await executeMove(A.lib, dest, { env, deps: deps("A", over), sourceRepo: A.repo, excludeProjectIds: whole ? [] : [q.id] } as never);
     await A.lib.close();
     const beats = { begun: 0, ended: 0 };
     const beat = {
@@ -463,7 +706,9 @@ describe("the old copy of a move", () => {
       },
     };
     const del = (more = {}) => deleteOldCopy(root(), { confirm: true }, { deps: deps("A", { ...over, ...beat }), ...more } as never).then((r) => ({ deleted: r.filesDeleted, kept: r.kept }), (e: Error & { code?: string }) => e.code);
-    return { p, del, beats };
+    /** As the service asks for it: with the move's own token, which counts once. */
+    const press = () => deleteOldCopy(root(), m.confirmToken).then((r) => ({ kept: r.kept, leftovers: r.leftovers, warnings: r.warnings, rootRemoved: r.rootRemoved }), (e: Error & { code?: string }) => e.code ?? e.name);
+    return { p, dest, del, press, beats };
   }
   const inOld = (p: Project) => (e: Call) => e.name === "unlink" && e.path.startsWith(at(p.folder));
 
@@ -475,7 +720,7 @@ describe("the old copy of a move", () => {
     await taken(h, o);
     const was = files(p.folder);
     h.go();
-    expect([await o, holder(), files(p.folder)]).toEqual(["old-copy-in-use", "dev-B", was]);
+    expect([await o, holder(), files(p.folder)]).toEqual(["old-copy-taken", "dev-B", was]);
   });
   it("the same, told by the heartbeat", async () => {
     const { p, del } = await split();
@@ -485,7 +730,7 @@ describe("the old copy of a move", () => {
     await w.ticks.get("A")!();
     const was = files(p.folder);
     h.go();
-    expect([await o, files(p.folder)]).toEqual(["old-copy-in-use", was]);
+    expect([await o, files(p.folder)]).toEqual(["old-copy-taken", was]);
   });
   it("the last steps too: neither the mark nor an empty folder is taken away", async () => {
     const { p, del } = await split();
@@ -493,7 +738,47 @@ describe("the old copy of a move", () => {
     const o = del();
     await taken(h, o);
     h.go();
-    expect([await o, existsSync(at(p.folder, "MOVED.json"))]).toEqual(["old-copy-in-use", true]);
+    expect([await o, existsSync(at(p.folder, "MOVED.json"))]).toEqual(["old-copy-taken", true]);
+  });
+  it("nor a folder that is empty by then; nor the index's side files of a whole library", async () => {
+    const one = await split();
+    const h = holdAt((e) => e.path === at(one.p.folder, "MOVED.json") && e.name === "unlink", "after");
+    const o = one.press();
+    await taken(h, o);
+    h.go();
+    expect([await o, existsSync(at(one.p.folder))]).toEqual(["old-copy-taken", true]);
+    await cleanUp();
+
+    const all = await split({}, true);
+    const side = at("library.sqlite-wal");
+    writeFileSync(side, "side");
+    const g = holdAt((e) => e.path === side && e.name === "lstat", "after");
+    const u = all.press();
+    await taken(g, u);
+    g.go();
+    expect([await u, existsSync(side)]).toEqual(["old-copy-taken", true]);
+  });
+  it("nor is the record of the moved backups put there", async () => {
+    const { p, press } = await split({}, false, true);
+    const h = holdAt((e) => e.name === "open" && e.path.includes(`${MOVED_AWAY_RECORD}.tmp-`));
+    const o = press();
+    await taken(h, o);
+    const was = files(p.folder);
+    h.go();
+    expect([await o, existsSync(at("Backups", MOVED_AWAY_RECORD)), files(p.folder)]).toEqual(["old-copy-taken", false, was]);
+  });
+  it("deleted, and the new place was taken over as that is noted there: the mark is kept on this computer", async () => {
+    const { p, dest, press } = await split();
+    seams.failAuditAppendFor = p.id;
+    const h = holdAt((e) => e.name === "open" && e.path.startsWith(dest) && e.path.includes("/attention/"));
+    const o = press();
+    expect(await Promise.race([h.there.then(() => "there"), o])).toBe("there");
+    await sleep10();
+    lockOfB();
+    copyFileSync(lockFile(), join(dest, ".lock"));
+    h.go();
+    expect(await o).toMatchObject({ kept: [], warnings: [expect.stringContaining("it is kept on this computer")] });
+    expect(readdirSync(join(dest, p.folder)).includes("attention") ? readdirSync(join(dest, p.folder, "attention")) : []).toEqual([]);
   });
   it("stopped so, it is asked again and ends", async () => {
     const { p, del } = await split();
@@ -505,6 +790,60 @@ describe("the old copy of a move", () => {
     await sleep10();
     expect(await del()).toMatchObject({ kept: [] });
     expect(existsSync(at(p.folder))).toBe(false);
+  });
+  it("the same with the move's token: it counts until the deletion has ended", async () => {
+    const { p, press } = await split();
+    const h = holdAt(inOld(p), "after"); // one file is gone
+    const o = press();
+    await taken(h, o);
+    expect(await press()).toBe("InvalidConfirmTokenError"); // pressed twice: one deletion runs
+    h.go();
+    expect(await o).toBe("old-copy-taken");
+    await sleep10();
+    expect(await press()).toMatchObject({ kept: [], leftovers: [] });
+    expect([existsSync(at(p.folder)), await press()]).toEqual([false, "InvalidConfirmTokenError"]);
+  });
+  it.each([["a whole library", true], ["a split", false]])("%s, no answer about the lock for a while in the middle: it goes on once the drive answers", async (_name, whole) => {
+    const { p, press } = await split(SOON, whole);
+    const h = holdAt(inOld(p), "after");
+    const o = press();
+    expect(await Promise.race([h.there.then(() => "there"), o])).toBe("there");
+    await sleep10();
+    setTimeout(silent(), 600); // longer than one asking waits
+    h.go();
+    expect([await o, existsSync(at(p.folder))]).toEqual([{ kept: [], leftovers: [], warnings: [], rootRemoved: whole }, false]);
+  });
+  it("the same where the library that stayed is open here", async () => {
+    const { p, del } = await split();
+    const A = await computer("A", SOON);
+    const h = holdAt(inOld(p), "after");
+    const o = del({ remainingRepo: A.repo });
+    expect(await Promise.race([h.there.then(() => "there"), o])).toBe("there");
+    await sleep10();
+    setTimeout(silent(), 600);
+    h.go();
+    expect([await o, existsSync(at(p.folder)), A.lib.mode]).toEqual([expect.objectContaining({ kept: [] }), false, "read-write"]);
+  });
+  it("the heartbeat renews the lock as the old folder is looked through: its own file is not taken for one of the person's", async () => {
+    const { p, press } = await split({}, true);
+    // Held once the lock is taken, before the look; the renewal then waits with its temporary file in the folder.
+    const h = holdAt((e) => e.name === "readFile" && e.path.includes("config-A") && holder() === "dev-A", "after");
+    const o = press();
+    expect(await Promise.race([h.there.then(() => "there"), o])).toBe("there");
+    const renewing = gate(), go = gate();
+    w.before = (e) => (e.name === "rename" && e.path === lockFile() ? (renewing.go(), go.at) : undefined);
+    const beat = w.ticks.get("A")!();
+    await renewing.at;
+    expect(readdirSync(root()).some((n) => n.startsWith(".lock.tmp-"))).toBe(true);
+    w.after = (e) => void (inOld(p)(e) && go.go()); // the look is over
+    h.go();
+    expect([await o, existsSync(root())]).toEqual([{ kept: [], leftovers: [], warnings: [], rootRemoved: true }, false]);
+    await beat;
+  });
+  it("such a file that a crash left there goes with the old copy", async () => {
+    const { press } = await split({}, true);
+    writeFileSync(tempPathFor(lockFile()), "{}");
+    expect([await press(), existsSync(root())]).toEqual([{ kept: [], leftovers: [], warnings: [], rootRemoved: true }, false]);
   });
   it("nobody else came: it ends as always, its heartbeat with it, and the lock is given back", async () => {
     const { p, del, beats } = await split();
@@ -524,7 +863,7 @@ describe("the old copy of a move", () => {
     await taken(h, o);
     const was = files(p.folder);
     h.go();
-    expect([await o, files(p.folder), await holdsLibrary(A.lib)]).toEqual(["old-copy-in-use", was, false]);
+    expect([await o, files(p.folder), await holdsLibrary(A.lib)]).toEqual(["old-copy-taken", was, false]);
   });
   it("a move that a project's rules refuse: its mark is not put into the other's library, and waits on this computer", async () => {
     w.kit = await makeKit("ao-1188-");

@@ -443,7 +443,7 @@ export async function claimJobRecord(
   key: ProjectKey,
   expected: JobRecord,
   next: JobRecord,
-  hold?: Hold,
+  hold: Hold,
 ): Promise<boolean> {
   return serialize(journalPath(root, projectRel), async () => {
     const journal = await readJobJournal(root, projectRel, expected.projectId, key);
@@ -458,7 +458,7 @@ export async function claimJobRecord(
  * Appends the first record of a job whose id the caller chose (Task 62), only if the journal has no
  * record of that id yet (checked and appended in the file's turn). False: the id is taken.
  */
-export async function appendNewJobRecord(root: string, projectRel: string, key: ProjectKey, rec: JobRecord, hold?: Hold): Promise<boolean> {
+export async function appendNewJobRecord(root: string, projectRel: string, key: ProjectKey, rec: JobRecord, hold: Hold): Promise<boolean> {
   return serialize(journalPath(root, projectRel), async () => {
     const journal = await readJobJournal(root, projectRel, rec.projectId, key);
     if (journal.records.has(rec.id)) return false;
@@ -478,7 +478,7 @@ export async function updateJobRecords(
   projectId: string,
   key: ProjectKey,
   fn: (records: ReadonlyMap<string, JobRecord>) => JobRecord[],
-  hold?: Hold,
+  hold: Hold,
 ): Promise<ReadonlyMap<string, JobRecord>> {
   return serialize(journalPath(root, projectRel), async () => {
     const parsed = await readJobJournal(root, projectRel, projectId, key);
@@ -712,9 +712,9 @@ async function legacyJob(row: LegacyRow, key: ProjectKey, root: string): Promise
  * only leaves the rest for the next call. Rows of locked encrypted projects wait (their payload is
  * sealed); rows of projects that no longer exist are removed. When nothing waits, the database's
  * legacy mark is cleared and later calls return at once. Runs at a rebuild, at an unlock and when
- * jobs are resumed at launch. Writes files: call only for a read-write library.
+ * jobs are resumed at launch. Writes files: `hold` refuses it without the lock, and the rows then wait (FR-1188).
  */
-export async function upgradeLegacyJobs(db: IndexDb, root: string, keyRing: Pick<KeyRing, "get">, hold?: Hold): Promise<LegacyUpgrade> {
+export async function upgradeLegacyJobs(db: IndexDb, root: string, keyRing: Pick<KeyRing, "get">, hold: Hold): Promise<LegacyUpgrade> {
   const out: LegacyUpgrade = { migrated: 0, waiting: [], dropped: 0, errors: [] };
   if (getMeta(db, LEGACY_JOBS_META) === undefined) return out;
   const rows = db.prepare("SELECT id, project_id, kind, status, payload_json, created_at FROM jobs ORDER BY created_at, id").all() as LegacyRow[];

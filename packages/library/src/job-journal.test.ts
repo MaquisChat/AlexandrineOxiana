@@ -395,7 +395,7 @@ describe("upgrade of a library made before the journal", () => {
     ]);
     expect(getMeta(handle.db, "jobsLegacy")).toBe("1");
     // idempotent: running it again writes nothing twice
-    await upgradeLegacyJobs(handle.db, lib.root, ring);
+    await upgradeLegacyJobs(handle.db, lib.root, ring, async () => {});
     expect((await readJobJournal(lib.root, plain.folder, plain.id, null)).lines).toBe(2);
 
     await repo.unlockProject(enc.id, "pw");
@@ -765,9 +765,9 @@ describe("R142 fix round 2: a rerun happens once", () => {
     const rec = (await readJobJournal(lib.root, project.folder, project.id, key)).records.get("job-0")!;
     // the claim is written ... and the process dies before submitting to the worker
     const { error: _e, ...base } = rec;
-    expect(await claimJobRecord(lib.root, project.folder, key, rec, { ...base, status: "queued", updatedAt: new Date().toISOString(), attempt: "crashed-run" })).toBe(true);
+    expect(await claimJobRecord(lib.root, project.folder, key, rec, { ...base, status: "queued", updatedAt: new Date().toISOString(), attempt: "crashed-run" }, async () => {})).toBe(true);
     // a second claim on the record it was decided on is refused
-    expect(await claimJobRecord(lib.root, project.folder, key, rec, { ...base, status: "queued", updatedAt: new Date().toISOString(), attempt: "other" })).toBe(false);
+    expect(await claimJobRecord(lib.root, project.folder, key, rec, { ...base, status: "queued", updatedAt: new Date().toISOString(), attempt: "other" }, async () => {})).toBe(false);
     const { w, completed } = await countingWorker([0]);
     await client(w).resumePending();
     await client(w).resumePending();
@@ -941,7 +941,7 @@ describe("list kinds", () => {
         ...(status === "failed" ? { error: "PRIVATE" } : {}),
       };
       const run: JobRecord = { v: 1, id: "live", projectId: p, kind: "capture.run", status: "running", createdAt: new Date(at0).toISOString(), updatedAt: t, run: { ...runData("downloading"), total: 500 } };
-      const after = await updateJobRecords(lib.root, project.folder, p, null, () => [item, run]);
+      const after = await updateJobRecords(lib.root, project.folder, p, null, () => [item, run], async () => {});
       expected.set(item.id, item);
       expected.set(run.id, run);
       expect(after.get(item.id)).toEqual(item);
@@ -963,7 +963,7 @@ describe("list kinds", () => {
         const cur = records.get("counter");
         const n = cur?.list?.total ?? 0;
         return [{ v: 1, id: "counter", projectId: project.id, kind: "transcription.list", status: "queued", createdAt: cur?.createdAt ?? at, updatedAt: at, list: { state: "running", total: n + 1, done: 0, failed: 0 } }];
-      });
+      }, async () => {});
     const [a, b] = await Promise.all([bump(), bump()]);
     expect([a.get("counter")!.list!.total, b.get("counter")!.list!.total].sort()).toEqual([1, 2]);
     expect((await readJobJournal(lib.root, project.folder, project.id, key)).records.get("counter")!.list!.total).toBe(2);

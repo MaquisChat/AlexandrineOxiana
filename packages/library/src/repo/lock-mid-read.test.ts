@@ -838,7 +838,7 @@ const ROWS: Row[] = [
     where: "index/sink.ts:18",
     locked: true,
     run: async () => {
-      const r = await indexUnlockedProject(c.handle.db, c.kit.lib.root, c.kit.ring, c.p.id);
+      const r = await indexUnlockedProject(c.handle.db, c.kit.lib.root, c.kit.ring, c.p.id, async () => {});
       return { result: r, rows: indexRows() };
     },
   },
