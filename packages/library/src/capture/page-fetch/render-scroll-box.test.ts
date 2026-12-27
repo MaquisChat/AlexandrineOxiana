@@ -223,10 +223,11 @@ describe.skipIf(noBrowser)("a page whose text scrolls in a box of its own", () =
     expect(text.match(/water/g)).toHaveLength(1200);
   });
   it("prints a page no smaller for a menu that is shut beside it", async () => {
-    const words = Array.from({ length: 60 }, (_, i) => `<p>line-${i} ${"water ".repeat(40)}</p>`).join("");
-    const { pdf } = await see(`<style>html,body{margin:0;height:100%}main{position:fixed;inset:0;overflow:hidden auto}</style><main>${words}<div style="position:absolute;top:0;right:0;width:320px;height:100%;transform:translateX(100%)">menu</div></main>`);
-    const lines = (await pdfPages(pdf)).flatMap((p) => p.items).filter((item) => /water/.test(item.text));
-    expect(Math.max(...lines.map((item) => item.left + item.width))).toBeGreaterThan(730);
+    const words = `<p>${"M".repeat(40)}</p><p>water</p>`.repeat(60);
+    const { pdf } = await see(`<!doctype html><style>html,body{margin:0;height:100%}main{position:fixed;inset:0;overflow:hidden auto}</style><main>${words}<div style="position:absolute;top:0;right:0;width:320px;height:100%;transform:translateX(100%)">menu</div></main>`);
+    const lines = (await pdfPages(pdf)).flatMap((p) => p.items).filter((item) => /M{40}/.test(item.text));
+    expect(lines).toHaveLength(60);
+    expect(lines[0]!.width).toBeGreaterThan(550); // forty letters of 14 pixels
   });
 
   it("leaves no gap between a head and the text below it", async () => {
