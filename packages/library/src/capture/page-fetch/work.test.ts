@@ -206,6 +206,49 @@ it.each([now, UNKNOWN])("takes a leftover with its own number, never a folder of
   expect(readdirSync(root)).toEqual([]);
 });
 
+it("leaves a folder with its own number and its own moment, also when this run does not know that it made it", async () => {
+  const path = leftover(process.pid, { moment: now });
+  expect(await sweepPageWork(root, system(now))).toEqual({ removed: 0, killed: 0 });
+  expect(existsSync(join(path, "profile", "Cookies"))).toBe(true);
+});
+
+it("takes a leftover of number 1, which the first program of every computer has", async () => {
+  const living = leftover(1, { moment: now });
+  leftover(1, { moment: then });
+  expect(await sweepPageWork(root, system(now))).toEqual({ removed: 1, killed: 0 });
+  expect(readdirSync(root)).toEqual([basename(living)]);
+});
+
+it.each([
+  ["the moment", true], ["the moment", false], ["the browser", true], ["the browser", false],
+] as const)("leaves a folder put in the leftover's place while the system is asked for %s (marker: %s)", async (asked, marked) => {
+  const path = leftover(other, { marked, moment: then });
+  const processes = system(GONE);
+  processes.alive.mockReturnValue(true);
+  const exchange = () => {
+    const next = leftover(other, { marked, moment: then });
+    renameSync(path, join(config, "aside"));
+    renameSync(next, path);
+    if (marked) writeFileSync(join(path, MARKER), path);
+  };
+  if (asked === "the moment") processes.moment.mockImplementation(async () => { exchange(); return GONE; });
+  else processes.command.mockImplementation(() => { exchange(); return []; });
+  expect(await sweepPageWork(root, processes)).toEqual({ removed: 0, killed: 0 });
+  expect(processes.command).toHaveBeenCalledTimes(asked === "the moment" ? 0 : 1);
+  expect(existsSync(join(config, "aside"))).toBe(true);
+  expect(existsSync(join(path, "profile", "Cookies"))).toBe(true);
+});
+
+it("takes a folder whose marker is empty, as a loss of power may leave it, by the rule for one without a marker", async () => {
+  const [path, living, unknown] = [leftover(other), leftover(1, { moment: now }), leftover(other)];
+  writeFileSync(join(unknown, "keep"), "");
+  for (const each of [path, living, unknown]) writeFileSync(join(each, MARKER), "");
+  const processes = system(now);
+  processes.moment.mockImplementation(async pid => pid === other ? GONE : now);
+  expect(await sweepPageWork(root, processes)).toEqual({ removed: 1, killed: 0 });
+  expect([path, living, unknown].map(each => existsSync(each))).toEqual([false, true, true]);
+});
+
 it("asks the system itself about a program that runs", async () => {
   const program = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
   onTestFinished(() => { program.kill("SIGKILL"); });

@@ -9,6 +9,7 @@ import type { Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Browser, ConnectOverCDPOptions, ConnectOverCDPTransport } from "playwright-core";
 import { describe, expect, it, vi, onTestFinished } from "vitest";
+import { momentOf } from "../../working-copies.js";
 import * as browser from "./browser.js";
 import { PAGE_BROWSER_VERSION, type BrowserFound } from "./locate.js";
 import { startOwnedBrowser } from "./owned-browser.js";
@@ -616,6 +617,7 @@ describe.runIf(process.env.AO_PAGE_BROWSER_BIN && process.env.AO_TEST_PAGE_LOOPB
     const work = join(f.workRoot, f.files()[0]!);
     const modes = readdirSync(work).sort().map(name => [name, (lstatSync(join(work, name)).mode & 0o777).toString(8)]);
     expect(modes).toEqual([[".ao-page-work", "600"], ["browser.pid", "600"], ["home", "700"], ["profile", "700"], ["started", "600"], ["tmp", "700"]]);
+    expect(readFileSync(join(work, "started"), "utf8")).toBe(await momentOf(process.pid));
     expect(run.finish()).toBe(true);
     f.gone();
   });

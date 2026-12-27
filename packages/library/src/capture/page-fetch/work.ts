@@ -184,15 +184,18 @@ async function runEnded(path: string, owner: number, processes: Processes): Prom
   return now !== noted;
 }
 
-/** The folder found, still there and the app's own: by its marker or, without one, because nothing else is in it. */
+/**
+ * The folder found, still there and the app's own: by its marker or, without one, because nothing else is in it. A loss
+ * of power can leave the marker empty: it says nothing then, as if it were missing.
+ */
 function ownRun(path: string, original: Stats): boolean {
-  if (lstatSync(join(path, marker), { throwIfNoEntry: false })) return sameRun(path, original);
+  if (lstatSync(join(path, marker), { throwIfNoEntry: false })?.size) return sameRun(path, original);
   if (!checkRoot(dirname(path))) return false;
   const now = privateDir(path);
   if (now.ino !== original.ino || now.dev !== original.dev) return false;
   for (const name of readdirSync(path)) {
     if (folders.includes(name)) privateDir(join(path, name));
-    else if (name === browserPid || name === started) checkedEntry(join(path, name), "file");
+    else if ([browserPid, started, marker].includes(name)) checkedEntry(join(path, name), "file");
     else return false;
   }
   return true;
