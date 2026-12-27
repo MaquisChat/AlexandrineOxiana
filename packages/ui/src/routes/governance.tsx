@@ -259,7 +259,8 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
   }, [client, onGovernance]);
 
   /**
-   * The service refused a rules read or save, or a destruction (FR-839), because another library is open (LIBRARY_CLOSED):
+   * The service refused a rules read or save, a destruction (FR-839) or another request of the Governance page (FR-1013: the
+   * time zone, the approval documents, a backup, the certificates) because another library is open (LIBRARY_CLOSED):
    * one read of the libraries finds out which, and its answer is applied as a library.state event would be. Never two reads
    * in the air, never a retry: a refusal while one is waiting or out is answered by it, unless the identity has moved
    * since that one began (a change the stream reported): its answer would be dropped, so the refusal gets a recovery of its

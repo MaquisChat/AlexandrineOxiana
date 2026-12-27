@@ -1,7 +1,9 @@
 /** Small request helpers shared by the routes: typed reading of JSON bodies, params and query. */
 import type { FastifyRequest } from "fastify";
-import { badRequest, notFound } from "../errors.js";
+import { LIBRARY_CLOSED_TEXT } from "@ao/shared";
+import { ApiError, badRequest, notFound } from "../errors.js";
 import type { RouteContext } from "../server.js";
+import type { Session } from "../state.js";
 
 export type Ctx = RouteContext;
 export type Obj = Record<string, unknown>;
@@ -89,6 +91,19 @@ export function intParam(v: string | undefined, name: string, min: number, max: 
   const n = Number(v);
   if (!Number.isInteger(n) || n < min || n > max) throw badRequest(`"${name}" must be a whole number from ${min} to ${max}.`);
   return n;
+}
+
+/**
+ * The library a request of the Governance page was made for: of the rules (R1088), a destruction (FR-839), or the time
+ * zone, the approval documents, a backup and the certificates (FR-1013). The open one may since have become another
+ * library holding a copy of the same project. Absent only when the key is not there at all; given, it must be one
+ * non-empty text, so that a `null`, an empty or a repeated query value never passes as "no library named" (so a read
+ * passes the raw query, never `queryOf`). Compared with the session the handler goes on to use, taken in the same step,
+ * before anything of that library is read.
+ */
+export function refuseOtherLibrary(s: Session, o: Obj): void {
+  if (!Object.hasOwn(o, "libraryId")) return;
+  if (str(o, "libraryId", 64) !== s.lib.id) throw new ApiError(409, "LIBRARY_CLOSED", LIBRARY_CLOSED_TEXT, "other-library");
 }
 
 /** The project of `:id`, which must exist in the open library. */

@@ -10,7 +10,7 @@ import { basename } from "node:path";
 import { InvalidRecoveryCodeError, WrongPassphraseError, backupProject, copiesInPrivateFolder, setBackupSettings, type Repo } from "@ao/library";
 import type { AcknowledgeRequest, AcknowledgeResponse } from "@ao/shared";
 import { ApiError, badRequest } from "../errors.js";
-import { bodyAs, bodyOf, optBool, optObj, paramsOf, projectParam, str, strArray, type Ctx } from "./util.js";
+import { bodyAs, bodyOf, optBool, optObj, paramsOf, projectParam, refuseOtherLibrary, str, strArray, type Ctx, type Obj } from "./util.js";
 
 /**
  * The capture methods the project's rules allow; null when the rules cannot be read — missing, not openable or not
@@ -223,7 +223,13 @@ export function registerProjects(app: FastifyInstance, ctx: Ctx): void {
   // A backup now (R125): governed and audited by the library; a refusal is 403 POLICY_DENIED with
   // the engine's reason. The answer names the file in the library's Backups folder, never a path.
   app.post("/projects/:id/backups", async (req) => {
-    const s = state.requireWritable();
+    // FR-1013: one made for another library is answered as such before anything of this one is read, and before this one's
+    // own refusals, as a save of the rules is (routes/governance.ts). No library named (or no body): served as before.
+    state.assertNotMoving();
+    const s = state.requireSession();
+    const raw: unknown = req.body;
+    if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) refuseOtherLibrary(s, raw as Obj);
+    state.requireWritable();
     const id = projectParam(ctx, req);
     try {
       // R551 I2: a close that begins meanwhile cancels it (409 LIBRARY_CLOSED, its own sentence; nothing recorded).

@@ -143,6 +143,28 @@ const describe = (v: unknown) => JSON.stringify(v);
  */
 const otherLibraryOpen = (err: unknown) => err instanceof ApiClientError && err.code === "LIBRARY_CLOSED" && err.reason === "other-library";
 
+/** FR-1013: the library a part's requests name (undefined: an older service's rules, none), and whom it tells of a refusal because another is open. */
+interface OfLibrary {
+  libraryId?: string | undefined;
+  onOtherLibrary?: (() => void) | undefined;
+}
+
+/**
+ * FR-1013: tells the route of a refusal because another library is open, once for each refused request and only while the
+ * part that asked is still shown. The function given back never changes, so a read that uses it is not made again when the
+ * page renders with a new callback.
+ */
+function useOtherLibrary(onOtherLibrary: (() => void) | undefined): (err: unknown) => void {
+  const tell = useRef<(() => void) | undefined>(undefined);
+  useLayoutEffect(() => {
+    tell.current = onOtherLibrary;
+    return () => void (tell.current = undefined);
+  }, [onOtherLibrary]);
+  return useCallback((err: unknown) => {
+    if (otherLibraryOpen(err)) tell.current?.();
+  }, []);
+}
+
 export interface GovernanceSettingsProps {
   api: GovernanceApi;
   projectId: string;
@@ -152,8 +174,8 @@ export interface GovernanceSettingsProps {
   /** The library the route holds open now, read at the moment of each request (undefined: not known yet; null: none). */
   currentLibraryId?: (() => string | null | undefined) | undefined;
   /**
-   * Told when a rules read or save, or a destruction (FR-839), was refused because another library is open, so the route can
-   * find out which. Its promise says, once the route's read of the libraries has ended, whether that read left the library
+   * Told when a rules read or save, a destruction (FR-839) or another request of the page (FR-1013) was refused because
+   * another library is open, so the route can find out which. Its promise says, once the route's read of the libraries has ended, whether that read left the library
    * as it was (the same library open, or the read failed): FR-919.
    */
   libraryRefused?: (() => Promise<boolean>) | undefined;
@@ -493,6 +515,14 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
   const editingDisabled = unavailable || !!picture;
   const verified = saved?.readable === true && saved.pictureCommentsApproved === true && savedCfg?.consent?.instagramPictureComments === true;
   const revisionLibrary = typeof saved?.libraryId === "string" && saved.libraryId !== "" ? saved.libraryId : undefined;
+  /**
+   * FR-1013: what the page's other requests name and tell: the library the shown rules were read from (never the one the
+   * route believes is open now), and the route, of a refusal because another is open. As the key, the library makes each of
+   * those parts anew when another library's rules are taken up: nothing typed, listed or reported for the one before stays,
+   * an answer still on its way is dropped, and the lists are read again.
+   */
+  const libraryKey = revisionLibrary ?? "";
+  const ofLibrary = { libraryId: revisionLibrary, onOtherLibrary: () => void refused.current?.() };
   /** The rules were read from the library the route has confirmed, as it is now (R1084: a decision waits for that). */
   const confirmedHere = () => revisionLibrary !== undefined && revisionLibrary === libraryNow() && !libraryIdentityPending;
   const unconfirmed = newService && !confirmedHere();
@@ -836,7 +866,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
             />
             <Required cfg={cfg} control="retention.rawDataDestroyAfter" />
           </div>
-          <Retention api={api} projectId={projectId} reloadKey={savedCount} locked={projectLocked} onZone={setProjectZone} onOtherLibrary={() => void refused.current?.()} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
+          <Retention key={libraryKey} api={api} projectId={projectId} reloadKey={savedCount} locked={projectLocked} onZone={setProjectZone} {...ofLibrary} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
         </ControlCard>
 
         <ControlCard violations={violations} title="Audit log" controls={["audit"]}>
@@ -881,7 +911,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
           <ListInput reset={cancelled} label="Populations" disabled={off} value={cfg?.protocol.populations ?? []} onCommit={(v) => change("protocol.populations", v)} />
           <ListInput reset={cancelled} label="Languages" disabled={off} value={cfg?.protocol.languages ?? []} onCommit={(v) => change("protocol.languages", v)} />
           <CheckControl cfg={cfg} disabled={off} onChange={change} control="protocol.requireBeforeCapture" label="A protocol record is required before capture" />
-          <ProtocolDocuments api={api} projectId={projectId} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
+          <ProtocolDocuments key={libraryKey} api={api} projectId={projectId} {...ofLibrary} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
         </ControlCard>
 
         <ControlCard violations={violations} title="Data management plan" controls={["dmp"]}>
@@ -903,7 +933,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
         <AutomaticTranscription background={background} projectId={projectId} firstReadMs={firstReadMs} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
       ) : null}
 
-      <BackUpNow api={api} projectId={projectId} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
+      <BackUpNow key={`backup-${libraryKey}`} api={api} projectId={projectId} {...ofLibrary} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
 
       <div className="ao-actions">
         <button type="button" onClick={() => void save()} disabled={unavailable || waitForApproval || (!staged && (text === saved.yaml || off)) || pageOptInPending}>
@@ -993,7 +1023,8 @@ function AutomaticTranscription({
  * `whyId`: as for ProtocolDocuments (a locked project, a read-only library): the button is then off, as the screen's
  * other changing controls are; the route's refusal still answers anything that slips through.
  */
-function BackUpNow({ api, projectId, whyId }: { api: GovernanceApi; projectId: string; whyId?: string }) {
+function BackUpNow({ api, projectId, whyId, libraryId, onOtherLibrary }: { api: GovernanceApi; projectId: string; whyId?: string } & OfLibrary) {
+  const tellRoute = useOtherLibrary(onOtherLibrary);
   const [running, setRunning] = useState(false);
   const [outcome, setOutcome] = useState<{ made: true; warnings: string[] } | { error: string } | null>(null);
   // A ref, not state: a double click fires before the button re-renders (N8, R113).
@@ -1009,10 +1040,11 @@ function BackUpNow({ api, projectId, whyId }: { api: GovernanceApi; projectId: s
     setRunning(true);
     setOutcome(null);
     try {
-      const { backup } = await api.backUpNow(projectId);
+      const { backup } = await api.backUpNow(projectId, libraryId);
       if (alive.current) setOutcome({ made: true, warnings: backup.warnings ?? [] });
     } catch (err) {
       if (alive.current) setOutcome({ error: errorText(err, "That could not be done. Try again.") });
+      tellRoute(err);
     } finally {
       sending.current = false;
       if (alive.current) setRunning(false);
@@ -1649,22 +1681,31 @@ function ListInput({ label, value, onCommit, disabled, reset, describedBy }: { l
 const size = (n: number) => (n < 1024 ? `${n} bytes` : n < 1024 * 1024 ? `${Math.round(n / 1024)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
 
 /** `whyId`: the element saying why nothing may be changed now (a locked project, a read-only library): adding is then off. */
-function ProtocolDocuments({ api, projectId, whyId }: { api: GovernanceApi; projectId: string; whyId?: string }) {
+function ProtocolDocuments({ api, projectId, whyId, libraryId, onOtherLibrary }: { api: GovernanceApi; projectId: string; whyId?: string } & OfLibrary) {
+  const tellRoute = useOtherLibrary(onOtherLibrary);
   const [docs, setDocs] = useState<ProtocolDocument[]>([]);
   const [results, setResults] = useState<ProtocolDocumentResult[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
-    api.protocolDocuments(projectId).then((r) => setDocs(r.documents), () => setError("The approval documents could not be listed."));
-  }, [api, projectId]);
+    api.protocolDocuments(projectId, { libraryId }).then(
+      (r) => setDocs(r.documents),
+      (err: unknown) => {
+        // Its own sentence, never the refusal's "…so nothing was changed.": a read changes nothing (R1088).
+        setError("The approval documents could not be listed.");
+        tellRoute(err);
+      },
+    );
+  }, [api, projectId, libraryId, tellRoute]);
   const add = async (paths: string[]) => {
     if (whyId) return;
     try {
-      const r = await api.addProtocolDocuments(projectId, paths);
+      const r = await api.addProtocolDocuments(projectId, paths, libraryId);
       setDocs(r.documents);
       setResults(r.results);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "The documents could not be added.");
+      tellRoute(err);
     }
   };
   return (
@@ -1704,10 +1745,12 @@ function ProtocolDocuments({ api, projectId, whyId }: { api: GovernanceApi; proj
 /**
  * `whyId`: as for ProtocolDocuments; the time zone and destruction are then shown but off. `locked`: the project is
  * locked; its destruction certificates are then neither read nor shown, and nothing of them is kept (FR-770, R705).
- * `onOtherLibrary`: told when a destruction was refused because another library is open, as the route is told of a refused
- * save of the rules (FR-839, R1088).
+ * `onOtherLibrary`: told when a destruction (FR-839), a save of the time zone or a read of the certificates (FR-1013) was
+ * refused because another library is open, as the route is told of a refused save of the rules (R1088). `libraryId`: the
+ * library the time zone and the certificates name, that of the rules shown; a destruction names its list's.
  */
-function Retention({ api, projectId, whyId, locked = false, onZone, onOtherLibrary, reloadKey = 0 }: { api: GovernanceApi; projectId: string; whyId?: string; locked?: boolean; reloadKey?: number; onZone?: (zone: string | null) => void; onOtherLibrary?: () => void }) {
+function Retention({ api, projectId, whyId, locked = false, onZone, libraryId, onOtherLibrary, reloadKey = 0 }: { api: GovernanceApi; projectId: string; whyId?: string; locked?: boolean; reloadKey?: number; onZone?: (zone: string | null) => void } & OfLibrary) {
+  const tellRoute = useOtherLibrary(onOtherLibrary);
   const [due, setDue] = useState<RetentionDue | null>(null);
   /** A failed destruction's sentence, and a failed list's: apart, so the list read after a refusal cannot hide the refusal. */
   const [error, setError] = useState<string | null>(null);
@@ -1775,7 +1818,9 @@ function Retention({ api, projectId, whyId, locked = false, onZone, onOtherLibra
     setTzSaved(false);
     setTzError(null);
     try {
-      const r = await api.setTimeZone(pid, wanted);
+      // Never the library of the list of what is due: that list may since have been answered by another one, while the zone
+      // typed for this one is kept in the field.
+      const r = await api.setTimeZone(pid, wanted, libraryId);
       if (!current.current.live || current.current.projectId !== pid) return; // a stale answer
       setZone({ saved: r.timeZone, input: r.timeZone ?? "" });
       onZone?.(r.timeZone); // FR-808: the capture card follows a zone saved here at once (its read is not the card's source)
@@ -1784,6 +1829,7 @@ function Retention({ api, projectId, whyId, locked = false, onZone, onOtherLibra
     } catch (err) {
       if (!current.current.live || current.current.projectId !== pid) return;
       setTzError(err instanceof Error ? err.message : "The time zone could not be saved.");
+      tellRoute(err); // the list is not read again: the open library's would come under what was typed for this one
     } finally {
       tzSending.current = false;
       if (current.current.live) setTzBusy(false);
@@ -1896,7 +1942,7 @@ function Retention({ api, projectId, whyId, locked = false, onZone, onOtherLibra
           </p>
         </ConfirmDialog>
       ) : null}
-      {locked ? null : <Certificates key={projectId} api={api} projectId={projectId} made={made?.projectId === projectId ? made.answers : NONE_MADE} />}
+      {locked ? null : <Certificates key={projectId} api={api} projectId={projectId} libraryId={libraryId} onOtherLibrary={onOtherLibrary} made={made?.projectId === projectId ? made.answers : NONE_MADE} />}
     </div>
   );
 }
@@ -1931,7 +1977,8 @@ const fileName = (rel: string) => rel.slice(rel.lastIndexOf("/") + 1);
  * once and only once, until a list answer holds its file (the route's record then takes its place); a failed read hides
  * none. Not rendered while the project is locked: nothing of it is kept then.
  */
-function Certificates({ api, projectId, made }: { api: GovernanceApi; projectId: string; made: readonly DestroyAnswer[] }) {
+function Certificates({ api, projectId, made, libraryId, onOtherLibrary }: { api: GovernanceApi; projectId: string; made: readonly DestroyAnswer[] } & OfLibrary) {
+  const tellRoute = useOtherLibrary(onOtherLibrary);
   const [listed, setListed] = useState<CertificateEntry[] | null>(null);
   const [failed, setFailed] = useState(false);
   /** A read of the list is on its way (R709: the just-made certificate's standing waits for it). */
@@ -1947,17 +1994,18 @@ function Certificates({ api, projectId, made }: { api: GovernanceApi; projectId:
       setChecking(true);
       if (!keep) setListed(null);
       try {
-        const r = await api.certificates(projectId, { signal });
+        const r = await api.certificates(projectId, { signal, libraryId });
         if (!reads.settled(signal)) return;
         setListed(r.certificates.map((c) => ({ ...c })));
         setChecking(false);
-      } catch {
+      } catch (err) {
         if (!reads.settled(signal)) return;
         setFailed(true);
         setChecking(false);
+        tellRoute(err);
       }
     },
-    [api, projectId, reads],
+    [api, projectId, reads, libraryId, tellRoute],
   );
   useEffect(() => {
     void load();
