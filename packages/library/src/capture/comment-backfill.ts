@@ -6,6 +6,7 @@ import type { Asset, Source } from "@ao/core";
 import { commentsToMarkOf, pageFolders, projectDataKey, projectEncrypted, repoLibrary, rereadMarkedComments, type Repo } from "../repo/repo.js";
 import { COMMENTS_MAX_BYTES, markableComments, readCommentsToMark, videoDownloaderOwn } from "./comment-original.js";
 import { runPageTextJob } from "./page-text.js";
+import { recordOnce, type RecordReads } from "./page-text-backfill.js";
 
 /** "searchable": the index holds its words, or the file has none. "gone": the record names no such comments any more. */
 export type CommentsBackfillOne = "searchable" | "not-searchable" | "gone";
@@ -125,14 +126,18 @@ export function earlierCommentsList(found: Array<{ id: string; folder: string; g
  * Which videos of the project were saved before comments were searchable and still wait for the opt-in (`pending`), and
  * which no opt-in can help (`beyondHelp`: a file over the size limit, or two files of one capture time). It writes
  * nothing. `indexSettled`: the index is not being rebuilt, does not wait for a rebuild and is not being filled after an
- * unlock; only then, and with an index (a read-only library has none), do a marked video's missing words count. A lock ends it as locked. Shares the saved-page job lifetime.
+ * unlock; only then, and with an index (a read-only library has none), do a marked video's missing words count.
+ * A lock ends it as locked. Shares the saved-page job lifetime. `records`: shared with the saved pages' count made at
+ * the same time, so that each record is read once.
  */
-export function earlierComments(repo: Repo, index: IndexHandle | undefined, projectId: string, indexSettled: boolean, stop?: AbortSignal): Promise<EarlierComments> {
+export function earlierComments(
+  repo: Repo, index: IndexHandle | undefined, projectId: string, indexSettled: boolean, stop?: AbortSignal, records?: RecordReads,
+): Promise<EarlierComments> {
   const lock = repo.lockStopOf(projectId);
   return runPageTextJob(repo, stop ? AbortSignal.any([lock, stop]) : lock, async (signal) => {
     const found: Array<{ id: string; folder: string; group: keyof EarlierComments }> = [];
     for (const id of repo.listSourceIds(projectId)) {
-      const group = await earlierCommentsOf(repo, index, projectId, id, indexSettled, signal, () => repo.getSourceRecordWithAssets(projectId, id));
+      const group = await earlierCommentsOf(repo, index, projectId, id, indexSettled, signal, () => recordOnce(repo, projectId, id, records));
       signal.throwIfAborted();
       const folder = pageFolders(repo, projectId, id)?.folder;
       if (group && folder) found.push({ id, folder, group });

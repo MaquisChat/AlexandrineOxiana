@@ -20,7 +20,7 @@ import * as io from "../repo/io.js";
 import { freshComments, pauseBetweenSourceFilesForTests, type SourceInputFile } from "../repo/sources.js";
 import { openTestRepo, seams, SimulatedCrash } from "../repo/testing.js";
 import { destroyRaw } from "../retention.js";
-import { earlierComments, makeCommentsSearchable } from "../index.js";
+import { earlierComments, makeCommentsSearchable, pagesWithoutText, recordReads } from "../index.js";
 import { COMMENTS_READ_MS } from "./comment-backfill.js";
 import { pageTextIdle } from "./page-text.js";
 import { readSavedComments } from "./saved-comments.js";
@@ -856,4 +856,66 @@ it("15: a lock during the walk ends the list as locked; no partial list is retur
   const stop = new AbortController();
   stop.abort(new Error("stopped"));
   await expect(list(p, true, stop.signal)).rejects.toThrow("stopped");
+});
+
+/** A page saved by the browser extension before pages were searchable: the saved pages' count lists it. */
+async function olderPage(p: Project) {
+  return kit.repo.createSource(p.id, {
+    projectIds: [p.id], type: "webpage", title: title("Pagetitleqz"), creators: [], identifiers: { url: "https://example.invalid/older" },
+    caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [],
+  }, [{ path: await scratchFile(kit, "page.html", "<html><body><p>Pagewordqz</p></body></html>"), role: "original", handling: "copy", kind: "html-snapshot", ext: "html", mime: "text/html" }], {
+    provenance: { captureMethod: "browser_capture", capturedAt: first, tool: { name: "test", version: "1" }, fileHashes: {}, legal: { status: "public" }, identifiable: true },
+  });
+}
+const WITH_PAGES = PLAIN_GOV.replace("downloader]", "downloader, browser_capture]");
+
+it.each([false, true])("16: the two counts asked for together read each record once, and give what each gives alone (encrypted %s)", async (encrypted) => {
+  const p = await makeProject(kit, encrypted ? PSEUDO_GOV.replace("downloader]", "downloader, browser_capture]") : WITH_PAGES, encrypted);
+  const page = await olderPage(p);
+  const earlier = await reel(p);
+  await reel(p, [await thread(first, ROWS, true)]);
+  const tied = await reel(p, [await thread(first), await thread(first)]);
+  const pagesAlone = await pagesWithoutText(kit.repo, p.id);
+  const commentsAlone = await list(p);
+  expect(pagesAlone).toEqual([page.source.id]);
+  expect(commentsAlone).toEqual({ pending: [earlier.source.id], beyondHelp: [tied.source.id] });
+
+  const read = vi.spyOn(kit.repo, "getSourceRecordWithAssets");
+  expect(await pagesWithoutText(kit.repo, p.id)).toEqual(pagesAlone);
+  expect(await list(p)).toEqual(commentsAlone);
+  expect(read).toHaveBeenCalledTimes(8);
+  read.mockClear();
+
+  const records = recordReads();
+  const [pages, comments] = await Promise.all([
+    pagesWithoutText(kit.repo, p.id, undefined, records),
+    earlierComments(kit.repo, handle, p.id, true, undefined, records),
+  ]);
+  expect(pages).toEqual(pagesAlone);
+  expect(comments).toEqual(commentsAlone);
+  expect(read).toHaveBeenCalledTimes(4);
+  expect(read.mock.calls.map((c) => c[1]).sort()).toEqual(kit.repo.listSourceIds(p.id).sort());
+  // One that comes when the first has ended reads nothing more.
+  expect(await earlierComments(kit.repo, handle, p.id, true, undefined, records)).toEqual(commentsAlone);
+  expect(read).toHaveBeenCalledTimes(4);
+});
+
+it("16: a lock during the shared walk gives neither count", async () => {
+  const p = await makeProject(kit, PSEUDO_GOV.replace("downloader]", "downloader, browser_capture]"), true);
+  await olderPage(p);
+  await reel(p);
+  const read = kit.repo.getSourceRecordWithAssets.bind(kit.repo);
+  let reads = 0;
+  vi.spyOn(kit.repo, "getSourceRecordWithAssets").mockImplementation(async (projectId, id) => {
+    const sf = await read(projectId, id);
+    if (++reads === 1) await kit.repo.lockProject(p.id);
+    return sf;
+  });
+  const records = recordReads();
+  const both = await Promise.allSettled([
+    pagesWithoutText(kit.repo, p.id, undefined, records),
+    earlierComments(kit.repo, handle, p.id, true, undefined, records),
+  ]);
+  for (const one of both) expect(one).toMatchObject({ status: "rejected", reason: expect.any(ProjectLockedError) });
+  expect(reads).toBe(1);
 });

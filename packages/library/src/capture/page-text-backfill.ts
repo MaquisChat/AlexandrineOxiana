@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { dirname, join, posix } from "node:path";
-import type { Asset } from "@ao/core";
+import type { Asset, Source } from "@ao/core";
 import { CHUNK_SIZE, HEADER_LEN, TAG_LEN } from "../crypto/format.js";
 import { abandonable } from "../fs/source-stop.js";
 import { isLockedRefusal, NotFoundError } from "../repo/errors.js";
@@ -20,8 +20,28 @@ function stopFor(repo: Repo, projectId: string, stop?: AbortSignal): AbortSignal
   return stop ? AbortSignal.any([lock, stop]) : lock;
 }
 
+/**
+ * The records one walk of a project has read, by source id: a second question asked of the same project while the
+ * walk is under way (the earlier comments' count beside the saved pages') reads no record again.
+ */
+export type RecordReads = Map<string, Promise<{ source: Source; assets: Asset[] }>>;
+export const recordReads = (): RecordReads => new Map();
+
+/** Package-internal. A source's record, read once for all who share `records`. */
+export function recordOnce(repo: Repo, projectId: string, id: string, records?: RecordReads): Promise<{ source: Source; assets: Asset[] }> {
+  if (!records) return repo.getSourceRecordWithAssets(projectId, id);
+  let read = records.get(id);
+  if (!read) {
+    read = repo.getSourceRecordWithAssets(projectId, id);
+    // One of several readers may have gone when it fails: each of the others still gets the failure.
+    read.catch(() => {});
+    records.set(id, read);
+  }
+  return read;
+}
+
 /** Start with the repository's own folder map. Never take a path from a source record on trust. */
-async function candidate(repo: Repo, projectId: string, id: string, signal: AbortSignal) {
+async function candidate(repo: Repo, projectId: string, id: string, signal: AbortSignal, records?: RecordReads) {
   const folders = pageFolders(repo, projectId, id);
   if (!folders) return "gone";
   const { folder, project } = folders;
@@ -39,7 +59,7 @@ async function candidate(repo: Repo, projectId: string, id: string, signal: Abor
     const info = await lstat(record);
     if (!info.isFile() || info.nlink !== 1) return "unreadable";
     signal.throwIfAborted();
-    const sf = await repo.getSourceRecordWithAssets(projectId, id);
+    const sf = await recordOnce(repo, projectId, id, records);
     signal.throwIfAborted();
     const parent = olderPageParent(sf);
     if (!parent) return "gone";
@@ -54,11 +74,12 @@ async function candidate(repo: Repo, projectId: string, id: string, signal: Abor
   });
 }
 
-export function pagesWithoutText(repo: Repo, projectId: string, stop?: AbortSignal): Promise<string[]> {
+/** `records`: shared with another count of the same project made at the same time (`RecordReads`); a press passes none. */
+export function pagesWithoutText(repo: Repo, projectId: string, stop?: AbortSignal, records?: RecordReads): Promise<string[]> {
   return runPageTextJob(repo, stopFor(repo, projectId, stop), async (signal) => {
     const pages: Array<{ id: string; folder: string }> = [];
     for (const id of repo.listSourceIds(projectId)) {
-      const found = await candidate(repo, projectId, id, signal);
+      const found = await candidate(repo, projectId, id, signal, records);
       signal.throwIfAborted();
       if (typeof found !== "string") pages.push({ id, folder: found.folder });
     }
