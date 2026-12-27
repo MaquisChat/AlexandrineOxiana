@@ -405,9 +405,21 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
     readDrawn.current = n;
     showFile(f);
   };
-  /** Shows a change's answer. A read of the page still out is replaced by a new one (the saved comments wait for it). */
-  const showChange = (f: VerifiedSource) => {
+  /**
+   * FR-1149 (3): two changes can be out together ("Recheck" and a confirmed field), and each answers with the whole
+   * record. Each change takes a number when it is sent. An answer that comes after the answer of a change sent later is
+   * not drawn: which of the two the service made last cannot be told from here, so the record is read again instead.
+   */
+  const changesSent = useRef(0);
+  const changeDrawn = useRef(0);
+  /**
+   * Shows a change's answer (`n`: its number, taken as it was sent). A read of the page still out is replaced by a new
+   * one (the saved comments wait for it). An answer overtaken by a later change's still outranks the reads sent before it.
+   */
+  const showChange = (n: number, f: VerifiedSource) => {
     changes.current++;
+    if (n < changeDrawn.current) return setReloads((r) => r + 1);
+    changeDrawn.current = n;
     showFile(f);
     if (recordOut.current) setReloads((n) => n + 1);
   };
@@ -548,11 +560,12 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
   const refocus = useRef<string | undefined>(undefined);
   const confirm = async (field: string, value: unknown) => {
     const g = gen.current;
+    const n = ++changesSent.current;
     try {
       const f = await api.verification.confirmField(projectId, sourceId, field, value);
       if (g !== gen.current) return;
       refocus.current = field;
-      showChange(f as VerifiedSource);
+      showChange(n, f as VerifiedSource);
       onChanged?.();
     } catch (err) {
       throw new Error(failed(err, "The library service did not answer."));
@@ -570,13 +583,14 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
   const recheck = async () => {
     if (rechecking || readOnly) return;
     const g = gen.current;
+    const n = ++changesSent.current;
     setRechecking(true);
     setRecheckNote(undefined);
     setError(undefined);
     try {
       const f = await api.verification.recheckSource(projectId, sourceId);
       if (g !== gen.current) return;
-      showChange(f as VerifiedSource);
+      showChange(n, f as VerifiedSource);
       setRecheckNote("Rechecked. The badges show the result.");
       onChanged?.();
     } catch (err) {
@@ -690,12 +704,13 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
     // and the first text typed back is then a change like any other.
     filled.current = Object.fromEntries(Object.entries(filled.current).filter(([field]) => !(field in patch)));
     const g = gen.current;
+    const n = ++changesSent.current;
     setSaving(true);
     setError(undefined);
     try {
       const f = await api.sources.update(projectId, sourceId, patch);
       if (g !== gen.current) return;
-      showChange(f as VerifiedSource);
+      showChange(n, f as VerifiedSource);
       setEditing(false);
       onChanged?.();
     } catch (err) {
@@ -780,12 +795,13 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
   const changeLines = async (call: () => Promise<unknown>) => {
     if (readOnly || rowsBusy) return;
     const g = gen.current;
+    const n = ++changesSent.current;
     setRowsBusy(true);
     setError(undefined);
     try {
       const f = await call();
       if (g !== gen.current) return;
-      showChange(f as VerifiedSource);
+      showChange(n, f as VerifiedSource);
       headingIfLost();
       onChanged?.();
     } catch (err) {

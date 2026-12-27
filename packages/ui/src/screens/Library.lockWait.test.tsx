@@ -691,3 +691,59 @@ describe("FR-1149: what was learned of the locks while a project list was out", 
     expect(screen.queryByRole("button", { name: "Lock project" })).toBeNull();
   });
 });
+
+describe("FR-1204: a project unlocked on this screen and locked in another window since", () => {
+  /** "Clinic interviews" unlocked here, one of its sources open; then the service holds it locked, without a request from this screen. */
+  async function lockedElsewhere() {
+    const svc = serve();
+    server.use(
+      http.get(url("/zotero/sync"), () => HttpResponse.json({ links: [] })),
+      http.get(url("/projects/:id/sources/:sid/watch-origin"), () => HttpResponse.json({ origins: [] })),
+    );
+    const user = userEvent.setup();
+    render(<Library api={testApi()} current={CURRENT_RW as never} />);
+    await unlockClinic(user);
+    await user.click(screen.getByRole("button", { name: "Ethnography at Work" }));
+    expect(await screen.findByRole("region", { name: "Source details" })).toBeTruthy();
+    svc.seen.unlocked = false;
+    const list = await listOut(user, () => projectsNow(svc));
+    await list.arrive();
+    return { svc, user };
+  }
+
+  it("the next list of projects shows it locked: the unlock form, and nothing read from it", async () => {
+    await lockedElsewhere();
+    expect(field(), "the unlock form").not.toBeNull();
+    expect(listed(/Clinic interviews/)?.textContent).toMatch(/Locked/);
+    expect(screen.queryByText("Ethnography at Work")).toBeNull();
+    expect(screen.queryByRole("table", { name: "Sources" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Source details" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Lock project" })).toBeNull();
+  });
+
+  it("unlocked again while the sources' answer is held: 'Loading sources…', not the titles read before, and the source that was open is not open", async () => {
+    const { svc, user } = await lockedElsewhere();
+    let release = () => {};
+    const held = new Promise<void>((r) => (release = r));
+    onTestFinished(() => release());
+    const before = svc.seen.sources;
+    server.use(
+      http.get(url("/projects/p2/sources"), async () => {
+        svc.seen.sources++;
+        await held;
+        return undefined;
+      }),
+    );
+    await user.type(await screen.findByLabelText(PASSPHRASE_FIELD), "pw");
+    await user.click(screen.getByRole("button", { name: "Unlock" }));
+    await waitFor(() => expect(svc.seen.sources).toBeGreaterThan(before));
+    await flush();
+    expect(field()).toBeNull();
+    expect(screen.queryByText("Loading sources…")).not.toBeNull();
+    expect(screen.queryByText("Ethnography at Work"), "no title read before the lock").toBeNull();
+    expect(screen.queryByRole("region", { name: "Source details" })).toBeNull();
+    release();
+    expect(await screen.findByText("Ethnography at Work")).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Source details" }), "the source that was open stays closed").toBeNull();
+  });
+});

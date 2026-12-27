@@ -879,6 +879,349 @@ describe("Library screen", () => {
     expect(screen.queryByRole("button", { name: "Load more sources" })).toBeNull();
   });
 
+  describe("FR-1202: a reload of the list keeps the rows that were asked for", () => {
+    type Asked = { project: string; limit: number; offset: number; text: string; collection: string | null; at: number };
+    /**
+     * The service over a list of made-up sources: it honours `limit` and `offset` and notes every request. `version` is in
+     * every title, so that rows read again can be told from the rows read before. `before` may hold or fail a request.
+     * The event stream stays open: `send` puts a frame on it.
+     */
+    function serveRows(count: number) {
+      const s = {
+        count,
+        version: 1,
+        index: undefined as Record<string, unknown> | undefined,
+        asked: [] as Asked[],
+        unlocked: false,
+        before: undefined as ((a: Asked) => Promise<Response | void> | Response | void) | undefined,
+        tags: () => s.asked.map((a) => `${a.limit}@${a.offset}`),
+        send: (_type: string, _data: unknown) => {},
+      };
+      const enc = new TextEncoder();
+      const state = { open: true, ...CURRENT_RW, integrityWarnings: [], projectWarnings: {} };
+      server.use(
+        http.get(url("/projects/:id/sources"), async ({ request, params }) => {
+          const q = new URL(request.url).searchParams;
+          const a: Asked = { project: String(params.id), limit: Number(q.get("limit")), offset: Number(q.get("offset") ?? 0), text: q.get("text") ?? "", collection: q.get("collection"), at: Date.now() };
+          const version = s.version;
+          const total = s.count;
+          const index = s.index;
+          s.asked.push(a);
+          const instead = await s.before?.(a);
+          if (instead) return instead;
+          const items = [];
+          for (let i = a.offset; i < Math.min(total, a.offset + a.limit); i++) items.push({ ...SOURCES.items[0]!, id: `r${i}`, title: `Row ${i} v${version}` });
+          return HttpResponse.json({ total, items, ...(index ? { index } : {}) });
+        }),
+        http.get(url("/projects"), () =>
+          HttpResponse.json({ projects: [...PROJECTS.projects.map((p) => (p.id === "p2" ? { ...p, unlocked: s.unlocked } : p)), { id: "p3", name: "Harbour survey", folder: "Harbour survey", encrypted: false, unlocked: true, profiles: [] }] }),
+        ),
+        http.post(url("/projects/:id/unlock"), () => {
+          s.unlocked = true;
+          return HttpResponse.json({ unlocked: true });
+        }),
+        http.post(url("/projects/:id/lock"), () => {
+          s.unlocked = false;
+          return HttpResponse.json({ unlocked: false });
+        }),
+        http.get(url("/events"), () => {
+          const body = new ReadableStream<Uint8Array>({
+            start(c) {
+              s.send = (type, data) => c.enqueue(enc.encode(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`));
+              s.send("library.state", state);
+            },
+          });
+          return new HttpResponse(body, { headers: { "content-type": "text/event-stream" } });
+        }),
+        http.get(url("/zotero/sync"), () => HttpResponse.json({ links: [] })),
+        ...libraryHandlers(),
+      );
+      return {
+        s,
+        /** A rebuild of the index that ends, as the stream tells of it: the screen reads the sources again. */
+        async rebuildEnds() {
+          const n = s.asked.length;
+          s.send("library.state", { ...state, index: { state: "rebuilding", done: 0, total: 4 } });
+          await new Promise((r) => setTimeout(r, 30));
+          s.send("library.state", state);
+          await waitFor(() => expect(s.asked.length).toBeGreaterThan(n));
+        },
+      };
+    }
+    const rows = () => [...screen.getByRole("table", { name: "Sources" }).querySelectorAll("tbody tr")];
+    const titles = () => rows().map((r) => /Row \d+ v\d+/.exec(r.textContent ?? "")?.[0]);
+    const more = () => screen.queryByRole("button", { name: "Load more sources" }) as HTMLButtonElement | null;
+    /** Presses "Load more sources" until `n` rows are shown. */
+    async function loadTo(n: number) {
+      while (rows().length < n) {
+        const have = rows().length;
+        await waitFor(() => expect(more()?.disabled).toBe(false));
+        fireEvent.click(more()!);
+        await waitFor(() => expect(rows().length).toBe(have + 100), { timeout: 20000 });
+      }
+    }
+    /** Lets what is under way end: no request for a while. */
+    async function quiet(s: { asked: unknown[] }, ms = 150) {
+      for (let n = -1; n !== s.asked.length; ) {
+        n = s.asked.length;
+        await act(() => new Promise<void>((r) => setTimeout(r, ms)));
+      }
+    }
+    const gate = () => {
+      let open!: () => void;
+      const held = new Promise<void>((r) => (open = r));
+      onTestFinished(() => open());
+      return { held, open };
+    };
+    // The limits below are hang detectors, not budgets: every press on "Load more sources" draws the whole table again
+    // in jsdom, which takes many times longer when other suites run on the same machine.
+    const ROOM_200 = 60_000;
+    const ROOM_OVER_500 = 240_000;
+
+    it("after 'Load more sources', a rebuild of the index that ends reads the 200 rows again, not the first 100", async () => {
+      const { s, rebuildEnds } = serveRows(250);
+      renderLibrary();
+      await screen.findByText("Row 99 v1");
+      await loadTo(200);
+      s.version = 2;
+      await rebuildEnds();
+      await screen.findByText("Row 0 v2");
+      await quiet(s);
+      expect(rows().length).toBe(200);
+      expect(titles().at(-1)).toBe("Row 199 v2");
+      expect(s.tags().at(-1)).toBe("200@0");
+      expect(more()?.disabled).toBe(false);
+    }, ROOM_200);
+
+    it("while a rebuild lasts, the list read again keeps its 200 rows, and is read every four seconds, not every two", async () => {
+      const { s, rebuildEnds } = serveRows(250);
+      renderLibrary();
+      await screen.findByText("Row 99 v1");
+      await loadTo(200);
+      // From here on every answer says that the index is being rebuilt (not from nothing: the list is whole).
+      s.index = { state: "rebuilding", done: 1, total: 4 };
+      s.version = 2;
+      await rebuildEnds();
+      await screen.findByText("Row 0 v2");
+      const first = s.asked.length;
+      for (const n of [1, 2]) {
+        s.version = 2 + n;
+        await waitFor(() => expect(s.asked.length).toBe(first + n), { timeout: 8000 });
+        expect(s.tags().at(-1)).toBe("200@0");
+        expect(s.asked.at(-1)!.at - s.asked.at(-2)!.at, "200 rows: four seconds between the reads").toBeGreaterThanOrEqual(3900);
+        await screen.findByText(`Row 0 v${2 + n}`);
+        expect(rows().length).toBe(200);
+      }
+    }, ROOM_200);
+
+    it("up to 100 rows are read again every two seconds while a rebuild lasts, as before", async () => {
+      const { s } = serveRows(250);
+      s.index = { state: "rebuilding", done: 1, total: 4 };
+      renderLibrary();
+      await screen.findByText("Row 99 v1");
+      await waitFor(() => expect(s.asked.length).toBe(2), { timeout: 3800 });
+      expect(s.asked[1]!.at - s.asked[0]!.at).toBeGreaterThanOrEqual(1900);
+      expect(s.tags()).toEqual(["100@0", "100@0"]);
+      expect(rows().length).toBe(100);
+    });
+
+    it("700 rows read again: the rows on screen stay until every part is here, and are then replaced in one step", async () => {
+      const { s, rebuildEnds } = serveRows(1200);
+      renderLibrary();
+      await screen.findByText("Row 99 v1");
+      await loadTo(700);
+      const second = gate();
+      s.version = 2;
+      s.before = async (a) => {
+        if (a.offset === 500) await second.held;
+      };
+      const n = s.asked.length;
+      await rebuildEnds();
+      await waitFor(() => expect(s.tags().slice(n)).toEqual(["500@0", "200@500"]));
+      await act(() => new Promise<void>((r) => setTimeout(r, 100)));
+      expect(rows().length, "the first part is never shown alone").toBe(700);
+      expect(titles().every((t) => t?.endsWith(" v1")), "the rows read before stay").toBe(true);
+      expect(more()?.disabled, "no page is asked for at the old list's end meanwhile").toBe(true);
+      second.open();
+      await screen.findByText("Row 699 v2");
+      expect(rows().length).toBe(700);
+      expect(titles()).toEqual(Array.from({ length: 700 }, (_x, i) => `Row ${i} v2`));
+      await quiet(s);
+      expect(s.tags().slice(n)).toEqual(["500@0", "200@500"]);
+      expect(more()?.disabled).toBe(false);
+      // More than 500 are wanted and fewer are left: the reload stops at the list's end.
+      s.count = 300;
+      s.version = 3;
+      const m = s.asked.length;
+      await rebuildEnds();
+      await screen.findByText("Row 299 v3");
+      await quiet(s, 300);
+      expect(rows().length).toBe(300);
+      expect(s.tags().slice(m)).toEqual(["500@0"]);
+    }, ROOM_OVER_500);
+
+    it("600 rows read again while a source is added: a row that moved from the first part into the second is shown once, and the count is the last answer's", async () => {
+      const { s, rebuildEnds } = serveRows(1200);
+      renderLibrary();
+      await screen.findByText("Row 99 v1");
+      await loadTo(600);
+      expect(screen.getByText(/1200 sources/).textContent).toBe("1200 sources (showing 600)");
+      s.version = 2;
+      // Between the two parts a source is added near the top: every row moves one place down, so the second part begins
+      // with the row that ended the first, and says one source more.
+      s.before = (a) => {
+        if (a.offset !== 500) return undefined;
+        const items = [];
+        for (let i = 499; i < 599; i++) items.push({ ...SOURCES.items[0]!, id: `r${i}`, title: `Row ${i} v2` });
+        return HttpResponse.json({ total: 1201, items });
+      };
+      const n = s.asked.length;
+      await rebuildEnds();
+      await screen.findByText("Row 598 v2");
+      await quiet(s);
+      expect(s.tags().slice(n)).toEqual(["500@0", "100@500"]);
+      expect(titles(), "each row once, in the order answered").toEqual(Array.from({ length: 599 }, (_x, i) => `Row ${i} v2`));
+      expect(screen.getByText(/1201 sources/).textContent, "the count is the last answer's").toBe("1201 sources (showing 599)");
+      expect(screen.queryByText(/1200 sources/)).toBeNull();
+    }, ROOM_OVER_500);
+
+    it("600 rows wanted, and the second part of a reload answers no sources during a rebuild: the list is read again after two seconds, not ten, and all rows come back", async () => {
+      const { s, rebuildEnds } = serveRows(1200);
+      renderLibrary();
+      await screen.findByText("Row 99 v1");
+      await loadTo(600);
+      s.version = 2;
+      // The moment in which the service puts a finished index in place: it answers no sources and "rebuilding", and no
+      // event tells of the end afterwards.
+      let moment = true;
+      s.before = (a) => {
+        if (a.offset !== 500 || !moment) return undefined;
+        moment = false;
+        return HttpResponse.json({ total: 0, items: [], index: { state: "rebuilding", done: 4, total: 4 } });
+      };
+      const n = s.asked.length;
+      await rebuildEnds();
+      await waitFor(() => expect(screen.queryByRole("table", { name: "Sources" })).toBeNull());
+      expect(s.tags().slice(n)).toEqual(["500@0", "100@500"]);
+      const drawn = Date.now();
+      await waitFor(() => expect(s.asked.length).toBeGreaterThan(n + 2), { timeout: 8000, interval: 100 });
+      expect(Date.now() - drawn, "no row is shown, so the next read comes as after an answer of no rows").toBeLessThan(8000);
+      expect(s.asked[n + 2]!.at - s.asked[n + 1]!.at).toBeGreaterThanOrEqual(1900);
+      await screen.findByText("Row 599 v2", undefined, { timeout: 20000 });
+      await quiet(s);
+      expect(s.tags().slice(n)).toEqual(["500@0", "100@500", "500@0", "100@500"]);
+      expect(titles()).toEqual(Array.from({ length: 600 }, (_x, i) => `Row ${i} v2`));
+    }, ROOM_OVER_500);
+
+    it("a press on 'Load more sources' that a reload overtakes is not lost: the reload brings those rows too, each once", async () => {
+      const { s, rebuildEnds } = serveRows(250);
+      renderLibrary();
+      await screen.findByText("Row 99 v1");
+      const page = gate();
+      s.before = async (a) => {
+        if (a.offset === 100) await page.held;
+      };
+      fireEvent.click(more()!);
+      await waitFor(() => expect(s.tags().at(-1)).toBe("100@100"));
+      s.version = 2;
+      await rebuildEnds();
+      await screen.findByText("Row 199 v2");
+      page.open();
+      await quiet(s);
+      expect(titles()).toEqual(Array.from({ length: 200 }, (_x, i) => `Row ${i} v2`));
+      expect(s.tags()).toEqual(["100@0", "100@100", "200@0"]);
+    });
+
+    it("a new search, another collection and another project each begin at 100 rows", async () => {
+      const { s } = serveRows(250);
+      const user = userEvent.setup();
+      renderLibrary();
+      await screen.findByText("Row 99 v1");
+      await loadTo(200);
+      await user.type(screen.getByRole("searchbox", { name: "Search sources" }), "tide");
+      await waitFor(() => expect(s.asked.at(-1)!.text).toBe("tide"));
+      await quiet(s);
+      expect(s.asked.at(-1)).toMatchObject({ limit: 100, offset: 0, text: "tide" });
+      expect(rows().length).toBe(100);
+      await loadTo(200);
+      await user.click(within(screen.getByRole("tree", { name: "Collections" })).getByRole("treeitem", { name: "Chapter 2" }));
+      await waitFor(() => expect(s.asked.at(-1)!.collection).toBe("c4"));
+      await quiet(s);
+      expect(s.asked.at(-1)).toMatchObject({ limit: 100, offset: 0, collection: "c4" });
+      expect(rows().length).toBe(100);
+      await loadTo(200);
+      await user.click(screen.getByRole("button", { name: /Harbour survey/ }));
+      await waitFor(() => expect(s.asked.at(-1)!.project).toBe("p3"));
+      await quiet(s);
+      expect(new Set(s.asked.filter((a) => a.project === "p3").map((a) => `${a.limit}@${a.offset}`))).toEqual(new Set(["100@0"]));
+      await loadTo(200);
+      await user.click(screen.getByRole("button", { name: /Dissertation/ }));
+      await waitFor(() => expect(s.asked.at(-1)!.project).toBe("p1"));
+      await quiet(s);
+      expect(s.asked.at(-1)).toMatchObject({ project: "p1", limit: 100, offset: 0 });
+      expect(rows().length).toBe(100);
+    }, 2 * ROOM_200);
+
+    it("a lock and an unlock begin at 100 rows", async () => {
+      const { s } = serveRows(250);
+      const user = userEvent.setup();
+      renderLibrary();
+      const unlock = async () => {
+        await user.type(await screen.findByLabelText("Passphrase or recovery code"), "pw");
+        await user.click(screen.getByRole("button", { name: "Unlock" }));
+        await screen.findByText("Row 99 v1");
+      };
+      await user.click(await screen.findByRole("button", { name: /Clinic interviews/ }));
+      await unlock();
+      await loadTo(200);
+      await user.click(screen.getByRole("button", { name: "Lock project" }));
+      const n = s.asked.length;
+      await unlock();
+      await quiet(s);
+      expect(new Set(s.asked.slice(n).map((a) => `${a.project}:${a.limit}@${a.offset}`))).toEqual(new Set(["p2:100@0"]));
+      expect(rows().length).toBe(100);
+    }, ROOM_200);
+
+    it("the second part of a reload fails: the rows on screen stay, one sentence says so, and a later reload brings all of them", async () => {
+      const { s, rebuildEnds } = serveRows(1200);
+      renderLibrary();
+      await screen.findByText("Row 99 v1");
+      await loadTo(600);
+      s.version = 2;
+      s.before = (a) => (a.offset === 500 ? serviceError(500, "INTERNAL", "") : undefined);
+      const n = s.asked.length;
+      await rebuildEnds();
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toBe("The sources could not be read.");
+      expect(screen.getAllByRole("alert").length).toBe(1);
+      expect(s.tags().slice(n)).toEqual(["500@0", "100@500"]);
+      expect(rows().length).toBe(600);
+      expect(titles().every((t) => t?.endsWith(" v1")), "the rows read before stay").toBe(true);
+      s.before = undefined;
+      s.version = 3;
+      await rebuildEnds();
+      await screen.findByText("Row 599 v3");
+      expect(titles()).toEqual(Array.from({ length: 600 }, (_x, i) => `Row ${i} v3`));
+      expect(screen.queryByRole("alert")).toBeNull();
+    }, ROOM_OVER_500);
+
+    it("the list shrinks to 120 sources between two reloads: 120 rows, and no request after the one that brought them", async () => {
+      const { s, rebuildEnds } = serveRows(250);
+      renderLibrary();
+      await screen.findByText("Row 99 v1");
+      await loadTo(200);
+      s.count = 120;
+      s.version = 2;
+      const n = s.asked.length;
+      await rebuildEnds();
+      await screen.findByText("Row 119 v2");
+      await quiet(s, 300);
+      expect(rows().length).toBe(120);
+      expect(s.tags().slice(n)).toEqual(["200@0"]);
+      expect(more()).toBeNull();
+    }, ROOM_200);
+  });
+
   describe("a slow Load more answer is dropped when it is stale (41b1 I1)", () => {
     const row = (i: number, title = `Source ${i}`) => ({ ...SOURCES.items[0]!, id: `s${i}`, title });
     let slowFirstPage = false;

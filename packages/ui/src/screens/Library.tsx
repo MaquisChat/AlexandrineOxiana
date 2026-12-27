@@ -122,6 +122,8 @@ const applyLearned = (held: ProjectSummary | undefined) => (p: ProjectSummary, l
 
 /** Sources asked for per page; "Load more" asks for the next page by offset. */
 export const SOURCE_PAGE_SIZE = 100;
+/** The most sources the service gives in one answer (its `limit` is 1 to 500): a reload of more rows asks in parts. */
+const SOURCE_READ_MOST = 500;
 const baseName = (p: string) => p.split(/[\\/]/).filter(Boolean).at(-1) ?? p;
 
 /** FR-783 (R735 ruling 7, word for word): a file let go by "Stop attaching" (outcome `cancelled` with no reason). */
@@ -182,7 +184,6 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   }, [api, current.libraryId, firstReadMs, pageNotices]);
   const [profiles, setProfiles] = useState<Record<string, ProfileId[]>>({});
   const [projectId, setProjectId] = useState<string | undefined>();
-  const [unlockedHere, setUnlockedHere] = useState<Set<string>>(new Set());
   const [collections, setCollections] = useState<Collection[]>([]);
   const [tags, setTags] = useState<{ tags: Tag[]; workspaceTags: Tag[] }>({ tags: [], workspaceTags: [] });
   const [filter, setFilter] = useState<{ text: string; collection?: string | undefined; tag?: string | undefined }>({ text: "" });
@@ -339,7 +340,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
 
   const readOnly = state.mode !== "read-write";
   const project = projects?.find((p) => p.id === projectId);
-  const locked = !!project && project.encrypted && !project.unlocked && !unlockedHere.has(project.id);
+  const locked = !!project && project.encrypted && !project.unlocked;
   const refresh = useCallback(() => setReload((n) => n + 1), []);
 
   /**
@@ -347,6 +348,13 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
    * unmounting moves it on, and a "Load more" answer for an older generation is dropped (41b1 I1).
    */
   const pageGen = useRef(0);
+  /**
+   * FR-1202: how many rows are wanted for the search on screen: one page, and one more from each press on "Load more
+   * sources". A reload of the same search (`searchRead`: its project and filter) asks for as many, so the list does not
+   * fall back to its first page; another search or project, and a lock, begin at one page again.
+   */
+  const rowsWanted = useRef(SOURCE_PAGE_SIZE);
+  const searchRead = useRef<{ projectId: string; filter: object } | undefined>(undefined);
   const morePage = useRef<AbortController | undefined>(undefined);
   const staleMore = useCallback(() => {
     pageGen.current++;
@@ -385,6 +393,11 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
     setSelection(undefined);
     setOutcomes(undefined);
   }, [staleMore]);
+  // FR-1204 (R114): however the selected project came to be shown locked (a list of projects says so: it was locked in
+  // another window), what was read from it is forgotten, so that none of it is shown again after the next unlock.
+  useEffect(() => {
+    if (locked) forgetDecrypted();
+  }, [locked, projectId, forgetDecrypted]);
   /**
    * FR-884, FR-1149: what this screen learned of the projects' locks, in order (no id: every encrypted project was locked
    * at once). A list of projects asked for before something was learned may still say otherwise: `showProjects`.
@@ -401,7 +414,6 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
         const ids = before.ids.filter(pid => pid !== id);
         return ids.length ? { ...before, ids, ...(before.projects && { projects: before.projects.filter(p => p.id !== id) }) } : undefined;
       });
-      setUnlockedHere((s) => new Set([...s].filter((x) => x !== id)));
       // The service says it is locked, so it is an encrypted project, whatever the list said.
       setProjects((list) => list?.map((p) => (p.id === id ? { ...p, encrypted: true, unlocked: false } : p)));
       forgetDecrypted();
@@ -416,7 +428,6 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   const markGoneLocked = useCallback(() => {
     const selected = projectsRef.current?.find((p) => p.id === projectIdRef.current);
     locksLearned.current.push({ unlocked: false });
-    setUnlockedHere(new Set());
     setProjects((list) => list?.map((p) => (p.encrypted && p.unlocked ? { ...p, unlocked: false } : p)));
     if (selected?.encrypted) forgetDecrypted();
   }, [forgetDecrypted]);
@@ -735,13 +746,39 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   useEffect(() => {
     staleMore();
     setListCurrent(false);
-    if (!projectId || locked) return answered("sources");
+    if (!projectId || locked) {
+      rowsWanted.current = SOURCE_PAGE_SIZE;
+      searchRead.current = undefined;
+      return answered("sources");
+    }
+    if (searchRead.current?.projectId !== projectId || searchRead.current.filter !== filter) {
+      rowsWanted.current = SOURCE_PAGE_SIZE;
+      searchRead.current = { projectId, filter };
+    }
+    const wanted = rowsWanted.current;
     const ac = new AbortController();
     const asked = filter.text;
     out.current.add("sources");
-    readWithin((signal) => api.sources.search(projectId, { ...query(), limit: SOURCE_PAGE_SIZE }, { signal }), firstReadMs, ac.signal)
+    /**
+     * FR-1202: all the rows wanted, in parts of at most what the service gives at once, one request after the other,
+     * until as many have been asked for or the list has ended. The parts are joined by id; the rest is as the last
+     * answer says. Nothing is shown before every part is here, and one part that fails fails the whole read.
+     */
+    const readWanted = async () => {
+      let list: SourcePage | undefined;
+      for (let offset = 0; offset < wanted; offset += SOURCE_READ_MOST) {
+        const limit = Math.min(SOURCE_READ_MOST, wanted - offset);
+        const part = await readWithin((signal) => api.sources.search(projectId, { ...query(), limit, ...(offset ? { offset } : {}) }, { signal }), firstReadMs, ac.signal);
+        if (ac.signal.aborted) return undefined;
+        const have = new Set(list?.items.map((x) => x.id));
+        list = list ? { ...part, items: [...list.items, ...part.items.filter((x) => !have.has(x.id))] } : part;
+        if (offset + limit >= part.total) break;
+      }
+      return list;
+    };
+    readWanted()
       .then((r) => {
-        if (ac.signal.aborted) return;
+        if (ac.signal.aborted || !r) return;
         answered("sources");
         setSources(r);
         setListCurrent(true);
@@ -822,7 +859,10 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   const listPartial = !!listIndex && "partial" in listIndex && listIndex.partial === true;
   useEffect(() => {
     if (!listRebuilding) return;
-    const t = setTimeout(refresh, 2000);
+    // FR-1202: the service reads one record for each row, so more rows are read again less often: 100 rows in two seconds.
+    // An answer of no sources (a finished index is being put in place) shows no row, whatever an earlier part brought.
+    const shown = sources?.total === 0 ? 0 : (sources?.items.length ?? 0);
+    const t = setTimeout(refresh, 2000 * Math.max(1, Math.ceil(shown / SOURCE_PAGE_SIZE)));
     return () => clearTimeout(t);
   }, [listRebuilding, sources, refresh]);
 
@@ -830,6 +870,8 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
 
   const loadMore = async () => {
     if (!projectId || !sources || !listCurrent) return;
+    // FR-1202: wanted from the press on, so that a reload that overtakes this page brings its rows too.
+    rowsWanted.current = sources.items.length + SOURCE_PAGE_SIZE;
     const pid = projectId;
     const gen = pageGen.current;
     const ac = new AbortController();
@@ -1409,7 +1451,6 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
             project={project}
             onUnlocked={() => {
               locksLearned.current.push({ id: project.id, unlocked: true });
-              setUnlockedHere((s) => new Set([...s, project.id]));
               setProjects((list) => list?.map((p) => (p.id === project.id ? { ...p, unlocked: true } : p)));
               refresh();
             }}
