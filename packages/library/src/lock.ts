@@ -484,6 +484,16 @@ export function startHeartbeat(
   };
 }
 
+/**
+ * FR-1188: waits for `release`, the giving back of a lock, for as long as a check of the lock waits for the drive's answers
+ * and no longer. It goes on by itself after that; an error that comes only then is nobody's any more.
+ */
+export async function withinLockAnswer(release: Promise<void>, deps: Deps): Promise<void> {
+  let t: NodeJS.Timeout | undefined;
+  const late = new Promise<void>((r) => (t = setTimeout(r, deps.lockAnswerMs ?? LOCK_ANSWER_MS)));
+  await Promise.race([release, late]).finally(() => clearTimeout(t));
+}
+
 /** Removes the lock only if it is still ours, and (FR-975) `free` says that no newer opening of this process relies on it. */
 export async function releaseLock(root: string, deps: Deps, free: () => boolean = () => true): Promise<void> {
   const l = await readLock(root);

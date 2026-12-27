@@ -11,20 +11,22 @@ import { tempPathFor } from "../fs/atomic.js";
 import { IndexHandle, openIndex } from "../index/db.js";
 import { rebuildIndex } from "../index/rebuild.js";
 import { createIndexSink } from "../index/sink.js";
-import { appendJobRecords, claimJobRecord, compactJobJournal, markLegacyJobs, upgradeLegacyJobs, type JobRecord } from "../job-journal.js";
+import { appendJobRecords, claimJobRecord, compactJobJournal, markLegacyJobs, readJobJournal, upgradeLegacyJobs, type JobRecord } from "../job-journal.js";
 import { createRun, discardRun, recordRunItem, requeueFailedItems, setRunItems, setRunState, setRunTitle } from "../lists/run-journal.js";
 import { addToTranscriptionList, markTranscriptionEntry, readTranscriptionList, setTranscriptionListState, stopTranscriptionList } from "../lists/transcription-list.js";
-import { MOVE_JOURNAL, giveUpLock, holdLibrary, holdsLibrary } from "../library.js";
+import { MOVE_JOURNAL, giveUpLock, holdLibrary, holdsLibrary, markOffline, markOnline, openLibrary } from "../library.js";
 import { deleteOldCopy, executeMove, finishMoveAt, moveSeams } from "../move.js";
 import { reconnect } from "../reconnect.js";
 import { destroyRaw, recordOldCopyDeleted, resumeDestruction } from "../retention.js";
-import { WorkerClient, cancelPendingJob } from "../worker-client.js";
-import { stubWorker } from "../worker-testing.js";
+import { transcriptVersions } from "../source-actions.js";
+import { transcriptionJob, transcriptionRerun } from "../transcription-jobs.js";
+import { WorkerClient, cancelPendingJob, type JobResult, type ResumeExtras } from "../worker-client.js";
+import { stubWorker, type StubJob } from "../worker-testing.js";
 import { attentionSeams, markForSetAside, moveOutboxIntoProject, readOutbox, removeAttention, settleAttention, writeAttention, writeOutbox, type AttentionRecord } from "./attention.js";
-import { recordOrMark, removeProjectAttention, writeProjectAttention } from "./repo.js";
+import { projectDataKey, recordOrMark, removeProjectAttention, writeProjectAttention } from "./repo.js";
 import { openTestRepo, seams } from "./testing.js";
 import type { RepoCore } from "./state.js";
-import { FAST, OPEN_GOV, PASS, REFUSED, SOON, at, cleanUp, computer, deps, gate, holdAt, holder, lockFile, lockOfB, makeProject, openLib, root, said, silent, sleep10, soon, start, text, w, wait, type Call } from "./sleep-test-kit.js";
+import { FAST, OPEN_GOV, PASS, REFUSED, SOON, at, cleanUp, computer, deps, gate, holdAt, holder, lockFile, lockOfB, makeProject, note, openLib, root, said, silent, sleep10, soon, start, text, w, wait, type Call } from "./sleep-test-kit.js";
 
 const env = { homeDir: "/nowhere", platform: "linux", mounts: [{ path: "/", removable: false, network: false }] } as never;
 const coreOf = (r: unknown) => (r as { core: RepoCore }).core;
@@ -411,12 +413,13 @@ describe("the jobs' journal", () => {
     expect(text(journal(p))).toBe("GONE");
   });
 
+  const oneFile = (job: StubJob) => writeFileSync(join(job.body.output, "t.json"), "{}");
   /** A worker client on A's library, and a job for it. */
-  async function client(A: Computer) {
+  async function client(A: Computer, made: (job: StubJob) => unknown = oneFile) {
     const token = "stub-token-0123456789";
     const worker = await stubWorker(async (job) => {
       mkdirSync(job.body.output, { recursive: true });
-      writeFileSync(join(job.body.output, "t.json"), "{}");
+      await made(job);
       return { status: "done", result: { output: job.body.output, meta: {} } };
     }, { token, closers });
     const dir = at(".tmp", "test-files");
@@ -500,6 +503,150 @@ describe("the jobs' journal", () => {
     end();
     await wait(300);
     expect(lines(p)).toBe(2);
+  });
+
+  type Ran = Awaited<ReturnType<typeof outcomeStored>>;
+  /** A job of an encrypted project whose outcome is stored, left unfinished because the drive gave no answer; it answers again. */
+  async function outcomeStored(end: "locked" | "closed" | "offline" | "lost", made?: (job: StubJob) => unknown, real = false) {
+    w.kit = await makeKit("ao-1188-");
+    const p = await makeProject(w.kit, OPEN_GOV, true, "P1");
+    const f = join(w.kit.tmp, "talk.mp3");
+    writeFileSync(f, "sound");
+    const sourceId = (await addSource(w.kit, p, { type: "audio" as never, title: "Talk", files: [{ path: f, role: "original", handling: "copy" }] })).source.id;
+    await w.kit.lib.close();
+    const A = await computer("A", SOON);
+    await A.repo.unlockProject(p.id, PASS);
+    const { c, job, worker } = await client(A, made);
+    const it = { p, A, c, worker, sourceId, finished: 0, ended: [] as unknown[], input: (job as { input: string }).input };
+    const store = real ? await transcriptionJob(A.repo, p.id, sourceId, { model: "small" }, { id: "019a7000-0000-7000-8000-000000000001" }) : undefined;
+    let answer = () => {};
+    const stored = gate();
+    const finish = async (r: JobResult) => {
+      it.finished++;
+      await store?.finish!(r);
+      await sleep10();
+      answer = silent();
+      stored.go();
+    };
+    const o = said(c.submit(p.id, { ...(store ?? (job as object)), finish } as never));
+    expect(await Promise.race([stored.at.then(() => "stored"), o])).toBe("stored");
+    await wait(50);
+    if (end === "locked") A.repo.lockProject(p.id);
+    else if (end === "closed") await c.close();
+    else if (end === "offline") void markOffline(A.lib);
+    else giveUpLock(A.lib);
+    // Read-only by now, the library records no end, and the caller has its result.
+    expect(await soon(o)).toBe({ locked: "ProjectLockedError:", closed: "WorkerUnavailableError:", offline: "saved", lost: "saved" }[end]);
+    answer();
+    await wait(50);
+    return it;
+  }
+  /** The pending jobs taken up again, as the service does it. */
+  const resumed = (r: Ran, A = r.A, c = r.c, before: () => unknown = () => {}) =>
+    c.resumePending(r.p.id, {
+      prepare: async (rec): Promise<ResumeExtras> => {
+        await before();
+        return {
+          input: r.input,
+          output: at(rec.job!.output),
+          finish: async () => void r.finished++,
+          onEnd: (o) => void r.ended.push({ claimed: o.claimed, ...(o.error === undefined ? {} : { error: String(o.error) }) }),
+        };
+      },
+    });
+  const newest = async (r: Ran, repo = r.A.repo) => [...(await readJobJournal(root(), r.p.folder, r.p.id, projectDataKey(repo, r.p.id))).records.values()].map((x) => x.status);
+
+  it("a job whose outcome is stored, left unfinished by the lock of its project: at the unlock it is recorded as done and does not run again", async () => {
+    const r = await outcomeStored("locked");
+    await r.A.repo.unlockProject(r.p.id, PASS);
+    expect(await newest(r)).toEqual(["running"]);
+    expect(await resumed(r)).toEqual([{ id: expect.any(String), projectId: r.p.id }]);
+    expect([r.worker.jobs.size, r.finished, await newest(r), r.ended]).toEqual([1, 1, ["done"], [{ claimed: true }]]);
+    expect(await resumed(r)).toEqual([]);
+  });
+  it("the same, and the library is closed and opened again here", async () => {
+    const r = await outcomeStored("closed");
+    await r.A.lib.close();
+    const again = await computer("A", SOON);
+    await again.repo.unlockProject(r.p.id, PASS);
+    const c = new WorkerClient({ repo: again.repo, worker: r.worker, pollMs: 5 } as never);
+    expect(await resumed(r, again, c)).toEqual([{ id: expect.any(String), projectId: r.p.id }]);
+    expect([r.worker.jobs.size, r.finished, await newest(r, again.repo), r.ended]).toEqual([1, 1, ["done"], [{ claimed: true }]]);
+  });
+  it("the same when the library's folder was found gone meanwhile, and is back", async () => {
+    const r = await outcomeStored("offline");
+    expect(await newest(r)).toEqual(["running"]);
+    await markOnline(r.A.lib);
+    expect(await resumed(r)).toEqual([{ id: expect.any(String), projectId: r.p.id }]);
+    expect([r.worker.jobs.size, r.finished, await newest(r), r.ended]).toEqual([1, 1, ["done"], [{ claimed: true }]]);
+  });
+  it("the same when the lock was given up meanwhile, and the library is opened again here", async () => {
+    const r = await outcomeStored("lost");
+    expect(await newest(r)).toEqual(["running"]);
+    await r.c.close();
+    await r.A.lib.close();
+    const again = await computer("A", SOON);
+    await again.repo.unlockProject(r.p.id, PASS);
+    const c = new WorkerClient({ repo: again.repo, worker: r.worker, pollMs: 5 } as never);
+    expect(await resumed(r, again, c)).toEqual([{ id: expect.any(String), projectId: r.p.id }]);
+    expect([r.worker.jobs.size, r.finished, await newest(r, again.repo), r.ended]).toEqual([1, 1, ["done"], [{ claimed: true }]]);
+  });
+  it("the same, and the drive gives no answer again as that is written: nothing is sent, and the next time it is recorded", async () => {
+    const r = await outcomeStored("locked");
+    await r.A.repo.unlockProject(r.p.id, PASS);
+    let answer = () => {};
+    expect(await resumed(r, r.A, r.c, async () => {
+      await sleep10();
+      answer = silent();
+    })).toEqual([]);
+    answer();
+    await wait(50);
+    expect([r.worker.jobs.size, r.finished, await newest(r), r.ended]).toEqual([1, 1, ["running"], [{ claimed: false }]]);
+    await resumed(r);
+    expect([r.worker.jobs.size, r.finished, await newest(r), r.ended]).toEqual([1, 1, ["done"], [{ claimed: false }, { claimed: true }]]);
+  });
+  it("the same with a real transcription: the recording has one transcript", async () => {
+    const r = await outcomeStored("locked", (job) => {
+      writeFileSync(join(job.body.output, "segments.json"), JSON.stringify([{ start: 0, end: 2, text: `Welcome ${job.id}.`, lang: "en", flags: [] }]));
+      writeFileSync(join(job.body.output, "transcript.vtt"), `WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nWelcome ${job.id}.\n`);
+    }, true);
+    await r.A.repo.unlockProject(r.p.id, PASS);
+    const out = await r.c.resumePending(r.p.id, { prepare: (rec) => transcriptionRerun(r.A.repo, rec) });
+    expect(out.map((x) => x.error)).toEqual([undefined]);
+    expect([r.worker.jobs.size, transcriptVersions(await r.A.repo.getSource(r.p.id, r.sourceId)).length, await newest(r)]).toEqual([1, 2, ["done"]]);
+  });
+  it("a job without such a step, and one whose step did not succeed, run again as before", async () => {
+    const p = await start(true);
+    const A = await computer("A", SOON);
+    await A.repo.unlockProject(p.id, PASS);
+    const { ProjectLockedError } = await import("./errors.js");
+    const { c, job, worker } = await client(A);
+    let tried = 0;
+    const finish = async () => {
+      if (++tried === 1) throw new ProjectLockedError(p.id);
+    };
+    expect(await said(c.submit(p.id, { ...(job as object), finish } as never))).toBe("ProjectLockedError:");
+    expect((await c.resumePending(p.id, { prepare: () => ({ finish }) })).map((x) => x.error)).toEqual([undefined]);
+    expect([tried, worker.jobs.size]).toEqual([2, 2]);
+
+    let answer = () => {};
+    const asked = gate();
+    const second = await client(A);
+    const check = async () => {
+      await sleep10();
+      answer = silent();
+      asked.go();
+    };
+    const o = said(second.c.submit(p.id, { ...(second.job as object), check } as never));
+    await asked.at;
+    await wait(50);
+    await second.c.close();
+    expect(await soon(o)).toBe("WorkerUnavailableError:");
+    answer();
+    await wait(50);
+    const next = new WorkerClient({ repo: A.repo, worker: second.worker, pollMs: 5 } as never);
+    expect((await next.resumePending(p.id)).map((x) => x.error)).toEqual([undefined]);
+    expect(second.worker.jobs.size).toBe(2);
   });
   it("a job whose id was chosen before: the same", async () => {
     const { p, A } = await journalled();
@@ -965,6 +1112,117 @@ describe("the old copy of a move", () => {
     expect([await o, holder(), files(p.folder)]).toEqual(["old-copy-taken", "dev-B", was]);
     rmSync(lockFile());
     expect([await press(), existsSync(at(p.folder))]).toEqual([expect.objectContaining({ kept: [], leftovers: [] }), false]);
+  });
+  const there = async (h: { there: Promise<void> }, o: Promise<unknown>) => expect(await Promise.race([h.there.then(() => "there"), o])).toBe("there");
+  const lockRead = (e: Call) => e.name === "readFile" && e.path === lockFile();
+  const lockWrite = (e: Call) => e.name === "open" && e.path.startsWith(`${lockFile()}.tmp-`);
+  /** A deletion that has read the lock file to give it back, and goes no further yet. */
+  async function givingBack() {
+    const s = await split();
+    const h = holdAt((e) => lockRead(e) && !existsSync(at(s.p.folder)), "after");
+    const o = s.del();
+    await there(h, o);
+    expect(holder()).toBe("dev-A");
+    return { ...s, h, o };
+  }
+  /** An opening that has written its lock and read it again, and does not know that yet. */
+  function takingIt(open: () => Promise<unknown>) {
+    let wrote = false;
+    w.before = (e) => void (e.name === "rename" && e.path === lockFile() && (wrote = true));
+    const g = holdAt((e) => wrote && lockRead(e), "after");
+    return { g, opening: open() };
+  }
+  it("the library that stayed is opened here as the lock is given back: it keeps the lock", async () => {
+    const { q, h, o } = await givingBack();
+    const A = await computer("A");
+    h.go();
+    expect([await o, holder(), await said(note(A.repo, q, "saved"))]).toEqual([expect.objectContaining({ kept: [] }), "dev-A", "saved"]);
+    await A.lib.close();
+    expect(holder()).toBe("none");
+  });
+  it("the same while that opening is still taking the lock", async () => {
+    const { h, o } = await givingBack();
+    const { g, opening } = takingIt(() => openLib("A"));
+    await there(g, opening);
+    h.go();
+    await o;
+    expect(holder()).toBe("dev-A");
+    g.go();
+    expect([((await opening) as { mode: string }).mode, holder()]).toEqual(["read-write", "dev-A"]);
+  });
+  it("an opening that gives way beside it leaves no lock file", async () => {
+    const { h, o } = await givingBack();
+    let wanted = true;
+    const { g, opening } = takingIt(() => openLibrary(root(), deps("A"), { stillWanted: () => wanted }));
+    await there(g, opening);
+    h.go();
+    await o;
+    wanted = false;
+    g.go();
+    expect([((await opening) as { mode: string }).mode, holder()]).toEqual(["read-only", "none"]);
+  });
+  it("a second deletion takes the lock as the first gives it back: it keeps it to its end", async () => {
+    const { p, del, h, o } = await givingBack();
+    const g = holdAt((e) => e.name === "lstat" && e.path.startsWith(at(p.folder)));
+    const second = del();
+    await there(g, second);
+    h.go();
+    await o;
+    expect(holder()).toBe("dev-A");
+    g.go();
+    await second;
+    expect(holder()).toBe("none");
+  });
+  it("the same while that deletion is still taking the lock", async () => {
+    const { del, h, o } = await givingBack();
+    const { g, opening } = takingIt(() => del());
+    await there(g, opening);
+    h.go();
+    await o;
+    expect(holder()).toBe("dev-A");
+    g.go();
+    await opening;
+    expect(holder()).toBe("none");
+  });
+  it.each([["cannot write the lock", "none"], ["finds another computer's lock", "dev-B"]])("a second deletion %s after the first has ended: %s is left there", async (_name, left) => {
+    const { p, del } = await split();
+    const h = holdAt(inOld(p));
+    const first = del();
+    await there(h, first);
+    const writing = gate(), go = gate();
+    w.before = (e) => {
+      if (!lockWrite(e)) return undefined;
+      writing.go();
+      return go.at.then(() => {
+        if (left === "none") throw Object.assign(new Error("read-only"), { code: "EACCES" });
+      });
+    };
+    const second = del();
+    await there({ there: writing.at }, second);
+    h.go();
+    await first;
+    if (left === "dev-B") lockOfB();
+    go.go();
+    expect([await second, holder()]).toEqual(["old-copy-in-use", left]);
+    // The refused one no longer counts: the library that stayed gives its lock back as ever.
+    w.before = undefined;
+    rmSync(lockFile(), { force: true });
+    const lib = await openLib("A");
+    expect([lib.mode, holder()]).toEqual(["read-write", "dev-A"]);
+    await lib.close();
+    expect(holder()).toBe("none");
+  });
+  it("a drive that gives no answer as the lock is given back is waited for: then the old folder goes", async () => {
+    const { press } = await split(SOON, true);
+    let end = () => {};
+    w.after = (e) => {
+      if (e.name === "unlink" && e.path === at("MOVED.json")) end = silent();
+    };
+    const o = press();
+    expect(await Promise.race([o, wait(1_000).then(() => "waits")])).toBe("waits");
+    expect(existsSync(lockFile())).toBe(true);
+    end();
+    expect([await o, existsSync(root())]).toEqual([{ kept: [], leftovers: [], warnings: [], rootRemoved: true }, false]);
   });
   it("nobody else came: it ends as always, its heartbeat with it, and the lock is given back", async () => {
     const { p, del, beats } = await split();

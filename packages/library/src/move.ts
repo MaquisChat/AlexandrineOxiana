@@ -28,7 +28,7 @@ import { beforePlace, copyFileAtomic, isTempNameOf, removeTempFilesOf, writeFile
 import { checkpointTruncate, INDEX_FILE, type IndexHandle } from "./index/db.js";
 import { FINDER_FILES, MOVED_MARKER, MOVE_JOURNAL, entriesBesidesFinderFiles, holdLibrary, holdsLibrary, holdsLibraryOnceAnswered, isClosed, keepLockFile, openForWriting, lockLost, lockSure, movedAwayKey, openLibraryInternal, projectIdIn, projectMovedAway, type Library, type LibraryJson } from "./library.js";
 import { classifyLocation, type Location, type LocationEnv } from "./location.js";
-import { acquireLock, lockStamp, peekLock, readLock, releaseLock, startHeartbeat } from "./lock.js";
+import { acquireLock, lockStamp, peekLock, readLock, releaseLock, startHeartbeat, withinLockAnswer } from "./lock.js";
 import {
   OldCopiesUnreadableError,
   addPendingOldCopy,
@@ -1329,10 +1329,10 @@ export async function finishMoveAt(destRoot: string, deps: Deps, opts: { tz?: st
   // The old copy's lock first, when it is to be marked again: refused before anything else is written anywhere; released
   // as soon as it is marked.
   let oldLock = markAgain ? await takeOldCopyLock(rec.oldRoot, deps) : undefined;
-  const releaseOld = async () => {
+  const releaseOld = async (opts?: { limited: boolean }) => {
     const held = oldLock;
     oldLock = undefined;
-    await held?.release();
+    await held?.release(opts);
   };
   let lib: Library | undefined;
   try {
@@ -1347,7 +1347,7 @@ export async function finishMoveAt(destRoot: string, deps: Deps, opts: { tz?: st
       throw new MoveNotAllowedError("read-only", `The library's new place could not be opened for writing (${lib.readOnlyReason ?? "another library"})`);
     }
     const repo = await openRepoForMove(lib, new KeyRing(), { clock: deps.clock, ...(opts.tz ? { tz: opts.tz } : {}), ...(opts.actor ? { actor: opts.actor } : {}) });
-    return await runSwitch(dest, j, rec, deps, { destRepo: repo, oldLock, afterMarkOld: releaseOld, ...(opts.tz ? { tz: opts.tz } : {}), ...(opts.actor ? { actor: opts.actor } : {}) });
+    return await runSwitch(dest, j, rec, deps, { destRepo: repo, oldLock, afterMarkOld: () => releaseOld({ limited: true }), ...(opts.tz ? { tz: opts.tz } : {}), ...(opts.actor ? { actor: opts.actor } : {}) });
   } finally {
     await lib?.close();
     await releaseOld();
@@ -1565,7 +1565,8 @@ interface OldCopyLock {
   held(): Promise<void>;
   /** The same for work that must not end half done: no answer is asked again until there is one. False: the lock is lost. */
   heldOnceAnswered(): Promise<boolean>;
-  release(): Promise<void>;
+  /** `limited`, once the old copy is marked: a silent drive does not hold up the move's answer (`withinLockAnswer`). */
+  release(opts?: { limited?: boolean }): Promise<void>;
 }
 
 /**
@@ -1600,12 +1601,24 @@ async function lockOfThisProcess(oldRoot: string, deps: Deps): Promise<boolean> 
 
 /** The old copy's lock with its heartbeat; `inUse`: what is thrown when another holds it, now or later. */
 async function acquireOldCopyLock(oldRoot: string, deps: Deps, inUse: () => Error): Promise<OldCopyLock> {
+  const { letGo, free } = await keepLockFile(oldRoot, deps);
   const takenAt = lockStamp(deps);
-  const got = await acquireLock(oldRoot, deps);
-  if (!got.acquired) throw inUse();
+  try {
+    if (!(await acquireLock(oldRoot, deps)).acquired) throw inUse();
+  } catch (err) {
+    // Another step here may have ended meanwhile and left its lock file to this one.
+    letGo();
+    await releaseLock(oldRoot, deps, free).catch(() => {});
+    throw err;
+  }
   let lost = false;
   const beat = startHeartbeat(oldRoot, deps, () => (lost = true), takenAt);
-  const letGo = await keepLockFile(oldRoot, deps);
+  const release = async () => {
+    await beat.stop();
+    letGo();
+    // Not while another step here has the folder, or the library there is open or being opened here: the lock is theirs now.
+    await releaseLock(oldRoot, deps, free);
+  };
   return {
     async held() {
       await beat.confirm();
@@ -1616,12 +1629,7 @@ async function acquireOldCopyLock(oldRoot: string, deps: Deps, inUse: () => Erro
       while (!lost && !beat.sure()) await beat.confirm();
       return !lost;
     },
-    async release() {
-      await beat.stop();
-      // Another step here still has the folder, or the library there was opened here meanwhile: the lock is theirs now.
-      if (!letGo() || (await openForWriting(oldRoot))) return;
-      await releaseLock(oldRoot, deps);
-    },
+    release: (opts) => (opts?.limited ? withinLockAnswer(release(), deps) : release()),
   };
 }
 
@@ -1686,12 +1694,14 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
       return markOld();
     }
     const own = (oldLock = await takeOldCopyLock(oldRoot, deps));
+    let limited = false; // not marked: the refusal waits, so that it can be asked again at once
     try {
       await compare();
       await markOld();
+      limited = true;
     } finally {
       oldLock = undefined;
-      await own.release();
+      await own.release({ limited });
     }
   });
   await ctx.afterMarkOld?.();
@@ -1747,7 +1757,7 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
     // completeMove after a restart) nothing checkpointed it first: what the reopened service wrote into it since is folded
     // into the old copy's library.sqlite as it closes, which may then differ from the new place's, and deleteOldCopy keeps
     // that one file (it fails closed).
-    if (ctx.source && resolve(ctx.source.root) === oldRoot) await ctx.source.close({ beforeRelease: () => ctx.index?.close() });
+    if (ctx.source && resolve(ctx.source.root) === oldRoot) await ctx.source.close({ beforeRelease: () => ctx.index?.close(), limitRelease: true });
   });
   await step("audit-split", async () => {
     const details = { moveId: sw.moveId, fromHint: sw.details.fromHint, toHint: sw.details.toHint, projectsMoved: sw.movedProjectIds, projectsRemaining: sw.excludedProjectIds };

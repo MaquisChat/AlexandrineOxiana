@@ -372,6 +372,13 @@ const POLL_RETRIES = 3;
 /** Job ids being run by any client of this process (a fast path; the journal claim is what guarantees one run). */
 const claimed = new Set<string>();
 
+/**
+ * FR-1188: `<project id> <job id>` of the jobs whose finish step has succeeded in this process and whose end is not recorded
+ * yet (a drive without an answer as the project was locked, or the library closed). Taken up again, such a job is only
+ * recorded as done: run again, it would store its outcome twice. Ids only; of the process, so that they outlive a client.
+ */
+const outcomeStored = new Set<string>();
+
 /** Whether a job is being run by a worker client of this process now (R466 M6: running, not "waiting to run again"). */
 export function jobRunningHere(id: string): boolean {
   return claimed.has(id);
@@ -543,7 +550,8 @@ export class WorkerClient {
    * job (a move or close stops resubmission between jobs; calling this again later continues).
    * `signal` is given to each rerun: aborted with JobInterruptedError, it stops the job in hand,
    * which stays pending, and no further job starts (Task 62, N-5). `prepare` may add progress, a
-   * signal and a finish step to a rerun (e.g. storing a transcript) and is told how it ended.
+   * signal and a finish step to a rerun (e.g. storing a transcript) and is told how it ended. A job whose finish step
+   * succeeded earlier in this process is not run again: it is recorded as done, and reported without a result (FR-1188).
    */
   async resumePending(
     projectId?: string,
@@ -621,6 +629,17 @@ export class WorkerClient {
         }
       } catch (error) {
         report(rec.id, rec.projectId, error); // left pending, as it was
+        continue;
+      }
+      // FR-1188: its outcome is stored already: only its end is recorded. Not possible now: it stays pending, for the next time.
+      const stored = `${rec.projectId} ${rec.id}`;
+      if (outcomeStored.has(stored)) {
+        const ok = await this.claim(rec, { ...this.next(rec, "done"), attempt: randomUUID() }).catch(() => false);
+        tell(extras, { claimed: ok });
+        if (ok) {
+          outcomeStored.delete(stored);
+          out.push({ id: rec.id, projectId: rec.projectId });
+        }
         continue;
       }
       // FR-838 (1): a record whose stored input is a destroyed file (the note that ends it was never written) is ended
@@ -1041,6 +1060,7 @@ export class WorkerClient {
             }
             throw err;
           }
+          outcomeStored.add(`${projectId} ${id}`);
         }
         // FR-1188: its outcome is stored: no answer about the lock for a moment must not record the job as failed.
         // A lock, a destruction or a close waits for that answer within the bound only: then the job is left as a crash
@@ -1050,6 +1070,8 @@ export class WorkerClient {
           throw new WorkerUnavailableError("the library's drive did not answer in time");
         }
         await this.transition(id, "done", undefined, false, false);
+        // A library that turned read-only meanwhile (its folder gone, the lock lost) records nothing: then the job is still known.
+        if (this.records.get(id)?.status === "done") outcomeStored.delete(`${projectId} ${id}`);
         return result;
       });
     } catch (caught) {

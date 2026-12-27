@@ -24,7 +24,7 @@ import type { Deps } from "./deps.js";
 import { isTempNameOf } from "./fs/atomic.js";
 import { createLibrary, openLibrary, type Library } from "./library.js";
 import { KeyRing } from "./crypto/keys.js";
-import { LOCK_SURE_MS, LockNotWritableError, STALE_MS, _lockReadRetry, acquireLock, peekLock, readLock, startHeartbeat, type LockInfo } from "./lock.js";
+import { LOCK_SURE_MS, LockNotWritableError, STALE_MS, _lockReadRetry, acquireLock, peekLock, readLock, startHeartbeat, withinLockAnswer, type LockInfo } from "./lock.js";
 import { openTestRepo } from "./repo/testing.js";
 
 const MIN = 60_000;
@@ -646,5 +646,32 @@ describe("FR-1068: a lock file that is half there", () => {
       }
       expect(await probeLeftovers()).toEqual([]);
     });
+  });
+});
+
+describe("the giving back of a lock waited for within a limit (FR-1188)", () => {
+  afterEach(() => void vi.useRealTimers());
+  const tried = (release: Promise<void>, over: Partial<Deps> = {}) => {
+    const said: string[] = [];
+    void withinLockAnswer(release, mkDeps(over)).then(() => said.push("goes on"), (e: Error) => said.push(e.message));
+    return said;
+  };
+  it("a silent drive is waited for 30 s, as at a check of the lock, unless told otherwise", async () => {
+    vi.useFakeTimers();
+    const [usual, short] = [tried(new Promise(() => {})), tried(new Promise(() => {}), { lockAnswerMs: 150 })];
+    await vi.advanceTimersByTimeAsync(149);
+    expect([usual, short]).toEqual([[], []]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect([usual, short]).toEqual([[], ["goes on"]]);
+    await vi.advanceTimersByTimeAsync(29_849);
+    expect(usual).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(usual).toEqual(["goes on"]);
+  });
+  it("an answer or an error within that time is told at once, and no timer stays behind", async () => {
+    vi.useFakeTimers();
+    const [given, failed] = [tried(Promise.resolve()), tried(Promise.reject(new Error("i/o error")))];
+    await vi.advanceTimersByTimeAsync(0);
+    expect([given, failed, vi.getTimerCount()]).toEqual([["goes on"], ["i/o error"], 0]);
   });
 });
