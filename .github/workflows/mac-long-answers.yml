@@ -1,0 +1,73 @@
+name: Mac long answers (FR-1071 proof)
+
+# FR-1071, part 1: a measurement, not a build. By the source of the Mac's web view, a request of the
+# app's page that receives no byte for 60 seconds is given up on macOS 15 and older; nobody has seen
+# it on a Mac. This workflow opens a bare window with the system's web view on GitHub's Mac machines
+# and measures (a) whether a silent request is cut near 60 seconds and (b) whether one byte every 20
+# seconds keeps it alive (apps/desktop/scripts/long-answers-proof.mjs; its lines, starting
+# `late-answers:`, go into the run's summary). macOS 26 is measured beside macOS 15 to learn whether
+# newer systems are free of the fault; macOS 15 decides.
+#
+# It starts ONLY on a push to the branch named below, and on nothing else: on every other branch,
+# also after that branch is joined into another, it sleeps. It builds nothing of the app, needs no
+# Rust and no packages, holds no secret and no cache, and reads the repository only. About 4 to 6
+# minutes a system (estimated: a compile of under a minute and one measurement of about 150 seconds).
+#
+# The checkout is pinned by the same full commit id as in desktop-macos.yml.
+
+on:
+  push:
+    branches:
+      - "wip/fr1071-mac-proof"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-long-answers-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  measure:
+    name: Long answers (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+
+      - name: The machine
+        timeout-minutes: 1
+        run: |
+          sw_vers
+          node --version
+          swiftc --version
+          echo "image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+
+      # Green when every case was measured, also when the fault is not there; red only when nothing
+      # usable was measured (no program, no message from the page, a missing case, a failed control).
+      - name: Measure long answers in the system's web view
+        timeout-minutes: 8
+        run: node apps/desktop/scripts/long-answers-proof.mjs --dir "$RUNNER_TEMP" --out "$RUNNER_TEMP/late-answers.txt"
+
+      - name: The lines, in the run's summary
+        if: ${{ !cancelled() }}
+        timeout-minutes: 1
+        run: |
+          {
+            echo "### Long answers on ${{ matrix.runner }}"
+            echo
+            echo '```'
+            if [ -s "$RUNNER_TEMP/late-answers.txt" ]; then
+              cat "$RUNNER_TEMP/late-answers.txt"
+            else
+              echo "late-answers: no line was written"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
