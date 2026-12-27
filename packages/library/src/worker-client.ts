@@ -114,6 +114,12 @@ export interface WorkerJob {
   /** What the job is for (recorded on every line of it, Task 62). */
   about?: JobAbout;
   /**
+   * FR-826 (1): looks at each finished file where the worker wrote it, before it is sealed and handed over (in an
+   * encrypted project no second readable copy is made for it). A lock or a destruction does not wait for it. It only
+   * looks, and says itself what it found; when it throws, the job fails. Not recorded: a rerun after a restart has none.
+   */
+  check?: (path: string) => Promise<void>;
+  /**
    * Runs once the outputs are in place and before the job is recorded done (Task 62): e.g. storing
    * them in the library. When it throws, the job is recorded failed and the error is thrown. A crash
    * during it leaves the job running in the journal, so it runs once more at the next launch.
@@ -982,6 +988,10 @@ export class WorkerClient {
       // FR-825 point 4: asked for its texts, the worker handed over neither texts nor files: failed (never done with
       // nothing stored, never pending to run again for ever).
       if (inMemory && !texts && (await walkFiles(outDir).catch(() => [])).length === 0) throw new WorkerJobError("FAILED", "the job failed");
+      if (job.check) {
+        await unlessStopped(checkEach(job.check, outDir), stop);
+        await endIfCut();
+      }
       // Publishing, the finish step and the `done` line are one guarded write (M8, M9): a closed
       // client starts none of them (the job stays pending), and `close()` waits for all of them.
       // FR-834 (R891 1): publishing and the finish step read the work folder and do not end at a stop: a destruction
@@ -1807,6 +1817,21 @@ async function outputInWork(root: string, job: Pick<WorkerJob, "type" | "output"
   const work = join(await libraryRealRoot(root), ".tmp");
   const real = await realOrNearest(base);
   return real !== work && insideFolder(work, real);
+}
+
+/** FR-826 (1): `check` on each file the worker wrote. */
+async function checkEach(check: (path: string) => Promise<void>, outDir: string): Promise<void> {
+  for (const f of await walkFiles(outDir)) await check(f);
+}
+
+/** Resolves when `p` has ended, or as soon as `stop` is aborted (what `p` then comes to is left alone). */
+function unlessStopped(p: Promise<void>, stop: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const end = () => resolve();
+    if (stop.aborted) end();
+    else stop.addEventListener("abort", end, { once: true });
+    p.then(resolve, reject).finally(() => stop.removeEventListener("abort", end));
+  });
 }
 
 /** What names a sign-in in the details file of a download: the cookies, and the headers a request was sent with. */

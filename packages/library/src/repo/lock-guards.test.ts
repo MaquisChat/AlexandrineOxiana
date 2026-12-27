@@ -20,7 +20,7 @@ import { KeyNotAvailableError } from "../crypto/format.js";
 import { PASS, OPEN_GOV, addSource, makeKit, makeProject, scratchFile, type Kit } from "../export/test-kit.js";
 import { newestProjectChangeId } from "../index/changes.js";
 import { ProxyQueue } from "../import/proxies.js";
-import type { WorkerClient } from "../worker-client.js";
+import type { WorkerClient, WorkerJob } from "../worker-client.js";
 import { newAttentionId } from "./attention.js";
 import { AUDIT_REASONS_FILE, readProjectReasons } from "./audit-reasons.js";
 import { ProjectLockedError } from "./errors.js";
@@ -29,6 +29,8 @@ import { editPendingProxies, importChange, projectDataKey, projectReviewEntries 
 import { openingSeam } from "./testing.js";
 
 const GOV = OPEN_GOV.replace("containsIdentifiable: false", "containsIdentifiable: true\n  pseudonymizeFileNames: false");
+/** The rule "keep": the check of a viewing copy passes whatever the file is. */
+const KEEP_GOV = `${GOV}sharing:\n  locationMetadata: keep\n`;
 const STORE = { action: "store" as const, store: { identifiable: false, hasLocation: false } };
 const ZERO = Buffer.alloc(32);
 const mt = (value: string) => ({ variants: [{ lang: "en", kind: "original" as const, value }] });
@@ -128,22 +130,20 @@ describe("R404 (d): the guards of R386 have tests", () => {
     expect((await kit.repo.readAudit(p.id, { limit: 1000 })).events.filter((e) => e.reasonShown).map((e) => e.reasonShown!.state)).toEqual(["text", "text"]);
   });
 
-  it("the viewing-proxy runner: a check read under a key a lock wiped leaves the job pending, never failed (import/proxies.ts runJob)", async () => {
-    const p = await makeProject(kit, GOV, true);
+  it("the viewing-proxy runner: a lock that lands once its copy was looked at leaves the job pending, never failed (import/proxies.ts runJob)", async () => {
+    const p = await makeProject(kit, KEEP_GOV, true);
     const jpg = await scratchFile(kit, "photo.jpg", Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(64, 1), 0xff, 0xd9]));
     const sf = await addSource(kit, p, { type: "image", title: "Photo", files: [{ path: jpg, role: "original", handling: "copy" }] });
     const job = { id: newId(), type: "image.proxy" as const, assetId: sf.assets[0]!.id, location: "keep" as const, queuedAt: "2026-11-10T09:30:00.000Z" };
     await editPendingProxies(kit.repo, p.id, sf.source.id, () => [job]);
     const k = projectDataKey(kit.repo, p.id)!;
     const worker = {
-      async submit(_projectId: string, w: { output: string }) {
+      async submit(_projectId: string, w: WorkerJob) {
         await mkdir(join(w.output, ".."), { recursive: true });
         await writeFile(w.output, await encryptBytes(k.key, k.keyId, Buffer.alloc(64, 2)));
-        // The lock lands at the next opening: the check of the proxy, after its key was taken.
-        openingSeam.onOpen = () => {
-          openingSeam.onOpen = undefined;
-          void kit.repo.lockProject(p.id);
-        };
+        // The check is a step of the worker job (FR-826 (1)); a lock in the middle of it: import/fr826-check-copy.test.ts.
+        await w.check!(w.output);
+        void kit.repo.lockProject(p.id);
         return { files: [w.output], encrypted: true };
       },
     } as unknown as WorkerClient;
@@ -203,23 +203,23 @@ describe("R435 d: only a lock is 'locked': a file sealed under another key id is
     expect(kit.repo.isUnlocked(p.id)).toBe(true);
   });
 
-  it("the viewing-proxy runner: a check sealed under a foreign key fails the job, it does not stay pending", async () => {
-    const p = await makeProject(kit, GOV, true);
+  it("the viewing-proxy runner: a copy sealed under a foreign key fails the job, it does not stay pending", async () => {
+    const p = await makeProject(kit, KEEP_GOV, true);
     const jpg = await scratchFile(kit, "photo.jpg", Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(64, 1), 0xff, 0xd9]));
     const sf = await addSource(kit, p, { type: "image", title: "Photo", files: [{ path: jpg, role: "original", handling: "copy" }] });
     const job = { id: newId(), type: "image.proxy" as const, assetId: sf.assets[0]!.id, location: "keep" as const, queuedAt: "2026-11-10T09:30:00.000Z" };
     await editPendingProxies(kit.repo, p.id, sf.source.id, () => [job]);
     const worker = {
-      async submit(_projectId: string, w: { output: string }) {
+      async submit(_projectId: string, w: WorkerJob) {
         await mkdir(join(w.output, ".."), { recursive: true });
         await writeFile(w.output, await encryptBytes(foreignKey, FOREIGN_ID, Buffer.alloc(64, 2)));
+        await w.check!(w.output);
         return { files: [w.output], encrypted: true };
       },
     } as unknown as WorkerClient;
     const q = new ProxyQueue({ repo: kit.repo, worker, sleep: async () => {} });
     const results = await q.resumePending(p.id);
-    expect(results.map((r) => r.code)).not.toContain("PENDING");
-    expect(results.map((r) => r.ok)).toEqual([false]);
+    expect(results.map((r) => [r.ok, r.code])).toEqual([[false, "FAILED"]]);
     await q.dispose();
   });
 });
