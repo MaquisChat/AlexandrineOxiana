@@ -2631,6 +2631,8 @@ describe("review round 1: smaller route fixes (R99 minors)", () => {
     expect(toApiError(new lib.GovernanceConflictError()).status).toBe(409);
     expect(toApiError(new lib.KeyNotAvailableError("k")).status).toBe(423);
     expect(toApiError(new lib.PathEscapeError("x")).status).toBe(400);
+    // FR-989: an audit log whose end cannot be told is a damaged record, not "Something went wrong".
+    expect(toApiError(new lib.AuditLogUncertainError())).toMatchObject({ status: 409, code: "CONFLICT", message: "A library record is damaged; see the library's integrity warnings." });
     expect(toApiError(new lib.ExportDestinationError("x")).status).toBe(400);
     expect(toApiError(new lib.RestoreError("x")).status).toBe(400);
   });
