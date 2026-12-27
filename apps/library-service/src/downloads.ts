@@ -342,7 +342,7 @@ export class DownloadRunner {
       onItem: (done: number, total: number, outcome: CaptureOutcome) => {
         // As the report counts them (profile-capture.ts).
         if (outcome.status === "incomplete") h.saved.incomplete++;
-        else if (outcome.status !== "failed" && outcome.status !== "duplicate") h.saved.created++;
+        else if (outcome.status !== "failed" && outcome.status !== "duplicate" && outcome.status !== "refreshed") h.saved.created++;
         // Ended meanwhile (a lock, a close): nothing more of it is recorded or published (Task 63 I3).
         if (!h.queue || h.cancelled || state.captureEnded(h.runId)) return;
         state.captureQueues.progress(h.runId, done, total, outcome);

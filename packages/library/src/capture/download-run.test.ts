@@ -654,6 +654,23 @@ describe("download runs", { timeout: 120_000 }, () => {
     expect(told).toEqual([]);
   });
 
+  it("FR-1072: a video that an earlier run saved only in part is on the transcription list once this run completed it", async () => {
+    const prof = synthetic(2);
+    await setProfile({ ...prof, items: prof.items.map((it, i) => (i ? it : { ...it, noMedia: true })) });
+    const p = await project();
+    expect(await runs.start(p.id, newRunId(), TT_PROFILE, OPTS, control().ctl)).toMatchObject({ state: "finished", total: 2 });
+    const part = (await posts(p.id)).find((sf) => sf.source.identifiers.platformPostId === prof.items[0]!.id)!;
+    expect(part.source.availability.status).toBe("incomplete");
+    await setProfile(prof);
+    const id = newRunId();
+    const TR: RunOptions = { transcribe: true, quality: "720p" };
+    expect(await runs.start(p.id, id, TT_PROFILE, TR, control().ctl)).toMatchObject({ state: "finished", total: 1, done: 1, failed: 0 });
+    expect((await readRunItems(repo, p.id, id)).map((i) => [i.item.postId, i.item.sourceId])).toEqual([[prof.items[0]!.id, part.source.id]]);
+    expect((await repo.getSource(p.id, part.source.id)).source.availability).toEqual({ status: "available" });
+    expect((await readTranscriptionList(repo, p.id)).pending.map((e) => e.entry.sourceId)).toEqual([part.source.id]);
+    expect(await posts(p.id)).toHaveLength(2);
+  });
+
   it("a refused transcription keeps the run going", async () => {
     const p = await project(`${GOV}processing:\n  transcription: []\n`);
     const id = newRunId();
