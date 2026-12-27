@@ -111,10 +111,21 @@ describe("Capture screen — a request names the library on screen (FR-1198)", (
     await user.type(legalBasis(), A_BASIS);
     serve(B);
     const streams = opened();
+    // Opening the stream again is not a lost stream: its notice is never shown, not even for a moment.
+    let lostShown = false;
+    const watch = new MutationObserver(() => {
+      if (document.body.textContent?.includes("Progress updates are not available right now")) lostShown = true;
+    });
+    watch.observe(document.body, { childList: true, subtree: true, characterData: true });
+    onTestFinished(() => watch.disconnect());
     await user.click(captureLinks());
     await waitFor(() => expect(of("POST", LINKS)).toEqual([{ method: "POST", path: LINKS, named: A, refused: true }]));
     expect(m.bodies(`POST ${LINKS}`)).toEqual([]);
+    // Said with the sentence this screen already has for a library that closed under a request; it goes with the draft.
+    expect((await screen.findAllByRole("alert")).map((a) => a.textContent)).toEqual([LIBRARY_CLOSED_TEXT]);
     await reopened(streams);
+    expect(lostShown).toBe(false);
+    expect(screen.queryByText(LIBRARY_CLOSED_TEXT)).toBeNull();
     expect(links().value).toBe("");
     expect(legalBasis().value).toBe("");
     // Nothing of the earlier library is sent by a second press either.
