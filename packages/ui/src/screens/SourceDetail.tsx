@@ -240,8 +240,9 @@ function FileLineMenu({ id, labelledBy, disabled, at, onHide, onClose }: { id: s
     const onDown = (ev: MouseEvent) => {
       if (!(ev.target instanceof Node) || ref.current?.contains(ev.target)) return;
       // A press on something that takes the focus keeps it there; anywhere else the focus goes back where it was. A part
-      // that only the app puts the focus on (tabindex -1, as the screen's main part) counts as anywhere else (FR-883 a).
-      const takesFocus = ev.target instanceof Element && ev.target.closest('button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
+      // that only the app puts the focus on (tabindex -1, as the screen's main part) counts as anywhere else (FR-883 a), but
+      // not a row of the collection tree, of which only the current one has tabindex 0.
+      const takesFocus = ev.target instanceof Element && ev.target.closest('button, a[href], input, select, textarea, [role="treeitem"], [tabindex]:not([tabindex="-1"])');
       if (!takesFocus) ev.preventDefault();
       close.current();
     };

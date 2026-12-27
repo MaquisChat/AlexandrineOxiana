@@ -22,6 +22,7 @@ import {
   withFields,
 } from "../test/verification";
 import { FIELD_LABELS as CORE_FIELD_LABELS } from "@ao/core/verify/checks";
+import { CollectionTree } from "../components/CollectionTree";
 import { FIELD_LABELS, SourceDetail } from "./SourceDetail";
 
 useMockService();
@@ -1665,6 +1666,19 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
       await user.pointer({ target: edit, keys: "[MouseLeft>]" });
       expect(screen.queryByRole("menu")).toBeNull();
       expect(document.activeElement).toBe(edit);
+    });
+
+    it("a press on a collection in the tree beside it that is not the current one leaves the focus on that row", async () => {
+      const { user, open } = await inMain();
+      const onSelect = vi.fn();
+      render(<CollectionTree collections={[{ id: "c1", name: "Interviews" }] as never} selectedId={undefined} onSelect={onSelect} />);
+      const row = screen.getByRole("treeitem", { name: "Interviews" });
+      expect(row.tabIndex).toBe(-1);
+      await open();
+      await user.click(within(row).getByText("Interviews"));
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(onSelect).toHaveBeenCalledWith("c1");
+      expect(document.activeElement).toBe(row);
     });
 
     it("a press of the left button alone, and any press on a file that is not destroyed, is the browser's", async () => {
