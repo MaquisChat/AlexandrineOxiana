@@ -920,7 +920,7 @@ Closed (number only): D1, D2, D3, D4, D5, D6, D7, D8, D9, D10, D11, D12, D13, D1
 
 **FR-825 — while the media worker works on a file of an ENCRYPTED project, a decrypted copy of that file, and the worker's results, lie plain in the library's temporary folder; and it is not proved that locking the project removes them at once.** Found on 3 December 2026 by the search of Ruling R836 (`task-FR824-sweep.md`, P2 and P3; read in the code, not yet shown by a test). `packages/library/src/worker-client.ts` about :533-536: for a transcription, an OCR or a viewing copy, the stored original (an interview's audio or video, a PDF, a picture) is decrypted into `<library>/.tmp/worker-<id>/in/` (folder 0700, file 0600) and the worker is given that path; the worker writes its results (the transcript, the OCR text, a downloaded post with its comments, a viewing copy) plain into `.tmp/worker-<id>/out/`; the engine seals each result into the project when the job is done and removes the folder (:608). After a crash the folder is removed at the library's next writable opening (`repo.ts` about :597). The worker and its tools (the speech model, ffmpeg, the OCR program, the downloader) read and write plain files and hold no key, so as built a plain working copy is needed for the length of a job: an hour for a long interview. Anything that can read the library's folder can read it meanwhile, and a library kept in a folder that a sync service copies (iCloud Drive, Dropbox, a network share) may have the plain copy copied away with it. **Not proved, and the part that can break R50 (nothing of a locked project readable):** whether locking the project ends the running job and removes the folder at once. The engine looks at the lock before it decrypts, around the submit and before it stores, but not while it waits for the job (:613-648); the service forgets a locked project's transcriptions and ends its transcription list's loop, and whether that reaches the worker's job for every kind of job (list transcription, a single transcription, OCR, viewing copies) is not established. To do, FULL process: (1) a probe for each kind of job: lock during the job, then walk the library's folder; (2) the rule to build: at a lock, every worker job of that project is cancelled and its working folder is gone before the lock answers; (3) THE OWNER'S DECISION 38: where plain working copies live (the library's own temporary folder as now; or a private folder on the computer, outside the library; see part 23); (4) where the engine could hand text over in memory instead of a file (the transcript's text), do that. **PROVED on 3 December 2026 (Ruling R840; `task-FR825-probe.md`; branch `fr-825-probe` 991bd4a, three probe files, 11 tests, a stand-in worker):** in all ten lock and crash situations probed something plain is left after the lock has answered. A transcription (from a source or from the list), an OCR and a viewing copy of a photo or a video: the decrypted input and the plain results stay for the WHOLE remaining job, and the worker is never asked to cancel; an OCR or a viewing copy even completes after the lock and writes its sealed result into the locked project. A link capture's download is gone about 200 ms after the lock. Bulk Import's unpacked archive stays until the run notices the lock. A crash leftover stays until the next writable opening (removed then even while the project is locked). Not probed: a link capture's own transcription step and the command line's (by reading, like a transcription), the real Python worker, Windows. The mend is briefed (`task-FR825-brief.md`): in the engine, a lock ends every worker job of that project, asks the worker to cancel, and removes the working folder before the lock answers; nothing is published after the lock; a job cut by a lock is not lost. **Added on 8 December 2026 (Ruling R919), from FR-849's adversarial review (its question 4), for the Windows build:** an overwrite by FR-837 or FR-849 that is in flight at a lock may keep the lock's own synchronous removal of the work folder from succeeding on Windows (an open handle); not provable on Linux; to be tried when the Windows app is built. **8 December 2026 (Ruling R928, round 28):** point 4 is BEING BUILT on the branch `fr-825-transcript-memory` (full process; design `design-FR825P4.md`): for a transcription of an encrypted project the worker returns the two transcript texts in its answer and writes no file, and the engine seals them from memory. A correction to this entry: the real worker writes the plain transcript files at the END of the recognition, not for the length of the job (that was the test stand-in); the plain window was from then to the store, or after a crash to the next writable opening. What the design leaves, named: the text is in the memory of the worker and the engine until the job ends (strings cannot be zeroed; the engine zeroes its byte buffer); on Windows an encrypted project's stored transcript files would have LF line ends; a worker that writes files although asked for text is still published as before (refusing it waits until every test stand-in has the in-memory mode). Its two follow-ups are FR-863 and FR-864. **8 December 2026 (Ruling R930, the adversarial review of point 4, `task-R28-FR825P4-review.md`):** ready with fixes, tests only (28 mutations, 7 not caught; no product finding). Ruled: a test that the new "failed" rule applies only to a job that was asked for its text; a test of the worker's own order; the sealed files' mode 0600 asserted. Left untested on purpose and named here: the zeroing of the plain text in memory after it is sealed, and the removal of the texts from the job's result object. **9 December 2026 (Ruling R939), seen in the running app of build 28 (rehearsal, `rehearsal-b28-A.md` / `rehearsal-b28-B.md`):** point 4 CONFIRMED: in an encrypted project the worker's `out/` stayed empty for the whole run and only sealed transcript files appeared for a moment; a plain project as before. Seen beside it, not new in build 28: the app's transaction marker `txn-….json` in `.tmp` is plain also in an encrypted project and names the paths of the files being written under `entries[].path` (the title and file name, which the library's own folder and file names show anyway); to be looked at for a project with pseudonymised file names when FR-828 Part 0 is built.
 
-**FR-826 — smaller places where a file of an encrypted project is plain for a short time, or where a plain leftover is not cleaned.** Same search (`task-FR824-sweep.md`; Ruling R838); listed, not built. (1) P4, P5: a decrypted copy of a viewing copy (`import/proxies.ts` about :341) and of a located original during an export (`export/project-export.ts` about :644) is written so that ExifTool can read it, and removed right after; ExifTool may be able to read from the standard input instead (not verified). (2) P8, P9: a publication's PDF fetched by Find lies plain in `.tmp/find-<id>/` until stored, and before that in the app's settings folder (`browser-inbox`, `library-inbox`) when it came through the sign-in window or the extension; a publication is not a participant's data, but it shows what an encrypted project reads. (3) P7: Bulk Import unpacks archives and downloads Zotero Web attachments plain into `.tmp/batch-<id>/` until the run ends or pauses (the tools that look at the files need them plain; the archive was already plain on the disk, the Zotero Web attachments are a new plain copy). (4) P6: an export that crashes leaves its `.partial` folder in the destination the person chose until a later export of the same project into the same folder (an export is plain by design; said here so that it is known). (5) The cleaning: the temporary folder is swept only when a library is opened writable (not at a read-only opening, not at a lock, not while the app runs); `.tmp` itself is made with the default permissions (the folders inside are 0700). To do: decided with FR-825 (most of it follows from the answer to decision 38 and from the lock rule). **Added on 8 December (Ruling R918; `design-FR848.md` question I.3, option a):** (6) the downloader's plain raw output of a link capture in an ENCRYPTED project lies in `worker-<id>/out/` from the downloader's write until the download job ends (seconds; a plain `rm` at `worker-client.ts:867`, or `holdPlace` at a lock, :687), and is over before `submit` returns; for a new post no source exists yet. The design puts it in this class of plain working copies, not in FR-848. Not built here. **8 December 2026 (Ruling R928, round 28):** text recognition, viewing copies and downloads write their results as plain files by their nature (the recognised PDF must be a file for the tool and holds the same words as its text file; the tool's page images lie in `out/.work-<id>/` for the job): they stay with decision 38, as the input copy does (design `design-FR825P4.md`, H2).
+**FR-826 — smaller places where a file of an encrypted project is plain for a short time, or where a plain leftover is not cleaned.** Same search (`task-FR824-sweep.md`; Ruling R838); listed, not built. (1) P4, P5: a decrypted copy of a viewing copy (`import/proxies.ts` about :341) and of a located original during an export (`export/project-export.ts` about :644) is written so that ExifTool can read it, and removed right after; ExifTool may be able to read from the standard input instead (not verified). (2) P8, P9: a publication's PDF fetched by Find lies plain in `.tmp/find-<id>/` until stored, and before that in the app's settings folder (`browser-inbox`, `library-inbox`) when it came through the sign-in window or the extension; a publication is not a participant's data, but it shows what an encrypted project reads. (3) P7: Bulk Import unpacks archives and downloads Zotero Web attachments plain into `.tmp/batch-<id>/` until the run ends or pauses (the tools that look at the files need them plain; the archive was already plain on the disk, the Zotero Web attachments are a new plain copy). (4) P6: an export that crashes leaves its `.partial` folder in the destination the person chose until a later export of the same project into the same folder (an export is plain by design; said here so that it is known). (5) The cleaning: the temporary folder is swept only when a library is opened writable (not at a read-only opening, not at a lock, not while the app runs); `.tmp` itself is made with the default permissions (the folders inside are 0700). To do: decided with FR-825 (most of it follows from the answer to decision 38 and from the lock rule). **Added on 8 December (Ruling R918; `design-FR848.md` question I.3, option a):** (6) the downloader's plain raw output of a link capture in an ENCRYPTED project lies in `worker-<id>/out/` from the downloader's write until the download job ends (seconds; a plain `rm` at `worker-client.ts:867`, or `holdPlace` at a lock, :687), and is over before `submit` returns; for a new post no source exists yet. The design puts it in this class of plain working copies, not in FR-848. Not built here. **8 December 2026 (Ruling R928, round 28):** text recognition, viewing copies and downloads write their results as plain files by their nature (the recognised PDF must be a file for the tool and holds the same words as its text file; the tool's page images lie in `out/.work-<id>/` for the job): they stay with decision 38, as the input copy does (design `design-FR825P4.md`, H2). **(1) repaired 27 December 2026 UTC (R1178)**, `wip/fr1074-signins-outside`; (6) was repaired earlier. (2) and (3) stay open.
 
 **FR-827 — the source's file list shows a stored file's kind as the code writes it ("page-text", "ocr-text", "transcript").** Listed on 3 December 2026 (Ruling R847), from the adversarial review of stage 2's Task 2 (its M6). `packages/ui/src/screens/SourceDetail.tsx` about :726 shows, for each stored file of a source, its kind, size and whether it is encrypted, for example "page-text · 12 KB · encrypted". The kinds are the code's own words, not sentences written for a person; a saved page's text adds a third such word. Not built: a small table of readable names for the kinds (new sentences, for the owner to read first).
 
@@ -1628,9 +1628,13 @@ Found 24 December 2026 UTC in the review of FR-985, by reading. Locking an encry
 
 ### FR-988 — A full cleaning queue can outlast the 60-second waits before a move and at quit
 
+**Closed 27 December 2026 UTC (R1178):** nothing is left to do (R1170, R1173 (1)).
+
 Found 24 December 2026 UTC in the review of FR-985, by reading. Not run. With FR-985, ten pages that each use their whole 20 seconds take up to about 100 seconds to clean, where it was 50. A move asked for meanwhile waits 60 seconds for pending browser saves (`apps/library-service/src/routes/libraries.ts:345-350`) and is then refused with "Some changes are still being made. Try the move again in a moment." The saves go on, and a later try works. At quit the service waits 60 seconds for requests in progress (`server.ts:51`, `:474-477`). Pages still waiting or being cleaned then are ended and nothing of them is saved. The extension says "The app could not confirm whether the page was saved. Check the library before trying again." In the measured loads the longest capture took 43 seconds, inside both waits. A longer wait at quit would meet the forced exit at 90 seconds and the closing window's words "up to a minute and a half". For the owner. Recommended: leave both waits. Not changed.
 
 ### FR-989 — A failing disk can leave an audit line that the app takes for not written
+
+**Repaired 27 December 2026 UTC (R1178)**, `wip/fr989-audit-after-failure`: after a failed write the end of the audit log is read again; while it cannot be told what stands there, further changes are refused with an existing sentence.
 
 Found 25 December 2026 UTC in the review of the export sentences (R1163), by reading and with a simulated disk error. Older than that change. `appendDurable` (`packages/library/src/repo/io.ts:155-200`) writes an audit line and then asks the disk to keep it. If that fails, the line is taken back. If taking it back fails too, the line stays, and the error of the second step is passed over. The same happens when closing the file fails after the line is safe. The caller hears "not written", so the store keeps its old head (`repo/audit-store.ts:231-232`), and the next entry gets the same number. The log then no longer verifies. Every entry is written this way, not only an export's. It needs a disk that fails twice in a row. Likely repair: after such a failure, look at the file's end before the next entry, and take up a line that is there. It touches the audit log, so the full process. Not repaired.
 
@@ -1689,6 +1693,8 @@ Found 25 December 2026 UTC by reading. On a disk without the Mac's own file syst
 **25 December 2026 UTC (R1173).** In `wip/r1166-files`, pushed and merged. Known limit: a companion file whose main file is gone is still taken over.
 
 ### FR-999 — A page's working folder whose removal stops half-way is never cleared
+
+**Repaired 27 December 2026 UTC (R1178)**, `wip/fr1148-page-leftovers`.
 
 Found 25 December 2026 UTC in the review of FR-984, by reading. The removal of a page capture's private folder (`packages/library/src/capture/page-fetch/work.ts:71-73`) can take the marker file `.ao-page-work` first and then fail. The clearing at the next start looks for that marker and leaves a folder without it alone. What is left of the page's private files then stays in the app's settings folder. FR-984 mends the same thing for the project export. The clearing also passes by a folder whose process number belongs to another program by now (`work.ts:148`). Not repaired; the design for decision 38 (b) touches the same place.
 
@@ -1764,6 +1770,8 @@ Found 25 December 2026 UTC, by reading. Each check of a profile stores a dated c
 
 ### FR-1011 — "Merge" in the review queue drops a transcript made meanwhile
 
+**Marked 27 December 2026 UTC (R1178): this was repaired earlier without a mark here.**
+
 Found 25 December 2026 UTC, by reading (`packages/library/src/import/bulk/review.ts:193-210`). When a source that waits for review is merged into another, only its raw files are carried over. A transcript or a scan's text that was made while it waited is deleted. "Skip" deletes the whole source with its texts. Not repaired.
 
 **Rulings of the coordinator, 26 December 2026, 01:23 UTC, for the repair after the first reviews.** (1) Undo: each merge also records what it relied on and found already there (links, tags, files, texts); an undo takes a thing off only when no other merge that still stands added it or relies on it. An undo also takes back the review entry that the merge raised. (2) A text counts as doubled only when hash, kind AND the file it was made from match (after renaming). (3) The search holds the newest text of each kind for each FILE of a source, not for the source; as a commit of its own, before the merge change. If that is more than a small change, stop, say so, and leave it out. (4) The duplicate question (FR-695): numbers keep two titles apart only where they can be compared surely: both follow a word for volume, part or number, or the titles are the same word for word but for one single number in the same place that is neither a year nor a range. Everywhere else today's answer stays. (5) An open entry about a withdrawn consent goes to the target in a merge. (6) Waiting text recognition and viewing copies go along when the target has neither the result nor a waiting job. (7) Whether the target becomes identifiable is a question for the owner and is not built here. (8) A synced copy whose new mark came before the last project.json counts as ordinary until the sync is done: accepted.
@@ -1784,6 +1792,8 @@ Found with R1088 (point 5) and listed only now, 25 December 2026 UTC. If another
 
 ### FR-1014 — A lock misses three places where a readable copy can lie
 
+**(1) repaired 27 December 2026 UTC (R1178)**, `wip/fr1074-signins-outside` (the same fault as FR-826 (1)). (3) was repaired earlier: jobs of encrypted projects work in the private folder. (2) stays open.
+
 Found 25 December 2026 UTC while the paper for decision 38 (b) was written; the coordinator read the first one in the code. (1) Before a viewing copy is made, the file is checked in `.tmp/worker-proxy-<id>/check.<ext>` (`packages/library/src/import/proxies.ts:344`), and a lock at that moment leaves it. (2) Find's working folder. (3) The two inboxes for files from the browser. All three are cleared later, at the next opening at the latest. Part of the work for decision 38 (b).
 
 ### FR-1015 — Instagram and TikTok: four things a person is not told
@@ -1791,6 +1801,8 @@ Found 25 December 2026 UTC while the paper for decision 38 (b) was written; the 
 Found 25 December 2026 UTC while FR-840 was planned; the first was run with invented lists, the others read. (1) A reel that carries its own sound record is listed as a picture post, so its comments are not saved. Its line says "Comments cannot be saved for this kind of post, so none were saved.", which is not the reason. (2) When Instagram refuses a reel's comments, nothing says so. (3) A run that goes on with "Resume downloads" shows no line for any post, so no note either. (4) yt-dlp cannot save TikTok comments; a TikTok run with "Include comments" saves none and says nothing. The tests' stand-in gives two. Points 1, 2 and 4 need words. Not repaired.
 
 ### FR-1016 — Small points found while the four design papers were written again
+
+**(4) was repaired earlier; marked 27 December 2026 UTC (R1178).**
 
 Found 25 December 2026 UTC, by reading. (1) `ao project create --default-legal-basis` fills only the line for social media, so `ao import` still refuses (`apps/cli/src/commands/project.ts:37, 50`). (2) The three default fields the Governance screen has today do not say that their text can be read in an encrypted project; the sentence for it exists. (3) An old error on the destruction card stays after a later try succeeds (FR-655, WB6 M3, second half; being repaired on `wip/fr839-destroy-texts`). (4) Subtitles saved when only the platform's data file came along name no origin, so a destruction with its texts would miss them (being repaired there too). (5) Opening the library with an older version after comments were made searchable can leave their words in the search file after a destruction. Not repaired, except where it says so.
 
@@ -1825,6 +1837,8 @@ Found 25 December 2026 UTC. (1) A typed date is cut to its year or dropped, thou
 **Ruling of the coordinator, 26 December 2026, 08:15 UTC.** To the repair helper of `wip/fr1018-zotero-online`: the uncommitted edits in the worktree are the coordinator's and carry out the ruling above. They are yours now: verify them, plant faults against them, correct them if needed, and commit them. Nobody else touches the worktree. The year of "3/4/21" is not taken from Zotero's answer: no date, as before.
 
 ### FR-1022 — Zotero, both ways: dates, authors, numbers and colleagues' names are lost without a word
+
+**Marked 27 December 2026 UTC (R1178): this was repaired earlier without a mark here.**
 
 Found 25 December 2026 UTC with a file made by the real Zotero 10. The dates of court cases, laws and patents; the author of some videos and radio programmes, who is kept only as a contributor; most number fields and the date of access; the name of the colleague who made a highlight in a group library; the line breaks of comments. A Better BibTeX file that was left behind wins over the citation key that Zotero shows. Being repaired on `wip/fr1022-zotero-fields`.
 
@@ -1864,6 +1878,8 @@ Found 25 December 2026 UTC, run offline. A link to one video that carries `list=
 
 ### FR-1027 — TikTok: pictures missing, the song in place of the sound, short links
 
+**Marked 27 December 2026 UTC (R1178): this was repaired earlier without a mark here.**
+
 Found 25 December 2026 UTC, run offline. (1) A picture post behind a `/video/` address is saved as a song only and counts as complete; the pictures cannot be fetched later, because the post is "already there". (2) A video can be saved with the song in place of its own sound. (3) A short link to a picture post fails, and TikTok's Share button gives such links. (4) The thumbnail is dropped. Being repaired.
 
 ### FR-1028 — "Details only" can leave an empty source that is never mended
@@ -1880,6 +1896,8 @@ Found 25 December 2026 UTC, both tools run offline. A lost connection and a slow
 
 ### FR-1030 — Four untrue records of captured videos
 
+**Marked 27 December 2026 UTC (R1178): this was repaired earlier without a mark here.**
+
 Found 25 December 2026 UTC, run offline. (1) The author of an Instagram reel is stored with the account number as the handle, marked "verified". (2) A reel link whose post holds two videos gets the number of a part, and the same link is stored twice. (3) A video that came much smaller than asked for is recorded with the size that was asked for; a link that is pasted stores no asked size at all, and the true size stands only in the details file. (4) For a film that must be paid the trailer is stored as if it were the film. Being repaired.
 
 ### FR-1031 — An Instagram "share" link leads to a post that does not exist
@@ -1887,6 +1905,8 @@ Found 25 December 2026 UTC, run offline. (1) The author of an Instagram reel is 
 Found 25 December 2026 UTC, run offline. `/share/p/<code>` is read as a person named "share" with a post `<code>` (`packages/core/src/capture/platforms.ts:199-203`). The app says the post could not be found. Being repaired.
 
 ### FR-1032 — A capture is recorded as signed in although the sign-in could not be read
+
+**Marked 27 December 2026 UTC (R1178): this was repaired earlier without a mark here.**
 
 Found 25 December 2026 UTC, run offline. When the browser's sign-in cannot be read, for example because the Mac's password store refuses it, both tools go on signed out with a warning. The record says `signed-in-session` (`packages/library/src/capture/link-capture.ts:633`). That is an untrue statement about how the data was obtained. The record is being repaired with FR-1029. Telling the person needs a sentence.
 
@@ -1902,6 +1922,8 @@ Found 25 December 2026 UTC by running the real gallery-dl 1.32.19 offline. **Pri
 
 ### FR-1034 — The place of a post goes out in shared copies although the project's rules remove places
 
+**Marked 27 December 2026 UTC (R1178): this was repaired earlier without a mark here.**
+
 Found 25 December 2026 UTC, run through the app's own export with a made-up post. **Private data.** The app tells its rules that a post has no place (`link-capture.ts:519`, `profile-capture.ts:452, 465`). The details file and `source.json` hold the place's name, its number and its short name in Instagram's address, and also whether the signed-in researcher liked the post. An export carries them, without a note. No screen starts such an export yet (FR-841), so nobody can send such a copy today; what is met today is that a project without encryption that hides places stores the place all the same. Being repaired.
 
 ### FR-1035 — Lists of an Instagram profile: long waits, false removals, an empty list taken for a whole one
@@ -1913,6 +1935,8 @@ Found 25 December 2026 UTC, run offline. (1) Listing waits 3 to 8 seconds for ev
 **Ruling of the coordinator, 26 December 2026, 11:45 UTC (after the second repair).** The cautious rule as built stays: whatever cannot be judged is still to do. To keep in a run's record the list in which each item was first found becomes an entry of its own, so point (1) of the ruling above does not hold this branch up.
 
 ### FR-1036 — Instagram highlights, the order of pictures, and a profile's links
+
+**Marked 27 December 2026 UTC (R1178): this was repaired earlier without a mark here.**
 
 Found 25 December 2026 UTC, run offline. (1) Highlights are listed, but none can be saved. (2) The same highlight is stored again each time, without a title. (3) The pictures of a post are stored in the order of their file names, and only one picture's details are kept. (4) A profile with several links keeps one. Being repaired.
 
@@ -1964,6 +1988,8 @@ Found 25 December 2026 UTC in the review of FR-924, run in a scratch copy; older
 
 ### FR-1043 — A Zotero RDF file comes in without its attached files, and most details are lost
 
+**Repaired 27 December 2026 UTC (R1178)**, `wip/fr1043-reference-files`.
+
 Found 25 December 2026 UTC by running Zotero's own export program offline. Since March 2026 Zotero writes the place of a file under another name (`z:path`). The app reads the old name only (`packages/library/src/import/zotero-rdf.ts:324-327`): the references come in with no files, and nothing says so. Volume, issue, pages, place, edition, series, notes and many people are left out too, and a newspaper article is said to have appeared in its section. Not repaired.
 
 ### FR-1044 — Zotero on this computer: a PDF that was missing at the first import never comes in later
@@ -1979,6 +2005,8 @@ Found 25 December 2026 UTC, run offline. (1) The files of a public closed group 
 **25 December 2026 UTC (R1172).** Ordered on `wip/fr1018-zotero-online`.
 
 ### FR-1046 — RIS files made by Zotero, and arXiv numbers from Calibre
+
+**Repaired 27 December 2026 UTC (R1178)**, `wip/fr1043-reference-files` (the half on RIS files; the arXiv number came with FR-1024).
 
 Found 25 December 2026 UTC, run offline. From a RIS file the month and the day are lost, and a book's series and number of pages go to the wrong places (`packages/library/src/import/refman.ts:1030-1042`). An arXiv number kept in Calibre is not read. Not repaired.
 
@@ -2052,6 +2080,8 @@ Found 25 December 2026 UTC, run. The limit is about 179 million points; a phone'
 
 ### FR-1058 — Films from a phone get the day of the copy, and a film with an impossible date is not imported
 
+**Marked 27 December 2026 UTC (R1178): this was repaired earlier without a mark here.**
+
 Found 25 December 2026 UTC with four real iPhone films: all four differ, one by 19 months. The app takes the time at which the file was written before the time of filming (`packages/library/src/extract/exif.ts:80-97`). A film that names the year 40096 fails with "unexpected error (ZodError)". A time zone that the reader only guessed is stored as the file's own. Being repaired. Films imported before keep their wrong date until someone corrects it.
 
 ### FR-1059 — A scan behind a typed cover sheet is never read
@@ -2102,9 +2132,13 @@ Found with FR-1065. The sources of an encrypted project, the names and codes, th
 
 ### FR-1067 — Synced folders: what has not arrived counts as removed, for good
 
+**Fault 11 (c) was repaired earlier; marked 27 December 2026 UTC (R1178).**
+
 Found with FR-1065. A withdrawn consent does not reach a source that arrives later. A raw file that is not here is certified as overwritten, a backup that is not here as gone. The index lacks sources for good. Imports store things twice or call them deleted. Faults 11, 13 to 19 and 35. FR-1009 is a part.
 
 ### FR-1068 — The lock does not keep two computers apart in a synced folder
+
+**Partly repaired 27 December 2026 UTC (R1178)**, `wip/fr1068-half-lock`: a lock file that is half written, or that cannot be read just then, no longer counts as no lock. Fault 4 was repaired with FR-1151. What is left of this repair is FR-1191.
 
 Found with FR-1065. OneDrive does not carry a file called `.lock` (inferred, not tried). A computer that works without a connection counts as gone after two minutes; asking first needs words. A lock that cannot be read counts as no lock. Faults 4, 8, 9, 24 and 32 (b). The specification promises that the lock makes the second computer read-only (`SPEC.md:240-242`).
 
@@ -2124,6 +2158,8 @@ Found 25 December 2026 UTC in the source of the Mac's web view, not tried on a M
 
 ### FR-1072 — A post that was saved only in part can never be completed
 
+**Repaired 27 December 2026 UTC (R1178)**, `wip/fr1072-complete-posts` (the second half): asking for the link again, or a later run of the profile, completes a post that was saved in part, in its own source. Limits: FR-1194.
+
 Found 25 December 2026 UTC, run offline. The app says "Wait a while, then try again.", but the next try finds the post already in the project (`capture/link-capture.ts:532, 564-572`, `profile-capture.ts:743, 820`). If the post is deleted later, the missing pictures are lost. To be repaired after the capture branches are joined.
 
 **25 December 2026 UTC (R1172).** The first half is ordered on `wip/fr1029-tool-words`: a slow-down or a lost connection in the middle of a post stores nothing of it. The second half has no branch yet.
@@ -2135,6 +2171,8 @@ Found 25 December 2026 UTC, run offline. (1) One reel that Instagram lists but r
 **25 December 2026 UTC (R1172).** (1): that such a list no longer ends as plain "Finished" is ordered on `wip/fr1033-picture-tool`. That the list goes on past the reel needs a newer tool or another way.
 
 ### FR-1074 — During a signed-in capture the browser's sign-ins lie readable in the library folder
+
+**Repaired 27 December 2026 UTC (R1178)**, `wip/fr1074-signins-outside`: the download tools work in the private folder of this computer for every project. The same fault as FR-1076 (9).
 
 Found 25 December 2026 UTC by running the newest real yt-dlp offline with made-up sign-ins. **Private data.** With "Use my browser session" the video tool copies the browser's whole cookie file, with the sign-ins of every site, into its working folder. (For Firefox the values can be read. For Chrome, Edge and Brave they are encrypted, but the names of the sites are not. Safari's file is read where it lies.) That folder is inside the library (`<library>/.tmp/worker-<id>/`). For TikTok its details file holds the person's TikTok sign-in too, until the download has ended. After a normal end nothing is left, and what is stored is clean. While the capture runs, a synced folder or a backup can pick the files up, and after a crash they stay until the library is next opened. The screen says "it is never copied or stored" (`packages/ui/src/screens/Capture.tsx:1430`). To be repaired as soon as the private folder of decision 38 (b) exists: the tool works there for every project, and the sign-in is taken out of the details file before it goes into the library. Whether the sentence should say "never kept" is the owner's.
 
@@ -2296,6 +2334,8 @@ Found 25 December 2026 UTC by the two reviewers of FR-986's repair (`wip/fr986-e
 
 ### FR-1105 — After a move was finished, a change recorded late is not always announced, and four smaller points of the same repair
 
+**(5) repaired 27 December 2026 UTC (R1178)**, `wip/fr989-audit-after-failure`.
+
 Found 25 December 2026 UTC by the builder and the first reviewer of FR-977's repair (`wip/fr977-finish-cut-move` at `038f6ce3`). The owner chose that the app may finish such a move and says once "Changes to {project} that could not be recorded at the time were recorded in the audit log of {project} now. They are marked as recorded late." (question A3 (a), R1170). (1) When the move is finished through "Reconnect", the waiting change is recorded late and nothing is said of it: only the notice that the move was finished shows (pinned as the present state at `apps/library-service/src/move-finish.test.ts:943-959`). The silence is older than the repair. (2) By reading: an opening that is replaced by a later one after its repository was opened has already recorded the waiting changes; its warnings are dropped with it, and the opening that follows finds nothing left to say (`apps/library-service/src/state.ts:1110`). Older. (3) Run by the reviewer: when the audit entry of the move itself could not be written and the move was then cut short, the finishing writes that entry in the ordinary way, and the first opening afterwards shows the sentence for an entry that carries no mark "recorded late" (`packages/library/src/repo/repo.ts:885`). Nothing is lost or written twice. The plan named this as a known risk (`docs/handoff/briefs/plans-r1163/FR-977.md`, section 10). (4) Run by the reviewer, older: after a move that leaves projects behind, a waiting entry of this computer for a project that stayed is written into the new library's own log as a missing project and taken off the waiting list; the library that keeps the project never gets it (`packages/library/src/repo/attention.ts:585`). (5) By reading, older: the service gives a move no name of the person, so the audit entry of an uninterrupted move says "local-user", while a move that is finished at an opening carries the computer user's name (`apps/library-service/src/routes/libraries.ts:349`; `packages/library/src/repo/state.ts:401`; `apps/library-service/src/state.ts:646`). (1) is being repaired on the same branch without a new word (R1171 (5)); (2) is looked at with it. (3) to (5): Listed. Not repaired.
 
 **25 December 2026 UTC (R1172).** (1) and (2) have a checked plan for a "Reconnect" that finished a move: the sentence is also kept when that "Reconnect" is overtaken, or fails and is tried again. After a "Reconnect" with no move behind it nothing changes. Further, by runs: a split's own opening of the old library (`packages/library/src/move.ts:1518`) and the opening that deletes the old copy (`move.ts:1914-1923`) also record waiting changes late and tell nobody.
@@ -2388,13 +2428,19 @@ Found 25 December 2026 UTC, run offline. FR-1032 names only a sign-in that canno
 
 ### FR-1120 — TikTok picture posts that are already stored as a song stay without their pictures
 
+**Repaired 27 December 2026 UTC (R1178)**, `wip/fr1072-complete-posts`.
+
 Found 25 December 2026 UTC, run offline. The repair of FR-1027 helps new captures. A picture post that an earlier build saved as a song only is taken as known (`packages/library/src/capture/link-capture.ts:531-532, 564-572`). Its right address then answers that it is already there, and "Refresh existing" brings details only. So no capture can bring the pictures to that source, and no screen removes one stored source to start again (the owner's C2; undoing the whole import that brought it in does). The first answer was run, the part on "Refresh existing" was read. If the post is deleted on TikTok first, they are lost. To be repaired with FR-1072, after the capture branches are joined. Listed. Not repaired.
 
 ### FR-1121 — The link that a phone's Share button gives for an Instagram highlight does not work
 
+**Marked 27 December 2026 UTC (R1178): this was repaired earlier without a mark here.**
+
 Found 25 December 2026 UTC, run offline. Such a link has the form `/s/…`. The app does not know it (`packages/core/src/capture/platforms.ts:197-213`) and gives it to the video tool, which reads no pictures. With the browser's sign-in already in use the person reads "This post needs a signed-in session. Try again with 'Use my browser session'." The long address of the same highlight goes to the right tool. (That single highlights cannot be saved at all is FR-1036.) Small. It belongs to FR-1031, on `wip/fr1025-video-tool`.
 
 ### FR-1122 — Video tool: two small untrue sources
+
+**(2) was repaired earlier; marked 27 December 2026 UTC (R1178).**
 
 Found 25 December 2026 UTC; both were run. (1) A YouTube video filmed with several cameras comes in as one source with several videos and pictures, without a creator, and with the day of the capture as its date, because the tool takes the cameras for a list (`services/media-worker/ao_worker/download.py:406-450`). Rare. (2) With "details only" for a whole channel or profile (possible only once FR-1006 is repaired) the small preview picture is stored as the post's main picture, so that a video looks like a picture post (`packages/library/src/capture/link-capture.ts:591`). Being repaired on `wip/fr1025-video-tool`, with FR-1026 and FR-1028.
 
@@ -2464,6 +2510,8 @@ Found 25 December 2026 UTC. A copy made in the Finder has the same library numbe
 
 ### FR-1136 — Four more ways in which a file's place is not seen
 
+**(2) to (4) repaired 27 December 2026 UTC (R1178)**, `wip/fr1136-photo-places`: a damaged place block, the place a photo shows, and the documents of the rules screen; also an empty place with the reference S or W. Limits: FR-1196.
+
 Found 25 December 2026 UTC. By the reviewers of FR-1106; older. **Private data.** (1) A film with a recorded route whose last point is empty counted as having no place, so its original could leave with the whole route; the repair of FR-1106 seems to close this, but it has no test yet. (2) A damaged place block gives only a warning and counts as no place (`packages/library/src/extract/exif.ts`). (3) A photo that names only the place it shows, not the place it was taken, counts as having none, while the check of viewing copies treats that as a place. (4) A picture attached to a project document is stored as having no place, without a look (`packages/library/src/protocol-docs.ts:173`). Besides, a photo with one readable and one unreadable value gets a wrong place when the direction is south or west; nothing leaks. No screen starts an export of a whole project yet. Not repaired.
 
 ### FR-1137 — A cut-off last line can be removed without its entry in the audit log
@@ -2506,6 +2554,8 @@ Found 25 December 2026 UTC. By the same planner. If a `.DS_Store` file changes i
 
 ### FR-1144 — A move never answers when this computer's record of the logs cannot be read
 
+**Repaired 27 December 2026 UTC (R1178)**, `wip/fr989-audit-after-failure`: the answer ends also when the new library cannot be taken over.
+
 Found 25 December 2026 UTC. By the builder of FR-1111; run. The move itself is finished, but the service fails after its answer has begun, and nothing ends it (`apps/library-service/src/routes/libraries.ts`, where the new library is taken over). The window waits without end. Not repaired.
 
 ### FR-1145 — Tests: two of five shapes in a timing test never reach their size
@@ -2525,6 +2575,8 @@ Found 25 December 2026 UTC. By the planner of FR-1138; run. A `MOVED.json` that 
 Found 25 December 2026 UTC. By the same planner. It removes the project's main file and leaves the person's own files loose in the folder. No screen reaches this today. Goes away with FR-1138 for new splits. Not repaired.
 
 ### FR-1148 — Three small faults around the start and the watching of the app's own browser
+
+**(1) repaired 27 December 2026 UTC (R1178)**, `wip/fr1148-page-leftovers`.
 
 Found 25 December 2026 UTC. By the reviewers of FR-980. (1) A start that is stopped can leave its working folder for good, because its mark is gone and the clean-up passes it by (`packages/library/src/capture/page-fetch/owned-browser.ts`, `work.ts`). (2) When the app is held up for more than a tenth of a second, a browser that was ended is called "stopped unexpectedly". (3) Nothing holds the rule that no other step may come between the last look at an opening and its session (`apps/library-service/src/state.ts`). Not repaired.
 
@@ -2644,6 +2696,8 @@ Found 26 December 2026 UTC. `consent:` with nothing under it (`governanceModel.t
 
 ### FR-1171 — Zotero: what stays after FR-1018 to FR-1023
 
+**(1) was repaired earlier; marked 27 December 2026 UTC (R1178).**
+
 Found 26 December 2026 UTC. (1) The second question about a refused key takes a slow-down or a lost connection for a group library that is gone, and pauses the group (`zotero-sync.ts:411`). Free repair. (2) An item imported before the repair whose PDF has arrived since stays passed over until it changes in Zotero. (3) A dataset's identifier and a preprint's archive number are not read. (4) Files that were refused earlier need one full reading.
 
 ### FR-1172 — Calibre: what stays after FR-1024
@@ -2655,6 +2709,8 @@ Found 26 December 2026 UTC. Sources imported earlier keep their wrong day. "Unkn
 Found 26 December 2026 UTC. (1) Speech under one overlong word is lost (seen: an "oder" of 11 seconds over an English turn). (2) A language label can be wrong within a window of 30 seconds. (3) Joined M4A and WAV files, and WebM files of three or more parts, are not read to the end; joined FLAC files of different forms come one to three seconds late; a damaged FLV file ends early.
 
 ### FR-1174 — Find and the lookups: what stays after FR-1038 to FR-1041
+
+**(5) was repaired earlier; marked 27 December 2026 UTC (R1178).**
 
 Found 26 December 2026 UTC. (1) Bulk Import can wait up to three minutes when OpenAlex asks for a long wait. (2) Skipped titles are not looked up again by themselves. (3) Two works with one title and neither DOI nor ISBN count as one suggestion in an import. (4) A resolver's address without its question is refused. (5) Crossref dates with a month 0 or 13 are passed on. (6) The answer form of the open-books service is still unconfirmed (FR-480).
 
@@ -2678,6 +2734,8 @@ Found 26 December 2026 UTC. What the plan of FR-1151 leaves: the computer sleeps
 
 ### FR-1179 — Three tests that failed once on GitHub or a busy machine
 
+**The first of the three repaired 27 December 2026 UTC (R1178)** on `wip/r1166-join` (`ecd58f694`). It was a fault of the app, not of the test: when the call that did not answer had ended and the next one hung as well, "Try again" did nothing and choosing the folder again made a second call on it. The test that failed on GitHub (runs 51917108608 and 52043847794) now has one beside it that shows this every time. The other two stay open.
+
 Found 26 December 2026 UTC. `watched-folders-routes.test.ts:1511` (400 in place of 409, run 51917108608), `helper-parent.test.ts` "reaps helpers when the service ends during output" (run 51949402605), and `page-captures-browser.test.ts:97` (counts a process that is still ending; 3 of 48 runs, old code too). They look like timing; no cause is proven.
 
 ### FR-1180 — A join of two lists of highlights writes no line for a version it replaced
@@ -2693,6 +2751,8 @@ Found 26 December 2026 UTC by reading, by two readers of the design for late fil
 
 ### FR-1182 — A page that opens another window ends the whole capture
 
+**Repaired 27 December 2026 UTC (R1178)**, `wip/fr1148-page-leftovers`.
+
 Found 26 December 2026 UTC in a real browser, in the review of FR-1077. `packages/library/src/capture/page-fetch/fetch.ts:189`. A pasted address whose page opens a second window with an address, also without a click, ends as "no answer"; nothing is saved. Probably the lookup of the new window's frame throws and the catch ends the run. Older than FR-1077. Not repaired.
 
 ### FR-1183 — A page that replaces itself by a `javascript:` address during the picture ends as "crashed"
@@ -2704,6 +2764,8 @@ Found 26 December 2026 UTC in the review of FR-1077. `packages/library/src/captu
 Found 26 December 2026 UTC in the review of FR-1165. `services/media-worker/ao_worker/download.py:926` and `:947`. The media helper no longer makes a missing folder itself (FR-1165), but yt-dlp makes the folder of every file it is about to write. After a move, a download still under way can so make the old place anew. Not repaired.
 
 ### FR-1185 — A deletion record stays when a chain of Zotero imports is undone in the order it was made
+
+**Repaired 27 December 2026 UTC (R1178)**, `wip/fr1185-undo-stopped`. Limits: FR-1195.
 
 Found 26 December 2026 UTC in the review of FR-1169. `packages/library/src/import/bulk/undo.ts:485`. The first undo keeps the first item's record, because the last source still has its key; nothing releases it later. That Zotero item is then never offered again. No data is lost. Not repaired.
 
@@ -2765,6 +2827,8 @@ Found 26 December 2026 UTC in real browsers, in the reviews of FR-1078, FR-1079 
 
 ### FR-1190 — Older small leftovers from the reviews of 25 and 26 December
 
+**(3) repaired 27 December 2026 UTC (R1178)**, `wip/fr1185-undo-stopped`.
+
 Collected 26 December 2026 UTC so that they are not lost. Not repaired; most were found by reading.
 
 1. The proxy between the page browser and the network limits the head of a request to 16 KB for later requests as well.
@@ -2774,3 +2838,34 @@ Collected 26 December 2026 UTC so that they are not lost. Not repaired; most wer
 5. A restore accepts highlights that were changed outside the app and records their new checksum.
 6. The warning before an old copy of a split library is deleted does not name files with temporary names.
 7. A merge in the review keeps its two sources whole or merges them, but the import's journal does not say which.
+
+### FR-1191 — What stays of a half-written lock
+
+Found 27 December 2026 UTC in the reviews of FR-1068. Accepted for now.
+
+1. On a very slow drive on which a half lock stays, the repeated looks use up the time of the watch, and the library becomes read-only, as before the repair.
+2. While a half lock lies there, the changes of the computer that holds the library are refused for about one to one and a half minutes; then it writes its lock again.
+
+### FR-1192 — An audit log that is damaged and whose last line is unsure
+
+Found 27 December 2026 UTC in the review of FR-989. When the chain is broken already, a write fails and taking the line back fails too, every further change is refused until the log can be checked or the library is opened again. That is the safe side. Also: the audit line of the deletion of an old copy names the person as they are called now, not as at the question before; this differs only when the name is changed within 15 minutes.
+
+### FR-1193 — A download looks for free space only on the library's disk
+
+Found 27 December 2026 UTC in the review of FR-1074. Since the download tools work in the private folder of this computer, that disk can be full while the library's is not (`packages/library/src/capture/download-run.ts`). The download then ends with the sentence about a full disk, which does not say which disk. The check should look at both. Not repaired; needs no word.
+
+### FR-1194 — Limits of completing a post that was saved in part
+
+Found 27 December 2026 UTC in the reviews of FR-1072.
+
+1. When the platform gives a picture in other bytes than before, it stands in the source twice; the rule is that none is missing.
+2. A post of which the platform refuses the rest for good is asked for again by every run and counts each time as saved in part or failed.
+3. The limit against a source that grows with each run works only when no file of that kind is recognised.
+
+### FR-1195 — Limits of the undo of imports
+
+Found 27 December 2026 UTC in the reviews of FR-1185. A folder that a person made in `Sources` holds a deletion record back until it is gone. Imports made earlier with "include deleted" did not note how often a deletion was recorded, so one goes back.
+
+### FR-1196 — An empty place entry gives no notice
+
+Found 27 December 2026 UTC in the review of FR-1136. A place block in a photo that says it has no entries gives no warning in the reading tool, so it counts as no place. Nothing readable is in it.
