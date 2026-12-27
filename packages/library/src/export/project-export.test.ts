@@ -3,7 +3,8 @@ import { mkdir, readFile, readdir, realpath, stat, symlink, utimes, writeFile } 
 import { dirname, join } from "node:path";
 import { ExifTool } from "exiftool-vendored";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { newId, type Annotation, type Project, type SourceDraft, type SourceFile } from "@ao/core";
+import { LOCATION_NEEDS_ENCRYPTION, newId, type Annotation, type Project, type SourceDraft, type SourceFile } from "@ao/core";
+import { GOVERNANCE_NEEDS_ENCRYPTION_REASON } from "@ao/shared";
 import { buildCameraTiff } from "../../../../tests/fixtures/generate.mjs";
 import { setExifReaderForTests } from "../extract/exif.js";
 import { HALF_PLACE, NOTHING, placeFilm, placePhoto } from "../extract/place-testing.js";
@@ -504,6 +505,103 @@ captureMethods: [manual_upload]
       expect([...all.keys()].filter((n) => n.includes("/files/"))).toHaveLength(3);
       expect(r.omittedFiles).toBe(1);
       expect(r.notes).toEqual(["1 file whose details could not be read was left out: the app treats it as if it contained location data, and this project hides locations."]);
+    });
+  });
+
+  describe("FR-1073: a project that hides places and is not encrypted", () => {
+    const rules = (mode: string, atRest: string) => gov(mode).replace("required", atRest).replace("[manual_upload]", "[manual_upload, downloader]");
+    const setRules = (p: Project, yaml: string) => writeFile(join(kit.lib.root, p.folder, "governance.yaml"), yaml);
+    const PLACE = ["Riverside Test Hall", "900000000000077", "riverside-test-hall"];
+    const draft = (p: Project, title: string): SourceDraft => ({
+      projectIds: [p.id], type: "social-post", title: { variants: [{ lang: "en", kind: "original", value: title }] }, creators: [],
+      identifiers: {}, caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [],
+    });
+    const provenance = (platformSnapshot?: Record<string, unknown>) => ({
+      captureMethod: "manual_upload" as const, capturedAt: kit.clock.now.toISOString(), tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: "public" as const }, identifiable: false,
+      ...(platformSnapshot ? { platformSnapshot } : {}),
+    });
+    async function picture(located: boolean): Promise<string> {
+      const tif = join(kit.tmp, located ? "located.tif" : "plain.tif");
+      await buildCameraTiff(tif);
+      if (!located) await et.write(tif, { "GPS:all": null, "XMP:GPSLatitude": null, "XMP:GPSLongitude": null } as never, { writeArgs: ["-overwrite_original"] });
+      expect((await locationTags(et, tif)).length > 0).toBe(located);
+      return tif;
+    }
+    const store = (p: Project, title: string, path: string, hasLocation: boolean) =>
+      kit.repo.createSource(p.id, draft(p, title), [{ path, role: "original", handling: "copy", mime: "image/tiff" }], { provenance: provenance(), ...(hasLocation ? { hasLocation } : {}) });
+    const filesOf = async (root: string) => {
+      const out: string[] = [];
+      for (const n of await walk(root)) if ((await stat(join(root, n))).isFile()) out.push(n);
+      return out;
+    };
+    const pictures = (names: string[]) => names.filter((n) => /\.tiff?$/iu.test(n));
+
+    it.each([["strip", "optional"], ["coarsen", "optional"], ["strip", "off"]])("%s, encryption %s: a picture without a place is exported byte for byte; one with a place is left out with the note, and no file gives it", async (mode, atRest) => {
+      const p = await makeProject(kit, rules("keep", atRest), false, "Shore");
+      const plain = await store(p, "Plain", await picture(false), false);
+      await setRules(p, rules(mode, atRest));
+      const first = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+      expect(first).toMatchObject({ exported: 1, omittedFiles: 0, notes: [] });
+      const [only, ...others] = pictures(await filesOf(first.path));
+      expect(others).toEqual([]);
+      expect(sha(await readFile(join(first.path, only!)))).toBe(plain.assets[0]!.sha256);
+
+      // Stored while the project kept places; the rules hide them since.
+      await setRules(p, rules("keep", atRest));
+      await store(p, "Harbour", await picture(true), true);
+      await setRules(p, rules(mode, atRest));
+      const second = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+      expect(second).toMatchObject({ exported: 2, omittedFiles: 1 });
+      expect(second.notes).toEqual(["1 file with a location was left out: this project hides locations and no viewing copy without the location exists yet."]);
+      const names = await filesOf(second.path);
+      const left = pictures(names);
+      expect(left).toHaveLength(1);
+      expect(sha(await readFile(join(second.path, left[0]!)))).toBe(plain.assets[0]!.sha256);
+      for (const n of left) expect(await locationTags(et, join(second.path, n))).toEqual([]);
+      for (const n of names) {
+        const text = (await readFile(join(second.path, n))).toString("latin1");
+        for (const place of ["40.6892", "74.0445"]) expect(text.includes(place), n).toBe(false);
+      }
+    });
+
+    it("a post of a picture and details that name its place: the picture is there, and no byte of any exported file gives the place", async () => {
+      const p = await makeProject(kit, rules("strip", "optional"), false, "Posts");
+      const details = { description: "Three views of the river market", likes: 42, location_id: PLACE[1], location_name: PLACE[0], location_slug: PLACE[2], location_url: `https://www.instagram.com/explore/locations/${PLACE[1]}/${PLACE[2]}/` };
+      const json = await scratchFile(kit, "details.json", JSON.stringify(details, null, 2));
+      // Stored by an older build, which did not ask for the place of the details.
+      await kit.repo.createSource(
+        p.id,
+        draft(p, "Post 1"),
+        [
+          { path: await picture(false), role: "original", handling: "copy", mime: "image/tiff" },
+          { path: json, role: "original", handling: "copy", kind: "platform-metadata", ext: "json", mime: "application/json" },
+        ],
+        { provenance: provenance(details) },
+      );
+      const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+      expect(r).toMatchObject({ exported: 1, omittedFiles: 0, notes: [] });
+      const names = await filesOf(r.path);
+      expect(pictures(names)).toHaveLength(1);
+      expect(names.filter((n) => n.includes("/files/") && n.endsWith(".json"))).toHaveLength(1);
+      for (const n of names) {
+        const raw = await readFile(join(r.path, n));
+        for (const place of PLACE) expect(raw.includes(place), `${n}: ${place}`).toBe(false);
+      }
+    });
+
+    it("storing a file with a place there is refused as before, in the log too", async () => {
+      const p = await makeProject(kit, rules("strip", "optional"), false);
+      await expect(store(p, "Harbour", await picture(true), true)).rejects.toThrow(LOCATION_NEEDS_ENCRYPTION);
+      expect(kit.repo.listSourceIds(p.id)).toEqual([]);
+      const denied = (await auditEvents(kit, p)).filter((e) => e.decision?.result === "deny");
+      expect(denied.map((e) => [e.action, e.decision?.reason])).toEqual([["store", LOCATION_NEEDS_ENCRYPTION]]);
+    });
+
+    it("rules that ask for encryption: nothing is stored without it, as before", async () => {
+      const p = await makeProject(kit, rules("keep", "optional"), false);
+      await setRules(p, rules("keep", "required"));
+      await expect(store(p, "Plain", await picture(false), false)).rejects.toThrow(GOVERNANCE_NEEDS_ENCRYPTION_REASON);
+      expect(kit.repo.listSourceIds(p.id)).toEqual([]);
     });
   });
 

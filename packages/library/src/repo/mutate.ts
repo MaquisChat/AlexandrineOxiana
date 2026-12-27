@@ -424,11 +424,15 @@ function denyOf(reason: string, warnings: string[] = []): PolicyDecision {
 /**
  * Conditions the project cannot honour make the decision a deny (fail closed). `locationUnread` (R770, FR-787): the
  * store's file is treated as located only because its details could not be read; the refusal says so (same decision).
+ *
+ * FR-1073: the location condition of an `export` is not honoured by encryption, so it is no refusal there: the export takes
+ * the place out of its own copies, or leaves the file out, by the condition's mode, which the decision still carries
+ * (export/project-export.ts, the only export that asks with `hasLocation: true`). Whoever adds another one must do the same.
  */
-function enforceConditions(core: RepoCore, st: ProjectState, d: PolicyDecision, locationUnread = false): PolicyDecision {
+function enforceConditions(core: RepoCore, st: ProjectState, action: PolicyRequest["action"], d: PolicyDecision, locationUnread = false): PolicyDecision {
   if (d.result !== "allow_with_conditions") return d;
   const encrypted = core.encrypted(st);
-  if (!encrypted && d.conditions.some((c) => c.type === "location")) {
+  if (!encrypted && action !== "export" && d.conditions.some((c) => c.type === "location")) {
     return denyOf(locationUnread ? LOCATION_NEEDS_ENCRYPTION_UNREAD : LOCATION_NEEDS_ENCRYPTION, d.warnings);
   }
   for (const c of d.conditions) {
@@ -484,7 +488,7 @@ export async function decide(
   const allowed: Array<{ req: PolicyRequest; d: PolicyDecision }> = [];
   for (const r of Array.isArray(reqs) ? reqs : [reqs]) {
     const req: PolicyRequest = { ...r, projectId: st.project.id, actor: r.actor ?? core.actor, now: r.now ?? at, tz: r.tz ?? core.zoneOf(st.project) };
-    let d = enforceConditions(core, st, cfg ? evaluate(cfg, req) : denyOf("Policy could not be evaluated"), req.store?.locationUnread === true);
+    let d = enforceConditions(core, st, req.action, cfg ? evaluate(cfg, req) : denyOf("Policy could not be evaluated"), req.store?.locationUnread === true);
     const refused = runRefuse(refuse, d, req);
     if (refused) d = denyOf(refused, d.warnings);
     if (d.result === "deny") {
