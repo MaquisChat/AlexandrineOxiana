@@ -608,6 +608,72 @@ describe("FR-1149: what was learned of the locks while a project list was out", 
     expect(field()).not.toBeNull();
   });
 
+  it("a list asked for before a lock that failed, answered after the list read since, which says the project is open: it stays open", async () => {
+    const svc = serve({ failure: () => serviceError(500, "INTERNAL", "") });
+    const user = userEvent.setup();
+    render(<Library api={testApi()} current={CURRENT_RW as never} />);
+    await unlockClinic(user);
+    const list = await listOut(user, () => projectsNow(svc));
+    await user.click(screen.getByRole("button", { name: "Lock project" }));
+    expect(field()).not.toBeNull();
+    svc.release();
+    await waitFor(() => expect(svc.seen.listsAfterFailure).toBe(1));
+    expect(await screen.findByText("Ethnography at Work")).toBeTruthy();
+    expect(field()).toBeNull();
+    await list.arrive();
+    expect(listed(/Clinic interviews/)?.textContent).not.toMatch(/Locked/);
+    expect(field()).toBeNull();
+    expect(screen.getByText("Ethnography at Work")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Lock project" })).toBeTruthy();
+  });
+
+  it("a list that calls the project open, answered after a newer one that calls it locked: it stays locked", async () => {
+    const svc = serve();
+    svc.seen.unlocked = true;
+    const user = userEvent.setup();
+    render(<Library api={testApi()} current={CURRENT_RW as never} />);
+    await user.click(await screen.findByRole("button", { name: /Clinic interviews/ }));
+    expect(await screen.findByText("Ethnography at Work")).toBeTruthy();
+    const list = await listOut(user, () => projectsNow(svc));
+    // Locked in another window: only the newer list tells of it.
+    svc.seen.unlocked = false;
+    await user.click(screen.getByRole("button", { name: "New project" }));
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByLabelText(PASSPHRASE_FIELD)).toBeTruthy();
+    await list.arrive();
+    expect(listed(/Clinic interviews/)?.textContent).toMatch(/Locked/);
+    expect(field()).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "Lock project" })).toBeNull();
+  });
+
+  it("a project once found locked by a refusal, which a later list calls not encrypted: the frame that says the projects were locked, come before that list, holds for it too", async () => {
+    const svc = serve();
+    const events = stream();
+    const notEncrypted = () => projectsNow(svc).map((p) => (p.id === "p2" ? { ...p, encrypted: false, unlocked: true } : p));
+    server.use(http.get(url("/projects"), () => HttpResponse.json({ projects: notEncrypted() }), { once: true }));
+    const user = userEvent.setup();
+    render(<Library api={testApi()} current={CURRENT_RW as never} />);
+    await user.click(await screen.findByRole("button", { name: /Clinic interviews/ }));
+    expect(await screen.findByText("Ethnography at Work")).toBeTruthy();
+    let refused = 0;
+    server.use(
+      http.get(url("/projects/p2/sources"), () => {
+        refused++;
+        return serviceError(423, "PROJECT_LOCKED", "This project is locked.");
+      }),
+    );
+    await user.type(screen.getByLabelText("Search sources"), "x");
+    await screen.findByLabelText(PASSPHRASE_FIELD);
+    const list = await listOut(user, notEncrypted);
+    await events.locked();
+    const asked = refused;
+    expect(asked).toBeGreaterThan(0);
+    await list.arrive();
+    expect(listed(/Clinic interviews/)?.textContent).toMatch(/Locked/);
+    expect(field()).not.toBeNull();
+    expect(refused, "the locked project's sources are not asked for").toBe(asked);
+  });
+
   it("the list read after a lock that failed, answered after the frame that says the projects were locked: the project stays locked", async () => {
     const svc = serve({ failure: () => serviceError(500, "INTERNAL", ""), holdList: true });
     const events = stream();

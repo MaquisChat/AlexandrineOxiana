@@ -390,6 +390,9 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
    * at once). A list of projects asked for before something was learned may still say otherwise: `showProjects`.
    */
   const locksLearned = useRef<LockLearned[]>([]);
+  /** FR-1149: the number of the last project list asked for, and of the newest one shown. */
+  const listsAsked = useRef(0);
+  const listShown = useRef(0);
   const markLocked = useCallback(
     (id: string) => {
       locksLearned.current.push({ id, unlocked: false });
@@ -601,25 +604,35 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   }, [api, current.libraryId, noteUnknownCreates, streamOpenMs, streamQuietMs, feed]);
 
   // ---- projects and their profile badges ----
+  /** Called as a project list is asked for: its number, and how much of `locksLearned` is known by then. */
+  const askingList = useCallback(() => ({ n: ++listsAsked.current, learned: locksLearned.current.length }), []);
   /**
-   * `learned` (FR-884, FR-1149): how much of `locksLearned` was known when this list was asked for. What was learned since
-   * is applied to the list in its order, also to a project that only this list names; all else is as the list says.
+   * `asked` (FR-884, FR-1149): what `askingList` gave for this list. What was learned of the locks since is applied to the
+   * list in its order, also to a project that only this list names. A list asked for before the one last shown changes no
+   * lock of a project the screen holds: the newer list told of it. All else is as the list says.
    */
-  const showProjects = useCallback((list: ProjectSummary[], learned: number) => {
-    const since = locksLearned.current.slice(learned);
-    setProjects((now) => (since.length ? list.map((p) => since.reduce(applyLearned(now?.find((x) => x.id === p.id)), p)) : list));
+  const showProjects = useCallback((list: ProjectSummary[], asked: ReturnType<typeof askingList>) => {
+    const since = locksLearned.current.slice(asked.learned);
+    const older = asked.n < listShown.current;
+    if (!older) listShown.current = asked.n;
+    setProjects((now) =>
+      list.map((p) => {
+        const held = now?.find((x) => x.id === p.id);
+        return older && held ? { ...p, encrypted: held.encrypted, unlocked: held.unlocked } : since.reduce(applyLearned(held), p);
+      }),
+    );
     // The badges are the profiles the service reads from each project's rules (R118).
     setProfiles(Object.fromEntries(list.map((p) => [p.id, knownProfiles(p.profiles)])));
   }, []);
   useEffect(() => {
     const ac = new AbortController();
     out.current.add("projects");
-    const learned = locksLearned.current.length;
+    const asked = askingList();
     readWithin((signal) => api.projects.list({ signal }), firstReadMs, ac.signal)
       .then(({ projects: list }) => {
         if (ac.signal.aborted) return;
         answered("projects");
-        showProjects(list, learned);
+        showProjects(list, asked);
       })
       .catch((err: unknown) => {
         if (ac.signal.aborted) return;
@@ -632,7 +645,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
       ac.abort();
       out.current.delete("projects");
     };
-  }, [api, showProjects, firstReadMs, tries.projects, answered, noAnswer]);
+  }, [api, askingList, showProjects, firstReadMs, tries.projects, answered, noAnswer]);
   const mounted = useRef(true);
   // Set again at mount: under strict mode (mount, clean-up, mount) the screen otherwise reads nothing after (FR-762).
   useEffect(() => {
@@ -643,13 +656,13 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   }, []);
   /** Reads the project list again (after the new-project dialog closes, whatever the reason). */
   const reloadProjects = useCallback(async (keep?: ProjectSummary) => {
-    const learned = locksLearned.current.length;
+    const asked = askingList();
     const { projects: read } = await api.projects.list();
     // The project just created stays listed even if a read made before it was answered says otherwise.
     const list = keep && !read.some((p) => p.id === keep.id) ? [...read, keep] : read;
-    if (mounted.current) showProjects(list, learned);
+    if (mounted.current) showProjects(list, asked);
     return list;
-  }, [api, showProjects]);
+  }, [api, askingList, showProjects]);
 
   /**
    * Settles a create whose answer was lost (fix round 2): a successful read of the list says whether
@@ -1046,10 +1059,10 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
                     // A lock that failed: the screen shows what the service holds (the project list read again; its
                     // answer is dropped when a lock was pressed since, and a failure of the read changes nothing). The
                     // failure line follows, as before.
-                    const learned = locksLearned.current.length;
+                    const asked = askingList();
                     api.projects.list().then(
                       ({ projects: list }) => {
-                        if (pressed === lockEpoch.current && mounted.current) showProjects(list, learned);
+                        if (pressed === lockEpoch.current && mounted.current) showProjects(list, asked);
                       },
                       () => {},
                     );
