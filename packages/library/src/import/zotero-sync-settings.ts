@@ -26,6 +26,9 @@
  * one link) and by Z8 after an undo of a sync batch (`pauseLink(…, "undone")`). The runner never clears a pause: a
  * pause is cleared only by writeZoteroSyncSettings with that link written without `paused` (the researcher saving
  * the settings again, after the key check for `key-refused`).
+ *
+ * After a split the library that stays has a new id: the links and the runs of the projects that stayed go to it
+ * (`carryZoteroSync`, FR-1134), each link whole, with its pause.
  */
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
@@ -747,4 +750,101 @@ export async function putZoteroSyncRun(dir: string, libraryId: string, run: Zote
     },
     o,
   );
+}
+
+// ------------------------------------------------------------------------------------------
+// After a split (FR-1134).
+
+type SettingsFile = { v: 1; libraries: Record<string, ZoteroSyncSettings> };
+type HistoryFile = { v: 1; libraries: Record<string, ZoteroSyncRun[]> };
+
+/**
+ * The history after the carry, or undefined when it would not change. The records of the named projects go from `from`
+ * to `to`; a record of `from` whose back-off still runs at `now` (ms), whatever its project, is copied to `to` and also
+ * stays: Zotero's back-off is for this computer's key, and both halves must know of it. What `to` has comes first, then
+ * the carried records in their present order ("written last" is what the order means; nothing is sorted), an id once,
+ * cut to the limit. The records are carried as stored. Pure: the file's edit may run twice.
+ */
+function historyCarried(cur: HistoryFile | undefined, from: string, to: string, named: ReadonlySet<string>, now: number): HistoryFile | undefined {
+  const mine = own(cur?.libraries, from);
+  if (!cur || !mine) return undefined;
+  const holds = (r: ZoteroSyncRun) => r.backoffUntil !== undefined && Date.parse(r.backoffUntil) > now;
+  const staying = mine.filter((r) => !named.has(r.projectId) || holds(r));
+  const there = own(cur.libraries, to) ?? [];
+  const known = new Set(there.map((r) => r.id));
+  const next = [...there];
+  for (const r of mine) {
+    if (!(named.has(r.projectId) || holds(r)) || known.has(r.id)) continue;
+    known.add(r.id);
+    next.push(r);
+  }
+  const kept = next.slice(0, ZOTERO_SYNC_HISTORY_MAX);
+  if (staying.length === mine.length && kept.length === there.length) return undefined;
+  // A change always leaves a record under `to` (one arrived, or it had some), so no empty entry is made there.
+  return { v: 1, libraries: { ...cur.libraries, [from]: staying, [to]: kept } };
+}
+
+/**
+ * The settings after the carry, or undefined when they would not change. Every link of a named project leaves `from`
+ * (whose `automatic` and `everyMinutes` stay) and is added to `to` whole, with its pause, `fullDone`, options and the
+ * runner's hint, in ONE file content, so a link is never in both libraries or in neither. A Zotero library `to` links
+ * already keeps the link it has there (what the person set there since wins, and the old link goes); a link that would
+ * be the 21st stays under `from` (the file's own check would refuse the whole file). `to` without settings gets
+ * `automatic` and `everyMinutes` of `from`. Pure: the file's edit may run twice.
+ */
+function settingsCarried(cur: SettingsFile | undefined, from: string, to: string, named: ReadonlySet<string>): SettingsFile | undefined {
+  const mine = own(cur?.libraries, from);
+  if (!cur || !mine) return undefined;
+  const there = own(cur.libraries, to);
+  const links = (there?.links ?? []).map(copyLink);
+  const linked = new Set(links.map((l) => l.ref));
+  const staying: ZoteroSyncLink[] = [];
+  for (const l of mine.links) {
+    if (!named.has(l.projectId)) staying.push(copyLink(l));
+    else if (linked.has(l.ref)) continue;
+    else if (links.length >= ZOTERO_SYNC_MAX_LINKS) staying.push(copyLink(l));
+    else {
+      linked.add(l.ref);
+      links.push(copyLink(l));
+    }
+  }
+  if (staying.length === mine.links.length) return undefined;
+  const next: ZoteroSyncSettings = { automatic: (there ?? mine).automatic, everyMinutes: (there ?? mine).everyMinutes, links };
+  return { v: 1, libraries: { ...cur.libraries, [from]: { automatic: mine.automatic, everyMinutes: mine.everyMinutes, links: staying }, [to]: next } };
+}
+
+/**
+ * Package-internal (the move, FR-1134): after a split the library that stays has a new number, and both device files
+ * are kept by number. The links and the runs of the projects that stayed (`projectIds`) go from `from` to `to`, where
+ * those projects are now; see historyCarried and settingsCarried for what goes and what stays. `now` is the caller's one
+ * reading of the clock: a back-off later than it is still running.
+ *
+ * Each file is looked at first, without its lock, and written only if its content would change: nothing is made where
+ * nothing is stored, and a second call rewrites nothing. The history goes first, in one write, then the settings in
+ * one write (never both locks together): a link never arrives where the back-off is not known. So a history that cannot
+ * be read or written, or was written by a newer version, ends the carry before the settings (it throws as the module's
+ * other writes do); it is taken up by the next call. Damaged content is set aside as on every read. Nothing is done
+ * when the numbers are the same, no project is named, or a number is not one the files accept.
+ */
+export async function carryZoteroSync(dir: string, from: string, to: string, projectIds: readonly string[], now: Date, o: ZoteroSyncFileOptions = {}): Promise<void> {
+  if (from === to || projectIds.length === 0 || !isZoteroSyncId(from) || !isZoteroSyncId(to)) return;
+  const named = new Set(projectIds);
+  const at = now.getTime();
+  // A file of a newer version reads as "nothing stored": it is told apart here, and never written on that strength.
+  const newer = new Set<string>();
+  const told: ZoteroSyncFileOptions = {
+    ...o,
+    onNewer: (name) => {
+      newer.add(name);
+      o.onNewer?.(name);
+    },
+  };
+  const history = (cur: HistoryFile | undefined) => historyCarried(cur, from, to, named, at);
+  const seenRuns = await readFileStrict(dir, ZOTERO_SYNC_HISTORY_FILE, isHistoryFile, told);
+  if (newer.has(ZOTERO_SYNC_HISTORY_FILE)) throw new ZoteroSyncFileNewerError(ZOTERO_SYNC_HISTORY_FILE);
+  // The edit decides again on what it reads under the lock (the file may have changed, or gone, since the look).
+  if (history(seenRuns)) await updateFile(dir, ZOTERO_SYNC_HISTORY_FILE, isHistoryFile, (cur) => history(cur) ?? cur ?? { v: 1 as const, libraries: {} }, o);
+  const settings = (cur: SettingsFile | undefined) => settingsCarried(cur, from, to, named);
+  const seenLinks = await readFileStrict(dir, ZOTERO_SYNC_FILE, isSettingsFile, told);
+  if (settings(seenLinks)) await updateFile(dir, ZOTERO_SYNC_FILE, isSettingsFile, (cur) => settings(cur) ?? cur ?? { v: 1 as const, libraries: {} }, o);
 }

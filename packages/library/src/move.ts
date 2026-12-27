@@ -46,6 +46,7 @@ import {
 } from "./old-copies.js";
 import { carryApprovedFolders } from "./import/approved-folders.js";
 import { carryWatchSettings } from "./import/watch.js";
+import { carryZoteroSync } from "./import/zotero-sync-settings.js";
 import { addKnownPath, registerLibrary } from "./registry.js";
 import { PathEscapeError } from "./repo/errors.js";
 import { assertContained } from "./repo/io.js";
@@ -1781,6 +1782,10 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
   // that cannot be read or written ends that carry (the folder then shows as not set up, never as watched without its
   // pause) and never the switch, which a library left read-only would pay for. Nothing is said: no path may be.
   for (const at of stayed) await carryWatchSettings(deps.appConfigDir, j.libraryId, at.libraryId, at.projectIds).catch(() => {});
+  // And its Zotero sync: the links (each with its pause and its unfinished batch) and the runs of the projects that stayed,
+  // the runs first, so that no link is where a back-off is not known. On its own, so that neither carry ends the other.
+  const carriedAt = deps.clock();
+  for (const at of stayed) await carryZoteroSync(deps.appConfigDir, j.libraryId, at.libraryId, at.projectIds, carriedAt).catch(() => {});
   await step("audit-move", () =>
     auditIn(dest, deps, { ...ctx, repo: ctx.destRepo }, sw.movedProjectIds, "library.move", sw.details, warnings, { expectId: j.libraryId, ignoreMoveJournal: true }),
   );

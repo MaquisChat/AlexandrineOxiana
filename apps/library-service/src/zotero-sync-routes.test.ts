@@ -1224,3 +1224,36 @@ describe("the state (point 8)", () => {
     expect(Object.keys(ZOTERO_SYNC_REASON_TEXT).sort()).toEqual([...ZOTERO_SYNC_REASONS].sort());
   });
 });
+
+describe("FR-1134: after a split, the Zotero sync of a project that stayed goes on at the old place", () => {
+  it("a linked project, paused after an undo, stays in a split: the old place, opened again, shows its link, still paused, and refuses a sync; the moved library shows no link to it", async () => {
+    const libPath = await openLibrary();
+    const stays = await newProject(false, "Stays");
+    const goes = await newProject(false, "Goes");
+    z.addGroup(9, "G");
+    addItems(U, 2);
+    addItems(G, 2);
+    await saveSettings([linkOf(U, stays), linkOf(G, goes)], { everyMinutes: 240 });
+    const runs = await runAndWait();
+    expect(runs.map((r) => r.outcome)).toEqual(["finished", "finished"]);
+    const undone = await call({ method: "POST", url: `/imports/${runs.find((r) => r.ref === U).batchId}/undo` });
+    expect(undone.json.zoteroSync, undone.body).toMatchObject({ paused: true });
+
+    const moved = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved"), excludeProjectIds: [stays] } });
+    expect(JSON.parse(moved.body.trim().split("\n").at(-1)!).done, moved.body).toBe(true);
+    const there = await state();
+    expect(there.links.map((l: { ref: string; projectId: string }) => [l.ref, l.projectId])).toEqual([[G, goes]]);
+
+    const opened = await call({ method: "POST", url: "/libraries/open", body: { path: libPath } });
+    expect([opened.status, opened.json.mode], opened.body).toEqual([200, "read-write"]);
+    const here = await state();
+    expect(here.links).toHaveLength(1);
+    expect(here.links[0]).toMatchObject({ ref: U, projectId: stays, paused: "undone", waitingFor: "paused" });
+    expect(here.everyMinutes).toBe(240);
+    // What was undone is not brought back: the sync is refused with its own record and asks Zotero for nothing.
+    z.requests.length = 0;
+    const [next] = await runAndWait({ ref: U });
+    expect(next).toMatchObject({ outcome: "failed", reason: "sync-undone" });
+    expect(z.requests).toEqual([]);
+  }, 120_000);
+});

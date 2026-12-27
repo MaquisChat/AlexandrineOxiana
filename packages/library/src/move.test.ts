@@ -31,6 +31,7 @@ import { acquireLock, releaseLock } from "./lock.js";
 import { approvedFolders, rememberApprovedFolders } from "./import/approved-folders.js";
 import { addWatchedFolder, listWatchedFolders, removeWatchedFolder, setWatchFolder } from "./import/watch.js";
 import { getWatchChoices, reserveWatchDownload, setWatchChoices } from "./import/watch-choices.js";
+import { ZOTERO_SYNC_FILE, ZOTERO_SYNC_HISTORY_FILE, pauseLink, putZoteroSyncRun, readZoteroSyncHistory, readZoteroSyncSettings, setZoteroSyncUnfinished, writeZoteroSyncSettings, zoteroHistoryBackoff, type ZoteroSyncRun } from "./import/zotero-sync-settings.js";
 import "./consent-docs.js"; // its hook of an opening (R117 I5) is registered only when the module is loaded
 import { backupProject, backupSeams, listBackups, pruneBackups, restoreBackup } from "./export/backup.js";
 import { exportBibliography } from "./export/bibliography.js";
@@ -5550,6 +5551,206 @@ describe("FR-1105 (4), FR-1150: after a split, what waits on this computer reach
       const n1 = await opened(at("N1"));
       expect(n1.lib.id).toBe(f.id1);
       expect(await listWatchedFolders({ repo: n1.repo, lib: n1.lib }, f.c.id)).toMatchObject([{ id: f.c.watch, dir: f.c.dir }]);
+    });
+  });
+
+  describe("FR-1134: the Zotero sync of the projects that stayed goes on in their library", () => {
+    const TAGS = { structure: "tags", duplicates: "skip" } as const;
+    const bytes = async () => Promise.all([ZOTERO_SYNC_FILE, ZOTERO_SYNC_HISTORY_FILE].map((n) => readFile(join(config(), n), "utf8").catch(() => null)));
+    const linksOf = async (libraryId: string) => (await readZoteroSyncSettings(config(), libraryId)).links;
+    const runsOf = async (libraryId: string) => (await readZoteroSyncHistory(config(), libraryId)).map((r) => [r.id, r.projectId]);
+    const run = (id: string, projectId: string, ref: string, extra: Partial<ZoteroSyncRun> = {}): ZoteroSyncRun => ({
+      id,
+      ref,
+      projectId,
+      trigger: "automatic",
+      startedAt: "2026-11-08T09:00:00.000Z",
+      finishedAt: "2026-11-08T09:01:00.000Z",
+      outcome: "up-to-date",
+      ...extra,
+    });
+    /** The link of a project that stayed, as it must arrive: paused after an undo, its full run done, its own options, a batch not finished. */
+    const stayedLink = (projectId: string, ref: string) => ({ ref, projectId, paused: "undone", fullDone: true, options: TAGS, unfinished: "batch-0003/x" });
+    const movedLink = (projectId: string) => ({ ref: "user:42", projectId, fullDone: false, options: { structure: "collections", duplicates: "merge" } as const });
+
+    /**
+     * A and B go, C stays (and further projects named in `more`). A is linked to the personal Zotero library; each project
+     * that stays to a group of its own, paused after an undo, with a batch not finished; each has a run on record, and one
+     * of C's carries a back-off that has run out.
+     */
+    async function withSync(more: string[] = []) {
+      const f = await fixture();
+      const stay: Record<string, { id: string; folder: string; ref: string }> = {};
+      for (const [i, n] of ["C", ...more].entries()) stay[n] = { ...(await addProject(f.repo, n)), ref: `group:${9 + i}` };
+      const id1 = f.lib.id;
+      await writeZoteroSyncSettings(config(), id1, {
+        automatic: true,
+        everyMinutes: 240,
+        links: [movedLink(f.a.id), ...Object.values(stay).map((p) => ({ ref: p.ref, projectId: p.id, fullDone: true, options: TAGS }))],
+      });
+      await putZoteroSyncRun(config(), id1, run("run-A", f.a.id, "user:42"));
+      for (const [n, p] of Object.entries(stay)) {
+        await pauseLink(config(), id1, p.ref, "undone");
+        await setZoteroSyncUnfinished(config(), id1, p.ref, p.id, "batch-0003/x");
+        await putZoteroSyncRun(config(), id1, run(`run-${n}`, p.id, p.ref, n === "C" ? { backoffUntil: "2026-11-08T12:00:00.000Z" } : {}));
+      }
+      return { ...f, stay, c: stay.C!, id1 };
+    }
+    type Kit = Awaited<ReturnType<typeof withSync>>;
+
+    /** Project `n`'s link and run are under `rest`, whole; the number that went away has neither. */
+    async function assertCarried(f: Kit, rest: string, n = "C") {
+      const p = f.stay[n]!;
+      expect((await linksOf(rest)).filter((l) => l.projectId === p.id), n).toEqual([stayedLink(p.id, p.ref)]);
+      expect((await runsOf(rest)).filter(([, projectId]) => projectId === p.id), n).toEqual([[`run-${n}`, p.id]]);
+      expect((await linksOf(f.id1)).filter((l) => l.projectId === p.id), n).toEqual([]);
+      expect((await runsOf(f.id1)).filter(([, projectId]) => projectId === p.id), n).toEqual([]);
+    }
+    /** The moved library keeps its own project's link and run, and how often it syncs, under the number it always had. */
+    async function assertMovedKept(f: Kit) {
+      expect(await readZoteroSyncSettings(config(), f.id1)).toEqual({ automatic: true, everyMinutes: 240, links: [movedLink(f.a.id)] });
+      expect(await runsOf(f.id1)).toEqual([["run-A", f.a.id]]);
+    }
+
+    it("a split: the link of the project that stayed, its pause, its unfinished batch, its run and the back-off are under the old place's new number; the moved library keeps its own", async () => {
+      const f = await withSync();
+      const done = await take(f, "N1", ["A", "B"]);
+      expect([done.verified, done.warnings]).toEqual([true, []]);
+      const rest = await numberOf(src());
+      expect(rest).not.toBe(f.id1);
+      await assertCarried(f, rest);
+      expect(await readZoteroSyncSettings(config(), rest)).toEqual({ automatic: true, everyMinutes: 240, links: [stayedLink(f.c.id, f.c.ref)] });
+      expect(zoteroHistoryBackoff(await readZoteroSyncHistory(config(), rest))).toBe(Date.parse("2026-11-08T12:00:00.000Z"));
+      await assertMovedKept(f);
+      // Later openings change nothing.
+      const now = await bytes();
+      await visit(at("N1"));
+      await visit(src());
+      expect(await bytes()).toEqual(now);
+    });
+
+    it("a back-off still running at the split holds both halves back, whichever project's run met it", async () => {
+      const f = await withSync();
+      const until = new Date(now.getTime() + 3 * 3_600_000).toISOString();
+      await putZoteroSyncRun(config(), f.id1, run("run-A-held", f.a.id, "user:42", { outcome: "failed", reason: "backing-off", backoffUntil: until }));
+      expect((await take(f, "N1", ["A", "B"])).verified).toBe(true);
+      const rest = await numberOf(src());
+      expect([zoteroHistoryBackoff(await readZoteroSyncHistory(config(), f.id1)), zoteroHistoryBackoff(await readZoteroSyncHistory(config(), rest))]).toEqual([Date.parse(until), Date.parse(until)]);
+      // In the order they had (the newest first); the held run is listed in both, the moved project's other run only in its own.
+      expect(await runsOf(rest)).toEqual([
+        ["run-A-held", f.a.id],
+        ["run-C", f.c.id],
+      ]);
+      expect(await runsOf(f.id1)).toEqual([
+        ["run-A-held", f.a.id],
+        ["run-A", f.a.id],
+      ]);
+    });
+
+    for (const cut of ["mark-old", "close-source", "audit-split", "audit-move"] as const) {
+      it(`the split cut after "${cut}", then finished: the same end`, async () => {
+        const f = await withSync();
+        moveSeams.crashAfter = cut;
+        await expect(take(f, "N1", ["A", "B"])).rejects.toBeInstanceOf(SimulatedMoveCrash);
+        await f.lib.close();
+        // Before the old place has its new number nothing may be carried there; after "audit-split" it has been.
+        const rest = await numberOf(src());
+        expect(await linksOf(rest)).toEqual(cut === "audit-move" ? [stayedLink(f.c.id, f.c.ref)] : []);
+        expect((await finishMoveAt(at("N1"), mkDeps()))?.verified).toBe(true);
+        await assertCarried(f, rest);
+        await assertMovedKept(f);
+        const now = await bytes();
+        expect(await finishMoveAt(at("N1"), mkDeps())).toBeUndefined();
+        expect(await bytes()).toEqual(now);
+      });
+    }
+
+    it("cut, and the researcher links the Zotero library anew at the old place before the split is finished: what she set there stays, the old number's link goes", async () => {
+      const f = await withSync();
+      moveSeams.crashAfter = "close-source";
+      await expect(take(f, "N1", ["A", "B"])).rejects.toBeInstanceOf(SimulatedMoveCrash);
+      await f.lib.close();
+      const rest = await numberOf(src());
+      const since = { automatic: false, everyMinutes: 30 as const, links: [{ ref: f.c.ref, projectId: f.c.id, fullDone: false, options: { structure: "none" as const, duplicates: "keep-both" as const } }] };
+      await writeZoteroSyncSettings(config(), rest, since);
+      expect((await finishMoveAt(at("N1"), mkDeps()))?.verified).toBe(true);
+      expect(await readZoteroSyncSettings(config(), rest)).toEqual(since);
+      await assertMovedKept(f);
+    });
+
+    it("two splits, the first finished last: each link ends under the number of the library that holds its project", async () => {
+      const f = await withSync(["D"]);
+      moveSeams.crashAfter = "close-source";
+      await expect(take(f, "N1", ["A", "B"])).rejects.toBeInstanceOf(SimulatedMoveCrash);
+      await f.lib.close();
+      const id2 = await numberOf(src());
+      await takeNext("N2", ["C"]);
+      const id3 = await numberOf(src());
+      expect(new Set([f.id1, id2, id3]).size).toBe(3);
+      // The second split had nothing of this computer's to carry yet: all of it still waits under the first number.
+      expect([await linksOf(id2), await linksOf(id3)]).toEqual([[], []]);
+      expect((await finishMoveAt(at("N1"), mkDeps()))?.verified).toBe(true);
+      await assertCarried(f, id2, "C");
+      await assertCarried(f, id3, "D");
+      expect([await linksOf(id2), await linksOf(id3)]).toEqual([[stayedLink(f.c.id, f.c.ref)], [stayedLink(f.stay.D!.id, f.stay.D!.ref)]]);
+      await assertMovedKept(f);
+    });
+
+    for (const [file, how] of [
+      [ZOTERO_SYNC_FILE, "cannot be read"],
+      [ZOTERO_SYNC_HISTORY_FILE, "cannot be read"],
+      [ZOTERO_SYNC_FILE, "was written by a newer version"],
+      [ZOTERO_SYNC_HISTORY_FILE, "was written by a newer version"],
+    ] as const) {
+      it(`${file} ${how} during the split: the split finishes, the new place opens for writing, and the watched folder is carried all the same`, async () => {
+        const f = await withSync();
+        await mkdir(join(tmp, "Inbox-C"), { recursive: true });
+        const dir = await realpath(join(tmp, "Inbox-C"));
+        const watch = (await addWatchedFolder({ repo: f.repo, lib: f.lib }, f.c.id, dir)).id;
+        const kept = await readFile(join(config(), file), "utf8");
+        const newer = JSON.stringify({ v: 2, libraries: {} });
+        // A folder in the file's place: every reading fails. What it held is put back afterwards.
+        await rm(join(config(), file));
+        if (how === "cannot be read") await mkdir(join(config(), file));
+        else await writeFile(join(config(), file), newer);
+        const done = await take(f, "N1", ["A", "B"]);
+        expect([done.verified, done.warnings]).toEqual([true, []]);
+        expect(await readdir(at("N1"))).not.toContain(".move-journal.json");
+        if (how === "cannot be read") await rm(join(config(), file), { recursive: true });
+        else expect(await readFile(join(config(), file), "utf8")).toBe(newer);
+        expect((await readdir(config())).filter((n) => n.includes(".unreadable-"))).toEqual([]);
+        await writeFile(join(config(), file), kept);
+        const n1 = await opened(at("N1"));
+        await n1.lib.close();
+        const rest = await numberOf(src());
+        if (file === ZOTERO_SYNC_HISTORY_FILE) {
+          // No link goes where the back-off is not known: all as before this repair, to be linked again.
+          expect(await linksOf(rest)).toEqual([]);
+          expect((await linksOf(f.id1)).map((l) => l.projectId)).toEqual([f.a.id, f.c.id]);
+        } else {
+          // The runs went; the link was not touched.
+          expect(await runsOf(rest)).toEqual([["run-C", f.c.id]]);
+          expect((await linksOf(f.id1)).map((l) => l.projectId)).toEqual([f.a.id, f.c.id]);
+        }
+        const old = await opened(src());
+        expect(await listWatchedFolders({ repo: old.repo, lib: old.lib }, f.c.id)).toMatchObject([{ id: watch, dir }]);
+      });
+    }
+
+    it("the watched folders cannot be read during the split: the Zotero links are carried all the same", async () => {
+      const f = await withSync();
+      await mkdir(join(config(), "watched-folders.json"));
+      expect((await take(f, "N1", ["A", "B"])).verified).toBe(true);
+      await assertCarried(f, await numberOf(src()));
+    });
+
+    it("a move of the whole library leaves both files byte for byte", async () => {
+      const f = await withSync();
+      const before = await bytes();
+      expect(before.every((b) => b !== null)).toBe(true);
+      expect((await executeMove(f.lib, at("N1"), { deps: mkDeps(), env })).verified).toBe(true);
+      expect(await bytes()).toEqual(before);
+      expect((await linksOf(f.id1)).map((l) => l.projectId)).toEqual([f.a.id, f.c.id]);
     });
   });
 });
