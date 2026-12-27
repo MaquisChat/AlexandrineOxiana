@@ -215,7 +215,6 @@ describe("namingLibrary (FR-1198)", () => {
     await bytes("/projects/p1/x");
     expect(sent.map((s) => s.library)).toEqual(["lib-a", "lib-a", "lib-a"]);
     expect(named.events).toBe(client.events);
-    expect(named.byteRange).toBe(client.byteRange);
     expect(named.mediaUrl).toBe(client.mediaUrl);
     // The api modules take `request` off the client they are given.
     await governanceApi(named).participants("p1");
@@ -228,5 +227,92 @@ describe("namingLibrary (FR-1198)", () => {
     expect(mayBeEncrypted(app, "p1")).toBe(true);
     await namingLibrary(app, { library: () => "lib-a" }).request("GET", "/projects");
     expect(mayBeEncrypted(app, "p1")).toBe(false);
+  });
+});
+
+/** FR-1209: the parts of a stored file (the reader's PDF) name the library too. */
+describe("byteRange names the library (FR-1209)", () => {
+  const DOC = "/projects/p1/sources/s1/assets/a1/document";
+  /** Answers a `Range` request with exactly the bytes asked for, of a file of 100 bytes. */
+  const part = (s: Sent): Response | undefined => {
+    const m = /^bytes=(\d+)-(\d+)$/.exec(s.headers.range ?? "");
+    if (!m) return undefined;
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    return new Response(new Uint8Array(b - a + 1), { status: 206, headers: { "content-range": `bytes ${a}-${b}/100`, "content-length": String(b - a + 1) } });
+  };
+
+  it("the client sends the header with `library`, none without, and nothing else of the request changes", async () => {
+    const { sent, client } = service(part);
+    const got = await client.byteRange(DOC, 0, 9, { library: "lib-a" });
+    expect(got).toMatchObject({ start: 0, end: 9, total: 100 });
+    await client.byteRange(DOC, 0, 9);
+    for (const library of ["", "lib a", "x".repeat(65), 7, null]) await client.byteRange(DOC, 0, 9, { library: library as string });
+    expect(sent.map((s) => s.library)).toEqual(["lib-a", null, null, null, null, null, null]);
+    const { [LIBRARY_HEADER]: _named, ...rest } = sent[0]!.headers;
+    expect(rest).toEqual(sent[1]!.headers);
+    expect(rest).toMatchObject({ range: "bytes=0-9", authorization: `Bearer ${TOKEN}` });
+  });
+
+  it("namingLibrary names a part of a file of the open library, at the moment of the call, and no other path", async () => {
+    const { sent, client } = service(part);
+    let library: string | undefined;
+    const named = namingLibrary(client, { library: () => library });
+    await named.byteRange(DOC, 0, 9);
+    library = "lib-a";
+    const onAnswer = vi.fn();
+    const ctl = new AbortController();
+    expect(await named.byteRange(DOC, 5, 14, { signal: ctl.signal, onAnswer })).toMatchObject({ start: 5, end: 14, total: 100 });
+    expect(onAnswer).toHaveBeenCalledTimes(1);
+    await named.byteRange("/settings/fonts/f1", 0, 9);
+    await named.byteRange("/projectsx/p1/document", 0, 9);
+    library = "lib-b";
+    const { byteRange } = named;
+    await byteRange(DOC, 0, 9);
+    expect(sent.map((s) => s.library)).toEqual([null, "lib-a", null, null, "lib-b"]);
+    expect(sent[1]!.headers.range).toBe("bytes=5-14");
+  });
+
+  it("`reads: false` leaves it unnamed, and a library the caller names itself is sent as given", async () => {
+    const { sent, client } = service((s) => (s.library === "lib-z" ? refusal() : part(s)));
+    const refused = vi.fn();
+    await namingLibrary(client, { library: () => "lib-a", reads: false, refused }).byteRange(DOC, 0, 9);
+    await expect(namingLibrary(client, { library: () => "lib-a", refused }).byteRange(DOC, 0, 9, { library: "lib-z" })).rejects.toMatchObject(CLOSED);
+    expect(sent.map((s) => s.library)).toEqual([null, "lib-z"]);
+    expect(refused).not.toHaveBeenCalled();
+  });
+
+  it("an answer that another library is open calls `refused` once with the library named, before the caller hears of it, and the error is thrown on unchanged", async () => {
+    const { client } = service((s) => (s.library === "lib-a" ? refusal() : part(s)));
+    const order: string[] = [];
+    const named = namingLibrary(client, { library: () => "lib-a", refused: (n) => order.push(`refused ${n}`) });
+    const err = await named.byteRange(DOC, 0, 9).catch((e: unknown) => {
+      order.push("caller");
+      return e;
+    });
+    expect(err).toBeInstanceOf(ApiClientError);
+    expect(err).toMatchObject({ status: 409, code: "LIBRARY_CLOSED", reason: "other-library", message: CLOSED.message });
+    expect(order).toEqual(["refused lib-a", "caller"]);
+  });
+
+  it("`refused` is not called for another failure of a named part", async () => {
+    const { client } = service((s) => (s.path === DOC ? new Response(JSON.stringify({ error: { code: "LIBRARY_CLOSED", message: CLOSED.message } }), { status: 409 }) : undefined));
+    const refused = vi.fn();
+    const named = namingLibrary(client, { library: () => "lib-a", refused });
+    await expect(named.byteRange(DOC, 0, 9)).rejects.toMatchObject({ code: "LIBRARY_CLOSED" });
+    // An answer that is not the part asked for.
+    await expect(named.byteRange("/projects/p1/other", 0, 9)).rejects.toMatchObject({ status: 502 });
+    expect(refused).not.toHaveBeenCalled();
+  });
+
+  it("bad arguments reject (they do not throw) and nothing is sent, as the client's own byteRange does", async () => {
+    const { sent, client } = service(part);
+    const named = namingLibrary(client, { library: () => "lib-a" });
+    const tries = [() => named.byteRange("/projects?x=1", 0, 9), () => named.byteRange("projects", 0, 9), () => named.byteRange(DOC, 9, 0), () => named.byteRange(DOC, -1, 4)];
+    for (const t of tries) {
+      const p = t();
+      expect(p).toBeInstanceOf(Promise);
+      await expect(p).rejects.toThrow();
+    }
+    expect(sent).toEqual([]);
   });
 });

@@ -30,7 +30,7 @@ export interface NamingOptions {
 }
 
 /**
- * `client` with `request`, `ndjson` and `bytes` naming the library; everything else of it untouched. The three are plain
+ * `client` with `request`, `ndjson`, `bytes` and `byteRange` naming the library; everything else of it untouched. They are plain
  * closures (the api modules take them off the client) and call the client they were given, so a wrapper below (the
  * app's note of the projects' kinds, api/projectKinds.ts) still sees every answer. A bad path still throws before
  * anything is sent.
@@ -69,6 +69,12 @@ export function namingLibrary(client: ApiClient, o: NamingOptions): ApiClient {
       const named = nameFor("GET", path, opts?.library);
       if (named === undefined) return client.bytes(path, opts);
       return client.bytes(path, { ...opts, library: named }).catch(told(named));
+    },
+    // FR-1209: a part of a stored file (the reader's PDF). The client's byteRange is async: a bad path rejects.
+    byteRange: (...[path, start, end, opts]: Parameters<ApiClient["byteRange"]>): ReturnType<ApiClient["byteRange"]> => {
+      const named = nameFor("GET", path, opts?.library);
+      if (named === undefined) return client.byteRange(path, start, end, opts);
+      return client.byteRange(path, start, end, { ...opts, library: named }).catch(told(named));
     },
   };
 }
