@@ -11,7 +11,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { Writable } from "node:stream";
-import { WorkerClient, WorkerJobError, WorkerUnavailableError, deviceDeps, listSchedules, plainReason, readRun, setSchedule, type Deps, type ProfileSchedule } from "@ao/library";
+import { WorkerClient, WorkerJobError, WorkerUnavailableError, deviceDeps, listSchedules, plainReason, readRun, setRunState, setSchedule, type Deps, type ProfileSchedule } from "@ao/library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FAKE_TOOLS_DIR, startToolWorker, type SubmittedJob, type ToolWorker } from "../../../packages/library/src/capture/testing.js";
 import { ownTempPlace, type OwnTempPlace } from "../../../packages/library/src/working-copies-testing.js";
@@ -948,7 +948,10 @@ describe("a library move during a scheduled check (Ruling R837 (3))", () => {
     expect(holderGoing()).toBe(0);
   });
 
-  it("a Stop asked while the video is held, then a move: the stopped run is told once and frees the guard", async () => {
+  it.each([
+    ["Stop", "stop", "stopped"],
+    ["Pause", "pause", "paused"],
+  ] as const)("a %s asked while the video is held, then a move: the run is told once as it reads and frees the guard", async (_name, ask, state) => {
     await start();
     await openLibrary();
     const pid = await project();
@@ -957,16 +960,16 @@ describe("a library move during a scheduled check (Ruling R837 (3))", () => {
     shift += 2 * DAY;
     await held.reached;
     const runId = (await runs(pid))[0]!.runId;
-    const stopped = await call({ method: "POST", url: `/projects/${pid}/downloads/${runId}/stop` });
-    expect(stopped.status, stopped.body).toBe(200);
+    const answer = await call({ method: "POST", url: `/projects/${pid}/downloads/${runId}/${ask}` });
+    expect(answer.status, answer.body).toBe(200);
     expect(svc.state.downloads.held(runId)).toBe(true);
     expect(ends).toEqual([]);
     await moveWhileHeld(held.release);
     await svc.state.idle();
-    expect(ends).toEqual([{ runId, state: "stopped", cut: false }]);
-    expect((await runs(pid))[0]).toMatchObject({ runId, state: "stopped" });
+    expect(ends).toEqual([{ runId, state, cut: false }]);
+    expect((await runs(pid))[0]).toMatchObject({ runId, state });
     const [sch] = await listSchedules(repo(), pid);
-    expect(sch!.lastOutcome).toMatchObject({ kind: "stopped", runId });
+    expect(sch!.lastOutcome).toMatchObject({ kind: state, runId });
     expect(holderGoing()).toBe(0);
   });
 
@@ -987,6 +990,83 @@ describe("a library move during a scheduled check (Ruling R837 (3))", () => {
     expect((await call({ method: "POST", url: `/projects/${pid}/unlock`, body: { secret: PASS } })).status).toBe(200);
     const [after] = await listSchedules(repo(), pid);
     expect(after).toEqual(before);
+  });
+
+  describe("FR-1190: a refused move, and the run's journal reads something else once the move has halted it", () => {
+    /** A due check whose second video is held; a move whose drain lets it go, then does `step`, then says it ran out of time. */
+    async function refusedMove(step: (pid: string, runId: string) => Promise<void>): Promise<{ pid: string; runId: string }> {
+      await start();
+      await openLibrary();
+      const pid = await project();
+      await schedule(pid, HANDLES[0]);
+      const held = hold(video(1, 2));
+      shift += 2 * DAY;
+      await held.reached;
+      const runId = (await runs(pid))[0]!.runId;
+      const drain = svc.state.drainWork.bind(svc.state);
+      vi.spyOn(svc.state, "drainWork").mockImplementationOnce(async (ms, which) => {
+        const drained = drain(ms, which);
+        held.release();
+        expect(await drained).toBe(true);
+        expect(svc.state.downloads.held(runId)).toBe(false);
+        expect(ends).toEqual([]);
+        await step(pid, runId);
+        return false;
+      });
+      const moved = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+      expect(moved.status, moved.body).toBe(409);
+      expect(svc.state.session!.lib.root).toBe(join(tmp, "Lib"));
+      await vi.waitFor(() => expect(ends).toHaveLength(1), { timeout: 20_000 });
+      return { pid, runId };
+    }
+    const outcomeOf = async (pid: string) => (await listSchedules(repo(), pid))[0]!.lastOutcome;
+
+    it("the person resumed it: no outcome is recorded while it goes on or after it, and the guard is free", async () => {
+      const next = hold(video(1, 1));
+      const { pid, runId } = await refusedMove(async (p, id) => void (await svc.state.downloads.resume(svc.state.session!, p, id)));
+      await next.reached;
+      await vi.waitFor(() => expect(holderGoing()).toBe(0), { timeout: 20_000 });
+      expect(ends).toEqual([{ runId, state: "interrupted", cut: false }]);
+      expect(svc.state.downloads.held(runId)).toBe(true);
+      expect(await outcomeOf(pid)).toBeUndefined();
+      next.release();
+      await svc.state.idle();
+      expect((await runs(pid))[0]).toMatchObject({ runId, state: "finished" });
+      expect(ends).toHaveLength(1);
+      expect(await outcomeOf(pid)).toBeUndefined();
+    });
+
+    it("it reads finished: the outcome is the journal's own, with its counts", async () => {
+      const counts = { created: 3, removed: 1, back: 0, edited: 2, notSaved: 0 };
+      const { pid, runId } = await refusedMove(async (p, id) => void (await setRunState(repo(), p, id, "finished", { counts })));
+      await svc.state.idle();
+      expect(holderGoing()).toBe(0);
+      const own = { kind: "completed", at: expect.any(String), runId, ...counts };
+      expect([undefined, own]).toContainEqual(await outcomeOf(pid));
+      await restart();
+      await svc.state.idle();
+      expect(await outcomeOf(pid)).toEqual(own);
+    });
+
+    it.each(["paused-rate-limited", "paused-disk", "paused-tool"] as const)("it reads %s: the outcome is a pause, told as read", async (state) => {
+      const { pid, runId } = await refusedMove(async (p, id) => void (await setRunState(repo(), p, id, state)));
+      await svc.state.idle();
+      expect(holderGoing()).toBe(0);
+      expect(ends).toEqual([{ runId, state, cut: false }]);
+      expect(await outcomeOf(pid)).toMatchObject({ kind: "paused", runId });
+    });
+
+    it("it reads failed by a refusal: the outcome is that refusal with its reason", async () => {
+      const reason = plainReason("POLICY_CHANGED");
+      const { pid } = await refusedMove(async (p, id) => void (await setRunState(repo(), p, id, "failed", { errorCode: "POLICY_CHANGED", reason })));
+      await svc.state.idle();
+      expect(holderGoing()).toBe(0);
+      const own = { kind: "refused", at: expect.any(String), reason };
+      expect([undefined, own]).toContainEqual(await outcomeOf(pid));
+      await restart();
+      await svc.state.idle();
+      expect(await outcomeOf(pid)).toEqual(own);
+    });
   });
 });
 

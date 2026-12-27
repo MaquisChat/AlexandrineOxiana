@@ -108,8 +108,8 @@ interface SavedCounts {
  * How a run started by `start` ended, told once per run from its registered work's `finally` (stage 1, T3: a scheduled
  * check records its outcome from it): when it truly ends, is left waiting for a person, or is dropped. A run halted by a
  * library move has not ended: it is told when its continuation ends, or, when the continuation is dropped or does not go
- * on, with its state as its journal then reads (cut when that cannot be read) (Ruling R837 (3)). `state` is the run's last state as the library reported it (undefined when it never
- * reported one); `report` the capture's report, if one came; `cut` true when a lock or a close cut it (then nothing of
+ * on, from its journal as it then reads (`tellAsRead`; cut when that cannot be read) (Ruling R837 (3)).
+ * `state` is the run's last state as the library reported it (undefined when it never reported one); `report` the capture's report, if one came; `cut` true when a lock or a close cut it (then nothing of
  * it may be recorded); `errorCode` the report's code, or the code of what the run threw (`POLICY_DENIED` for a refusal
  * by the rules: the run's own decision or a store, after the door); `reason` the refusal's own text when the run threw
  * one (Ruling R837: no report then).
@@ -144,6 +144,8 @@ function tell(onEnd: (end: RunEnd) => void, end: RunEnd): void {
 
 /** The journal states of a run that is going on (a continuation goes on only from one of them, R687). */
 const LIVE = new Set<DownloadRunState>(["queued", "downloading", "waiting"]);
+/** The states that say all there is to say of a run's end without its report (FR-1190). */
+const TOLD_AS_READ: ReadonlySet<DownloadRunState> = new Set(["paused", "paused-rate-limited", "paused-disk", "paused-tool", "stopped", "interrupted"]);
 
 /** A continuation that found its run no longer going on (paused, stopped, finished, discarded): it is dropped. */
 class NotContinued extends Error {
@@ -519,8 +521,11 @@ export class DownloadRunner {
 
   /**
    * Tells a run's end from its journal as it reads now (a run halted by a move whose continuation does not go on,
-   * Ruling R837 (3)): its state, nothing else; a journal that cannot be read (the project locked, the run discarded)
-   * is told as cut, so that nothing false is recorded. Never throws.
+   * Ruling R837 (3)): its state, nothing else, and that only where the state alone says how the run ended (`TOLD_AS_READ`).
+   * Any other is told as interrupted, of which nothing is recorded (FR-1190): one that a person resumed goes on and is not
+   * the check's any more; one that finished or failed by itself has its counts or its reason in the journal, from which its
+   * outcome is taken at the next opening or unlock (FR-939). A journal that cannot be read (the project locked, the run
+   * discarded) is told as cut, so that nothing false is recorded. Never throws.
    */
   private async tellAsRead(s: Session, h: Held, onEnd: (end: RunEnd) => void): Promise<void> {
     let run: DownloadRunSummary | undefined;
@@ -529,7 +534,7 @@ export class DownloadRunner {
     } catch {
       run = undefined;
     }
-    tell(onEnd, run ? { runId: h.runId, state: run.state, cut: false } : { runId: h.runId, state: undefined, cut: true });
+    tell(onEnd, run ? { runId: h.runId, state: TOLD_AS_READ.has(run.state) ? run.state : "interrupted", cut: false } : { runId: h.runId, state: undefined, cut: true });
   }
 
   /**

@@ -8,8 +8,8 @@
  *   platform. When the turn comes, the profile capture (profile-capture.ts) does the work, steered
  *   through its `RunHooks`: the list is journaled before any download; before each video the
  *   researcher's Pause or Stop is honoured, the gap (`DOWNLOAD_GAP_MS`) is waited, and the disk is
- *   checked against the 10 GB floor; each final outcome is journaled; each slow-down or lost-
- *   connection wait is journaled as `waiting` and woken at once by a Pause or Stop.
+ *   checked against the 10 GB floor (and the disk where the tool works, FR-1193); each final outcome
+ *   is journaled; each slow-down or lost-connection wait is journaled as `waiting` and woken at once by a Pause or Stop.
  * - `resume` (the researcher's press of "Resume downloads", or a continuation by itself) takes the
  *   videos not done again, in their order, with the project's rules asked again (an audited decision
  *   of its own, R668).
@@ -24,6 +24,7 @@
  * Every wait (the turn, the gap, a slow-down or lost-connection wait) goes through the injected
  * `sleep` or the caller's promise, so tests never wait on a real timer.
  */
+import { tmpdir } from "node:os";
 import {
   BYTES_PER_SECOND,
   DEFAULT_QUALITY,
@@ -50,7 +51,7 @@ import {
 } from "../lists/run-journal.js";
 import { addToTranscriptionList } from "../lists/transcription-list.js";
 import { InvalidInputError, NotFoundError, PolicyDeniedError, ReadOnlyLibraryError } from "../repo/errors.js";
-import { repoLibrary, type Repo } from "../repo/repo.js";
+import { downloadsInPrivateFolder, repoLibrary, type Repo } from "../repo/repo.js";
 import { transcriptVersions } from "../source-actions.js";
 import type { WorkerClient } from "../worker-client.js";
 import { diskName, freeBytes } from "./disk.js";
@@ -62,6 +63,13 @@ import type { ProfileCaptureOptions, ProfileCaptureReport, ProfileEntry, RunHook
 
 /** The wait between two downloads (plan's decision), on top of the downloader's own sleeps. */
 export const DOWNLOAD_GAP_MS = 10_000;
+
+/**
+ * FR-1193: what stays free on the disk where the download tool works, when that is this computer's own and not the
+ * library's: the figure by which the media helper tells a full disk there (`LITTLE_SPACE` in
+ * services/media-worker/ao_worker/download.py). Not the library's floor: only one video lies there at a time.
+ */
+const WORK_DISK_FLOOR_BYTES = 200 * 1024 * 1024;
 
 export interface RunOptions extends Omit<ProfileCaptureOptions, "transcribe" | "transcribeModel" | "quality" | "onlyIds" | "undatedIds" | "undatedRoom" | "resume"> {
   quality?: DownloadQuality;
@@ -287,13 +295,26 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
     /** Keeping only the details needs almost no space: such a run never pauses on the disk floor. */
     const watchDisk = opts.metadataOnly !== true;
     const bytesPerSecond = BYTES_PER_SECOND[quality].high;
+    /**
+     * Too little room for this many bytes more: on the library's disk, or on the one with the private folder of this
+     * computer when the download tool works there (FR-1074, FR-1193). Where it works is asked each time, as the worker
+     * client asks for each job: the rules can change during a run. No answer (a lock, a close) leaves the second disk
+     * out: the run is ended by what ended the project. A disk whose free space cannot be told never counts as full.
+     */
+    const tooLittleRoom = async (bytes: number): Promise<boolean> => {
+      const free = await readFree(root);
+      if (free !== null && free - bytes < DISK_FLOOR_BYTES) return true;
+      if (!(await downloadsInPrivateFolder(repo, projectId).catch(() => false))) return false;
+      const work = await readFree(tmpdir());
+      return work !== null && work - bytes < WORK_DISK_FLOOR_BYTES;
+    };
     let title = run.title;
     let first = true;
     /** The last video needed no download (a duplicate, or told as failed for want of a date): no gap after it. */
     let lastNoDownload = false;
     /** The video asked "go" and not yet told: put back when the segment ends without it. */
     let inHand: string | undefined;
-    /** A failure left less than the floor free: the next video pauses on the disk (Review Focus 2). */
+    /** A failure left too little room: the next video pauses on the disk (Review Focus 2). */
     let diskPause = false;
     /** Transcription was refused (the rules, a read-only library): not asked again in this segment. */
     let transcribeRefused = false;
@@ -331,10 +352,7 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
           const meanwhile = ctl.requested();
           if (meanwhile) return meanwhile;
         }
-        if (watchDisk) {
-          const free = await readFree(root);
-          if (free !== null && free - (e.durationSec ?? 0) * bytesPerSecond < DISK_FLOOR_BYTES) return "pause-disk";
-        }
+        if (watchDisk && (await tooLittleRoom((e.durationSec ?? 0) * bytesPerSecond))) return "pause-disk";
         await write(() => recordRunItem(repo, projectId, runId, e.id, { status: "running" }));
         inHand = e.id;
         first = false;
@@ -345,8 +363,7 @@ export function createDownloadRuns(deps: DownloadRunsDeps): DownloadRuns {
         told.add(e.id);
         lastNoDownload = out.status === "duplicate" || e.unread !== undefined;
         if (out.status === "failed") {
-          const free = watchDisk ? await readFree(root) : null;
-          if (free !== null && free < DISK_FLOOR_BYTES) {
+          if (watchDisk && (await tooLittleRoom(0))) {
             // Not this video's fault: it stays to do, and the run pauses on the disk.
             diskPause = true;
             await write(() => recordRunItem(repo, projectId, runId, e.id, { status: "queued" }));

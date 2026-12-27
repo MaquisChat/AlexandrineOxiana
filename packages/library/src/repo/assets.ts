@@ -576,8 +576,11 @@ export function originalsOfPost(sf: SourceFile): Asset[] {
  * where the platform gives a file in other bytes than before, it is there twice rather than that one is missing. But:
  * - when the source has a destroyed file of the post that is not among those that came, one of the new files may be that
  *   one. None of the kind is stored then, and `unsure` says that the post is still in part;
- * - of a post that never comes whole, a kind of which nothing that came is known and of which an earlier completion
- *   added as many files already is not stored once more: else the source would grow with each run.
+ * - of a post that does not come whole, a new file is left out when the source holds files of its kind that earlier
+ *   completions added and that did not come this time, at least as many as came now: else a post one of whose files comes in other bytes each time would
+ *   grow with each run, whether or not its other files are known (FR-1194). The price: such a file may truly be new. The
+ *   source then keeps its mark, and the file is stored when the post comes whole; if the post is deleted before that, it
+ *   is missing.
  */
 export async function completePost(core: RepoCore, projectId: string, sourceId: string, post: PostFiles): Promise<{ added: Asset[]; unsure: boolean }> {
   core.assertWritable();
@@ -608,8 +611,8 @@ export async function completePost(core: RepoCore, projectId: string, sourceId: 
           unsure = true;
           return false;
         }
-        const addedSince = held.filter((a) => !Object.hasOwn(before.source.provenance.fileHashes, a.id));
-        return post.whole || unknown.length < held.length || addedSince.length < came.filter((x) => x.kind === f.kind).length;
+        const addedSince = unknown.filter((a) => !Object.hasOwn(before.source.provenance.fileHashes, a.id));
+        return post.whole || addedSince.length < came.filter((x) => x.kind === f.kind).length;
       });
       if (!wanted.length && !post.keepDetails && (!post.whole || unsure)) return { added: [], unsure };
 
