@@ -948,7 +948,10 @@ describe("a library move during a scheduled check (Ruling R837 (3))", () => {
     expect(holderGoing()).toBe(0);
   });
 
-  it("a Stop asked while the video is held, then a move: the stopped run is told once and frees the guard", async () => {
+  it.each([
+    ["Stop", "stop", "stopped"],
+    ["Pause", "pause", "paused"],
+  ] as const)("a %s asked while the video is held, then a move: the run is told once as it reads and frees the guard", async (_name, ask, state) => {
     await start();
     await openLibrary();
     const pid = await project();
@@ -957,16 +960,16 @@ describe("a library move during a scheduled check (Ruling R837 (3))", () => {
     shift += 2 * DAY;
     await held.reached;
     const runId = (await runs(pid))[0]!.runId;
-    const stopped = await call({ method: "POST", url: `/projects/${pid}/downloads/${runId}/stop` });
-    expect(stopped.status, stopped.body).toBe(200);
+    const answer = await call({ method: "POST", url: `/projects/${pid}/downloads/${runId}/${ask}` });
+    expect(answer.status, answer.body).toBe(200);
     expect(svc.state.downloads.held(runId)).toBe(true);
     expect(ends).toEqual([]);
     await moveWhileHeld(held.release);
     await svc.state.idle();
-    expect(ends).toEqual([{ runId, state: "stopped", cut: false }]);
-    expect((await runs(pid))[0]).toMatchObject({ runId, state: "stopped" });
+    expect(ends).toEqual([{ runId, state, cut: false }]);
+    expect((await runs(pid))[0]).toMatchObject({ runId, state });
     const [sch] = await listSchedules(repo(), pid);
-    expect(sch!.lastOutcome).toMatchObject({ kind: "stopped", runId });
+    expect(sch!.lastOutcome).toMatchObject({ kind: state, runId });
     expect(holderGoing()).toBe(0);
   });
 
@@ -1043,6 +1046,14 @@ describe("a library move during a scheduled check (Ruling R837 (3))", () => {
       await restart();
       await svc.state.idle();
       expect(await outcomeOf(pid)).toEqual(own);
+    });
+
+    it.each(["paused-rate-limited", "paused-disk", "paused-tool"] as const)("it reads %s: the outcome is a pause, told as read", async (state) => {
+      const { pid, runId } = await refusedMove(async (p, id) => void (await setRunState(repo(), p, id, state)));
+      await svc.state.idle();
+      expect(holderGoing()).toBe(0);
+      expect(ends).toEqual([{ runId, state, cut: false }]);
+      expect(await outcomeOf(pid)).toMatchObject({ kind: "paused", runId });
     });
 
     it("it reads failed by a refusal: the outcome is that refusal with its reason", async () => {
