@@ -6519,7 +6519,7 @@ Written 08:15 UTC. The joined line is `wip/r1166-join` at `a50234675`.
 
 ## R1179 — Nine more repairs are joined (27 December 2026 UTC)
 
-Written 14:55 UTC. The joined line is `wip/r1166-join` at `d71073cbf`.
+Written 14:40 UTC. The joined line is `wip/r1166-join` at `d71073cbf`.
 
 1. **Joined, in this order:** `wip/fr1188-lock-giveback`, `wip/fr1105-split-waiting-entries`, `wip/fr1102-review-merge-small`, `wip/fr1014-find-private-copies`, `wip/fr1193-download-leftovers`, `wip/fr0898-index-rebuilds-after-work`, `wip/fr1013-governance-names-library`, `wip/fr0852-small-screen-repairs`, `wip/fr1179-steady-tests-real-picture-tool`. Each had a builder, two independent reviewers (the tests branch one), a repair and a second look that ended READY. The first review of the lock branch found a major fault (a stored outcome was forgotten when the library turned read-only before the job's end was recorded); it is repaired. The coordinator read the product changes of all nine. No on-screen word changed.
 2. **What they do** is in the list at FR-1188, FR-1105, FR-1150, FR-1102, FR-1160, FR-1014, FR-826, FR-1193, FR-1190, FR-1194, FR-1073, FR-898, FR-1098, FR-1197, FR-1013, FR-852, FR-847, FR-883, FR-923, FR-927, FR-934, FR-1149, FR-1179, FR-1130 and FR-1129. Their limits are FR-1199 to FR-1204.
