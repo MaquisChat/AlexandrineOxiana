@@ -2183,18 +2183,25 @@ export async function deleteOldCopy(
   let rootRemoved = false;
   /** The moved projects' backups this deletion removed from the old place's Backups/ (names). */
   const removedBackups: string[] = [];
-  /** The deletion's entry in each moved project's log at the new place, with the counts as they stand. */
-  const record = (into: string[]) =>
-    auditIn(
-      rec.newRoot,
-      deps,
-      { repo: opts.destRepo, tz, actor },
-      rec.movedProjectIds,
-      "library.old-copy-deleted",
-      { oldHint: hintFor(root, deps), scope: rec.split ? "moved-projects-only" : "whole-library", filesDeleted, filesKept: kept.length, leftovers: leftovers.length, rootRemoved },
-      into,
-      { expectId: rec.libraryId },
-    );
+  /**
+   * The deletion's entry in each moved project's log, with the counts as they stand. FR-1153: addressed to the library that
+   * holds the project now, read from the place the move went to. That place may have been split since: it then has a new
+   * number and the projects that stayed in it, and the library's own number went on with the others. Unsplit (or unreadable,
+   * or holding a library that does not come from this one) it is one address, the move's own.
+   */
+  const record = async (into: string[]) => {
+    const details = { oldHint: hintFor(root, deps), scope: rec.split ? "moved-projects-only" : "whole-library", filesDeleted, filesKept: kept.length, leftovers: leftovers.length, rootRemoved };
+    const groups = await whereNow(rec.newRoot, rec, rec.libraryId, rec.movedProjectIds, rec.movedProjectIds.map((project) => ({ project })));
+    for (const at of groups) {
+      // The move's own number: as ever. Another one: through the repo passed that is open on exactly that library there,
+      // else auditIn opens the place itself. Under a number that is not the place's, auditIn keeps the entries on this
+      // computer; a repo open on the place then goes with them all the same, so that the place, open here, is not opened
+      // a second time (auditIn opens no folder when the repo passed is another library's).
+      const there = [opts.destRepo, opts.remainingRepo].filter((r) => r !== undefined && resolve(repoLibrary(r).root) === resolve(rec.newRoot));
+      const repo = at.libraryId === rec.libraryId ? opts.destRepo : (there.find((r) => repoLibrary(r!).id === at.libraryId) ?? there[0]);
+      await auditIn(rec.newRoot, deps, { repo, tz, actor }, at.projectIds, "library.old-copy-deleted", details, into, { expectId: at.libraryId });
+    }
+  };
   /**
    * FR-1188 (5): a deletion that is stopped after it removed a file writes its entry all the same, with what this run
    * removed, and then ends with the error that stopped it, unchanged: a failure of the entry never takes its place (the
