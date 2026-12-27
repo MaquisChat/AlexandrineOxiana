@@ -1994,6 +1994,10 @@ async function auditOrMark(
   return `${what}; it is kept on this computer and recorded when the library is next opened here with write access`;
 }
 
+/** Why auditIn did not write, as its warning says it. */
+const NOT_THIS_REPO = "the repo passed is not open on this library";
+const OTHER_LIBRARY = "the folder holds a different library";
+
 /**
  * Appends `action` to each project through `ctx.repo` or a repo opened on
  * `root` (which also records the location hint when it opens the library).
@@ -2010,28 +2014,34 @@ async function auditIn(
   action: string,
   details: Record<string, unknown>,
   warnings: string[],
-  check: { expectId: string; ignoreMoveJournal?: boolean },
+  /** `saidAs`: what the warning and the waiting entry name as the cause in place of `err`; `refused`: by this function's own look, not by a failed opening. */
+  check: { expectId: string; ignoreMoveJournal?: boolean; saidAs?: (err: unknown, refused: boolean) => unknown },
 ): Promise<void> {
   if (projectIds.length === 0) return;
   let lib: Library | undefined;
   let repo: Repo | undefined;
   let cause: unknown;
+  let refused = false;
+  const refuse = (why: string) => {
+    refused = true;
+    return new Error(why);
+  };
   try {
     repo = ctx.repo;
     if (repo) {
       const l = repoLibrary(repo);
-      if (resolve(l.root) !== resolve(root) || l.id !== check.expectId) throw new Error("the repo passed is not open on this library");
+      if (resolve(l.root) !== resolve(root) || l.id !== check.expectId) throw refuse(NOT_THIS_REPO);
     } else {
       lib = await openLibraryInternal(root, deps, {}, { ignoreMoveJournal: check.ignoreMoveJournal });
-      if (lib.id !== check.expectId) throw new Error("the folder holds a different library");
-      if (lib.mode !== "read-write") throw new Error(`the library opened read-only (${lib.readOnlyReason ?? "unknown"}); pass its open repo`);
+      if (lib.id !== check.expectId) throw refuse(OTHER_LIBRARY);
+      if (lib.mode !== "read-write") throw refuse(`the library opened read-only (${lib.readOnlyReason ?? "unknown"}); pass its open repo`);
       const o = { clock: deps.clock, ...(ctx.tz ? { tz: ctx.tz } : {}), ...(ctx.actor ? { actor: ctx.actor } : {}) };
       // FR-977: at a new place whose move has not finished, no waiting note is delivered.
       repo = check.ignoreMoveJournal ? await openRepoForMove(lib, new KeyRing(), o) : await openRepo(lib, new KeyRing(), o);
     }
   } catch (err) {
     repo = undefined;
-    cause = err;
+    cause = check.saidAs ? check.saidAs(err, refused) : err;
   }
   try {
     // This device may write into the folder only while it holds that library's lock (R154 e).
@@ -2199,7 +2209,10 @@ export async function deleteOldCopy(
       // a second time (auditIn opens no folder when the repo passed is another library's).
       const there = [opts.destRepo, opts.remainingRepo].filter((r) => r !== undefined && resolve(repoLibrary(r).root) === resolve(rec.newRoot));
       const repo = at.libraryId === rec.libraryId ? opts.destRepo : (there.find((r) => repoLibrary(r!).id === at.libraryId) ?? there[0]);
-      await auditIn(rec.newRoot, deps, { repo, tz, actor }, at.projectIds, "library.old-copy-deleted", details, into, { expectId: at.libraryId });
+      // An entry that cannot be written at once under another number than the move's own waits with the warning it had
+      // before entries were addressed by the place's present number: the same words in the same case.
+      const saidAs = at.libraryId === rec.libraryId ? undefined : (err: unknown, refused: boolean) => (opts.destRepo !== undefined ? new Error(NOT_THIS_REPO) : refused ? new Error(OTHER_LIBRARY) : err);
+      await auditIn(rec.newRoot, deps, { repo, tz, actor }, at.projectIds, "library.old-copy-deleted", details, into, { expectId: at.libraryId, ...(saidAs ? { saidAs } : {}) });
     }
   };
   /**

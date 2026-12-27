@@ -5517,7 +5517,8 @@ describe("FR-1105 (4), FR-1150: after a split, what waits on this computer reach
     it("the new place, split since, is the library open here and is passed: the entries of the projects that stayed are written through it", async () => {
       const f = await movedThenSplit();
       const x = await opened(at("N1"));
-      const out = await deleteOldCopy(src(), f.first.confirmToken, { destRepo: x.repo, remainingRepo: x.repo });
+      // Passed as the new place's repo alone, as a caller may that has no library that stayed.
+      const out = await deleteOldCopy(src(), f.first.confirmToken, { destRepo: x.repo });
       warned(out.warnings, [f.a]);
       expect([(await entries(at("N1"), f.b.folder)).length, (await entries(at("N1"), f.c.folder)).length]).toEqual([1, 1]);
       expect([(await kept(f.id1)).map(([id]) => id), await kept(f.rest)]).toEqual([[f.a.id], []]);
@@ -5598,6 +5599,51 @@ describe("FR-1105 (4), FR-1150: after a split, what waits on this computer reach
       expect([(await entries(at("N1"), f.b.folder)).length, (await entries(at("N1"), f.c.folder)).length]).toEqual([0, 0]);
       await other.close();
       await assertArrived([[at("N2"), f.a], [at("N1"), f.b], [at("N1"), f.c]], [f.id1, f.rest], { filesDeleted: out.filesDeleted });
+    });
+
+    for (const passed of [false, true]) {
+      it(`the new place, split since, cannot be written to here${passed ? ", and the library the split went to is open here and passed" : ""}: each warning names the cause it named before entries went by the place's present number (green before)`, async () => {
+        const f = await movedThenSplit();
+        const other = await openLibrary(at("N1"), { ...mkDeps(), deviceId: "dev-B", hostname: "host-B", pid: 99, appConfigDir: at("configB") });
+        open.push(other);
+        const x = passed ? await opened(at("N2")) : undefined;
+        const out = await deleteOldCopy(src(), f.first.confirmToken, x ? { destRepo: x.repo, remainingRepo: x.repo } : {});
+        await x?.lib.close();
+        await other.close();
+        warned(out.warnings, [f.a, f.b, f.c]);
+        const cause = passed ? "the repo passed is not open on this library" : "the folder holds a different library";
+        for (const p of [f.a, f.b, f.c]) {
+          expect(out.warnings).toContain(`The library.old-copy-deleted audit event could not be recorded for project ${p.id} (${cause}); it is kept on this computer and recorded when the library is next opened here with write access`);
+        }
+        expect([(await kept(f.id1)).map(([id]) => id), (await kept(f.rest)).map(([id]) => id)]).toEqual([[f.a.id], [f.b.id, f.c.id].sort()]);
+        await assertArrived([[at("N2"), f.a], [at("N1"), f.b], [at("N1"), f.c]], [f.id1, f.rest], { filesDeleted: out.filesDeleted });
+      });
+    }
+
+    it("a deletion stopped after it removed a file, the new place split since: the entry of the stop goes where the entry of a deletion that ended goes", async () => {
+      const f = await movedThenSplit();
+      const busy = Object.assign(new Error("EBUSY: resource busy or locked, unlink"), { code: "EBUSY" });
+      const real = fsp.unlink;
+      let n = 0;
+      const spy = vi.spyOn(fsp, "unlink").mockImplementation(async (file) => {
+        if (String(file).startsWith(join(src(), "Projects")) && ++n === 2) throw busy;
+        return real(file);
+      });
+      syncBuiltinESMExports();
+      const answer = await deleteOldCopy(src(), { confirm: true }, { deps: mkDeps() })
+        .catch((e: unknown) => e)
+        .finally(() => {
+          spy.mockRestore();
+          syncBuiltinESMExports();
+        });
+      expect([answer === busy, n]).toEqual([true, 2]);
+      // The projects that stayed at the new place have the entry of the stop; only the one elsewhere waits, under the library's number.
+      expect([(await entries(at("N1"), f.b.folder)).length, (await entries(at("N1"), f.c.folder)).length]).toEqual([1, 1]);
+      expect([(await kept(f.id1)).map(([id]) => id), await kept(f.rest)]).toEqual([[f.a.id], []]);
+      // What went before the stop (files outside the projects too), the same count in each.
+      const gone = (await entries(at("N1"), f.b.folder))[0]!.details!.filesDeleted as number;
+      expect(gone).toBeGreaterThanOrEqual(1);
+      await assertArrived([[at("N2"), f.a], [at("N1"), f.b], [at("N1"), f.c]], [f.id1, f.rest], { scope: "whole-library", filesDeleted: gone, rootRemoved: false });
     });
 
     it("a library that does not come from this one stands in the new place's folder: nothing is written into it, and all entries wait under the library's number (green before)", async () => {
