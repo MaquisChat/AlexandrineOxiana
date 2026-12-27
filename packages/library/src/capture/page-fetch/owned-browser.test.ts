@@ -1,7 +1,7 @@
 import { execFileSync, type ChildProcess } from "node:child_process";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { EventEmitter, once } from "node:events";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -47,7 +47,8 @@ async function fixture(cleanup: (fn: () => void) => void) {
     if (!check.ok) throw Error(check.code);
     return check.found;
   }
-  const launch = (found = missing) => startOwnedBrowser({ found, workRoot, proxy, stop: controller.signal });
+  const launch = (found = missing, onSpawn?: (pid: number) => void) =>
+    startOwnedBrowser({ found, workRoot, proxy, stop: controller.signal, ...(onSpawn ? { onSpawn } : {}) });
   const files = () => existsSync(workRoot) ? readdirSync(workRoot) : [];
   function gone() {
     expect(files()).toEqual([]);
@@ -559,13 +560,15 @@ describe.runIf(process.env.AO_PAGE_BROWSER_BIN && process.env.AO_TEST_PAGE_LOOPB
   it("records ownership before connection and tears down synchronously during startup", async ({ onTestFinished }) => {
     const f = await fixture(onTestFinished);
     f.controller.signal.addEventListener("abort", event => event.stopImmediatePropagation());
-    const pending = f.launch(await f.real());
-    void pending.catch(() => {});
-    if (process.platform === "linux") {
-      expect(f.files()).toHaveLength(1);
-      const pid = readFileSync(join(f.workRoot, f.files()[0]!, "browser.pid"), "utf8");
-      expect(Number(pid)).toBeGreaterThan(1);
-    }
+    const found = await f.real();
+    let pending!: Promise<unknown>;
+    const spawned = await new Promise<number>((resolve, reject) => {
+      pending = f.launch(found, resolve);
+      pending.catch(reject);
+    });
+    expect(f.files()).toHaveLength(1);
+    expect(readFileSync(join(f.workRoot, f.files()[0]!, "browser.pid"), "utf8")).toBe(String(spawned));
+    expect(spawned).toBeGreaterThan(1);
     f.controller.abort();
     f.gone();
     await expect(pending).rejects.toThrow(/^crashed$/);
@@ -604,6 +607,17 @@ describe.runIf(process.env.AO_PAGE_BROWSER_BIN && process.env.AO_TEST_PAGE_LOOPB
     await run.exited;
     expect(run.finish()).toBe(false);
     expect(f.files()).toHaveLength(1);
+  });
+
+  it("puts nothing in its folder but what a later start knows as the app's own (FR-999)", async ({ onTestFinished }) => {
+    const f = await fixture(onTestFinished);
+    const run = await f.launch(await f.real());
+    await run.page.goto(f.url);
+    const work = join(f.workRoot, f.files()[0]!);
+    const modes = readdirSync(work).sort().map(name => [name, (lstatSync(join(work, name)).mode & 0o777).toString(8)]);
+    expect(modes).toEqual([[".ao-page-work", "600"], ["browser.pid", "600"], ["home", "700"], ["profile", "700"], ["started", "600"], ["tmp", "700"]]);
+    expect(run.finish()).toBe(true);
+    f.gone();
   });
 
   it("cleans up even if the group leader crashes first", async ({ onTestFinished }) => {

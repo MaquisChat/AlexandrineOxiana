@@ -183,9 +183,9 @@ export async function momentOf(pid: number, sys: Programs = system): Promise<str
   return said.ended ? GONE : createHash("sha256").update(said.start).digest("hex").slice(0, 12);
 }
 
-/** This process's own moment, as its folder's name carries it. */
+/** This process's own moment, as its folder's name carries it (and the page browser's folder: capture/page-fetch/work.ts). */
 let ownMoment: string | undefined;
-async function myMoment(): Promise<string> {
+export async function myMoment(): Promise<string> {
   if (ownMoment === undefined) {
     const m = await momentOf(process.pid);
     if (m === GONE || m === UNKNOWN) return UNKNOWN_IN_NAME; // asked again at the next folder

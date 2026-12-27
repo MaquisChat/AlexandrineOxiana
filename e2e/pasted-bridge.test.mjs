@@ -293,16 +293,19 @@ test("a failed removal of the work folder says the system's code, and the same e
     throw refused;
   };
   assert.throws(() => rmSync.call(self, WORK, options), error => error === refused);
+  // work.ts takes the folder's entries one by one first: a refusal there is the removal's failure too.
+  assert.throws(() => rmSync.call(self, `${WORK}/profile`, options), error => error === refused);
+  assert.throws(() => rmSync.call(self, `${WORK}/profile/Default`, options), error => error === refused);
   // Any other removal is not the trace's business: no line, the same arguments, the same answer.
   outcome = () => "kept";
   const other = Buffer.from(WORK);
   assert.equal(rmSync.call(self, "/home/private/config/page-work", options), "kept");
   assert.equal(rmSync.call(self, `${WORK}/profile`, options), "kept");
   assert.equal(rmSync.call(self, other), "kept");
-  assert.deepEqual(said(), ["work-removal end=ok ms=3", "work-removal end=failed code=ENOTEMPTY ms=3"]);
+  assert.deepEqual(said(), ["work-removal end=ok ms=3", "work-removal end=failed code=ENOTEMPTY ms=3", "work-removal end=failed code=ENOTEMPTY ms=3"]);
   assert.equal(calls.every(call => call.self === self), true);
   assert.deepEqual(calls.map(call => call.args), [
-    [WORK, options], [WORK, options], ["/home/private/config/page-work", options], [`${WORK}/profile`, options], [other],
+    [WORK, options], [WORK, options], [`${WORK}/profile`, options], [`${WORK}/profile/Default`, options], ["/home/private/config/page-work", options], [`${WORK}/profile`, options], [other],
   ]);
 });
 
@@ -1314,12 +1317,12 @@ test("the real work folder's removal is traced, and a refusal keeps the system's
     import { tmpdir } from "node:os";
     import { join } from "node:path";
     (await import("tsx/esm/api")).register();
-    const { makeWorkFolderSync, pageWorkRoot } = await import("./packages/library/src/capture/page-fetch/work.ts");
+    const { makeWorkFolder, pageWorkRoot } = await import("./packages/library/src/capture/page-fetch/work.ts");
     const config = realpathSync(mkdtempSync(join(tmpdir(), "ao-page-trace-")));
     try {
       const root = pageWorkRoot(config);
-      makeWorkFolderSync(root).removeSync();
-      const work = makeWorkFolderSync(root);
+      (await makeWorkFolder(root)).removeSync();
+      const work = await makeWorkFolder(root);
       // Without "recursive" the system refuses a folder: the caller gets the system's own error.
       let refusal;
       try { fs.rmSync(work.path); } catch (error) { refusal = error; }
