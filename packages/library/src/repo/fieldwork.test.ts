@@ -6,9 +6,9 @@
 import { mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LOCATION_NEEDS_ENCRYPTION, LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, type AuditEvent, type Provenance, type SourceDraft } from "@ao/core";
+import { LOCATION_NEEDS_ENCRYPTION, LOCATION_NEEDS_ENCRYPTION_UNREAD, LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL, type AuditEvent, type Provenance, type SourceDraft } from "@ao/core";
 import { setExifReaderForTests } from "../extract/exif.js";
-import { HALF_PLACE, placePhoto } from "../extract/place-testing.js";
+import { HALF_PLACE, damagedPhoto, placePhoto } from "../extract/place-testing.js";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { decryptStream } from "../crypto/format.js";
 import { KeyRing } from "../crypto/keys.js";
@@ -341,6 +341,83 @@ describe("protocol approval documents (spec 6.3(9), R117 I6)", () => {
     expect(r[2]!.reason).toMatch(/PDF, Word, OpenDocument, plain text or an image/);
     expect(r[4]!.reason).toMatch(/100 MB/);
     expect((await listProtocolDocuments(repo, pid)).map((d) => d.name)).toEqual(["approval.txt", "stamp.png"]);
+  });
+});
+
+// FR-1136 (4): a picture among the protocol documents is looked at for a place like any other picture that comes in.
+describe("FR-1136: a protocol document that holds a place", () => {
+  const rules = (atRest: string, mode: string) => `${IDENT_PLAIN_GOV.replace("atRest: optional", `atRest: ${atRest}`)}sharing:\n  locationMetadata: ${mode}\n`;
+  const plain = async (atRest: string, mode: string) => (await repo.createProject({ name: `P${Math.random().toString(36).slice(2, 8)}`, governanceYaml: rules(atRest, mode), encryption: { enabled: false } })).project;
+  const sealed = async () => (await repo.createProject({ name: `S${Math.random().toString(36).slice(2, 8)}`, governanceYaml: rules("optional", "strip"), encryption: { enabled: true, passphrase: PASS } })).project;
+  const filesOf = (folder: string) => readdir(join(lib.root, folder, "protocol")).catch(() => []);
+
+  let located: string;
+  let half: string;
+  let damaged: string;
+  let png: string;
+  beforeEach(async () => {
+    [located, half, damaged, png] = ["located.tif", "half.tif", "damaged.tif", "plain.png"].map((n) => join(tmp, n)) as [string, string, string, string];
+    await buildCameraTiff(located);
+    await writeFile(half, placePhoto(HALF_PLACE));
+    await writeFile(damaged, damagedPhoto(placePhoto(HALF_PLACE), "the count of its entries"));
+    await writeFile(png, tinyPng());
+  });
+
+  it.each([
+    ['"off"', "coarsen", LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL],
+    ['"off"', "strip", LOCATION_REFUSAL, LOCATION_UNREAD_REFUSAL],
+    ["optional", "strip", LOCATION_NEEDS_ENCRYPTION, LOCATION_NEEDS_ENCRYPTION_UNREAD],
+  ])("encryption %s, places %s: refused with the rules' own reason and audited; the other documents come in", async (atRest, mode, found, unread) => {
+    const p = await plain(atRest, mode);
+    const r = await addProtocolDocuments(repo, p.id, [located, half, damaged, png, pdf]);
+    expect(r.map((x) => [x.file, x.outcome, x.reason])).toEqual([
+      ["located.tif", "failed", found],
+      ["half.tif", "failed", unread],
+      ["damaged.tif", "failed", unread],
+      ["plain.png", "added", undefined],
+      ["input.pdf", "added", undefined],
+    ]);
+    expect((await filesOf(p.folder)).sort()).toEqual(["input.pdf", "plain.png"]);
+    const ev = (await auditEvents(p.folder)).filter((e) => e.details?.op === "protocol.document");
+    expect(ev.map((e) => [e.action, e.decision?.result, e.entity])).toEqual(["deny", "deny", "deny", "allow", "allow"].map((d) => ["store", d, { type: "project", id: p.id }]));
+    expect(JSON.stringify(ev)).not.toMatch(/located|half|damaged|plain\.png|input/u);
+  });
+
+  it("where places are kept, and in an encrypted project, they come in as before", async () => {
+    for (const p of [await plain('"off"', "keep"), await sealed()]) {
+      const r = await addProtocolDocuments(repo, p.id, [located, half, png, pdf]);
+      expect(r.map((x) => x.outcome)).toEqual(["added", "added", "added", "added"]);
+      expect((await listProtocolDocuments(repo, p.id)).map((d) => d.name)).toEqual(["half.tif", "input.pdf", "located.tif", "plain.png"]);
+    }
+  });
+
+  it("the details cannot be read (the tool is not there): treated as located, as a consent form is; a PDF is not read by the tool", async () => {
+    const read: string[] = [];
+    setExifReaderForTests((path) => (read.push(path), Promise.reject(new Error("no tool"))));
+    onTestFinished(() => setExifReaderForTests(undefined));
+    const p = await plain('"off"', "strip");
+    const txt = join(tmp, "approval.txt");
+    await writeFile(txt, "Approved.\n");
+    const r = await addProtocolDocuments(repo, p.id, [png, pdf, txt]);
+    expect(r.map((x) => [x.outcome, x.reason])).toEqual([["failed", LOCATION_UNREAD_REFUSAL], ["added", undefined], ["added", undefined]]);
+    expect(read).toEqual([png]);
+    expect((await addProtocolDocuments(repo, (await sealed()).id, [png]))[0]!.outcome).toBe("added");
+  });
+
+  it("a lock while the details are read lets the picture go at once: the words of a locked project, nothing kept, no entry", async () => {
+    const p = await sealed();
+    let reached!: () => void;
+    let release!: () => void;
+    const reading = new Promise<void>((r) => (reached = r));
+    const gate = new Promise<void>((r) => (release = r));
+    setExifReaderForTests(async () => (reached(), await gate, { errors: [] }));
+    onTestFinished(() => (release(), setExifReaderForTests(undefined)));
+    const adding = addProtocolDocuments(repo, p.id, [png]);
+    await reading;
+    await repo.lockProject(p.id);
+    expect(await adding).toEqual([{ file: "plain.png", outcome: "failed", reason: "The project is locked. Unlock it, then try again." }]);
+    expect(await filesOf(p.folder)).toEqual([]);
+    expect((await auditEvents(p.folder)).filter((e) => e.details?.op === "protocol.document")).toEqual([]);
   });
 });
 

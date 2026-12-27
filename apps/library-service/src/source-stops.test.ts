@@ -26,6 +26,7 @@ import { KeyRing, deviceDeps, openLibrary, openRepo, type Deps } from "@ao/libra
 import { Dispatcher, MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "../../../packages/library/node_modules/undici/index.js";
 import { sourceReadsOutstandingUnder, sourceTest, type SourceClock, type SourceStep } from "../../../packages/library/src/fs/source-stop.js";
 import { batchDirs, readJournal } from "../../../packages/library/src/import/bulk/batch.js";
+import { asJpeg, placePhoto } from "../../../packages/library/src/extract/place-testing.js";
 import { projectDataKey } from "../../../packages/library/src/repo/repo.js";
 import { pendingMarkers } from "../../../packages/library/src/repo/txn.js";
 import { buildPdf } from "../../../tests/fixtures/generate.mjs";
@@ -490,6 +491,27 @@ describe("the service's close while source reads are held (FR-780, R715; R247 d)
     const repo = next.state.session!.repo;
     expect(repo.listSourceIds(pid)).toEqual([]);
     expect((await repo.getFieldwork(pid)).consents.find((c) => c.id === consent.id)?.documentAssetId).toBeUndefined();
+  }, 60_000);
+
+  it("FR-1136: the service's close while the details of a picture added as a protocol document are read returns before the read is released; nothing of it or of the next one is stored", async () => {
+    const path = await newLibrary();
+    const { pid, folder } = await newProject({ name: "Field" });
+    const pictures = [join(tmp, "Desktop", "approval-1.jpg"), join(tmp, "Desktop", "approval-2.jpg")];
+    await mkdir(join(tmp, "Desktop"), { recursive: true });
+    for (const p of pictures) await writeFile(p, asJpeg(placePhoto()));
+    const hold = holdAt("metadata", pictures[0]!);
+    const adding = call({ method: "POST", url: `/projects/${pid}/protocol/documents`, body: { paths: pictures } });
+    await within(hold.reached, 30_000, "the picture's details to reach the seam");
+
+    await within(svc!.close(), 20_000, "the service's close");
+    svc = undefined;
+    expect(hold.released()).toBe(false);
+    const r = await within(adding, 20_000, "the request to answer");
+    expect(r.body).toContain(LIBRARY_CLOSED_TEXT);
+    expect(seen.filter(([, p]) => p === pictures[1])).toEqual([]);
+    expect(existsSync(join(path, folder, "protocol"))).toBe(false);
+    const next = await cleanForANewService(path);
+    expect((await call({ method: "GET", url: `/projects/${pid}/protocol/documents` }, next)).json.documents).toEqual([]);
   }, 60_000);
 });
 

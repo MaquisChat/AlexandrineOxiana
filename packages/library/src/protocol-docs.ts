@@ -8,6 +8,8 @@
  * - Unencrypted projects keep the document's name; a name in use gets " (2)", " (3)", ….
  * - Encrypted projects store each document sealed under a generated name (`doc-<id>.enc`); the
  *   real name is kept only in the sealed `manifest.json.enc` beside them.
+ * - A picture is looked at for a place first, like any dropped photo (FR-1136): one with a place, or whose details cannot be
+ *   read, is refused where the project hides locations and is not encrypted.
  * - Each document is one governed change, audited as `protocol.document` without its name; the
  *   name is chosen inside that change (so two drops at once never collide), and every file dropped
  *   gets its own result.
@@ -22,6 +24,10 @@ import type { Tx } from "./repo/mutate.js";
 import { noteIntegrityWarning, projectDataKey, projectEncrypted, repoLibrary, type Repo } from "./repo/repo.js";
 import { IN_LIBRARY_TEXT, LIBRARY_CLOSED_TEXT } from "@ao/shared";
 import { insideLibrary } from "./fs/inside-library.js";
+import { SourceAbandonedError, abandonReason, abandonable } from "./fs/source-stop.js";
+import { extractMetadata } from "./extract/index.js";
+import { LOCATED_MEDIA, locationUnread, mayHaveLocation } from "./import/resolve.js";
+import { closingSignal } from "./library.js";
 
 /** Test seam (package-internal): a smaller cap for the check made on what was copied. */
 export const protocolSeams: { copyMaxBytes?: number } = {};
@@ -165,12 +171,33 @@ function assertCopiedSize(bytes: number): void {
   if (bytes > (protocolSeams.copyMaxBytes ?? PROTOCOL_DOCUMENT_MAX_BYTES)) throw new TooLargeError();
 }
 
+/**
+ * What the rules are asked about the document's place (as for a consent form, R54a/R57: unreadable details count as located).
+ * The project's lock and the library's closing let go of the reading at once (FR-780).
+ */
+async function placeOf(repo: Repo, projectId: string, path: string): Promise<{ hasLocation: boolean; locationUnread?: true }> {
+  const mime = (await fileTypeFromFile(path).catch(() => undefined))?.mime.toLowerCase() ?? "";
+  if (!LOCATED_MEDIA.test(mime)) return { hasLocation: false };
+  const closing = closingSignal(repoLibrary(repo));
+  const lockStop = repo.lockStopOf(projectId);
+  const now = closing ? AbortSignal.any([lockStop, closing]) : lockStop;
+  try {
+    const extracted = await abandonable(now, "metadata", path, () => extractMetadata(path, mime));
+    return { hasLocation: mayHaveLocation(mime, extracted), ...(locationUnread(mime, extracted) ? { locationUnread: true } : {}) };
+  } catch (err) {
+    if (!(err instanceof SourceAbandonedError)) throw err;
+    if (closing?.aborted) throw new LibraryClosedError();
+    throw abandonReason(err);
+  }
+}
+
 async function addOne(repo: Repo, projectId: string, path: string): Promise<ProtocolDocument> {
+  const place = await placeOf(repo, projectId, path);
   const { rel, abs } = folderOf(repo, projectId);
   const wanted = basename(path);
   return repo.mutate(
     projectId,
-    { action: "store", store: { identifiable: false, hasLocation: false } },
+    { action: "store", store: { identifiable: false, ...place } },
     async (tx: Tx) => {
       if (!(await tx.exists(rel))) await tx.mkdir(rel);
       if (tx.encrypted) {

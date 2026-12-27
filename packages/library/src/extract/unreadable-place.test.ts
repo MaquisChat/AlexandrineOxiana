@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { locationUnread, mayHaveLocation } from "../import/resolve.js";
 import { setExifReaderForTests } from "./exif.js";
 import { extractMetadata, mediaFromTags, shutdownExtractors } from "./index.js";
-import { HALF_LAT, HALF_LON, HALF_PLACE, NOTHING, placeFilm, placePhoto, type Dms, type PlaceBlock } from "./place-testing.js";
+import { DAMAGES, HALF_LAT, HALF_LON, HALF_PLACE, NOTHING, asJpeg, damagedPhoto, photoWithOtherFault, placeFilm, placePhoto, type Dms, type PlaceBlock } from "./place-testing.js";
 
 let tmp: string;
 beforeAll(async () => {
@@ -227,6 +227,210 @@ describe("files read by the real tool", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  // FR-1136 (2): of a damaged place block only a warning is left, and the tool gives only the first warning of a file.
+  describe("a damaged place block", () => {
+    const GOOD: PlaceBlock = { lat: GOOD_LAT, latRef: "N", lon: GOOD_LON, lonRef: "E" };
+    const readBytes = async (name: string, bytes: Buffer, jpeg = false) => {
+      const path = join(tmp, `${name.replace(/\W+/gu, "-")}.${jpeg ? "jpg" : "tif"}`);
+      await writeFile(path, jpeg ? asJpeg(bytes) : bytes);
+      return (await extractMetadata(path, jpeg ? "image/jpeg" : "image/tiff")).media!;
+    };
+    const kinds = Object.keys(DAMAGES) as Array<keyof typeof DAMAGES>;
+
+    it.each(kinds.flatMap((k) => [[k, false], [k, true]] as const))("%s (as a JPEG: %s): may have a place, and it could not be read", async (damage, jpeg) => {
+      const media = await readBytes(`damaged ${damage}`, damagedPhoto(placePhoto(GOOD), damage), jpeg);
+      expect(said(media)).toEqual(UNREAD);
+      expect(media.gps).toBeUndefined();
+      expect(media.device).toBe("Canon EOS-1D Mark IV"); // the other details stay
+    });
+
+    it("another warning stands before it", async () => {
+      expect(said(await readBytes("two warnings", photoWithOtherFault(damagedPhoto(placePhoto(GOOD), "the count of its entries"))))).toEqual(UNREAD);
+    });
+
+    it("a place block of nothing beside a damaged coordinate", async () => {
+      const half = Buffer.from(placePhoto({ ...GOOD, lat: NOTHING }));
+      expect(said(await readBytes("nothing and damaged", damagedPhoto(half, "where both coordinates stand, inside the block")))).toEqual(UNREAD);
+    });
+
+    it("a warning about something else: no place stays none, a good place stays one", async () => {
+      for (const [i, block] of [undefined, {}, { timeAndAltitude: true }].entries()) {
+        const bytes = photoWithOtherFault(placePhoto(block));
+        expect(said(await readBytes(`other fault ${i}`, bytes))).toEqual(NO_PLACE);
+        expect(said(await readBytes(`other fault ${i}`, bytes, true))).toEqual(NO_PLACE);
+      }
+      const media = await readBytes("other fault, good place", photoWithOtherFault(placePhoto(GOOD)));
+      expect(said(media)).toEqual(LOCATED);
+      expect(media.gps).toEqual({ lat: 51.5, lon: 13.4 });
+    });
+
+    it("a place that was read well is not marked, whatever else of the block is damaged", async () => {
+      const bytes = placePhoto({ ...GOOD, timeAndAltitude: true });
+      const at = bytes.indexOf(Buffer.from([7, 0, 5, 0])); // the entry of the time stamp
+      bytes.writeUInt16LE(99, at + 2);
+      const media = await readBytes("damaged time stamp", bytes);
+      expect(media.gps).toEqual({ lat: 51.5, lon: 13.4, alt: 120 });
+      expect(media.placeUnread).toBeUndefined();
+    });
+
+    it.each<[string, string[], object]>([
+      ["a minor warning about large lists", ["[Minor] Not decoding some large array(s). Ignore minor errors to decode"], NO_PLACE],
+      ["a minor warning about timed positions", ["[minor] Use the ExtractEmbedded option to decode timed GPS"], NO_PLACE],
+      ["the block named a second time", ["GPS pointer references previous GPS directory"], NO_PLACE],
+      ["a block of a size that cannot be", ["Illegal GPS directory size (20 entries)"], UNREAD],
+      ["a value that cannot be reached", ["Invalid offset for GPS entry 2"], UNREAD],
+      ["a damaged block that the tool calls a minor matter", ["[minor] Bad GPS directory"], UNREAD],
+    ])("%s", async (_name, warnings, expected) => {
+      setExifReaderForTests(async () => ({ Make: "Canon", errors: [], warnings }));
+      try {
+        expect(said((await extractMetadata(join(tmp, "gone.tif"), "image/tiff")).media!)).toEqual(expected);
+      } finally {
+        setExifReaderForTests(undefined);
+      }
+    });
+
+    it("the warnings are read again without the points of a film's track: on a long film that takes minutes", async () => {
+      const spy = vi.spyOn(ExifTool.prototype, "readRaw");
+      try {
+        expect(said(await readBytes("other fault, how it is read", photoWithOtherFault(placePhoto())))).toEqual(NO_PLACE);
+        const asked = spy.mock.calls.map((args) => JSON.stringify(args)).filter((args) => args.includes('"-Warning"'));
+        expect(asked).toHaveLength(1);
+        expect(asked[0]).not.toContain('"-ee"');
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("the warnings of the file cannot be read again: the place counts as unread", async () => {
+      setExifReaderForTests(async () => ({ Make: "Canon", errors: [], Warning: "Bad IFD1 directory", warnings: ["Bad IFD1 directory"] }));
+      try {
+        expect(said((await extractMetadata(join(tmp, "gone.tif"), "image/tiff")).media!)).toEqual(UNREAD);
+      } finally {
+        setExifReaderForTests(undefined);
+      }
+    });
+  });
+
+  // FR-1136 (3): the place a photo shows is a place too, though never the one where it was taken.
+  describe("a file with only a destination", () => {
+    const dest = (latRef: "N" | "S", lonRef: "E" | "W", lat = GOOD_LAT, lon = GOOD_LON): PlaceBlock => ({ dest: { lat, latRef, lon, lonRef } });
+    const xmp = (lat: string, lon: string): PlaceBlock => ({ xmp: { lat: "", lon: "", written: ` exif:GPSDestLatitude="${lat}" exif:GPSDestLongitude="${lon}"/>` } });
+
+    it.each<[string, PlaceBlock, object]>([
+      ["a good one", dest("N", "E"), LOCATED],
+      ["south west", dest("S", "W"), LOCATED],
+      ["on the equator", dest("N", "E", ZERO), LOCATED],
+      ["only its latitude", { dest: { lat: GOOD_LAT, latRef: "N" } }, LOCATED],
+      ["beside a place of nothing", { ...dest("N", "E"), lat: NOTHING, latRef: "N", lon: NOTHING, lonRef: "W" }, LOCATED],
+      ["in XMP", xmp("51,25.4903N", "0,40.4137W"), LOCATED],
+      ["half readable", dest("N", "W", HALF_LAT, HALF_LON), UNREAD],
+      ["half readable, south", dest("S", "W", HALF_LAT, HALF_LON), UNREAD],
+      ["in XMP, digits beside undef", xmp("51 25.4903 undef", ""), UNREAD],
+      ["all parts 0/0", dest("N", "E", NOTHING, NOTHING), NO_PLACE],
+      ["all parts 0/0, south west", dest("S", "W", NOTHING, NOTHING), NO_PLACE],
+      ["0 and 0", dest("N", "E", ZERO, ZERO), NO_PLACE],
+      ["in XMP, both empty", xmp("", ""), NO_PLACE],
+    ])("%s", async (name, place, expected) => {
+      const media = await read(`dest ${name}`, place);
+      expect(said(media)).toEqual(expected);
+      expect(media.gps).toBeUndefined();
+    });
+
+    // Of a file whose own place is 0/0 the tool's wrapper takes every GPS tag away, the destination too.
+    describe.each<[string, PlaceBlock]>([
+      ["nothing, south west", { lat: NOTHING, latRef: "S", lon: NOTHING, lonRef: "W" }],
+      ["0 and 0", { lat: ZERO, latRef: "N", lon: ZERO, lonRef: "E" }],
+      ["0 and 0, no references", { lat: ZERO, lon: ZERO }],
+    ])("beside an own place of %s", (own, block) => {
+      it.each<[string, PlaceBlock, object]>([
+        ["a good one", dest("N", "E"), LOCATED],
+        ["on the equator", dest("N", "E", ZERO), LOCATED],
+        ["half readable", dest("N", "E", HALF_LAT, HALF_LON), UNREAD],
+        ["half readable, south west", dest("S", "W", HALF_LAT, HALF_LON), UNREAD],
+        ["all parts 0/0, south west", dest("S", "W", NOTHING, NOTHING), NO_PLACE],
+        ["0 and 0", dest("N", "E", ZERO, ZERO), NO_PLACE],
+      ])("%s", async (name, place, expected) => {
+        const path = join(tmp, `dest-dropped-${`${own} ${name}`.replace(/\W+/gu, "-")}`);
+        const photo = placePhoto({ ...block, ...place });
+        await writeFile(`${path}.tif`, photo);
+        await writeFile(`${path}.jpg`, asJpeg(photo));
+        for (const [file, mime] of [[`${path}.tif`, "image/tiff"], [`${path}.jpg`, "image/jpeg"]] as const) {
+          const media = (await extractMetadata(file, mime)).media!;
+          expect(said(media)).toEqual(expected);
+          expect(media.gps).toBeUndefined();
+        }
+      });
+    });
+
+    it.each<[string, string, string, object]>([
+      ["a good one", "51,25.4903N", "0,40.4137W", LOCATED],
+      ["digits beside undef", "51 25.4903 undef", "", UNREAD],
+      ["both empty", "", "", NO_PLACE],
+    ])("in XMP, beside an own place of 0 and 0: %s", async (name, lat, lon, expected) => {
+      const written = ` exif:GPSLatitude="0,0N" exif:GPSLongitude="0,0E" exif:GPSDestLatitude="${lat}" exif:GPSDestLongitude="${lon}"/>`;
+      expect(said(await read(`dest dropped xmp ${name}`, { xmp: { lat: "", lon: "", written } }))).toEqual(expected);
+    });
+
+    it("beside a good place nothing changes", async () => {
+      const own = { lat: GOOD_LAT, latRef: "N", lon: GOOD_LON, lonRef: "E" } as const;
+      expect(await read("own and dest", { ...own, ...dest("S", "W", HALF_LAT) })).toEqual(await read("own alone", own));
+    });
+  });
+
+  // FR-1136: the tool gives 0 for an empty value with S or W.
+  describe("one coordinate is 0", () => {
+    it.each<[string, PlaceBlock]>([
+      ["longitude nothing, west", { lat: GOOD_LAT, latRef: "N", lon: NOTHING, lonRef: "W" }],
+      ["longitude half readable, west", { lat: GOOD_LAT, latRef: "S", lon: HALF_LON, lonRef: "W" }],
+      ["latitude nothing, south", { lat: NOTHING, latRef: "S", lon: GOOD_LON, lonRef: "E" }],
+      ["latitude half readable, south", { lat: HALF_LAT, latRef: "S", lon: GOOD_LON, lonRef: "W" }],
+    ])("%s: no place is made up, it could not be read", async (name, place) => {
+      const media = await read(`made up ${name}`, place);
+      expect(media.gps).toBeUndefined();
+      expect(said(media)).toEqual(UNREAD);
+    });
+
+    it.each<[string, PlaceBlock, { lat: number; lon: number }]>([
+      ["latitude, south", { lat: ZERO, latRef: "S", lon: GOOD_LON, lonRef: "E" }, { lat: 0, lon: 13.4 }],
+      ["latitude, north", { lat: ZERO, latRef: "N", lon: GOOD_LON, lonRef: "W" }, { lat: 0, lon: -13.4 }],
+      ["longitude, west", { lat: GOOD_LAT, latRef: "S", lon: ZERO, lonRef: "W" }, { lat: -51.5, lon: 0 }],
+      ["longitude, east", { lat: GOOD_LAT, latRef: "N", lon: ZERO, lonRef: "E" }, { lat: 51.5, lon: 0 }],
+      ["a hand's breadth south of the equator", { lat: [[0, 1], [0, 1], [1, 1000]], latRef: "S", lon: GOOD_LON, lonRef: "E" }, { lat: 0, lon: 13.4 }],
+      ["in XMP", { xmp: { lat: "51,30N", lon: "0,0W" } }, { lat: 51.5, lon: 0 }],
+    ])("a true 0 stays a place: %s", async (name, place, gps) => {
+      const media = await read(`true 0 ${name}`, place);
+      expect(media.gps!.lat).toBeCloseTo(gps.lat, 5);
+      expect(media.gps!.lon).toBeCloseTo(gps.lon, 5);
+      expect(said(media)).toEqual(LOCATED);
+    });
+
+    it.each<[string, Parameters<typeof placeFilm>[1]]>([
+      ["in its position", { keys: "+00.0000-074.0445/" }],
+      ["in a loci box, which the tool gives only through its own values", { loci: [0, -74.0445] }],
+      ["in its position, beside a track of points", { keys: "+00.0000-074.0445/", track: [POINT, POINT] }],
+      ["in the other position, beside a track of points", { userData: "+00.0000-074.0445/", track: [POINT, POINT] }],
+    ])("a film on the equator, %s, stays located", async (name, place) => {
+      const path = join(tmp, `equator-${name.replace(/\W+/gu, "-")}.mov`);
+      await writeFile(path, placeFilm("mov", place));
+      const { media } = await extractMetadata(path, "video/quicktime");
+      expect(Math.abs(media!.gps!.lat)).toBe(0);
+      expect(media!.gps!.lon).toBeCloseTo(-74.0445, 3);
+      expect(said(media!, "video/quicktime")).toEqual(LOCATED);
+    });
+
+    it("the file cannot be looked at again: the 0 is not taken for a place", async () => {
+      setExifReaderForTests(async () => ({ Make: "Canon", errors: [], GPSLatitude: 51.5, GPSLongitude: 0 }));
+      try {
+        const media = (await extractMetadata(join(tmp, "gone.tif"), "image/tiff")).media!;
+        expect(media.gps).toBeUndefined();
+        expect(said(media)).toEqual(UNREAD);
+        expect(media.device).toBe("Canon");
+      } finally {
+        setExifReaderForTests(undefined);
+      }
+    });
   });
 
   it("a readable place stays one", async () => {
