@@ -1369,7 +1369,7 @@ const sourceChanged = (rec: PendingOldCopy) =>
 async function changedSinceCopied(rec: PendingOldCopy, j: Journal, every = false): Promise<string[]> {
   if (!rec.split) return [];
   const asked: string[] = [];
-  for (const f of j.switch!.movedFolders) if (!(await leftLater(rec, j, f)) && (every || !(await projectMarkedBy(rec, j, f)))) asked.push(f);
+  for (const f of j.switch!.movedFolders) if (every || !((await projectMarkedBy(rec, j, f)) || (await leftLater(rec, j, f)))) asked.push(f);
   const verified = (await readVerifiedHashes(rec)).files;
   const work = (rel: string) => !FINDER_FILES.has(basename(rel).replace(/^\._/, ""));
   const bad = await notMatching(rec.oldRoot, Object.fromEntries(Object.entries(verified).filter(([rel]) => work(rel) && asked.some((f) => rel.startsWith(`${f}/`)))), () => "same");
@@ -1398,7 +1398,7 @@ const projectMarkedBy = (rec: PendingOldCopy, j: Journal, f: string): Promise<bo
 /**
  * FR-1188: another split has taken the moved project out of the folder `f` since this one stopped (another computer, which
  * does not know of this one, opens the old library and splits it): the mark there is a later move's, and the project
- * still counts as moved away. That mark stays, and nothing done in the project is left behind there.
+ * still counts as moved away. That mark stays, and what was done in the app before it went along with the later split.
  */
 async function leftLater(rec: PendingOldCopy, j: Journal, f: string): Promise<boolean> {
   try {
