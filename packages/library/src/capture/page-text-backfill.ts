@@ -5,7 +5,7 @@ import { lstat, open } from "node:fs/promises";
 import { dirname, join, posix } from "node:path";
 import type { Asset, Source } from "@ao/core";
 import { CHUNK_SIZE, HEADER_LEN, TAG_LEN } from "../crypto/format.js";
-import { abandonable } from "../fs/source-stop.js";
+import { abandonable, waitClock } from "../fs/source-stop.js";
 import { isLockedRefusal, NotFoundError } from "../repo/errors.js";
 import { absPath, decryptBytes, deepEqual } from "../repo/io.js";
 import { pageFolders, projectDataKey, projectEncrypted, repoClock, repoLibrary, storePageText, type Repo } from "../repo/repo.js";
@@ -24,19 +24,22 @@ function stopFor(repo: Repo, projectId: string, stop?: AbortSignal): AbortSignal
  * The records one walk of a project has read, by source id: a second question asked of the same project while the
  * walk is under way (the earlier comments' count beside the saved pages') reads no record again.
  */
-export type RecordReads = Map<string, Promise<{ source: Source; assets: Asset[] }>>;
+export type RecordReads = Map<string, { read: Promise<{ source: Source; assets: Asset[] }>; at: number }>;
 export const recordReads = (): RecordReads => new Map();
 
-/** Package-internal. A source's record, read once for all who share `records`. */
+/** How long after its read began a record is still taken by another count; one asked for later reads it anew. */
+export const RECORD_SHARE_MS = 5_000;
+
+/** Package-internal. A source's record, read once for all who share `records` and ask within RECORD_SHARE_MS. */
 export function recordOnce(repo: Repo, projectId: string, id: string, records?: RecordReads): Promise<{ source: Source; assets: Asset[] }> {
   if (!records) return repo.getSourceRecordWithAssets(projectId, id);
-  let read = records.get(id);
-  if (!read) {
-    read = repo.getSourceRecordWithAssets(projectId, id);
-    // One of several readers may have gone when it fails: each of the others still gets the failure.
-    read.catch(() => {});
-    records.set(id, read);
-  }
+  const now = waitClock().now();
+  const had = records.get(id);
+  if (had && now - had.at <= RECORD_SHARE_MS) return had.read;
+  const read = repo.getSourceRecordWithAssets(projectId, id);
+  // One of several readers may have gone when it fails: each of the others still gets the failure.
+  read.catch(() => {});
+  records.set(id, { read, at: now });
   return read;
 }
 

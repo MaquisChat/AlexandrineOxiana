@@ -35,7 +35,7 @@ export function registerCommentText(app: FastifyInstance, ctx: Ctx): void {
   }
 
   const list = (s: Session, projectId: string, records?: RecordReads) =>
-    earlierComments(s.repo, s.index, projectId, state.indexSettled(s), s.closing.signal, ...(records ? [records] : []));
+    earlierComments(s.repo, s.index, projectId, () => state.indexSettled(s), s.closing.signal, ...(records ? [records] : []));
 
   // Concurrent screens share only an in-flight read, and its records with the saved pages' count. A press always takes a fresh list.
   const reads = countReads<EarlierComments>();

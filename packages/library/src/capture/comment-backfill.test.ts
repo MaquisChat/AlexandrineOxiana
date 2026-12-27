@@ -21,6 +21,7 @@ import { freshComments, pauseBetweenSourceFilesForTests, type SourceInputFile } 
 import { openTestRepo, seams, SimulatedCrash } from "../repo/testing.js";
 import { destroyRaw } from "../retention.js";
 import { earlierComments, makeCommentsSearchable, pagesWithoutText, recordReads } from "../index.js";
+import { RECORD_SHARE_MS } from "./page-text-backfill.js";
 import { COMMENTS_READ_MS } from "./comment-backfill.js";
 import { pageTextIdle } from "./page-text.js";
 import { readSavedComments } from "./saved-comments.js";
@@ -54,6 +55,7 @@ afterEach(async () => {
   seams.crashAt = undefined;
   delete sourceTest.before;
   delete sourceTest.clock;
+  delete sourceTest.waitClock;
   vi.restoreAllMocks();
   await pageTextIdle(kit.repo);
   handle.close();
@@ -918,4 +920,72 @@ it("16: a lock during the shared walk gives neither count", async () => {
   ]);
   for (const one of both) expect(one).toMatchObject({ status: "rejected", reason: expect.any(ProjectLockedError) });
   expect(reads).toBe(1);
+});
+
+it("13: the index is asked anew for every marked video whether it is settled: a rebuild that begins during the walk makes its missing words say nothing", async () => {
+  const p = await project();
+  const lost = [await reel(p, [await thread(first, ROWS, true)]), await reel(p, [await thread(first, ROWS, true)])];
+  for (const sf of lost) await dropWords(sf.source.id);
+  const order = kit.repo.listSourceIds(p.id);
+  const opened: string[] = [];
+  let settled = true;
+  // The rebuild begins when the first video's file has been opened.
+  sourceTest.before = async (step, file) => {
+    if (step !== "open") return;
+    opened.push(file);
+    settled = false;
+  };
+  expect(await earlierComments(kit.repo, handle, p.id, () => settled)).toEqual({ pending: [order[0]], beyondHelp: [] });
+  expect(opened).toEqual([fileOf(lost.find((sf) => sf.source.id === order[0])!)]);
+
+  // It begins while the index answers: "no words" is not taken, and no file is opened.
+  opened.length = 0;
+  settled = true;
+  const ask = handle.withLiveDb.bind(handle);
+  vi.spyOn(handle, "withLiveDb").mockImplementation(async (fn) => {
+    const answer = await ask(fn);
+    settled = false;
+    return answer;
+  });
+  expect(await earlierComments(kit.repo, handle, p.id, () => settled)).toEqual({ pending: [], beyondHelp: [] });
+  expect(opened).toEqual([]);
+  vi.restoreAllMocks();
+  delete sourceTest.before;
+  expect((await list(p)).pending).toHaveLength(2);
+});
+
+it("13: an index that cannot be asked makes no marked video pending and opens no comments file", async () => {
+  const p = await project();
+  const earlier = await reel(p);
+  const lost = await reel(p, [await thread(first, ROWS, true)]);
+  await dropWords(lost.source.id);
+  const opened: string[] = [];
+  sourceTest.before = async (step, file) => { if (step === "open") opened.push(file); };
+  const asked = vi.spyOn(handle, "withLiveDb").mockRejectedValue(new Error("index closed"));
+  expect(await list(p)).toEqual({ pending: [earlier.source.id], beyondHelp: [] });
+  expect(asked).toHaveBeenCalledTimes(1);
+  expect(opened).toEqual([]);
+});
+
+it("16: a count takes a record another count read only for a short time: one that comes later reads it anew, as it is then", async () => {
+  const p = await makeProject(kit, WITH_PAGES, false);
+  const page = await olderPage(p);
+  const earlier = await reel(p);
+  let now = 1_000;
+  sourceTest.waitClock = { now: () => now, setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (h) => clearTimeout(h as NodeJS.Timeout) };
+  const read = vi.spyOn(kit.repo, "getSourceRecordWithAssets");
+  const records = recordReads();
+  expect(await earlierComments(kit.repo, handle, p.id, true, undefined, records)).toEqual({ pending: [earlier.source.id], beyondHelp: [] });
+  expect(read).toHaveBeenCalledTimes(2);
+  // Within the time the saved pages' count takes what was read.
+  now += RECORD_SHARE_MS;
+  expect(await pagesWithoutText(kit.repo, p.id, undefined, records)).toEqual([page.source.id]);
+  expect(read).toHaveBeenCalledTimes(2);
+
+  // Something other than the two jobs changes a record; a count that comes after the time sees it.
+  await writeFile(recordOf(p, page), "{");
+  now += 1;
+  expect(await pagesWithoutText(kit.repo, p.id, undefined, records)).toEqual([]);
+  expect(await pagesWithoutText(kit.repo, p.id)).toEqual([]);
+  expect(read.mock.calls.length).toBeGreaterThan(2);
 });

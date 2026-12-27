@@ -82,7 +82,7 @@ const EMPTY_LIST_BYTES = 2;
  * A comments file is opened only for a marked one whose words the index lacks, and only when `indexSettled`.
  */
 export async function earlierCommentsOf(
-  repo: Repo, index: IndexHandle | undefined, projectId: string, sourceId: string, indexSettled: boolean, signal: AbortSignal,
+  repo: Repo, index: IndexHandle | undefined, projectId: string, sourceId: string, indexSettled: boolean | (() => boolean), signal: AbortSignal,
   record: () => Promise<{ source: Source; assets: Asset[] }>,
 ): Promise<keyof EarlierComments | undefined> {
   let sf: { source: Source; assets: Asset[] };
@@ -105,11 +105,14 @@ export async function earlierCommentsOf(
   if (entry.bytes > COMMENTS_MAX_BYTES) return "beyondHelp";
   if (entry.bytes <= EMPTY_LIST_BYTES) return;
   if (!entry.commentsSearchable) return "pending";
-  if (!indexSettled || !index) return;
+  // Asked for each video, before and after the index answers: a rebuild or a load that began during the walk makes
+  // "no words" say nothing.
+  const settled = () => (typeof indexSettled === "function" ? indexSettled() : indexSettled);
+  if (!index || !settled()) return;
   // A marked video whose words the index lost. Whether the index cannot be asked is not for a press to mend.
   const held = await index.withLiveDb((db) => commentsIndexed(db, sourceId)).catch(() => true);
   signal.throwIfAborted();
-  if (held) return;
+  if (held || !settled()) return;
   const read = await checkedRead(repo, projectId, sourceId, signal);
   signal.throwIfAborted();
   if (read?.hasText && read.asset.id === entry.id && read.asset.sha256 === entry.sha256 && read.asset.path === entry.path) return "pending";
@@ -126,12 +129,13 @@ export function earlierCommentsList(found: Array<{ id: string; folder: string; g
  * Which videos of the project were saved before comments were searchable and still wait for the opt-in (`pending`), and
  * which no opt-in can help (`beyondHelp`: a file over the size limit, or two files of one capture time). It writes
  * nothing. `indexSettled`: the index is not being rebuilt, does not wait for a rebuild and is not being filled after an
- * unlock; only then, and with an index (a read-only library has none), do a marked video's missing words count.
+ * unlock; only then, and with an index (a read-only library has none), do a marked video's missing words count. A
+ * function is asked again for every marked video, so a rebuild that begins during a long walk is seen.
  * A lock ends it as locked. Shares the saved-page job lifetime. `records`: shared with the saved pages' count made at
  * the same time, so that each record is read once.
  */
 export function earlierComments(
-  repo: Repo, index: IndexHandle | undefined, projectId: string, indexSettled: boolean, stop?: AbortSignal, records?: RecordReads,
+  repo: Repo, index: IndexHandle | undefined, projectId: string, indexSettled: boolean | (() => boolean), stop?: AbortSignal, records?: RecordReads,
 ): Promise<EarlierComments> {
   const lock = repo.lockStopOf(projectId);
   return runPageTextJob(repo, stop ? AbortSignal.any([lock, stop]) : lock, async (signal) => {

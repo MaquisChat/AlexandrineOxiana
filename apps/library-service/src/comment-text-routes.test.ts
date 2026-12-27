@@ -154,7 +154,7 @@ it("reserves one job even while the list is made, reports both numbers and live 
   expect((await call("GET")).json()).toEqual({ missing: 2, beyondHelp: 1, running: null });
   const s = svc.state.requireSession();
   // A count shares the records of its walk; a press reads its own.
-  expect(engine.earlierComments).toHaveBeenLastCalledWith(s.repo, s.index, pid, true, s.closing.signal, expect.any(Map));
+  expect(engine.earlierComments).toHaveBeenLastCalledWith(s.repo, s.index, pid, expect.any(Function), s.closing.signal, expect.any(Map));
   const scan = hold(), video = hold();
   engine.earlierComments.mockImplementationOnce(async () => { await scan.waiting; return lists(["a", "b"], ["x"]); });
   engine.makeCommentsSearchable.mockRejectedValueOnce(new Error("private reel Oldwordqz")).mockImplementationOnce(async () => { await video.waiting; return "searchable"; });
@@ -170,7 +170,7 @@ it("reserves one job even while the list is made, reports both numbers and live 
   const { jobId } = started.json();
   expect(started.json()).toEqual({ jobId: expect.any(String), total: 2 });
   expect(svc.state.workKinds()).toContain("comment-text");
-  expect(engine.earlierComments.mock.calls[1]).toEqual([s.repo, s.index, pid, true, s.closing.signal]);
+  expect(engine.earlierComments.mock.calls[1]).toEqual([s.repo, s.index, pid, expect.any(Function), s.closing.signal]);
   expect(engine.makeCommentsSearchable).toHaveBeenNthCalledWith(1, s.repo, s.index, pid, "a", s.closing.signal);
   expect((await call("GET")).json()).toEqual({ missing: 2, beyondHelp: 1, running: { jobId, total: 2, done: 1 } });
   expect((await call("POST")).statusCode).toBe(409);
@@ -207,7 +207,7 @@ it("a video that cannot be made searchable is counted as failed, one that is gon
 it("the list says whether the index is settled: not while it waits for a rebuild or an unlocked project is loaded into it", async () => {
   await project();
   const s = svc.state.requireSession();
-  const settled = () => engine.earlierComments.mock.calls.at(-1)![3];
+  const settled = () => (engine.earlierComments.mock.calls.at(-1)![3] as () => boolean)();
   await call("GET");
   expect(settled()).toBe(true);
   const loaded = s.index!.announceLoad();
@@ -306,6 +306,92 @@ it("continues on the moved handle between videos, and nothing more in the old pl
   expect(engine.makeCommentsSearchable).toHaveBeenNthCalledWith(1, old.repo, old.index, pid, "a", old.closing.signal);
   expect(engine.makeCommentsSearchable).toHaveBeenNthCalledWith(2, current.repo, current.index, pid, "b", current.closing.signal);
   expect(progress.at(-1)).toMatchObject({ finished: true, made: 2, failed: 0, done: 2, total: 2 });
+});
+
+it("a job whose video returns when another library is open publishes nothing there", async () => {
+  await project();
+  const video = hold();
+  engine.makeCommentsSearchable.mockImplementationOnce(async () => { await video.waiting; return "searchable"; });
+  expect((await call("POST")).statusCode).toBe(200);
+  const closing = call("POST", "/libraries/close");
+  await vi.waitFor(() => expect(svc.state.session).toBeUndefined());
+  const opening = call("POST", "/libraries", { path: join(tmp, "Second"), name: "Second" });
+  await vi.waitFor(() => expect(svc.state.session).toBeDefined());
+  video.release();
+  expect((await closing).statusCode).toBe(200);
+  expect((await opening).statusCode).toBe(200);
+  await vi.waitFor(() => expect(svc.state.workKinds()).not.toContain("comment-text"));
+  // Neither an end with the first library's project in the second library's feed, nor any count.
+  expect(progress).toEqual([]);
+  expect(everything.filter((e) => e.includes(pid))).toEqual([]);
+  expect(engine.makeCommentsSearchable).toHaveBeenCalledTimes(1);
+});
+
+it("a job stopped for a move is not handed over when the moved library already has a job of the project", async () => {
+  await project();
+  const video = hold(), list = hold();
+  engine.makeCommentsSearchable.mockImplementationOnce(async () => { await video.waiting; return "searchable"; });
+  const first = (await call("POST")).json();
+  const drain = svc.state.drainWork.bind(svc.state);
+  vi.spyOn(svc.state, "drainWork").mockImplementation((...args) => {
+    const draining = drain(...args);
+    video.release();
+    return draining;
+  });
+  // The stopped work is handed over only when the test says so.
+  const restart = svc.state.restartStoppedWork.bind(svc.state);
+  vi.spyOn(svc.state, "restartStoppedWork").mockImplementation(() => {});
+  const response = await call("POST", "/libraries/move", { dest: join(tmp, "Moved") });
+  expect(response.statusCode, response.body).toBe(200);
+  expect(svc.state.stoppedWorkCount()).toBe(1);
+  // A press in the moved library, still making its list.
+  engine.earlierComments.mockImplementationOnce(async () => { await list.waiting; return lists(["c"]); });
+  const pressed = call("POST");
+  await vi.waitFor(() => expect(engine.earlierComments).toHaveBeenCalledTimes(2));
+  restart();
+  expect(svc.state.stoppedWorkCount()).toBe(0);
+  expect((await call("POST")).json().error.code).toBe("COMMENT_TEXT_RUNNING");
+  list.release();
+  const second = (await pressed).json();
+  expect(second).toEqual({ jobId: expect.any(String), total: 1 });
+  expect(second.jobId).not.toBe(first.jobId);
+  await finished();
+  await vi.waitFor(() => expect(svc.state.workKinds()).not.toContain("comment-text"));
+  // The first job's second video is never taken, and it says nothing more.
+  expect(engine.makeCommentsSearchable.mock.calls.map((c) => c[3])).toEqual(["a", "c"]);
+  expect(progress).toEqual([
+    { kind: "comment-text", projectId: pid, jobId: first.jobId, total: 2, done: 1, finished: false },
+    { kind: "comment-text", projectId: pid, jobId: second.jobId, total: 1, done: 1, finished: false },
+    { kind: "comment-text", projectId: pid, jobId: second.jobId, total: 1, done: 1, made: 1, failed: 0, finished: true },
+  ]);
+  expect((await call("GET")).json().running).toBeNull();
+});
+
+it("a job stopped for a move is not handed over when the project was locked while it waited", async () => {
+  await project(true);
+  const old = svc.state.requireSession();
+  const video = hold();
+  engine.makeCommentsSearchable.mockImplementationOnce(async () => { await video.waiting; return "searchable"; });
+  expect((await call("POST")).statusCode).toBe(200);
+  const drain = svc.state.drainWork.bind(svc.state);
+  vi.spyOn(svc.state, "drainWork").mockImplementation(async (...args) => {
+    const draining = drain(...args);
+    video.release();
+    const ok = await draining;
+    // The job has stopped between two videos and waits for the moved library: the lock comes now.
+    if (svc.state.stoppedWorkCount() === 1 && !old.repo.lockStopOf(pid).aborted) await old.repo.lockProject(pid);
+    return ok;
+  });
+  const response = await call("POST", "/libraries/move", { dest: join(tmp, "Moved") });
+  expect(response.statusCode, response.body).toBe(200);
+  expect(svc.state.requireSession().repo).not.toBe(old.repo);
+  expect(svc.state.stoppedWorkCount()).toBe(0);
+  await vi.waitFor(() => expect(svc.state.workKinds()).not.toContain("comment-text"));
+  const unlocked = await call("POST", `/projects/${pid}/unlock`, { secret });
+  expect([200, 409]).toContain(unlocked.statusCode);
+  expect((await call("GET")).json().running).toBeNull();
+  expect(engine.makeCommentsSearchable).toHaveBeenCalledTimes(1);
+  expect(progress).toEqual([{ kind: "comment-text", projectId: pid, jobId: expect.any(String), total: 2, done: 1, finished: false }]);
 });
 
 it("coalesces concurrent reads and rejects every old list after a lock and unlock", async () => {
