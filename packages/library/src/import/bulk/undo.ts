@@ -8,13 +8,14 @@
  *      the batch folder is kept as a record only;
  *   2. every source the batch created is deleted. They are found by their provenance
  *      `importBatchId` as well as by the batch record's `createdSourceIds` and the journal (R45),
- *      so a source created just before a crash is found too;
+ *      so a source created just before a crash is found too. Before that, a profile-capture batch's post ids whose
+ *      sources go are taken out of the profile's `profile.json` (`knownPostIds`, `knownPosts`) and `archive.txt`
+ *      (R44, FR-1190); a post whose source the user had already deleted stays known, so it is not captured again;
  *   3. the collections and tags the batch created are deleted (deepest collections first), unless a
  *      surviving source uses them or (collections) the user added a folder inside: those are kept
  *      and reported;
- *   4. a profile-capture batch's post ids whose sources this undo removed are taken out of the
- *      profile's `profile.json` (`knownPostIds`, `knownPosts`) and `archive.txt` (R44); a post whose
- *      source the user had already deleted stays known, so it is not captured again;
+ *   4. the deletion records its review decisions wrote are taken back, each once; the ones the batch cleared are put
+ *      back;
  *   5. the batch's pending review entries are resolved, the record is marked `undone` and the
  *      undo is audited (`import.undo`).
  *
@@ -472,8 +473,41 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
       // unreadable: not provably this batch's
     }
   }
+  const leaving = new Set([...ids].filter((id) => hasSource(repo, projectId, id)));
+
+  // 2b. Profile capture: the posts whose sources this undo is about to delete are forgotten (R44). Before the deletions:
+  //     an undo that stops after them no longer finds these sources, and their posts would count as known for good
+  //     (FR-1190). One that stops in between loses nothing: a post whose source still stands is found again as there.
+  if (rec.source.kind === "profile-capture") {
+    const keys = new Set(journal.filter((e) => e.sourceId && leaving.has(e.sourceId)).map((e) => e.key));
+    const dir = `${projectRel}/${rec.source.location.replace(/^\/+|\/+$/gu, "")}`;
+    if (keys.size && rec.source.location.startsWith("profiles/") && !rec.source.location.includes("..")) {
+      const profileText = await readProjectRel(repo, projectId, `${dir}/profile.json`);
+      const archiveText = await readProjectRel(repo, projectId, `${dir}/archive.txt`);
+      await repo.mutate(
+        projectId,
+        BOOKKEEPING,
+        async (tx) => {
+          const o = { encrypt: tx.encrypted, ...(tx.encrypted ? {} : { mode: PRIVATE_MODE }) };
+          const name = (n: string) => `${dir}/${tx.encrypted ? encName(n) : n}`;
+          if (profileText) {
+            const p = JSON.parse(profileText) as { knownPostIds?: string[]; knownPosts?: Record<string, unknown> };
+            p.knownPostIds = (p.knownPostIds ?? []).filter((id) => !keys.has(id));
+            if (p.knownPosts) p.knownPosts = Object.fromEntries(Object.entries(p.knownPosts).filter(([id]) => !keys.has(id)));
+            await tx.writeFile(name("profile.json"), JSON.stringify(p, null, 2), o);
+          }
+          if (archiveText !== undefined) {
+            const lines = archiveText.split("\n").filter((l) => l.trim() && !keys.has(l.trim().split(/\s+/u).pop()!));
+            await tx.writeFile(name("archive.txt"), lines.map((l) => `${l}\n`).join(""), o);
+          }
+        },
+        { op: "import.undo.profile" },
+      );
+    }
+  }
+
   const removed = new Set<string>();
-  for (const id of ids) {
+  for (const id of leaving) {
     if (!hasSource(repo, projectId, id)) continue;
     // Not the user's deletion: no deletion record, so a later run imports the item again (R73). Its
     // pending review entries are read and resolved ("undone") inside this same change (coordinator's
@@ -569,38 +603,9 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
     rec = noted;
   }
 
-  // 4. Profile capture: forget the posts whose sources this undo removed (R44).
-  if (rec.source.kind === "profile-capture") {
-    const keys = new Set(journal.filter((e) => e.sourceId && removed.has(e.sourceId)).map((e) => e.key));
-    const dir = `${projectRel}/${rec.source.location.replace(/^\/+|\/+$/gu, "")}`;
-    if (keys.size && rec.source.location.startsWith("profiles/") && !rec.source.location.includes("..")) {
-      const profileText = await readProjectRel(repo, projectId, `${dir}/profile.json`);
-      const archiveText = await readProjectRel(repo, projectId, `${dir}/archive.txt`);
-      await repo.mutate(
-        projectId,
-        BOOKKEEPING,
-        async (tx) => {
-          const o = { encrypt: tx.encrypted, ...(tx.encrypted ? {} : { mode: PRIVATE_MODE }) };
-          const name = (n: string) => `${dir}/${tx.encrypted ? encName(n) : n}`;
-          if (profileText) {
-            const p = JSON.parse(profileText) as { knownPostIds?: string[]; knownPosts?: Record<string, unknown> };
-            p.knownPostIds = (p.knownPostIds ?? []).filter((id) => !keys.has(id));
-            if (p.knownPosts) p.knownPosts = Object.fromEntries(Object.entries(p.knownPosts).filter(([id]) => !keys.has(id)));
-            await tx.writeFile(name("profile.json"), JSON.stringify(p, null, 2), o);
-          }
-          if (archiveText !== undefined) {
-            const lines = archiveText.split("\n").filter((l) => l.trim() && !keys.has(l.trim().split(/\s+/u).pop()!));
-            await tx.writeFile(name("archive.txt"), lines.map((l) => `${l}\n`).join(""), o);
-          }
-        },
-        { op: "import.undo.profile" },
-      );
-    }
-  }
-
-  // 4b. Zotero Web (Z5, R206 4): a batch that recorded the library's version had it forgotten, so the next run is a
-  //     full one and brings back what this undo took away. Before the record says undone: an undo that stops in
-  //     between is done again, and forgetting twice changes nothing.
+  // 4. Zotero Web (Z5, R206 4): a batch that recorded the library's version had it forgotten, so the next run is a
+  //    full one and brings back what this undo took away. Before the record says undone: an undo that stops in
+  //    between is done again, and forgetting twice changes nothing.
   let libraryVersionReset = false;
   if (rec.source.kind === "zotero-web" && rec.recordedLibraryVersion !== undefined && /^(user|group):\d{1,12}$/u.test(rec.source.location)) {
     await clearZoteroWebVersion(repo, projectId, rec.source.location);
