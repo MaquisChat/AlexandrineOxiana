@@ -38,6 +38,8 @@ export interface SharedParts {
   tagIds: string[];
   jobIds: string[];
   reviewIds: string[];
+  /** FR-1160 (absent in records written before). */
+  collectionIds?: string[];
 }
 
 export interface FilledField {
@@ -94,7 +96,10 @@ export interface MergeRecord {
    * it), both are kept and reported. The value here was never changed, so undo never touches it.
    */
   conflicts?: Array<{ path: string; before?: FieldVerification; after: FieldVerification; evidence: FieldEvidence[] }>;
-  /** Task Z6: collections an update put the source in (memberships new in Zotero); undo takes them off while still there. */
+  /**
+   * Task Z6: collections an update put the source in (memberships new in Zotero), or a review merge (FR-1160: those of
+   * the reviewed source); undo takes them off while still there.
+   */
   addedCollectionIds?: string[];
   /** R236 a: fields Zotero cleared that were kept here, with the evidence that notes the clearing; undo takes it off. */
   clearedKept?: Array<{ path: string; evidence: FieldEvidence[] }>;
@@ -206,7 +211,7 @@ export function applyMerge(
   };
 }
 
-export const partsAdded = (r: MergeRecord): SharedParts => ({
+export const partsAdded = (r: MergeRecord): Required<SharedParts> => ({
   assetIds: r.addedAssetIds,
   annotationIds: r.addedAnnotationIds ?? [],
   deletedKeys: r.addedDeletedKeys ?? [],
@@ -215,6 +220,7 @@ export const partsAdded = (r: MergeRecord): SharedParts => ({
   tagIds: r.addedTagIds ?? [],
   jobIds: r.addedJobIds ?? [],
   reviewIds: r.addedReviewIds ?? [],
+  collectionIds: r.addedCollectionIds ?? [],
 });
 
 /**
@@ -231,7 +237,7 @@ export function shareOut(rec: MergeRecord, batchId: string, others: ReadonlyArra
     const all = new Set(mine[k]);
     for (const { undone, merge } of others) {
       if (!undone || !merge.left?.forBatches.includes(batchId)) continue;
-      for (const id of merge.left[k]) if (rec.found?.[k].includes(id)) all.add(id);
+      for (const id of merge.left[k] ?? []) if (rec.found?.[k]?.includes(id)) all.add(id);
       if (merge.left.carried) carried = { ...merge.left.carried, ...carried };
     }
     for (const o of others) {
@@ -243,7 +249,7 @@ export function shareOut(rec: MergeRecord, batchId: string, others: ReadonlyArra
       }
     }
     // A part more than one standing import found is left for each of them.
-    for (const o of others) if (!o.undone && o.merge.found?.[k].some((id) => left[k].includes(id))) forBatches.add(o.batchId);
+    for (const o of others) if (!o.undone && o.merge.found?.[k]?.some((id) => left[k].includes(id))) forBatches.add(o.batchId);
     mine[k] = [...all];
   }
   const waiting = [...(cur?.pendingProxies ?? []), ...(cur?.pendingOcr ?? [])].filter((j) => left.assetIds.includes(j.assetId)).map((j) => j.id);
@@ -259,6 +265,7 @@ export function shareOut(rec: MergeRecord, batchId: string, others: ReadonlyArra
       addedTagIds: mine.tagIds,
       addedJobIds: mine.jobIds,
       addedReviewIds: mine.reviewIds,
+      addedCollectionIds: mine.collectionIds,
       ...(mine.sessionIds[0] !== undefined ? { addedSessionId: mine.sessionIds[0] } : {}),
       ...(carried ? { carriedAnnotations: carried } : {}),
     },

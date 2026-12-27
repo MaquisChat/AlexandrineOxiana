@@ -95,8 +95,12 @@ async function withTitles(repo: Repo, projectId: string, entries: ReviewEntry[])
   return out;
 }
 
-async function pendingEntry(repo: Repo, projectId: string, itemId: string): Promise<ReviewEntry & { sourceId: string }> {
-  const e = (await projectReviewEntries(repo, projectId)).find((x) => x.id === itemId);
+/** The project's review entries by their ids, from one reading of the queue. */
+const entriesById = async (repo: Repo, projectId: string): Promise<Map<string, ReviewEntry>> => new Map((await projectReviewEntries(repo, projectId)).map((e) => [e.id, e]));
+
+/** The entry `itemId`, if it can be decided or edited here. */
+function pendingIn(byId: ReadonlyMap<string, ReviewEntry>, itemId: string): ReviewEntry & { sourceId: string } {
+  const e = byId.get(itemId);
   if (!e || !e.sourceId) throw new NotFoundError("Review item", itemId);
   if (e.kind !== "import") throw new BatchRefusedError("This review entry is not an import item; it is reviewed with the source's verification.");
   if (e.status !== "pending") throw new BatchRefusedError("This item has already been reviewed.", false, "finished");
@@ -140,7 +144,7 @@ function fromCandidate(c: LookupResult): Partial<SourceDraft> {
 }
 
 export async function decideReview(repo: Repo, projectId: string, itemId: string, d: ReviewDecision): Promise<void> {
-  const entry = await pendingEntry(repo, projectId, itemId);
+  const entry = pendingIn(await entriesById(repo, projectId), itemId);
   const item = await repo.getSource(projectId, entry.sourceId);
   const reqs = [storeRequest(item.source.provenance)];
   let target: SourceFile | undefined;
@@ -225,7 +229,9 @@ export async function decideReview(repo: Repo, projectId: string, itemId: string
 }
 
 export async function bulkEditReview(repo: Repo, projectId: string, itemIds: string[], p: ReviewPatch): Promise<void> {
-  const entries = await Promise.all(itemIds.map((id) => pendingEntry(repo, projectId, id)));
+  // FR-1102: every entry is looked up in one reading of the queue, before anything is written.
+  const byId = await entriesById(repo, projectId);
+  const entries = itemIds.map((id) => pendingIn(byId, id));
   const { collections, tags } = await projectCollectionsAndTags(repo, projectId);
   if (p.collectionId && !collections.some((c) => c.id === p.collectionId)) throw new NotFoundError("Collection", p.collectionId);
   const ws = await repo.listWorkspaceTags();

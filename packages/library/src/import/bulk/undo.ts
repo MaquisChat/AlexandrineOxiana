@@ -266,7 +266,7 @@ async function movedOn(repo: Repo, projectId: string, dir: string): Promise<Move
 }
 
 /** FR-1169: what the merge `rec` brought into `to`, and what it found there of an import undone since, which left it for this one. */
-function brought(rec: MergeRecord, to: string, moved: Moves): SharedParts {
+function brought(rec: MergeRecord, to: string, moved: Moves): Required<SharedParts> {
   const parts = { ...partsAdded(rec) };
   for (const o of moved.undone) {
     if (o.to !== to) continue;
@@ -288,6 +288,7 @@ function broughtAlong(rec: MergeRecord, to: string, m: MovedOn, moved: Moves): b
     (had.annotationIds.length + (rec.updatedAnnotations?.length ?? 0) > 0 && has.annotationIds.length > 0) ||
     both(had.deletedKeys, has.deletedKeys) ||
     both(had.tagIds, has.tagIds) ||
+    both(had.collectionIds, has.collectionIds) ||
     // The people of a session are linked one by one to a source that has a session of its own.
     both([...had.participantIds, ...had.sessionIds.flatMap((s) => moved.people.get(s) ?? [])], has.participantIds) ||
     both(had.sessionIds, has.sessionIds) ||
@@ -309,8 +310,10 @@ function stillThere(m: MergeRecord, sf: SourceFile): MergeRecord {
     tagIds: (id) => source.tagIds.includes(id),
     jobIds: () => true,
     reviewIds: () => true,
+    collectionIds: (id) => source.collectionIds.includes(id),
   };
-  const found = m.found && (Object.fromEntries(Object.entries(m.found).map(([k, ids]) => [k, ids.filter(has[k as keyof SharedParts])])) as unknown as SharedParts);
+  // A kind of part that only a later build records is not known here, and nothing here asks for it.
+  const found = m.found && (Object.fromEntries(Object.entries(m.found).filter(([k]) => k in has).map(([k, ids]) => [k, ids.filter(has[k as keyof SharedParts])])) as unknown as SharedParts);
   const { addedSessionId, ...rest } = m;
   return {
     ...rest,
@@ -319,6 +322,7 @@ function stillThere(m: MergeRecord, sf: SourceFile): MergeRecord {
     addedDeletedKeys: (m.addedDeletedKeys ?? []).filter(has.deletedKeys),
     addedParticipantIds: (m.addedParticipantIds ?? []).filter(has.participantIds),
     addedTagIds: (m.addedTagIds ?? []).filter(has.tagIds),
+    addedCollectionIds: (m.addedCollectionIds ?? []).filter(has.collectionIds),
     ...(addedSessionId !== undefined && has.sessionIds(addedSessionId) ? { addedSessionId } : {}),
     addedMergedKeys: (m.addedMergedKeys ?? []).filter((k) => sf.mergedExternalKeys?.zotero?.includes(k)),
     filled: m.filled.filter((f) => {

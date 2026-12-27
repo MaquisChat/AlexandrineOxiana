@@ -203,9 +203,12 @@ function unlistedConflicts(entries: ReviewEntry[], sf: Rechecked): string[] {
   return Object.keys(sf.verification).filter((f) => sf.verification[f]!.status === "conflict" && !listed.has(f));
 }
 
+/** FR-1102: a source with no field in conflict has none to list, so the queue need not be read for it. */
+const hasConflict = (sf: Rechecked): boolean => Object.values(sf.verification).some((v) => v.status === "conflict");
+
 /** Without writing: whether a recheck must queue a conflict (R193 b), so a recheck that changes no verification still runs. */
 export async function hasUnlistedConflicts(core: RepoCore, st: ProjectState, sf: Rechecked): Promise<boolean> {
-  return unlistedConflicts(await readReviewEntries(core, st), sf).length > 0;
+  return hasConflict(sf) && unlistedConflicts(await readReviewEntries(core, st), sf).length > 0;
 }
 
 /**
@@ -221,6 +224,7 @@ export async function hasUnlistedConflicts(core: RepoCore, st: ProjectState, sf:
  * written, per entry; empty when everything was already listed.
  */
 export async function queueUnlistedConflicts(core: RepoCore, tx: Tx, after: Rechecked): Promise<QueuedConflicts[]> {
+  if (!hasConflict(after)) return [];
   const entries = await readReviewEntries(core, tx.state);
   const fields = unlistedConflicts(entries, after);
   if (fields.length === 0) return [];

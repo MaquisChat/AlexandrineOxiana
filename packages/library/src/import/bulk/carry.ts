@@ -12,6 +12,7 @@
  *   - highlights and notes, on the new files, and the keys of imported ones deleted here (R192 c);
  *   - the links to participants, and the session when the target has none. Where the target has another session, the
  *     people of the reviewed one are linked by themselves, so a withdrawn consent still reaches the files (R117 I1);
+ *   - the collections it was in, after the target's own (FR-1160);
  *   - a decision still open on a withdrawn consent, for the target too, also when that person was linked to it before.
  *
  * Runs inside the merge's one change; the record is what undo takes back (revertMerge), with what the merge would have
@@ -32,7 +33,7 @@ export interface Carried {
   /** The target with everything else carried over. */
   apply(next: SourceFile): SourceFile;
   /** What was added, for undo (beside applyMerge's record). */
-  record: Pick<MergeRecord, "addedAnnotationIds" | "carriedAnnotations" | "addedDeletedKeys" | "addedParticipantIds" | "addedSessionId" | "addedJobIds" | "addedReviewIds" | "found">;
+  record: Pick<MergeRecord, "addedAnnotationIds" | "carriedAnnotations" | "addedDeletedKeys" | "addedParticipantIds" | "addedSessionId" | "addedJobIds" | "addedReviewIds" | "addedCollectionIds" | "found">;
 }
 
 /** The hash of an imported annotation's content as it was imported, with the anchors given; undefined when what was changed here (its note, its colour) hides it. */
@@ -185,6 +186,9 @@ export async function carryOver(ops: ImportOps, cur: SourceFile, tgt: SourceFile
   const reached = linkedParticipants(data, { participantIds: tgt.source.participantIds, ...(session !== undefined ? { sessionId: session } : {}) });
   const people = [...linkedParticipants(data, cur.source)].filter((p) => (cur.source.participantIds.includes(p) ? !tgt.source.participantIds.includes(p) : !reached.has(p)));
 
+  // Collections: one deleted since is not written.
+  const collections = [...new Set(cur.source.collectionIds)].filter((id) => !tgt.source.collectionIds.includes(id) && data.collections.some((c) => c.id === id));
+
   // A person already linked to the target, whose withdrawal still waits for a decision on the reviewed source: with what
   // was carried over the target gets that decision to make, unless one waits there. (A new link is flagged as it is
   // written, by flagIfWithdrawn.)
@@ -221,6 +225,7 @@ export async function carryOver(ops: ImportOps, cur: SourceFile, tgt: SourceFile
     tagIds: cur.source.tagIds.filter((t) => tgt.source.tagIds.includes(t)),
     jobIds: [...foundJobs],
     reviewIds: open(sourceId).filter((e) => e.id !== asked?.id && named([e]).some((c) => waits.includes(c))).map((e) => e.id),
+    collectionIds: cur.source.collectionIds.filter((c) => tgt.source.collectionIds.includes(c)),
   };
   const jobIds = [...proxies, ...ocr].map((j) => j.id);
 
@@ -232,6 +237,7 @@ export async function carryOver(ops: ImportOps, cur: SourceFile, tgt: SourceFile
         ...next.source,
         ...(people.length ? { participantIds: [...next.source.participantIds, ...people] } : {}),
         ...(sessionId !== undefined ? { sessionId } : {}),
+        ...(collections.length ? { collectionIds: [...next.source.collectionIds, ...collections] } : {}),
       },
       ...(annotations.length ? { annotations: [...next.annotations, ...annotations] } : {}),
       ...(deletedKeys.length ? { deletedAnnotationKeys: [...(next.deletedAnnotationKeys ?? []), ...deletedKeys].slice(-10_000) } : {}),
@@ -245,6 +251,7 @@ export async function carryOver(ops: ImportOps, cur: SourceFile, tgt: SourceFile
       ...(sessionId !== undefined ? { addedSessionId: sessionId } : {}),
       ...(jobIds.length ? { addedJobIds: jobIds } : {}),
       ...(asked ? { addedReviewIds: [asked.id] } : {}),
+      ...(collections.length ? { addedCollectionIds: collections } : {}),
       ...(Object.values(found).some((x) => x.length) ? { found } : {}),
     },
   };
