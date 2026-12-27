@@ -4,7 +4,7 @@
 
 This is one list of everything that waits for your answer, from November until this morning. What you have answered already, and what became pointless because the app changed, is left out. The app is still being compared with the real tools and services it works with. The new questions from that are not ready yet; the end of part E names them.
 
-**Since this list was written:** you answered part A on 25 December (“Approve all nine”). All of it is built now, but not in a build you have. Part G, at the end, holds eighteen new questions.
+**Since this list was written:** you answered part A on 25 December (“Approve all nine”). All of it is built now, but not in a build you have. Part G, at the end, holds nineteen new questions.
 
 ## Read this first: until a newer build
 
@@ -1351,6 +1351,21 @@ With G13, one version stays in use, and the other is kept as a file in the proje
 - **(b) Keep it without a word.**
 
 Small, after G13. Since 26 December.
+
+### G19. Eight short questions from the repairs of 27 December
+
+For each one I recommend yes, except where I say otherwise. You read every new sentence before it is built.
+
+1. **Merging while a recording is being transcribed.** Today the merge goes through and the transcript is lost; the recording stays. May "Merge" be refused for that time, with a short sentence that says why?
+2. **A post saved only in part.** Each later run of the profile asks for the rest again, even when the platform refuses it for good. May runs leave such a post alone after three tries that brought nothing? Asking for its link would still try again.
+3. **The profile picture of a person or channel** is not kept today, only an address that soon stops working. Should it be kept as a file? I recommend yes only in projects that hold information about people.
+4. **Saved comments that are not in the search,** because the file is too large, there are several lists, or it could not be read. May the app say so, on the source's page and beside the search?
+5. **A typed page address and legal basis** disappear when anything in the open library changes, for example when an import finishes. May they stay until the project is locked, or the library is closed or changed?
+6. **After "Delete the old copy"** the app says that it was deleted, although it kept files that had changed, or folders of projects moved earlier. May it say what is still there? It would delete nothing more.
+7. **Finishing a stopped move of some projects.** When the app cannot compare the old place, it says that something was changed. May it say instead that it cannot compare just now?
+8. **The approved notice about an unencrypted copy** stands beside captures today. May the same sentence stand beside an import, a Zotero sync and Find in an encrypted project, where the same kind of copy is made?
+
+Each small. Since 27 December. (FR-1160, FR-1194, FR-1073, FR-1097, FR-902, FR-1150, FR-1188, FR-1014)
 
 ---
 

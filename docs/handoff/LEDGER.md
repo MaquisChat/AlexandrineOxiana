@@ -6504,4 +6504,17 @@ Written 04:03 UTC. The joined line is `wip/r1166-join` at `3784e169d`.
 8. **For the owner, FR-840:** the count of saved comments may include replies, and the line goes with the job after about one hour; it is not kept with the source.
 9. FR-1182 to FR-1190 are listed; what of FR-1187 and FR-1188 touches data is repaired already. 70 questions wait.
 
-Next ruling R1178. Next list number FR-1191.
+## R1178 — Eight repairs are joined, and two failures on GitHub are explained (27 December 2026 UTC)
+
+Written 08:15 UTC. The joined line is `wip/r1166-join` at `a50234675`.
+
+1. **Joined, in this order:** `wip/fr1068-half-lock`, `wip/fr989-audit-after-failure`, `wip/fr1074-signins-outside`, `wip/fr1148-page-leftovers`, `wip/fr1136-photo-places`, `wip/fr1185-undo-stopped`, `wip/fr1072-complete-posts`, `wip/fr1043-reference-files`. Each had a builder, one or two independent reviewers, a repair and a second look that ended READY. The coordinator read the product changes of all eight. No on-screen word changed.
+2. **GitHub's run 748** ([52043847794](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/52043847794)) failed on the watched folders. It was a fault of the app, not of the test: "Try again" did nothing while the state told of a call that had ended, and choosing the folder again made a second call on a folder that hung. Repaired in `ecd58f694`, with a test that shows it every time (FR-1179).
+3. **GitHub's run of `c93932ea5`** ([52069960677](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/52069960677)) failed on one new test of the half-written lock. This one was a fault of the test: it made the lock exactly two minutes old, which is the limit, so a slow machine crossed it early. Shown with a planted delay, and repaired in `a50234675`. The lock is unchanged.
+4. **By the coordinator, without a second reader:** `ecd58f694` (item 2), `fa5cf59c1` (a source deleted while its edited caption is asked for does not end a run) and `a50234675` (tests). Each has a test that failed before it, except the last, which is a test.
+5. **Full verification** of `c93932ea5`, alone: types, 21,523 unit tests, scripts, tests as an ordinary user, styles, colours, the build, the app in Chromium (154) and the extension (78) passed. As before, 129 tests in WebKit and seven of the media helper's cannot run on this machine (1603 passed). GitHub's run of `a50234675` had only begun when this was written.
+6. **Older entries** that were repaired without a mark are marked. One of those marks was wrong for some hours: FR-1014 (3), the inboxes for files from the browser, is open.
+7. **The next nine repairs** are being built from `c93932ea5`, only on this session's machine: `wip/fr1188-lock-giveback`, `wip/fr1102-review-merge-small`, `wip/fr1014-find-private-copies`, `wip/fr1193-download-leftovers`, `wip/fr1013-governance-names-library`, `wip/fr0898-index-rebuilds-after-work`, `wip/fr1179-steady-tests-real-picture-tool`, `wip/fr0852-small-screen-repairs`, `wip/fr1105-split-waiting-entries`.
+8. **For the owner:** G19, eight short questions in one. 71 questions wait. FR-1191 to FR-1198 are listed.
+
+Next ruling R1179. Next list number FR-1199.

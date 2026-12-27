@@ -1,5 +1,7 @@
 # PLAN — finishing Phase 1
 
+**R1178 (27 December 2026 UTC).** Eight more repairs are joined on `wip/r1166-join` (`a50234675`); the full verification passed but for what this machine cannot run. Nine more are being built (list in the ruling). Next: their join, then the settings that a split leaves behind (FR-1134), task 5 of 38 (b), FR-1071. 71 questions wait. [R1178](handoff/LEDGER.md#r1178--eight-repairs-are-joined-and-two-failures-on-github-are-explained-27-december-2026-utc)
+
 **R1177 (27 December 2026 UTC).** Thirteen more repairs are joined on `wip/r1166-join` (`3784e169d`), among them FR-1151, FR-1169, FR-840 and the pictures of pages. The full verification passed but for what this machine cannot run. Next: the small leftovers (FR-1182 to FR-1190), the rest of the approved parts without new words. 70 questions wait. [R1177](handoff/LEDGER.md#r1177--thirteen-repairs-are-built-reviewed-and-joined-27-december-2026-utc)
 
 **R1175 (26 December 2026 UTC).** All finished branches are joined and pushed on `wip/r1166-join`, among them the repairs against the real tools and services. Next, in this order: the full verification alone and GitHub's run, FR-1151, the free repairs FR-1170, FR-1171 (1) and FR-1169 (1), FR-840, the small steps against late files (R1176). 70 questions wait. [R1175](handoff/LEDGER.md#r1175--the-repairs-against-the-real-tools-and-services-are-built-and-joined-26-december-2026-utc)
