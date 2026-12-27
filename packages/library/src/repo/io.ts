@@ -194,6 +194,8 @@ export async function appendDurable(
   onPlan?: (u: AppendUndo) => Promise<void>,
   /** FR-1151: asked before a line whose writing failed is cut off again; false leaves it. */
   mayUndo?: () => Promise<boolean>,
+  /** FR-989: told when the writing failed and the text, or a part of it, may still be in the file. */
+  onLeft?: () => void,
 ): Promise<AppendUndo> {
   // Small appends (log lines) are done with synchronous calls: one thread-pool round trip per
   // call would cost more than the write itself. The steps and guarantees are the same.
@@ -229,10 +231,19 @@ export async function appendDurable(
     } catch {
       // closing failed too
     }
-    if (!mayUndo || (await mayUndo())) await undoAppend(undo).catch(() => {});
+    let left = true;
+    try {
+      if (!mayUndo || (await mayUndo())) left = await undoAppend(undo).then(() => false, () => true);
+    } finally {
+      if (left) onLeft?.();
+    }
     throw err;
   }
-  fs.closeSync(fd);
+  try {
+    fs.closeSync(fd);
+  } catch {
+    // FR-989: the disk has kept the text already (fsync): it is written, whatever closing says.
+  }
   return undo;
 }
 

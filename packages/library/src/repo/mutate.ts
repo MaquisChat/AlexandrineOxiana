@@ -583,7 +583,8 @@ export async function runMutation<T>(
       for (const c of d.conditions) if (!conditions.some((x) => JSON.stringify(x) === JSON.stringify(c))) conditions.push(c);
     }
 
-    // Before the change's marker: a roll-back expects only the change's own entries after its start.
+    // Before the change's marker: a roll-back expects only the change's own entries after its start. The log's end is known
+    // after this too (FR-989): the marker and the roll-back below keep it.
     await core.recordLogFinding(st, at);
 
     // 2–4. Files, change log, audit (commit point); roll everything back on failure.
@@ -636,7 +637,7 @@ export async function runMutation<T>(
           const d = input.details as Record<string, unknown>;
           const mac = d.reasonMac;
           if (mac !== reasonMac(key, sealedReason) || d.reason !== undefined || d.reasonSha256 !== undefined) throw new Error("a sealed reason needs an audit entry that records only its keyed digest");
-          const next = st.audit.peek(input);
+          const next = await st.audit.peek(input);
           await tx.appendLine(`${st.rel}/${AUDIT_REASONS_FILE}`, sealedReasonLine(key, keyId, projectId, { seq: next.seq, hash: next.hash, reasonMac: mac, text: sealedReason }));
           maybeCrash("after-sealed-reason");
         }

@@ -811,6 +811,7 @@ export class RepoCore {
    * of the person's change or of an unlock: after that entry nothing else would say that a log had been there.
    */
   async recordLogFinding(st: ProjectState, at: string): Promise<void> {
+    await st.audit.settle(); // FR-989: an entry that failed before can be in the log all the same
     if (!st.logFinding || !logNotHere(st)) return;
     await st.audit.append({ ...this.auditBase(st, at), ...st.logFinding }, () => this.holdLock(), () => this.keepsLock());
     await this.updateAnchor(st, at);

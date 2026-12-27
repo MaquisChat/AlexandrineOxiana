@@ -76,7 +76,7 @@ export async function appendLibraryAuditWithReason(core: RepoCore, input: AuditI
   const d = input.details as Record<string, unknown> | undefined;
   const mac = d?.reasonMac;
   if (mac !== reasonMac(k.key, text) || d?.reason !== undefined || d?.reasonSha256 !== undefined || input.projectId === undefined) throw new Error("a sealed reason needs an audit entry that records only its keyed digest");
-  const next = s.peek(input);
+  const next = await s.peek(input);
   const path = join(core.root, LIBRARY_AUDIT_REASONS_FILE);
   await assertContained(core.root, path);
   const u = await appendDurable(path, `${libraryReasonLine(k.key, k.keyId, input.projectId, { seq: next.seq, hash: next.hash, reasonMac: mac, text })}\n`, 0o600, () => core.holdLock(), () => core.keepsLock());

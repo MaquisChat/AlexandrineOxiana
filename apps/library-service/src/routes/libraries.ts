@@ -38,7 +38,7 @@ import { MOVE_NOT_FINISHED_REASON, MOVE_NOT_FINISHED_SPLIT_REASON, moveNotFinish
 import { ApiError, badRequest, errorBody, errorLogFields, toApiError } from "../errors.js";
 import { isDesktopShell } from "../auth.js";
 import { sseFrame } from "../events.js";
-import { bibliographiesFor } from "../state.js";
+import { actor, bibliographiesFor } from "../state.js";
 import { cheapLocationEnv } from "./watched-folders.js";
 import { ndjsonWriter, sseWriter } from "../streams.js";
 import { bodyAs, bodyOf, optStr, queryOf, str, strArray, type Ctx } from "./util.js";
@@ -245,7 +245,7 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
   app.post("/libraries/move/plan", async (req) => {
     const s = state.requireSession();
     const dest = absPath(bodyOf(req), "dest");
-    const plan = await planMove(s.lib, dest, await defaultLocationEnv(), { sourceRepo: s.repo, tz: state.tz, inWriteTurn: (look) => state.lookInWriteTurn(s, look) });
+    const plan = await planMove(s.lib, dest, await defaultLocationEnv(), { sourceRepo: s.repo, tz: state.tz, actor: actor(), inWriteTurn: (look) => state.lookInWriteTurn(s, look) });
     return {
       destination: plan.destination,
       perProject: plan.perProject.map((p) => ({ projectId: p.projectId, name: p.name, folder: p.folder, decision: p.decision })),
@@ -348,7 +348,7 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
         if (waited >= 60_000) throw new ApiError(409, "CONFLICT", "Some changes are still being made. Try the move again in a moment.");
         await new Promise((r) => setTimeout(r, 25));
       }
-      const moveOpts = { deps: state.deps, excludeProjectIds, sourceRepo: s.repo, tz: state.tz };
+      const moveOpts = { deps: state.deps, excludeProjectIds, sourceRepo: s.repo, tz: state.tz, actor: actor() };
       // R503 l (FR-733): the move accepts its own plan BEFORE anything is stopped for it, a running transcription
       // included: a move refused at its plan (a destination that is not empty, a project whose rules forbid the place…)
       // leaves every piece of work as it was, and is answered as executeMove's refusals are (a line of the stream, kept as
@@ -478,6 +478,16 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
       }
       await state.closeLibrary();
       state.moving = false;
+      if (lib) {
+        try {
+          // Adopting it resumes the paused imports and the stopped work (resumeWhenOpened, in activate).
+          await state.adopt(lib);
+        } catch (err) {
+          // FR-1144: the answer has begun, so it must be ended here. A failed adoption has closed the library itself.
+          state.opts.log.warn(errorLogFields(err), "the moved library could not be opened");
+          lib = undefined;
+        }
+      }
       if (!lib) {
         // Nothing is lost: the move finished and verified; the imports paused for it wait in the new
         // copy, resumable once it is opened there. The old copy is kept until its deletion is confirmed.
@@ -487,8 +497,6 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
         reply.raw.end();
         return;
       }
-      // Adopting it resumes the paused imports and the stopped work (resumeWhenOpened, in activate).
-      await state.adopt(lib);
       await write({
         done: true,
         result: { newRoot: r.newRoot, confirmToken: r.confirmToken, expiresAt: pending.expiresAt, fileCount: r.fileCount, totalBytes: r.totalBytes, filesCopied: r.filesCopied, projectsMovedAway: r.projectsMovedAway, warnings },
@@ -521,7 +529,7 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
     try {
       // The open library is passed as both: the move's own library is told the old copy went (destRepo); the library that
       // stayed after a split, when it is the one open, forgets the moved backups through its own writer (R772 M1).
-      r = await deleteOldCopy(m.oldRoot, token, { deps: state.deps, ...(state.session ? { destRepo: state.session.repo, remainingRepo: state.session.repo } : {}), tz: state.tz });
+      r = await deleteOldCopy(m.oldRoot, token, { deps: state.deps, ...(state.session ? { destRepo: state.session.repo, remainingRepo: state.session.repo } : {}), tz: state.tz, actor: actor() });
     } catch (err) {
       if (err instanceof MoveNotAllowedError && err.code === "old-copy-taken") state.keepMove(m);
       throw err;
