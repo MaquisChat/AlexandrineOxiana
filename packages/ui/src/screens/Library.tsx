@@ -563,7 +563,11 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, lea
           if (e.type === "library.state" && e.data && typeof e.data === "object") {
             const said = e.data as LibraryState;
             other = said.open === true && typeof said.libraryId === "string" && said.libraryId !== current.libraryId;
-            if (other) leaveLibrary();
+            if (other) {
+              leaveLibrary();
+              // A notice that names this library's projects is not kept under another library's state (as before FR-1198).
+              setPageNotices(undefined);
+            }
           }
           if (other) continue;
           comments.frame(e);

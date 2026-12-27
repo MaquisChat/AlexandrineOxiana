@@ -5,13 +5,14 @@
  * says it closed, and the route shows the library that is open. A state of the event stream that names another library
  * has the same effect at once. Invented names throughout.
  */
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse, type RequestHandler } from "msw";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { LIBRARY_CLOSED_TEXT, LIBRARY_HEADER } from "@ao/shared";
 import { LibraryRoutes } from "../routes/library";
 import { BASE, LIBRARIES, libraryHandlers, server, serviceError, SOURCE_FILE, testApi, testClient, url, useMockService } from "../test/service";
+import { clearPendingFind, hasPendingFind, setPendingFind } from "../reader/readerHandoff";
 import { Library } from "./Library";
 import { clearLostCreates } from "./lostCreates";
 
@@ -429,6 +430,59 @@ describe("Library page — a request names the library on screen (FR-1198)", () 
     svc.say("library.state", svc.stateOf(A));
     svc.say("job.progress", { kind: "transcription", jobId: "an-invented-job", done: 10, total: 100 });
     expect(await screen.findByText(/Transcribing recordings/)).toBeTruthy();
+  });
+
+  it("a page that stays drops its notice about a project's web pages when another library is stated", async () => {
+    window.history.replaceState(null, "", "/");
+    const svc = service();
+    render(<Library api={testApi()} current={A as never} />);
+    await screen.findByRole("button", { name: IN_A.source });
+    await waitFor(() => expect(svc.of("GET", "/events").length).toBeGreaterThan(0));
+    await act(async () => {});
+    const sentence = "Web pages use this project's social-media legal basis until you set one for web pages.";
+    svc.say("library.state", { ...svc.stateOf(A), projectWarnings: { p1: ["web-page-basis-borrowed"] } });
+    expect(await screen.findByText(sentence)).toBeTruthy();
+    svc.say("library.state", { ...svc.stateOf(B), projectWarnings: { p1: ["web-page-basis-borrowed"] } });
+    await waitFor(() => expect(screen.queryByText(sentence)).toBeNull());
+  });
+
+  it("words of a search waiting for the reader are dropped when the page is told to leave: at a refusal, and at another library's state", async () => {
+    const { svc } = await shown();
+    onTestFinished(() => clearPendingFind());
+    setPendingFind("p1", "s1", "tide");
+    svc.serve(B);
+    svc.say("job.progress", { kind: "index", done: 1, total: 1 });
+    await waitFor(() => expect(svc.sent.some((s) => s.refused)).toBe(true));
+    await waitFor(() => expect(hasPendingFind()).toBe(false));
+    await onlyB();
+    cleanup();
+    // A page that stays: the other library's state alone drops them.
+    window.history.replaceState(null, "", "/");
+    svc.serve(A);
+    render(<Library api={testApi()} current={A as never} />);
+    await screen.findByRole("button", { name: IN_A.source });
+    await act(async () => {});
+    setPendingFind("p1", "s1", "tide");
+    svc.say("library.state", svc.stateOf(B));
+    await waitFor(() => expect(hasPendingFind()).toBe(false));
+  });
+
+  it("a state that names no library, heard after the leaving was asked, counts as this page's own: a later close leaves again", async () => {
+    window.history.replaceState(null, "", "/");
+    const svc = service();
+    const onClosed = vi.fn();
+    render(<Library api={testApi()} current={A as never} onClosed={onClosed} />);
+    await screen.findByRole("button", { name: IN_A.source });
+    await waitFor(() => expect(svc.of("GET", "/events").length).toBeGreaterThan(0));
+    await act(async () => {});
+    svc.say("library.state", svc.stateOf(B));
+    await waitFor(() => expect(onClosed).toHaveBeenCalledTimes(1));
+    const { libraryId: _id, ...unnamed } = svc.stateOf(A);
+    svc.say("library.state", unnamed);
+    await act(async () => {});
+    expect(onClosed).toHaveBeenCalledTimes(1);
+    svc.say("library.state", { open: false });
+    await waitFor(() => expect(onClosed).toHaveBeenCalledTimes(2));
   });
 
   const lostNotices = () => screen.queryAllByRole("status").filter((el) => /could not tell whether it was made/.test(el.textContent ?? ""));
