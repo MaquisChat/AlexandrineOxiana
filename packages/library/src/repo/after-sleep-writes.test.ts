@@ -14,7 +14,7 @@ import { createIndexSink } from "../index/sink.js";
 import { appendJobRecords, claimJobRecord, compactJobJournal, markLegacyJobs, readJobJournal, upgradeLegacyJobs, type JobRecord } from "../job-journal.js";
 import { createRun, discardRun, recordRunItem, requeueFailedItems, setRunItems, setRunState, setRunTitle } from "../lists/run-journal.js";
 import { addToTranscriptionList, markTranscriptionEntry, readTranscriptionList, setTranscriptionListState, stopTranscriptionList } from "../lists/transcription-list.js";
-import { MOVE_JOURNAL, giveUpLock, holdLibrary, holdsLibrary, openLibrary } from "../library.js";
+import { MOVE_JOURNAL, giveUpLock, holdLibrary, holdsLibrary, markOffline, markOnline, openLibrary } from "../library.js";
 import { deleteOldCopy, executeMove, finishMoveAt, moveSeams } from "../move.js";
 import { reconnect } from "../reconnect.js";
 import { destroyRaw, recordOldCopyDeleted, resumeDestruction } from "../retention.js";
@@ -507,7 +507,7 @@ describe("the jobs' journal", () => {
 
   type Ran = Awaited<ReturnType<typeof outcomeStored>>;
   /** A job of an encrypted project whose outcome is stored, left unfinished because the drive gave no answer; it answers again. */
-  async function outcomeStored(end: "locked" | "closed", made?: (job: StubJob) => unknown, real = false) {
+  async function outcomeStored(end: "locked" | "closed" | "offline" | "lost", made?: (job: StubJob) => unknown, real = false) {
     w.kit = await makeKit("ao-1188-");
     const p = await makeProject(w.kit, OPEN_GOV, true, "P1");
     const f = join(w.kit.tmp, "talk.mp3");
@@ -532,8 +532,11 @@ describe("the jobs' journal", () => {
     expect(await Promise.race([stored.at.then(() => "stored"), o])).toBe("stored");
     await wait(50);
     if (end === "locked") A.repo.lockProject(p.id);
-    else await c.close();
-    expect(await soon(o)).toBe(end === "locked" ? "ProjectLockedError:" : "WorkerUnavailableError:");
+    else if (end === "closed") await c.close();
+    else if (end === "offline") void markOffline(A.lib);
+    else giveUpLock(A.lib);
+    // Read-only by now, the library records no end, and the caller has its result.
+    expect(await soon(o)).toBe({ locked: "ProjectLockedError:", closed: "WorkerUnavailableError:", offline: "saved", lost: "saved" }[end]);
     answer();
     await wait(50);
     return it;
@@ -563,6 +566,24 @@ describe("the jobs' journal", () => {
   });
   it("the same, and the library is closed and opened again here", async () => {
     const r = await outcomeStored("closed");
+    await r.A.lib.close();
+    const again = await computer("A", SOON);
+    await again.repo.unlockProject(r.p.id, PASS);
+    const c = new WorkerClient({ repo: again.repo, worker: r.worker, pollMs: 5 } as never);
+    expect(await resumed(r, again, c)).toEqual([{ id: expect.any(String), projectId: r.p.id }]);
+    expect([r.worker.jobs.size, r.finished, await newest(r, again.repo), r.ended]).toEqual([1, 1, ["done"], [{ claimed: true }]]);
+  });
+  it("the same when the library's folder was found gone meanwhile, and is back", async () => {
+    const r = await outcomeStored("offline");
+    expect(await newest(r)).toEqual(["running"]);
+    await markOnline(r.A.lib);
+    expect(await resumed(r)).toEqual([{ id: expect.any(String), projectId: r.p.id }]);
+    expect([r.worker.jobs.size, r.finished, await newest(r), r.ended]).toEqual([1, 1, ["done"], [{ claimed: true }]]);
+  });
+  it("the same when the lock was given up meanwhile, and the library is opened again here", async () => {
+    const r = await outcomeStored("lost");
+    expect(await newest(r)).toEqual(["running"]);
+    await r.c.close();
     await r.A.lib.close();
     const again = await computer("A", SOON);
     await again.repo.unlockProject(r.p.id, PASS);

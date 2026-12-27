@@ -1070,7 +1070,8 @@ export class WorkerClient {
           throw new WorkerUnavailableError("the library's drive did not answer in time");
         }
         await this.transition(id, "done", undefined, false, false);
-        outcomeStored.delete(`${projectId} ${id}`);
+        // A library that turned read-only meanwhile (its folder gone, the lock lost) records nothing: then the job is still known.
+        if (this.records.get(id)?.status === "done") outcomeStored.delete(`${projectId} ${id}`);
         return result;
       });
     } catch (caught) {
