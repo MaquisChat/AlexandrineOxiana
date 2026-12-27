@@ -284,6 +284,32 @@ export interface PageTextProgressEvent extends PageTextResponse {
   stopped?: "locked" | "closed";
 }
 
+/** POST /projects/:id/comment-text */
+export interface CommentTextResponse {
+  jobId: string;
+  total: number;
+}
+
+/** GET /projects/:id/comment-text: the videos saved before comments were searchable, and those no press can help. */
+export interface CommentTextState {
+  missing: number;
+  beyondHelp: number;
+  running: (CommentTextResponse & { done: number }) | null;
+}
+
+/** job.progress carries counts only, even when a video's comments cannot be made searchable. */
+export interface CommentTextProgressEvent extends CommentTextResponse {
+  kind: "comment-text";
+  projectId: string;
+  done: number;
+  finished: boolean;
+  made?: number;
+  failed?: number;
+  /** The project's rules refused the first video in hand: the work ended there. */
+  refused?: true;
+  stopped?: "locked" | "closed";
+}
+
 export const PAGE_TEXT_TEXT = {
   missing: (n: number) => n === 1
     ? "1 page saved with the browser extension is not searchable yet."
