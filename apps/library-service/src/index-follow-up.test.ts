@@ -566,6 +566,45 @@ describe("a move", () => {
     await madeUpFor(s);
   });
 
+  it("...and when making up for it fails, an opening without an index says failed", async () => {
+    const s = await rebuilding({ suspendTimeoutMs: 100 });
+    const stuck = gate();
+    void svc.state.startWork("held by the test", () => stuck.passed);
+    const refused = await move();
+    stuck.open();
+    expect(refused.status).toBe(409);
+    expect(session()).toBe(s);
+    await svc.state.idle();
+    // The move stopped the opening's rebuild, the only one so far; the library still says that it is being rebuilt.
+    expect(runs).toHaveLength(1);
+    expect(runs[0]!.ended).toBe(true);
+    expect(svc.state.libraryState().index).toMatchObject({ state: "rebuilding", partial: true });
+    expect(mark()).toBe("missing");
+    expect(waits()).toBe(NEVER);
+    const live = s.index!.db;
+    const failed: number[] = [];
+    during = (run) => {
+      if (run === 1) return;
+      failed.push(run);
+      throw new Error("disk trouble");
+    };
+    const said: unknown[] = [];
+    svc.state.events.subscribe((e) => {
+      if (e.type === "job.progress" && e.data.kind === "index" && e.data.ok === false) said.push(e.data);
+    });
+    fire();
+    await svc.state.idle();
+    // The follow-up it was, and it failed before it had replaced the index.
+    expect(failed).toEqual([2]);
+    expect(s.index!.db).toBe(live);
+    const message = 'The library\'s search index could not be rebuilt. Your sources are safe in the library folder; try "Rebuild library from folder" again.';
+    expect(svc.state.libraryState().index).toEqual({ state: "failed", message, partial: true });
+    expect(said).toEqual([{ kind: "index", ok: false, error: message }]);
+    expect(svc.state.findIndexState(s)).toBe("needs-rebuild");
+    expect(mark()).toBe("missing");
+    await nothingMore(s, 2);
+  });
+
   it("failed before anything was switched, after it had stopped a rebuild: the rebuild is made up for", async () => {
     // The quiet time passes by itself here.
     const s = await rebuilding({ indexQuietMs: 2_000, beforeExecuteMove: () => Promise.reject(new Error("the destination went away")) });
