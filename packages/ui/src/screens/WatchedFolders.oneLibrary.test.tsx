@@ -50,7 +50,7 @@ const B_SCANS = "Scans of library B";
  * Library A (two folders: one with files not downloaded, one out of reach) is open; library B has the same project and
  * a folder of the same id. `changes` is what reached each library's own handlers; a refused request reaches none.
  */
-function service(o: { libraries?: () => Promise<void> } = {}) {
+function service(o: { libraries?: () => Promise<void>; lockedInA?: boolean } = {}) {
   seq = 0;
   const two = twoLibraries();
   const events = liveEvents();
@@ -75,7 +75,8 @@ function service(o: { libraries?: () => Promise<void> } = {}) {
     }),
     http.get(url("/projects"), () => HttpResponse.json({ projects: [{ id: "p1", name: "An invented project", encrypted: false, unlocked: true }] })),
     http.get(url("/projects/p1/collections"), () => HttpResponse.json({ collections: [{ id: "c1", projectId: "p1", name: here() === A ? "Collection of A" : "Collection of B" }] })),
-    http.get(url(FOLDERS), () => HttpResponse.json({ seq: ++seq, folders: lists[here()] })),
+    http.get(url(FOLDERS), () => (o.lockedInA && here() === A ? serviceError(423, "PROJECT_LOCKED", "The project is locked.") : HttpResponse.json({ seq: ++seq, folders: lists[here()] }))),
+    http.post(url("/projects/p1/unlock"), changed("unlock", () => HttpResponse.json({ unlocked: true }))),
     http.post(url(FOLDERS), changed("add", () => HttpResponse.json(folder({ id: "w9", label: "Added" }), { status: 201 }))),
     http.patch(url(`${FOLDERS}/:wid`), () => {
       if (onPatch) return onPatch();
@@ -265,6 +266,41 @@ describe("Watched folders — each request names the library on screen (FR-1209)
     expect(panel.every((s) => s.named === A && s.refused)).toBe(true);
     expect(svc.since(from).filter((l) => l.endsWith("→ -")).sort()).toEqual([...FRESH].sort());
     expect(screen.queryByRole("region", { name: "Source" })).toBeNull();
+    expect(seen.ever(LIBRARY_CLOSED_TEXT)).toBe(false);
+    expect(document.body.textContent).toBe(expected);
+  });
+
+  it("the unlock form's request names the library too: sent after B took A's place, it is refused, nothing is unlocked in B, the form goes with the way out and no sentence shows", async () => {
+    const shown = async (svc: Svc) => {
+      render(<WatchedFoldersRoute client={testClient()} loc={{ pathname: "/settings/watched-folders", search: "?project=p1" }} />);
+      await waitFor(() => expect(svc.events.open()).toBe(true));
+      await screen.findByLabelText("Passphrase or recovery code");
+      await settle();
+      await states(svc, A);
+    };
+    // What the stream's own way to B shows.
+    const first = service({ lockedInA: true });
+    await shown(first);
+    first.serve(B);
+    await states(first, B);
+    await onB();
+    const expected = document.body.textContent;
+    cleanup();
+
+    const svc = service({ lockedInA: true });
+    const user = userEvent.setup();
+    await shown(svc);
+    const seen = watchText();
+    await user.type(screen.getByLabelText("Passphrase or recovery code"), "an invented passphrase");
+    svc.serve(B);
+    const from = svc.sent.length;
+    await user.click(button("Unlock"));
+    await onB();
+    expect(svc.since(from)[0]).toBe(`POST /projects/p1/unlock → ${A}`);
+    expect(svc.sent.slice(from).filter((s) => s.refused)).toHaveLength(1);
+    expect(svc.since(from + 1).sort()).toEqual([...FRESH].sort());
+    expect(svc.changes).toEqual({ [A]: [], [B]: [] });
+    expect(screen.queryByLabelText("Passphrase or recovery code")).toBeNull();
     expect(seen.ever(LIBRARY_CLOSED_TEXT)).toBe(false);
     expect(document.body.textContent).toBe(expected);
   });

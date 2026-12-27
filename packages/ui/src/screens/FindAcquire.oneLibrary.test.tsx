@@ -116,14 +116,18 @@ const kinds = (sent: Array<{ method: string; path: string }>) => sent.map((s) =>
 
 /** The screen on library A: read once before the stream said anything, then told of A. */
 async function show(svc: Svc, known = true) {
-  const view = render(<FindAcquire client={testClient()} loc={{ pathname: "/find", search: `?project=${PID}` }} />);
+  const client = testClient();
+  const at = { pathname: "/find", search: `?project=${PID}` };
+  const view = render(<FindAcquire client={client} loc={at} />);
   await waitFor(() => expect(svc.events.open()).toBe(true));
   await waitFor(() => expect(rowTexts()).toEqual(["first of A", "second of A", "through A", "waiting in A"]));
   await within(screen.getByRole("combobox", { name: "Collection" })).findByRole("option", { name: "Chapter of A" });
   await settle();
   if (known) await states(svc, A);
   await settle(700);
-  return view;
+  /** The same screen with another limit for its event stream: the stream is opened anew. */
+  const again = (streamOpenMs: number) => view.rerender(<FindAcquire client={client} loc={at} streamOpenMs={streamOpenMs} />);
+  return { ...view, again };
 }
 const onB = async () => {
   await waitFor(() => expect(rowTexts()).toEqual(["only of B"]));
@@ -245,6 +249,23 @@ describe("Find and acquire — each request names the library on screen (FR-1209
       expect(seen.ever(LIBRARY_CLOSED_TEXT)).toBe(false);
     });
   }
+
+  it("the event stream opened anew by the screen itself, on the same library: its first state reads nothing, as before, and the requests after it name the library", async () => {
+    const svc = service();
+    const user = userEvent.setup();
+    const view = await show(svc);
+    const from = svc.sent.length;
+    view.again(45_000);
+    await waitFor(() => expect(svc.events.connections()).toBe(2));
+    await settle();
+    await states(svc, A);
+    await settle(900);
+    // Everything was read already: the first state of a fresh stream only names the library.
+    expect(svc.since(from)).toEqual(["GET /events → -"]);
+    await user.click(rowButton("first of A", "Remove from the queue"));
+    await waitFor(() => expect(svc.changes[A]).toEqual(["remove"]));
+    expect(svc.of("DELETE", `${FIND}/${eid(1)}`)).toEqual([expect.objectContaining({ named: A, refused: false })]);
+  });
 
   it("three refusals together: one way out and one set of fresh reads", async () => {
     const expected = await whenTheStreamStatesB();

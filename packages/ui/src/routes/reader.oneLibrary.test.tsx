@@ -118,13 +118,16 @@ const failure = () => screen.queryByTestId("stand-in-failure")?.textContent ?? "
 
 /** The reader on source s1 of library A, its stream open and A stated on it (which asks the project question once). */
 async function show(svc: Svc) {
-  const view = render(<ReaderRoute client={testClient()} loc={loc()} />);
+  const client = testClient();
+  const view = render(<ReaderRoute client={client} loc={loc()} />);
   await screen.findByTestId("reader-screen");
   await waitFor(() => expect(svc.events.open()).toBe(true));
   await states(svc, A);
   await waitFor(() => expect(svc.of("GET", "/projects")).toHaveLength(1));
   await settle();
-  return view;
+  /** The same route (the same client) at another address, or with other limits. */
+  const again = (source: string, more: { firstReadMs?: number } = {}) => view.rerender(<ReaderRoute client={client} loc={loc(source)} {...more} />);
+  return { ...view, again };
 }
 const closed = async () => {
   await screen.findByRole("heading", { name: "Library closed" });
@@ -267,7 +270,7 @@ describe("Reader — each request names the library the source was read from (FR
     // B takes A's place unheard; the person follows a link to another source.
     svc.serve(B);
     const from = svc.sent.length;
-    view.rerender(<ReaderRoute client={testClient()} loc={loc("s2")} />);
+    view.again("s2");
     await screen.findByRole("heading", { level: 1, name: TITLE_B });
     await settle();
     const first = svc.sent.slice(from);
@@ -284,6 +287,25 @@ describe("Reader — each request names the library the source was read from (FR
     expect(seen.ever("Library closed")).toBe(false);
   });
 
+  it("the same source is read again in the same route (its time limit changed): that read names nothing, and a service that would refuse A shows the open library's source as before", async () => {
+    const svc = service();
+    const view = await show(svc);
+    const seen = watchText();
+    svc.serve(B);
+    const from = svc.sent.length;
+    view.again("s1", { firstReadMs: 12_345 });
+    await screen.findByRole("heading", { level: 1, name: TITLE_B });
+    await settle();
+    const first = svc.sent.slice(from);
+    expect(first.filter((s) => s.path === SRC || s.path === "/libraries").map((s) => s.named)).toEqual([null, null]);
+    expect(first.filter((s) => s.refused)).toEqual([]);
+    expect(first.filter((s) => s.named === A)).toEqual([]);
+    expect(screen.getByTestId("reader-screen")).toBeTruthy();
+    expect(seen.ever("This PDF could not be opened.")).toBe(false);
+    expect(seen.ever(LIBRARY_CLOSED_TEXT)).toBe(false);
+    expect(seen.ever("Library closed")).toBe(false);
+  });
+
   it("a refusal for A that arrives after the route moved to another source changes nothing", async () => {
     const svc = service();
     const user = userEvent.setup();
@@ -294,7 +316,7 @@ describe("Reader — each request names the library the source was read from (FR
     svc.serve(B);
     await user.click(press("add"));
     await waitFor(() => expect(svc.of("POST", NOTES)).toEqual([expect.objectContaining({ named: A, refused: true })]));
-    view.rerender(<ReaderRoute client={testClient()} loc={loc("s2")} />);
+    view.again("s2");
     await screen.findByRole("heading", { level: 1, name: TITLE_B });
     await settle();
     const count = svc.sent.length;
