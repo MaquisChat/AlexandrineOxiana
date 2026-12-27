@@ -1,4 +1,30 @@
 /** The count a screen asks for while a project is open: one read in flight per project and unlock, never an outdated answer when idle. */
+import { recordReads, type RecordReads } from "@ao/library";
+
+// The records the walk under way has read, by the project's stop (one project until its lock).
+const walks = new WeakMap<AbortSignal, RecordReads>();
+
+/**
+ * Runs a count's walk over a project's records. A second count of the same project (the saved pages' beside the
+ * earlier comments') that begins while the first walk is under way reads no record again. The records are shared
+ * only as long as the walk that began them runs, so no count is older than one walk.
+ */
+export async function sharedWalk<T>(lock: AbortSignal, walk: (records: RecordReads) => Promise<T>): Promise<T> {
+  const under = walks.get(lock);
+  if (under) return walk(under);
+  const records = recordReads();
+  walks.set(lock, records);
+  try {
+    return await walk(records);
+  } finally {
+    if (walks.get(lock) === records) walks.delete(lock);
+  }
+}
+
+/** A record of the project has been changed by a job: the next count reads every record anew. */
+export function recordsChanged(lock: AbortSignal): void {
+  walks.delete(lock);
+}
 
 export interface CountReads<T> {
   /**

@@ -153,7 +153,8 @@ it("reserves one job even while the list is made, reports both numbers and live 
   await project();
   expect((await call("GET")).json()).toEqual({ missing: 2, beyondHelp: 1, running: null });
   const s = svc.state.requireSession();
-  expect(engine.earlierComments).toHaveBeenLastCalledWith(s.repo, s.index, pid, true, s.closing.signal);
+  // A count shares the records of its walk; a press reads its own.
+  expect(engine.earlierComments).toHaveBeenLastCalledWith(s.repo, s.index, pid, true, s.closing.signal, expect.any(Map));
   const scan = hold(), video = hold();
   engine.earlierComments.mockImplementationOnce(async () => { await scan.waiting; return lists(["a", "b"], ["x"]); });
   engine.makeCommentsSearchable.mockRejectedValueOnce(new Error("private reel Oldwordqz")).mockImplementationOnce(async () => { await video.waiting; return "searchable"; });
@@ -169,6 +170,7 @@ it("reserves one job even while the list is made, reports both numbers and live 
   const { jobId } = started.json();
   expect(started.json()).toEqual({ jobId: expect.any(String), total: 2 });
   expect(svc.state.workKinds()).toContain("comment-text");
+  expect(engine.earlierComments.mock.calls[1]).toEqual([s.repo, s.index, pid, true, s.closing.signal]);
   expect(engine.makeCommentsSearchable).toHaveBeenNthCalledWith(1, s.repo, s.index, pid, "a", s.closing.signal);
   expect((await call("GET")).json()).toEqual({ missing: 2, beyondHelp: 1, running: { jobId, total: 2, done: 1 } });
   expect((await call("POST")).statusCode).toBe(409);
@@ -458,4 +460,86 @@ it.each([false, true])("the earlier videos stay out of the search until the pres
   expect(progress.at(-1)).toMatchObject({ total: 0, done: 0, made: 0, failed: 0, finished: true });
   expect((await audit()).length).toBe(before + 2);
   expect(s.repo.indexErrors).toEqual([]);
+});
+
+it("the two counts asked for at the same moment read each record once; the saved pages' number is what it is alone", async () => {
+  const actual = await real();
+  await project();
+  const s = svc.state.requireSession();
+  const html = join(tmp, "older.html");
+  await writeFile(html, "<html><body><p>Pagewordqz</p></body></html>");
+  const page = await s.repo.createSource(pid, {
+    projectIds: [pid], type: "webpage", title: { variants: [{ lang: "und", kind: "original", value: "Pagetitleqz" }] },
+    creators: [], identifiers: { url: "https://example.invalid/older" }, caseAttributes: {},
+    availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [],
+  }, [{ path: html, role: "original", handling: "copy", kind: "html-snapshot", ext: "html", mime: "text/html" }], {
+    provenance: { captureMethod: "browser_capture", capturedAt: at, tool: { name: "test", version: "1" }, fileHashes: {}, legal: { status: "public" }, identifiable: true },
+  });
+  await reel();
+  await reel(2);
+  const alone = await actual.pagesWithoutText(s.repo, pid);
+  expect(alone).toEqual([page.source.id]);
+  const read = vi.spyOn(s.repo, "getSourceRecordWithAssets");
+
+  const [pages, comments] = await Promise.all([call("GET", pagePath), call("GET")]);
+  expect(pages.json()).toEqual({ missing: alone.length, running: null });
+  expect(comments.json()).toEqual({ missing: 1, beyondHelp: 1, running: null });
+  expect(read).toHaveBeenCalledTimes(3);
+  expect(engine.pagesWithoutText).toHaveBeenCalledTimes(1);
+  expect(engine.earlierComments).toHaveBeenCalledTimes(1);
+
+  // Asked one after the other, each reads the records as they are then.
+  expect((await call("GET")).json()).toEqual(comments.json());
+  expect(read).toHaveBeenCalledTimes(6);
+  expect((await call("GET", pagePath)).json()).toEqual(pages.json());
+  expect(read).toHaveBeenCalledTimes(9);
+
+  // A press never takes records a count has read, and a count after it reads them anew, even while the walk that
+  // read them before the press is still under way.
+  read.mockClear();
+  const walk = hold();
+  engine.pagesWithoutText.mockImplementationOnce(async (...args) => {
+    const ids = await actual.pagesWithoutText(...args);
+    await walk.waiting;
+    return ids;
+  });
+  const slow = call("GET", pagePath);
+  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+  const started = await call("POST");
+  expect(started.json().total).toBe(1);
+  expect(read).toHaveBeenCalledTimes(6);
+  await finished();
+  expect(progress.at(-1)).toMatchObject({ made: 1, failed: 0 });
+  read.mockClear();
+  expect((await call("GET")).json()).toEqual({ missing: 0, beyondHelp: 1, running: null });
+  expect(read).toHaveBeenCalledTimes(3);
+  walk.release();
+  expect((await slow).json()).toEqual(pages.json());
+  read.mockClear();
+  const [after, pagesAfter] = await Promise.all([call("GET"), call("GET", pagePath)]);
+  expect(after.json()).toEqual({ missing: 0, beyondHelp: 1, running: null });
+  expect(pagesAfter.json()).toEqual(pages.json());
+  expect(read).toHaveBeenCalledTimes(3);
+});
+
+it("a lock during the shared walk gives neither number", async () => {
+  await real();
+  await project(true);
+  const s = svc.state.requireSession();
+  await reel();
+  await reel();
+  const read = s.repo.getSourceRecordWithAssets.bind(s.repo);
+  let reads = 0, locking: Promise<unknown> | undefined;
+  vi.spyOn(s.repo, "getSourceRecordWithAssets").mockImplementation(async (projectId, id) => {
+    const sf = await read(projectId, id);
+    if (++reads === 1) await (locking = call("POST", `/projects/${pid}/lock`));
+    return sf;
+  });
+  const both = await Promise.all([call("GET", pagePath), call("GET")]);
+  await locking;
+  for (const res of both) {
+    expect(res.statusCode).toBe(423);
+    expect(res.body).not.toMatch(/missing|beyondHelp/);
+  }
+  expect(reads).toBe(1);
 });

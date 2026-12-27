@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
-import { earlierComments, isClosed, LibraryClosedError, makeCommentsSearchable, PolicyDeniedError, ProjectLockedError, type EarlierComments } from "@ao/library";
+import { earlierComments, isClosed, LibraryClosedError, makeCommentsSearchable, PolicyDeniedError, ProjectLockedError, type EarlierComments, type RecordReads } from "@ao/library";
 import { COMMENTS_TEXT, type CommentTextProgressEvent, type CommentTextResponse, type CommentTextState } from "@ao/shared";
 import { ApiError } from "../errors.js";
 import type { Session } from "../state.js";
-import { countReads } from "./backfill-reads.js";
+import { countReads, recordsChanged, sharedWalk } from "./backfill-reads.js";
 import { projectParam, type Ctx } from "./util.js";
 
 interface Reservation {
@@ -34,16 +34,17 @@ export function registerCommentText(app: FastifyInstance, ctx: Ctx): void {
     if (lock.aborted) throw new ProjectLockedError(projectId);
   }
 
-  const list = (s: Session, projectId: string) => earlierComments(s.repo, s.index, projectId, state.indexSettled(s), s.closing.signal);
+  const list = (s: Session, projectId: string, records?: RecordReads) =>
+    earlierComments(s.repo, s.index, projectId, state.indexSettled(s), s.closing.signal, ...(records ? [records] : []));
 
-  // Concurrent screens share only an in-flight read. A press always takes a fresh list.
+  // Concurrent screens share only an in-flight read, and its records with the saved pages' count. A press always takes a fresh list.
   const reads = countReads<EarlierComments>();
   app.get("/projects/:id/comment-text", async (req): Promise<CommentTextState> => {
     const projectId = projectParam(ctx, req);
     const s = state.requireSession();
     const lock = s.repo.lockStopOf(projectId);
     check(s, projectId, lock);
-    const { list: found, running } = await reads.current(lock, () => list(s, projectId), () => check(s, projectId, lock), () => {
+    const { list: found, running } = await reads.current(lock, () => sharedWalk(lock, (records) => list(s, projectId, records)), () => check(s, projectId, lock), () => {
       const job = registry(s).get(projectId);
       return job?.lock === lock ? job.running : null;
     });
@@ -104,6 +105,7 @@ export function registerCommentText(app: FastifyInstance, ctx: Ctx): void {
             }
             check(current, projectId, currentLock);
             reads.changed(currentLock);
+            recordsChanged(currentLock);
             if (refused) break;
             entry.done++;
             state.events.publish("job.progress", { ...base, total, done: entry.done, finished: false } satisfies CommentTextProgressEvent);
@@ -119,6 +121,7 @@ export function registerCommentText(app: FastifyInstance, ctx: Ctx): void {
           }
         } finally {
           reads.changed(currentLock);
+          recordsChanged(currentLock);
           active.delete(projectId);
         }
       });
