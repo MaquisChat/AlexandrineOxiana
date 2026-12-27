@@ -1222,6 +1222,7 @@ export class ServiceState {
     const rebuild = this.opts.rebuildIndexIfNeeded ?? rebuildIndexIfNeeded;
     const live = () => this.session === s && !ac.signal.aborted;
     const writes = index.writesBegun;
+    const before = { status: s.indexStatus, db: index.isOpen ? index.db : undefined };
     // Whether the live index holds only part of the library (its mark says so until a rebuild completes).
     const partialOf = (): { partial?: true } => (index.isOpen && indexIsPartial(index.db) ? { partial: true } : {});
     const run = (async () => {
@@ -1264,7 +1265,10 @@ export class ServiceState {
         else this.dropIndexFollowUp(s);
         // FR-833 (R868 4): the rebuild an open makes for the "destroyed-text" mark alone fails silently: that index is
         // complete and searchable as it is; the mark stays, so the next open tries again. So does a follow-up of it.
-        const quiet = (how.atOpen === true || how.followUp !== undefined) && index.isOpen && getMeta(index.db, "needsRebuild") === "destroyed-text";
+        // FR-898: nobody asked for a follow-up. One that fails before it replaced the index leaves it as it was, so where
+        // nothing was said before it, nothing is said after it, and Find goes on. (A swap opens a new connection.)
+        const untouched = how.followUp !== undefined && before.status === undefined && index.isOpen && index.db === before.db;
+        const quiet = untouched || ((how.atOpen === true || how.followUp !== undefined) && index.isOpen && getMeta(index.db, "needsRebuild") === "destroyed-text");
         if (live() && quiet) {
           const wasShown = s.indexStatus !== undefined;
           s.indexStatus = undefined;

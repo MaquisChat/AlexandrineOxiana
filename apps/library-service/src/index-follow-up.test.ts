@@ -392,6 +392,44 @@ describe("it never loops", () => {
     await nothingMore(session(), 1);
   });
 
+  it("a follow-up that fails before it changed anything: nothing is said, the library goes on as it was, and none follows", async () => {
+    await begin();
+    during = async (run, pass) => {
+      if (run === 1) await add(`Cove${pass}`);
+      else throw new Error("disk trouble");
+    };
+    expect((await rebuildNow()).status).toBe(200);
+    const s = session();
+    expect(svc.state.findIndexReady(s)).toBe(true);
+    const failures: unknown[] = [];
+    svc.state.events.subscribe((e) => {
+      if (e.type === "job.progress" && e.data.ok === false) failures.push(e.data);
+    });
+    fire();
+    await svc.state.idle();
+    expect(failures).toEqual([]);
+    expect(svc.state.libraryState().index).toBeUndefined();
+    expect(svc.state.findIndexState(s)).toBe("ready");
+    // The search goes on saying what it said: found, and incomplete until a rebuild completes.
+    expect(await find("Cove2")).toMatchObject({ total: 1, incomplete: true });
+    expect(mark()).toBe("stale");
+    await nothingMore(s, 2);
+  });
+
+  it("a follow-up that fails once it had replaced the index is said as every failed rebuild", async () => {
+    await begin();
+    during = async (run, pass) => {
+      if (run === 1 || pass === 1) await add(`Cove${run}x${pass}`);
+      else throw new Error("disk trouble");
+    };
+    expect((await rebuildNow()).status).toBe(200);
+    fire();
+    await svc.state.idle();
+    expect(svc.state.libraryState().index).toMatchObject({ state: "failed" });
+    expect(svc.state.findIndexState(session())).toBe("needs-rebuild");
+    await nothingMore(session(), 2);
+  });
+
   it.each([false, true])("a rebuild that fails is said as before and not tried again by itself (during a wait: %s)", async (duringWait) => {
     await begin();
     if (duringWait) {
@@ -542,7 +580,14 @@ describe("a move", () => {
   });
 
   it("stopped the rebuild between two passes, when the mark was away for a moment: made up for all the same", async () => {
-    await begin({ beforeExecuteMove: () => Promise.reject(new Error("the destination went away")) });
+    await begin({
+      beforeExecuteMove: () => {
+        // The copy lasts longer than the quiet time: it waits again, and still knows that a move stopped the rebuild.
+        fire();
+        expect(waits()).toBe(NEVER);
+        return Promise.reject(new Error("the destination went away"));
+      },
+    });
     await add("Ledger");
     let entered = false;
     instead = async (n, h, ring, l, opts) => {
@@ -557,6 +602,33 @@ describe("a move", () => {
     await soon(() => expect(entered).toBe(true));
     await move();
     await madeUpFor(session());
+  });
+
+  it("stopped a follow-up after a second disturbed rebuild: the next one waits as long as that one had", async () => {
+    await begin({ beforeExecuteMove: () => Promise.reject(new Error("the destination went away")) });
+    let entered = false;
+    instead = async (n, ...a) => {
+      if (n < 3) return endsMarked(true)!(n, ...a);
+      a[3]?.onStart?.();
+      entered = true;
+      await untilStopped(a[3]!.signal!);
+      return undefined;
+    };
+    expect((await rebuildNow()).status).toBe(200);
+    fire();
+    await svc.state.idle();
+    expect(waits()).toBe(2 * NEVER);
+    fire();
+    await soon(() => expect(entered).toBe(true));
+    expect((await move()).body).toContain('"error"');
+    expect(runs).toHaveLength(3);
+    expect(waits()).toBe(2 * NEVER);
+    instead = undefined;
+    fire();
+    await svc.state.idle();
+    expect(mark()).toBeUndefined();
+    expect(svc.state.libraryState().index).toBeUndefined();
+    await nothingMore(session(), 4);
   });
 
   it("asked for the rebuild's end when it had just completed: the index counts as ready, and nothing follows", async () => {
