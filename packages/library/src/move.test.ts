@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
 import { IndexHandle } from "./index/db.js";
-import { createLibrary, isClosed, openLibrary, projectMovedAway, type Library } from "./library.js";
+import { createLibrary, isClosed, movedAwayKey, openLibrary, projectMovedAway, type Library } from "./library.js";
 import { classifyLocation, defaultLocationEnv, parseMacMount, parseProcMounts, parseWindowsDrives, type LocationEnv } from "./location.js";
 import {
   InvalidConfirmTokenError,
@@ -5098,6 +5098,20 @@ describe("FR-1105 (4), FR-1150: after a split, what waits on this computer reach
     });
   }
 
+  it("the old place cannot be reached while the split is finished: it is finished all the same, and the entry is recorded once the place is back, once", async () => {
+    const f = await withEntry();
+    moveSeams.crashAfter = "close-source";
+    await expect(take(f, "N1", ["A", "B"])).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await f.lib.close();
+    const rest = await numberOf(src());
+    await rename(src(), at("Away"));
+    expect((await finishMoveAt(at("N1"), mkDeps()))?.verified).toBe(true);
+    // The split's own entry waits with it.
+    expect([await kept(f.id1), (await kept(rest)).map(([id]) => id)]).toEqual([[], [f.c.id, f.c.id]]);
+    await rename(at("Away"), src());
+    await assertOnce(f);
+  });
+
   it("an entry of a project that goes, and one of a project in neither library, stay under the library's number: the first is recorded in its project at the new place, the second as missing (green before)", async () => {
     const f = await withEntry();
     const moved = waiting({ action: "library.reconnect", details: { hint: "host-A:Src" } });
@@ -5185,6 +5199,12 @@ describe("FR-1105 (4), FR-1150: after a split, what waits on this computer reach
       await assertReached(f, at("N3"), "D", [f.first, second]);
       await assertReached(f, src(), "E", [f.first, second, third]);
     }
+    // Wherever it is recorded, the entry says what the first split did then: all three stayed.
+    const three = ["C", "D", "E"].map((n) => f.stay[n]!.id).sort();
+    for (const [root, n] of [[at("N2"), "C"], [at("N3"), "D"], [src(), "E"]] as const) {
+      const own = (await auditOf(root, f.stay[n]!.folder)).filter((e) => e.action === "library.split" && e.details?.moveId === f.first);
+      expect(own.map((e) => [...(e.details!.projectsRemaining as string[])].sort()), n).toEqual([three]);
+    }
     expect([await missingAt(at("N1")), await kept(f.id1)]).toEqual([[], []]);
   });
 
@@ -5226,6 +5246,60 @@ describe("FR-1105 (4), FR-1150: after a split, what waits on this computer reach
     expect((await finishMoveAt(at("N1"), mkDeps()))?.verified).toBe(true);
     expect(await hashes(join(src(), f.stay.D!.folder))).toEqual(before);
   });
+
+  // What the old folder says of C (taken by the second split) and D (still there), changed before the first split is finished.
+  const edit = async (file: string, change: (o: Record<string, unknown>) => Record<string, unknown>) =>
+    writeFile(file, JSON.stringify(change(JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>)));
+  const nameOf = (folder: string) => ({ folder: basename(folder) });
+  const odd: Array<{ what: string; given: string[]; change: (f: Cut) => Promise<void> }> = [
+    {
+      what: "a project's folder is not there: its entries go by the number the first split gave",
+      given: ["C", "D"],
+      change: (f) => rm(join(src(), f.stay.D!.folder), { recursive: true }),
+    },
+    {
+      what: "the present number is none that entries can be kept under: all go by the number the first split gave",
+      given: ["C", "D"],
+      change: () => edit(join(src(), "library.json"), (m) => ({ ...m, libraryId: "no number" })),
+    },
+    ...(["no number", "its own"] as const).map((named) => ({
+      what: `a mark names ${named === "no number" ? "no number that entries can be kept under" : "the number that went with the first split"}: its project goes by the number the first split gave`,
+      given: ["C"],
+      change: async (f: Cut) => {
+        const { folder } = f.stay.C!;
+        const number = named === "no number" ? named : f.id1;
+        await edit(join(src(), folder, "MOVED.json"), (m) => ({ ...m, libraryId: number }));
+        await edit(join(src(), "library.json"), (m) => ({ ...m, movedAway: [...(m.movedAway as string[]), movedAwayKey(number, nameOf(folder))] }));
+        expect(await projectMovedAway(src(), basename(folder))).toBe(true);
+      },
+    })),
+    {
+      what: "the list of what went away knows the first split's projects by their ids only: that is proof enough",
+      given: ["C"],
+      change: (f) =>
+        edit(join(src(), "library.json"), (m) => ({
+          ...m,
+          splitFrom: newId(),
+          movedAway: [movedAwayKey(f.id1, { project: f.a.id }), movedAwayKey(f.id2, nameOf(f.stay.C!.folder))],
+        })),
+    },
+  ];
+  for (const { what, given, change } of odd) {
+    it(`a first split finished after a second one, ${what}`, async () => {
+      const f = await firstCut(["C", "D"]);
+      await takeNext("N2", ["C"]);
+      const present = await numberOf(src());
+      await change(f);
+      expect((await finishMoveAt(at("N1"), mkDeps()))?.verified).toBe(true);
+      // Under the number the first split gave: that split's own entry and the waiting one, for each.
+      expect((await kept(f.id2)).map(([id]) => id)).toEqual(given.flatMap((n) => [f.stay[n]!.id, f.stay[n]!.id]).sort());
+      // The other project's entry was written at once; what waited for it is under the present number.
+      const { id, folder, rec } = f.stay.D!;
+      expect(await kept(present)).toEqual(given.includes("D") ? [] : [[id, rec.id]]);
+      if (!given.includes("D")) expect(await splitsOf(src(), folder)).toContain(f.first);
+      expect(await kept(f.id1)).toEqual([]);
+    });
+  }
 
   it("a library that does not come from this split stands in the old folder: nothing is written into its projects, and the entries go where they went before", async () => {
     const f = await firstCut(["C", "D"]);
