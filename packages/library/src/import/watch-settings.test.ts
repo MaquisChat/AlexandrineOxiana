@@ -9,12 +9,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const io = vi.hoisted(() => ({ failRead: undefined as string | undefined, failRename: false }));
+const io = vi.hoisted(() => ({ failRead: undefined as string | undefined, failRename: false, afterRead: undefined as { name: string; run: () => Promise<void> } | undefined }));
 vi.mock("node:fs/promises", async (orig) => {
   const real = await orig<typeof import("node:fs/promises")>();
   const readFile = (async (p: unknown, ...rest: unknown[]) => {
     if (io.failRead && String(p).endsWith(io.failRead)) throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
-    return (real.readFile as (...a: unknown[]) => unknown)(p, ...rest);
+    const out = await (real.readFile as (...a: unknown[]) => unknown)(p, ...rest);
+    // Once, right after a reading of the named file: what another hand changes between two readings.
+    const then = io.afterRead;
+    if (then && String(p).endsWith(then.name)) {
+      io.afterRead = undefined;
+      await then.run();
+    }
+    return out;
   }) as typeof real.readFile;
   const rename = (async (from: unknown, to: unknown) => {
     if (io.failRename && String(from).endsWith("watched-folders.json")) throw Object.assign(new Error("EACCES: permission denied, rename"), { code: "EACCES" });
@@ -64,6 +71,7 @@ const deps = (): Deps => ({
 
 beforeEach(async () => {
   io.failRead = undefined;
+  io.afterRead = undefined;
   io.failRename = false;
   tmp = await mkdtemp(join(tmpdir(), "ao-watch-settings-"));
   ring = new KeyRing();
@@ -266,6 +274,24 @@ describe("FR-1134: after a split, the watched folders and choices of the project
     await carry(["p1"]);
     expect(await read(FILE)).toEqual({ [R]: { p7: { w9: "/data/one" }, p1: { w2: "/data/two" } } });
     expect((await read(CHOICES))[R]).toEqual({ p1: { w1: PAUSED } });
+  });
+
+  it("the watch's folder under the new number goes away between the carry's two readings: the old folder is not put there without its choices", async () => {
+    // At the first reading the watch has a folder under the new number, so its paused record is not copied.
+    await plant({ [L]: { p1: { w1: "/data/one" } }, [R]: { p1: { w1: "/chosen/since" } }, otherLib: { p1: { w1: "/else/where" } } }, { [L]: { p1: { w1: PAUSED } } });
+    io.afterRead = { name: FILE, run: () => writeFile(cfg(FILE), JSON.stringify({ [L]: { p1: { w1: "/data/one" } }, otherLib: { p1: { w1: "/else/where" } } }, null, 2)) };
+    await carry(["p1"]);
+    expect(io.afterRead).toBeUndefined();
+    // Not set up there, rather than read without the pause.
+    expect(await read(FILE)).toEqual({ otherLib: { p1: { w1: "/else/where" } } });
+    expect(await read(CHOICES)).toEqual({});
+  });
+
+  it("two watches that hold one folder (records from before one folder fed one project) are both carried: which of them reads it is decided at the start, as before the split", async () => {
+    await plant({ [L]: { p1: { w1: "/data/shared" }, p2: { w2: "/data/shared", w3: "/data/three" } } }, { [L]: { p2: { w2: PAUSED } } });
+    await carry(["p1", "p2"]);
+    expect(await read(FILE)).toEqual({ [R]: { p1: { w1: "/data/shared" }, p2: { w2: "/data/shared", w3: "/data/three" } } });
+    expect(await read(CHOICES)).toEqual({ [R]: { p2: { w2: PAUSED } } });
   });
 
   it("the choices cannot be read: no folder is carried and no file changes; readable again, the carry is whole", async () => {

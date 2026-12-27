@@ -3328,6 +3328,13 @@ export async function listWatchedFolders(deps: WatchSettingsDeps, projectId: str
  * nothing done under `to` since. A file that cannot be read or written ends the carry there (it throws; the move
  * swallows it): the folder then shows as not set up, never as watched without its pause. Not part of the package's
  * interface: the move calls it, after the old place has its new id.
+ *
+ * What it cannot tell, because it opens no project: a watch removed under `to` before this ran looks like one never set
+ * up there, so its stored folder and choices are carried all the same. Nothing reads them (the list and the start go
+ * by project.json), as nothing read them under `from` before. Two carried watches that hold one folder (records from
+ * before one folder fed one project) are both carried: which of them reads it is decided at the start by the watches'
+ * dates, as before the split, and choosing here by the order of the ids could hand the folder to the other project.
+ * A damaged file is set aside here as anywhere, but only its device notice tells of it: this path has no `onWarning`.
  */
 export async function carryWatchSettings(appConfigDir: string, from: string, to: string, projectIds: string[]): Promise<void> {
   if (from === to || projectIds.length === 0) return;

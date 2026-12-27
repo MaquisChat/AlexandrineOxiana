@@ -5,7 +5,7 @@
  * fresh store is written, and a device-level notice says so. Reading stays as it was: anything it
  * cannot read approves nothing (an import then asks again), and reading never writes.
  */
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -144,6 +144,33 @@ describe("FR-1134: after a split, the library that stays keeps the folders appro
     expect(now.R1).toEqual(["/b", "/c", "/a"]);
     expect(Object.entries(now).find(([k]) => k === "__proto__")?.[1]).toEqual(["/k"]);
     expect(await approvedFolders(at("toString"))).toEqual([]);
+  });
+
+  it("a list that is nearly full takes only what still fits (1000 folders)", async () => {
+    const there = Array.from({ length: 998 }, (_, n) => `/there/${n}`);
+    await writeFile(cfg(FILE), JSON.stringify({ L1: ["/a", "/there/5", "/b", "/c", "/d"], R1: there }));
+    await carryApprovedFolders(config(), "L1", "R1");
+    const now = await read();
+    expect(now.R1).toEqual([...there, "/a", "/b"]);
+    expect(now.L1).toEqual(["/a", "/there/5", "/b", "/c", "/d"]);
+    const full = await snapshot();
+    await carryApprovedFolders(config(), "L1", "R1");
+    expect(await snapshot()).toEqual(full);
+  });
+
+  it.skipIf(process.platform === "win32")("what is written is the owner's alone (0600): by a copy, by remembering, and after a damaged file was set aside", async () => {
+    const mode = async () => (await stat(cfg(FILE))).mode & 0o777;
+    await rememberApprovedFolders(at("L1"), [a]);
+    expect(await mode()).toBe(0o600);
+    await rm(cfg(FILE));
+    await writeFile(cfg(FILE), JSON.stringify({ L1: ["/a"] }), { mode: 0o600 });
+    await carryApprovedFolders(config(), "L1", "R1");
+    expect(await mode()).toBe(0o600);
+    await rm(cfg(FILE));
+    await writeFile(cfg(FILE), JSON.stringify({ L1: ["/a", "relative"] }), { mode: 0o600 });
+    await carryApprovedFolders(config(), "L1", "R2");
+    expect((await read()).R2).toEqual(["/a"]);
+    expect(await mode()).toBe(0o600);
   });
 
   it("nothing stored (no file, or nothing for the library), or the same number: no file is made or rewritten", async () => {
