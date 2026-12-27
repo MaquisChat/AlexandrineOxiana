@@ -1587,6 +1587,29 @@ processing:
     expect(again.counts).toMatchObject({ created: 0, needsReview: 0, deletedHere: 1 });
   });
 
+  it("FR-1185: undoing an includeDeleted batch puts back every deletion that was recorded, not only one", async () => {
+    const p = await project();
+    const bulk = bulkImport();
+    const h1 = await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), { ...approve(), autoAcceptThreshold: 1 });
+    await h1.done;
+    const c = byZoteroKey(await sources(p), "CCCC3333");
+    // Recorded once by the review's skip, once more by hand.
+    await bulk.decideReview(p.id, (await bulk.listReview(p.id, h1.batchId)).find((e) => e.sourceId === c.source.id)!.id, { action: "skip" });
+    const { importBatchId: _b, ...provenance } = c.source.provenance;
+    const again = await repo.createSource(p.id, { ...c.source, id: undefined } as never, [], { provenance });
+    await repo.deleteSource(p.id, again.source.id);
+    const list = async () => Object.values((JSON.parse(await readFile(join(lib.root, p.folder, "imports", "deleted-items.json"), "utf8")) as { counts: Record<string, number> }).counts);
+    expect(await list()).toEqual([2]);
+    const h = await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), { ...approve(), includeDeleted: true });
+    await h.done;
+    expect(await list()).toEqual([]);
+    await bulk.undoBatch(p.id, h.batchId);
+    expect(await list()).toEqual([2]);
+    // The import with the skip undone too: the deletion by hand still holds.
+    await bulk.undoBatch(p.id, h1.batchId);
+    expect(await list()).toEqual([1]);
+  });
+
   it("R74 I3: undoing a batch takes back the deletion records its review skip and merge decisions wrote", async () => {
     const p = await project();
     const bulk = bulkImport();

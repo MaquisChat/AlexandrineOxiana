@@ -8,13 +8,14 @@
  *      the batch folder is kept as a record only;
  *   2. every source the batch created is deleted. They are found by their provenance
  *      `importBatchId` as well as by the batch record's `createdSourceIds` and the journal (R45),
- *      so a source created just before a crash is found too;
+ *      so a source created just before a crash is found too. Before that, a profile-capture batch's post ids whose
+ *      sources go are taken out of the profile's `profile.json` (`knownPostIds`, `knownPosts`) and `archive.txt`
+ *      (R44, FR-1190); a post whose source the user had already deleted stays known, so it is not captured again;
  *   3. the collections and tags the batch created are deleted (deepest collections first), unless a
  *      surviving source uses them or (collections) the user added a folder inside: those are kept
  *      and reported;
- *   4. a profile-capture batch's post ids whose sources this undo removed are taken out of the
- *      profile's `profile.json` (`knownPostIds`, `knownPosts`) and `archive.txt` (R44); a post whose
- *      source the user had already deleted stays known, so it is not captured again;
+ *   4. the deletion records its review decisions wrote are taken back, each once, and those an undo before this one
+ *      had to leave because a source still had the item (FR-1185); the ones the batch cleared are put back;
  *   5. the batch's pending review entries are resolved, the record is marked `undone` and the
  *      undo is audited (`import.undo`).
  *
@@ -22,10 +23,10 @@
  * folders (trashed through the repository) and the copies a merge added. Linked originals and the
  * user's files outside the library are never touched.
  */
-import { appendLibraryEvent, clearZoteroWebVersion, hasSource, holdsUnknownSource, importChange, mendFindQueue, projectCollectionsAndTags, projectReviewEntries, repoLibrary, type Repo } from "../../repo/repo.js";
+import { appendLibraryEvent, clearZoteroWebVersion, deletionsMark, hasSource, holdsUnknownSource, importChange, mendFindQueue, projectCollectionsAndTags, projectReviewEntries, repoLibrary, type Repo } from "../../repo/repo.js";
 import { AnnotationsUnreadableError, LibraryClosedError, NotFoundError, isLockedRefusal } from "../../repo/errors.js";
 import { onClose } from "../../library.js";
-import { encName, type Change, type SourceFile } from "@ao/core";
+import { ImportBatch, encName, type Change, type SourceFile } from "@ao/core";
 import { decryptBytes, openLine, readMaybe } from "../../repo/io.js";
 import { projectDataKey } from "../../repo/repo.js";
 import { readFile, readdir } from "node:fs/promises";
@@ -34,7 +35,7 @@ import { zoteroKeysOf } from "../../repo/tombstones.js";
 import type { ImportOps } from "../../repo/import-ops.js";
 import { reviewCauseOf } from "../../repo/review.js";
 import { linkedParticipants } from "../../repo/withdrawn.js";
-import { BOOKKEEPING, PRIVATE_MODE, activeBatches, appendJournal, batchDirs, findBatch, mergesOfOthers, readBatchAt, readJournal, undoneBatchIds, unsavedStops, writeBatchRecord, type BatchRecord } from "./batch.js";
+import { BOOKKEEPING, PRIVATE_MODE, activeBatches, appendJournal, batchDirs, clearedTimes, findBatch, mergesOfOthers, readBatchAt, readJournal, undoneBatchIds, unsavedStops, writeBatchRecord, type BatchRecord } from "./batch.js";
 import { getAt, partsAdded, revertMerge, shareOut, type MergeRecord, type SharedParts } from "./merge.js";
 import { asEvidence } from "./update.js";
 import { isDeepStrictEqual } from "node:util";
@@ -351,6 +352,69 @@ async function holderNow(repo: Repo, projectId: string, sourceId: string, rec: M
   return at;
 }
 
+/**
+ * FR-1185: the deletions an undo of this import could not take back yet (anything else in the record's place for them
+ * counts as none), if they are in the list with this mark: one begun anew since has only later deletions.
+ */
+function heldOf(rec: BatchRecord, mark: string | undefined): string[][] {
+  if (mark === undefined || rec.heldFrom !== mark) return [];
+  const lists: unknown = rec.heldDeletions;
+  return Array.isArray(lists) ? lists.filter((l): l is string[] => Array.isArray(l) && l.length > 0 && l.every((k) => typeof k === "string")) : [];
+}
+
+function withHeld(rec: BatchRecord, held: string[][], mark: string | undefined): BatchRecord {
+  const { heldDeletions: _h, heldFrom: _f, ...rest } = rec;
+  return held.length && mark !== undefined ? { ...rest, heldDeletions: held, heldFrom: mark } : rest;
+}
+
+/**
+ * FR-1185: the undone imports that left deletions behind, and the keys that imports after a given one cleared and have
+ * not put back (by the batches' numbers): what an earlier import's decision had recorded of those is gone already, and a
+ * record there now is someone else's deletion. A record that cannot be read, or not be written again as it is, is left.
+ */
+async function deletionsOfOthers(repo: Repo, projectId: string, rec: BatchRecord, mark: string | undefined): Promise<{ left: BatchRecord[]; clearedAfter: (number: number) => Set<string> }> {
+  const left: BatchRecord[] = [];
+  const cleared: Array<{ number: number; keys: string[] }> = [];
+  for (const d of await batchDirs(repo, projectId)) {
+    const r = await readBatchAt(repo, projectId, d.name).catch((err: unknown) => {
+      if (isLockedRefusal(err)) throw err;
+      return undefined;
+    });
+    if (!r || r.id === rec.id) continue;
+    if (r.state === "undone" && heldOf(r, mark).length && ImportBatch.safeParse(r).success) left.push(r);
+    if (r.clearedDeletions?.length) cleared.push({ number: r.number, keys: r.clearedDeletions });
+  }
+  return { left, clearedAfter: (number) => new Set(cleared.flatMap((c) => (c.number > number ? c.keys : []))) };
+}
+
+/** The Zotero keys the project's sources stand for; undefined when it cannot be told: a source cannot be read, or is not here in full (FR-1067). */
+async function carriedKeys(repo: Repo, projectId: string): Promise<Set<string> | undefined> {
+  if (await holdsUnknownSource(repo, projectId)) return undefined;
+  const carried = new Set<string>();
+  for (const id of repo.listSourceIds(projectId)) {
+    try {
+      for (const k of zoteroKeysOf(await repo.getSource(projectId, id))) carried.add(k);
+    } catch (err) {
+      if (isLockedRefusal(err)) throw err;
+      return undefined;
+    }
+  }
+  return carried;
+}
+
+/** A profile's record without these posts; undefined when there is none, or it is damaged. */
+function profileWithout(text: string | undefined, keys: ReadonlySet<string>): string | undefined {
+  if (!text) return undefined;
+  try {
+    const p = JSON.parse(text) as { knownPostIds?: string[]; knownPosts?: Record<string, unknown> };
+    p.knownPostIds = (p.knownPostIds ?? []).filter((id) => !keys.has(id));
+    if (p.knownPosts) p.knownPosts = Object.fromEntries(Object.entries(p.knownPosts).filter(([id]) => !keys.has(id)));
+    return JSON.stringify(p, null, 2);
+  } catch {
+    return undefined;
+  }
+}
+
 async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise<UndoResult> {
   const found = await findBatch(repo, projectId, batchId);
   if (!found) throw new NotFoundError("Import batch", batchId);
@@ -472,8 +536,42 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
       // unreadable: not provably this batch's
     }
   }
+  const leaving = new Set([...ids].filter((id) => hasSource(repo, projectId, id)));
+
+  // 2b. Profile capture: the posts whose sources this undo is about to delete are forgotten (R44). Before the deletions:
+  //     an undo that stops after them no longer finds these sources, and their posts would count as known for good
+  //     (FR-1190). One that stops in between loses nothing: a post whose source still stands is found again as there.
+  if (rec.source.kind === "profile-capture") {
+    const keys = new Set(journal.filter((e) => e.sourceId && leaving.has(e.sourceId)).map((e) => e.key));
+    const dir = `${projectRel}/${rec.source.location.replace(/^\/+|\/+$/gu, "")}`;
+    if (keys.size && rec.source.location.startsWith("profiles/") && !rec.source.location.includes("..")) {
+      // A damaged file is left as it is: it must not keep the import from being undone.
+      const read = (name: string) =>
+        readProjectRel(repo, projectId, `${dir}/${name}`).catch((err: unknown) => {
+          if (isLockedRefusal(err) || typeof (err as NodeJS.ErrnoException).errno === "number") throw err;
+          return undefined;
+        });
+      const profile = profileWithout(await read("profile.json"), keys);
+      const archiveText = await read("archive.txt");
+      await repo.mutate(
+        projectId,
+        BOOKKEEPING,
+        async (tx) => {
+          const o = { encrypt: tx.encrypted, ...(tx.encrypted ? {} : { mode: PRIVATE_MODE }) };
+          const name = (n: string) => `${dir}/${tx.encrypted ? encName(n) : n}`;
+          if (profile !== undefined) await tx.writeFile(name("profile.json"), profile, o);
+          if (archiveText !== undefined) {
+            const lines = archiveText.split("\n").filter((l) => l.trim() && !keys.has(l.trim().split(/\s+/u).pop()!));
+            await tx.writeFile(name("archive.txt"), lines.map((l) => `${l}\n`).join(""), o);
+          }
+        },
+        { op: "import.undo.profile" },
+      );
+    }
+  }
+
   const removed = new Set<string>();
-  for (const id of ids) {
+  for (const id of leaving) {
     if (!hasSource(repo, projectId, id)) continue;
     // Not the user's deletion: no deletion record, so a later run imports the item again (R73). Its
     // pending review entries are read and resolved ("undone") inside this same change (coordinator's
@@ -537,70 +635,58 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
   // 3b. Deletion records (R74 I3): those the batch's review decisions wrote come off; those its
   //     includeDeleted run cleared go back.
   //     Each review deletion is taken back once (another deletion that recorded the same key keeps
-  //     it, R77), and never for a key a surviving source still carries (zoteroKey or merged keys).
-  //     Once: the same change notes it in the record, so an undo that stops after it and is run again takes back
+  //     it, R77), and never for a key a surviving source still carries (zoteroKey or merged keys): that one
+  //     stays noted in the record (`heldDeletions`), and the undo that removes the last source with it takes it
+  //     back, whichever import's that is (FR-1185).
+  //     Once: the same change notes it in the records, so an undo that stops after it and is run again takes back
   //     only what decisions recorded since (FR-1169).
   const decided = journal.flatMap((e) => (e.tombstoned?.length ? [e.tombstoned] : []));
-  const written = decided.slice(rec.releasedDeletions ?? 0);
+  const mark = await deletionsMark(repo, projectId);
+  const written = [...heldOf(rec, mark), ...decided.slice(rec.releasedDeletions ?? 0)];
   const cleared = rec.clearedDeletions ?? [];
-  if (written.length || cleared.length) {
-    const carried = new Set<string>();
-    if (written.length) {
-      for (const id of repo.listSourceIds(projectId)) {
-        try {
-          for (const k of zoteroKeysOf(await repo.getSource(projectId, id))) carried.add(k);
-        } catch {
-          // unreadable: cannot tell what it carries
-        }
-      }
-    }
-    const { clearedDeletions: _c, ...noted } = { ...rec, releasedDeletions: decided.length };
-    await importChange(
-      repo,
-      projectId,
-      BOOKKEEPING,
-      async (ops) => {
-        for (const keys of written) await ops.releaseDeletions(keys, carried);
-        if (cleared.length) await ops.addDeletions(cleared);
-        await writeBatchRecord(ops.tx, projectRel, noted);
-      },
-      { op: "import.undo.deleted-records" },
-    );
-    rec = noted;
-  }
-
-  // 4. Profile capture: forget the posts whose sources this undo removed (R44).
-  if (rec.source.kind === "profile-capture") {
-    const keys = new Set(journal.filter((e) => e.sourceId && removed.has(e.sourceId)).map((e) => e.key));
-    const dir = `${projectRel}/${rec.source.location.replace(/^\/+|\/+$/gu, "")}`;
-    if (keys.size && rec.source.location.startsWith("profiles/") && !rec.source.location.includes("..")) {
-      const profileText = await readProjectRel(repo, projectId, `${dir}/profile.json`);
-      const archiveText = await readProjectRel(repo, projectId, `${dir}/archive.txt`);
-      await repo.mutate(
+  const times = clearedTimes(rec);
+  const elsewhere = await deletionsOfOthers(repo, projectId, rec, mark);
+  if (written.length || cleared.length || elsewhere.left.length) {
+    const carried = await carriedKeys(repo, projectId);
+    /** What can be taken back now of an import's deletions, and what must wait (`since`: cleared by a later import: nothing is there to take back). */
+    const share = (lists: string[][], since: ReadonlySet<string>) => {
+      const waits = (k: string) => !carried || carried.has(k) || since.has(k);
+      return { go: lists.map((l) => l.filter((k) => !waits(k))), stay: lists.map((l) => l.filter(waits)).filter((l) => l.length) };
+    };
+    const own = share(written, elsewhere.clearedAfter(rec.number));
+    // Of a key cleared before its number was kept only one deletion goes back, and it may be the person's own: what
+    // earlier imports still hold of it is let go without taking it back.
+    const unsure = new Set(cleared.filter((k) => !times.has(k)));
+    const left = elsewhere.left.flatMap((r) => {
+      const held = heldOf(r, mark);
+      const sure = r.number < rec.number ? held.map((l) => l.filter((k) => !unsure.has(k))) : held;
+      const o = { rec: r, ...share(sure, elsewhere.clearedAfter(r.number)) };
+      return o.go.some((l) => l.length) || !isDeepStrictEqual(sure, held) ? [o] : [];
+    });
+    if (written.length || cleared.length || left.length) {
+      const { clearedDeletions: _c, clearedCounts: _n, ...noted } = withHeld({ ...rec, releasedDeletions: decided.length }, own.stay, mark);
+      await importChange(
+        repo,
         projectId,
         BOOKKEEPING,
-        async (tx) => {
-          const o = { encrypt: tx.encrypted, ...(tx.encrypted ? {} : { mode: PRIVATE_MODE }) };
-          const name = (n: string) => `${dir}/${tx.encrypted ? encName(n) : n}`;
-          if (profileText) {
-            const p = JSON.parse(profileText) as { knownPostIds?: string[]; knownPosts?: Record<string, unknown> };
-            p.knownPostIds = (p.knownPostIds ?? []).filter((id) => !keys.has(id));
-            if (p.knownPosts) p.knownPosts = Object.fromEntries(Object.entries(p.knownPosts).filter(([id]) => !keys.has(id)));
-            await tx.writeFile(name("profile.json"), JSON.stringify(p, null, 2), o);
+        async (ops) => {
+          for (const keys of own.go) await ops.releaseDeletions(keys, new Set());
+          if (cleared.length) await ops.addDeletions(cleared, times);
+          for (const o of left) {
+            for (const keys of o.go) await ops.releaseDeletions(keys, new Set());
+            await writeBatchRecord(ops.tx, projectRel, withHeld(o.rec, o.stay, mark));
           }
-          if (archiveText !== undefined) {
-            const lines = archiveText.split("\n").filter((l) => l.trim() && !keys.has(l.trim().split(/\s+/u).pop()!));
-            await tx.writeFile(name("archive.txt"), lines.map((l) => `${l}\n`).join(""), o);
-          }
+          await writeBatchRecord(ops.tx, projectRel, noted);
         },
-        { op: "import.undo.profile" },
+        { op: "import.undo.deleted-records" },
       );
+      rec = noted;
     }
   }
 
-  // 4b. Zotero Web (Z5, R206 4): a batch that recorded the library's version had it forgotten, so the next run is a
-  //     full one and brings back what this undo took away. Before the record says undone: an undo that stops in
-  //     between is done again, and forgetting twice changes nothing.
+  // 4. Zotero Web (Z5, R206 4): a batch that recorded the library's version had it forgotten, so the next run is a
+  //    full one and brings back what this undo took away. Before the record says undone: an undo that stops in
+  //    between is done again, and forgetting twice changes nothing.
   let libraryVersionReset = false;
   if (rec.source.kind === "zotero-web" && rec.recordedLibraryVersion !== undefined && /^(user|group):\d{1,12}$/u.test(rec.source.location)) {
     await clearZoteroWebVersion(repo, projectId, rec.source.location);

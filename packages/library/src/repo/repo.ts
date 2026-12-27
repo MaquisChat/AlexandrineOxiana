@@ -96,7 +96,7 @@ import { hasSettledCaptureEntries, hasUnlistedConflicts, heldFileToLook, heldWai
 import { readWatchOrigins, readWatchRegister, recordWatchedFiles, type WatchRegisterEntry } from "./watch-register.js";
 import { appendFindEntries, mendFindQueueTail, readFindQueue, readFindQueueDetailed } from "../find/queue-store.js";
 import type { FindEntry } from "../find/types.js";
-import { DELETED_RECORDS_WARNING, deletedRecordsWarning, readTombstones, tombstoneHash } from "./tombstones.js";
+import { DELETED_RECORDS_WARNING, deletedRecordsWarning, listMark, readTombstones, tombstoneHash } from "./tombstones.js";
 import { RepoCore, assertOpeningOutsideChange, damagedProjectFolders, loadProjects, logNotHere, noteDevices, noteOpening, pendingReason, runOpening, severalComputers, takeOverWriting, type ProjectState, type RepoOptions, type SourceWait } from "./state.js";
 import { loadPseudonyms, participantCodeOf, participantWholeNames } from "./pseudonyms.js";
 import { stampFor, type Stamp } from "../index/changes.js";
@@ -1557,6 +1557,13 @@ export async function deletedHere(repo: Repo, projectId: string): Promise<((zote
   const { secret } = r.t;
   const set = new Set(r.t.zotero);
   return (k) => set.has(tombstoneHash(secret, k));
+}
+
+/** Package-internal (FR-1185): the mark of the list of deletions as it is now; undefined when there is none or it cannot be read. */
+export async function deletionsMark(repo: Repo, projectId: string): Promise<string | undefined> {
+  const core = cores.get(repo)!;
+  const r = await readTombstones(core, core.state(projectId));
+  return r.status === "ok" ? listMark(r.t.secret) : undefined;
 }
 
 /** Package-internal (R74 I2): whether the record of sources deleted here is unreadable, or its warning stands. */

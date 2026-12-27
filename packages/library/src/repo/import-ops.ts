@@ -24,10 +24,10 @@ export interface ImportOps {
   writeSource(before: SourceFile | null, sf: SourceFile): Promise<void>;
   /** Deletes a source (a deletion record is kept for incrementally imported ones, R73; `undo`: none); returns the keys newly recorded. */
   deleteSource(id: string, opts?: { undo?: boolean; keepReview?: string; reviewEntries?: boolean }): Promise<{ sf: SourceFile; tombstoned: string[] }>;
-  /** Clears the deletion records of these Zotero item keys (R73); returns those that were recorded. */
-  clearDeletions(zoteroKeys: string[]): Promise<string[]>;
-  /** Records these Zotero item keys as deleted here (undo puts back what it cleared, R74 I3); returns those newly recorded. */
-  addDeletions(zoteroKeys: string[]): Promise<string[]>;
+  /** Clears the deletion records of these Zotero item keys (R73); returns those that were recorded, each with how many deletions had recorded it. */
+  clearDeletions(zoteroKeys: string[]): Promise<Array<[key: string, times: number]>>;
+  /** Records these Zotero item keys as deleted here (undo puts back what it cleared, R74 I3), as often as `times` says (absent: once); returns those newly recorded. */
+  addDeletions(zoteroKeys: string[], times?: ReadonlyMap<string, number>): Promise<string[]>;
   /** Undo (R77): takes back one deletion each for these keys, except those a surviving source carries. */
   releaseDeletions(zoteroKeys: string[], keep: ReadonlySet<string>): Promise<void>;
   /** resetDeletedRecords (R74 I2): sets an unreadable record aside and clears the warning. */
@@ -109,7 +109,7 @@ export function runImportChange<T>(
         },
         deleteSource: (id, o) => deleteSourceInTx(core, tx, id, o),
         clearDeletions: (keys) => clearDeletions(core, tx, keys),
-        addDeletions: (keys) => addDeletions(core, tx, keys),
+        addDeletions: (keys, times) => addDeletions(core, tx, keys, times),
         releaseDeletions: (keys, keep) => releaseDeletions(core, tx, keys, keep),
         resetDeletions: () => resetDeletions(core, tx),
         async copyOriginal(sf, input) {

@@ -3,6 +3,7 @@
  * (tests/fixtures/fake-tools, FAKE_PROFILE_FILE), changed between runs.
  */
 import { createHash } from "node:crypto";
+import { readdirSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -17,7 +18,7 @@ import { createLibrary, type Library } from "../library.js";
 import { PolicyDeniedError, type Repo } from "../repo/index.js";
 import { decryptBytes } from "../repo/io.js";
 import { setProjectTimeZone } from "../repo/repo.js";
-import { openTestRepo } from "../repo/testing.js";
+import { SimulatedCrash, openTestRepo, seams } from "../repo/testing.js";
 import { WorkerClient, WorkerToolError } from "../worker-client.js";
 import { AcknowledgementRequiredError, plainReason, toolMissingReason } from "./errors.js";
 import { createLinkCapture, type CaptureOutcome, type LinkCapture } from "./link-capture.js";
@@ -25,6 +26,7 @@ import type { RunHooks } from "./profile-capture.js";
 import type { ProfileEntry } from "./profile-snapshot.js";
 import { FAKE_TOOLS_DIR, startToolWorker, type ToolWorker } from "./testing.js";
 import { ownTempPlace, type OwnTempPlace } from "../working-copies-testing.js";
+import { undoBatch } from "../import/bulk/undo.js";
 
 const FAST = 2 ** 10;
 const GOV = `identifiability:
@@ -138,13 +140,15 @@ let worker: ToolWorker;
 let client: WorkerClient;
 let capture: LinkCapture;
 let waits: number[];
+/** Called each time the library reads its clock. */
+let onClock = () => {};
 let profileFile: string;
 const savedEnv = { PATH: process.env.PATH, FAKE_TOOL_MODE: process.env.FAKE_TOOL_MODE, FAKE_PROFILE_FILE: process.env.FAKE_PROFILE_FILE, FAKE_REFUSED_CAPTIONS: process.env.FAKE_REFUSED_CAPTIONS, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME };
 const closers: Array<() => Promise<void> | void> = [];
 
 function deps(): Deps {
   return {
-    clock: () => new Date(),
+    clock: () => (onClock(), new Date()),
     deviceId: "dev-A",
     hostname: "host-A",
     pid: process.pid,
@@ -940,6 +944,107 @@ describe("captureProfile", { timeout: 120_000 }, () => {
     expect(await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false, since: "2026-02-30" })).toMatchObject({ status: "failed", errorCode: "INVALID_OPTIONS" });
     expect(await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false, maxItems: 0 })).toMatchObject({ status: "failed", errorCode: "INVALID_OPTIONS" });
     expect(worker.submitted).toEqual([]);
+  });
+});
+
+describe("undoing a profile run that was stopped (FR-1190)", { timeout: 120_000 }, () => {
+  afterEach(() => {
+    onClock = () => {};
+    seams.crashAt = undefined;
+  });
+
+  /** Cuts the undo at the first change that begins once `left` sources stand, then opens the library again. */
+  async function cutAt(projectId: string, batchId: string, left: number): Promise<void> {
+    onClock = () => {
+      if (repo.listSourceIds(projectId).length === left && !readdirSync(join(lib.root, ".tmp")).some((f) => f.startsWith("txn-"))) seams.crashAt = "before-changes";
+    };
+    await expect(undoBatch(repo, projectId, batchId)).rejects.toBeInstanceOf(SimulatedCrash);
+    onClock = () => {};
+    seams.crashAt = undefined;
+    repo = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", tz: "UTC", index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
+    client = new WorkerClient({ repo, worker, index: { db: handle.db }, pollMs: 5 });
+    capture = createLinkCapture({ repo, worker: client, index: handle, sleep: async (ms) => void waits.push(ms) });
+    expect(repo.listSourceIds(projectId)).toHaveLength(left);
+  }
+  const small = () => ({ ...synthetic(), items: [item(4), item(3), item(2), item(1)] });
+  /** The posts the profile knows, by profile.json (both lists, which agree) and archive.txt. */
+  async function known(folder: string, encrypted = false): Promise<string[]> {
+    const dir = join(lib.root, folder, "profiles");
+    const [name] = await readdir(dir);
+    const end = encrypted ? ".enc" : "";
+    const rec = JSON.parse(await readMaybeEncrypted(join(dir, name!, `profile.json${end}`))) as { knownPostIds: string[]; knownPosts: Record<string, unknown> };
+    const archive = (await readMaybeEncrypted(join(dir, name!, `archive.txt${end}`))).split("\n").filter(Boolean).map((l) => l.split(" ")[1]!).sort();
+    expect(rec.knownPostIds.slice().sort()).toEqual(archive);
+    expect(Object.keys(rec.knownPosts).sort()).toEqual(archive);
+    return archive;
+  }
+
+  // Five sources: the profile's own and four posts. One of them deleted, all of them but one, all of them.
+  it.each([4, 1, 0])("stopped when %i sources were left, and repeated: the next run saves every post again", async (left) => {
+    await setProfile(small());
+    const p = await project();
+    const r = await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false });
+    expect(r.created).toBe(4);
+    await cutAt(p.id, r.batchId!, left);
+    await undoBatch(repo, p.id, r.batchId!);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+    expect(await known(p.folder)).toEqual([]);
+    expect(await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false })).toMatchObject({ created: 4, duplicates: 0 });
+  });
+
+  it("the same in an encrypted project", async () => {
+    await setProfile(small());
+    const p = await project(GOV, true);
+    const r = await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false });
+    await cutAt(p.id, r.batchId!, 1);
+    await undoBatch(repo, p.id, r.batchId!);
+    expect(await known(p.folder, true)).toEqual([]);
+  });
+
+  it.each([
+    ["open, torn", false, (whole: Buffer) => whole.subarray(0, 200)],
+    ["open, with something else in it", false, () => Buffer.from('{"knownPostIds":7}')],
+    ["encrypted, torn", true, (whole: Buffer) => whole.subarray(0, 60)],
+  ] as const)("a damaged profile record stays as it is and does not keep the run from being undone (%s)", async (_name, encrypted, damage) => {
+    await setProfile(small());
+    const p = await project(GOV, encrypted);
+    const r = await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false });
+    const dir = join(lib.root, p.folder, "profiles");
+    const end = encrypted ? ".enc" : "";
+    const f = join(dir, (await readdir(dir))[0]!, `profile.json${end}`);
+    const damaged = Buffer.from(damage(await readFile(f)));
+    await writeFile(f, damaged);
+    await undoBatch(repo, p.id, r.batchId!);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+    expect((await readFile(f)).equals(damaged)).toBe(true);
+    expect((await readMaybeEncrypted(join(dir, (await readdir(dir))[0]!, `archive.txt${end}`))).trim()).toBe("");
+  });
+
+  it("stopped and not repeated: a post that still stands is found again as already there, and none is lost", async () => {
+    await setProfile(small());
+    const p = await project();
+    const r = await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false });
+    await cutAt(p.id, r.batchId!, 2);
+    const standing = (await posts(p.id)).length;
+    const again = await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false });
+    expect(again).toMatchObject({ created: 4 - standing, duplicates: standing, failed: 0 });
+    expect(await posts(p.id)).toHaveLength(4);
+    expect(await known(p.folder)).toHaveLength(4);
+  });
+
+  it("a post whose source the person deleted stays known, and so does one that another run saved", async () => {
+    await setProfile({ ...small(), items: [item(2), item(1)] });
+    const p = await project();
+    await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false });
+    await setProfile(small());
+    const second = await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false });
+    expect(second.created).toBe(2);
+    await repo.deleteSource(p.id, (await byPost(p.id, ttId(4))).source.id);
+    await cutAt(p.id, second.batchId!, 3); // all of the second run's are gone
+    expect(await known(p.folder)).toEqual([ttId(1), ttId(2), ttId(4)]);
+    await undoBatch(repo, p.id, second.batchId!);
+    expect(await known(p.folder)).toEqual([ttId(1), ttId(2), ttId(4)]);
+    expect(await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false })).toMatchObject({ created: 1, duplicates: 0 });
   });
 });
 
