@@ -915,6 +915,9 @@ export class WorkerClient {
       // it runs again at the next unlock. FR-834: nor one whose input a destruction ended meanwhile.
       await endIfCut();
       checkCapture?.();
+      // Refused here, before any wait for a turn (FR-879): this needs no look at the input.
+      const inputKey = job.inputEncrypted ? dataKey : null;
+      if (job.inputEncrypted && !inputKey) throw new WorkerJobError("INPUT_NOT_DECRYPTABLE", "the input is encrypted but the project is not");
       if (ownProcess) {
         const callerStop = () => {
           if (job.signal?.aborted) throw isInterrupt(job.signal) ? (job.signal.reason as JobInterruptedError) : new WorkerJobError("CANCELLED", "the job was cancelled");
@@ -944,11 +947,10 @@ export class WorkerClient {
         if (this.closed) throw new WorkerUnavailableError(CLOSED);
       }
       let input = job.input;
-      if (job.inputEncrypted) {
-        if (!dataKey) throw new WorkerJobError("INPUT_NOT_DECRYPTABLE", "the input is encrypted but the project is not");
+      if (inputKey) {
         await privateDir(join(tmp, "in"));
         input = join(tmp, "in", basename(job.input).replace(/\.enc$/i, ""));
-        const getKey = (keyId: string) => (keyId === dataKey.keyId ? dataKey.key : undefined);
+        const getKey = (keyId: string) => (keyId === inputKey.keyId ? inputKey.key : undefined);
         // FR-825 (R852 4): the decryption ends at the lock (the copy's own stop, FR-780, lets go only of a source that
         // stopped answering; a large file read without pause would run on, holding the key): its stream is destroyed.
         await copyFileAtomic(job.input, input, {
@@ -1134,14 +1136,18 @@ export class WorkerClient {
       }
       throw err;
     } finally {
-      // FR-879: a turn taken and not handed to the job's process (the copy failed or was cut, a stop came after the
-      // grant) is given back here, once.
-      if (turn !== undefined && !turnHandedOver) turn();
       lockStop?.removeEventListener("abort", onLock);
       destroyStop.removeEventListener("abort", onDestroy);
       this.records.delete(id);
       this.dropKey(id);
       this.active.delete(id);
+      // FR-879: a turn taken and not handed to the job's process (the copy failed or was cut, a stop came after the
+      // grant) is given back here, once; and only after the work folder (the copy in it) is gone, so that the next
+      // job's copy does not begin beside it. (Removed as below; a folder left to a destruction is that destruction's.)
+      if (turn !== undefined && !turnHandedOver) {
+        if (!leftInPlace) await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
+        turn();
+      }
       // FR-825 (R852 1, 2): what took the place of a folder the lock removed stays, and its name held, while the worker
       // may still be writing (it did not say within the bound that the job ended): a tail, without the key, waits for it.
       if (leftInPlace) {
@@ -1392,7 +1398,13 @@ export class WorkerClient {
       if (onCancel) job.signal?.removeEventListener("abort", onCancel);
       // One transcription at a time, always: a process the bound left alive keeps the slot until its exit (exit tail).
       if (boundWon) ownRef.release = release;
-      else release();
+      else {
+        // FR-879: the process is gone (or was never started), so nothing reads the unencrypted copy of the input any
+        // more: it goes before the turn does, so that the next job's copy does not begin beside it. A folder a lock or a
+        // destruction cut is theirs (the lock has removed it already).
+        if (!cut.at) await fsp.rm(join(tmp, "in"), { recursive: true, force: true }).catch(() => {});
+        release();
+      }
     }
   }
 

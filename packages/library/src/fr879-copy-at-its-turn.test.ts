@@ -12,10 +12,11 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { basename, join } from "node:path";
+import { basename, join, relative, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project, SourceFile } from "@ao/core";
 import { PASS, OPEN_GOV, addSource, makeKit, makeProject, scratchFile, type Kit } from "./export/test-kit.js";
+import { beginDestruction, coverPlan, endDestruction, endJobsOn } from "./destroy-jobs.js";
 import { parseJobJournal } from "./job-journal.js";
 import { acquireSlot, jobProcessSeams, resetSlotsForTest, type JobProcess, type JobProcessExit, type JobProcessLauncher, type JobProcessRequest, type OneJobEvent } from "./job-process.js";
 import { ProjectLockedError } from "./repo/errors.js";
@@ -46,6 +47,20 @@ vi.mock("./fs/atomic.js", async (orig) => {
       return r;
     },
   };
+});
+
+/** `renameSync` fails with EPERM for a source path this matches (a work folder that cannot be moved aside). */
+const renameSeam = vi.hoisted(() => ({ fails: undefined as undefined | ((from: string) => boolean), refused: 0 }));
+vi.mock("node:fs", async (orig) => {
+  const real = await orig<typeof import("node:fs")>();
+  const renameSync = ((from: unknown, to: unknown) => {
+    if (renameSeam.fails?.(String(from))) {
+      renameSeam.refused++;
+      throw Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM" });
+    }
+    return real.renameSync(from as string, to as string);
+  }) as typeof real.renameSync;
+  return { ...real, default: { ...real, renameSync }, renameSync };
 });
 
 const IN_MARK = "FR879-input-audio-Hq2Lm6";
@@ -325,6 +340,8 @@ afterEach(async () => {
   copySeam.asked.length = 0;
   copySeam.before = undefined;
   copySeam.after = undefined;
+  renameSeam.fails = undefined;
+  renameSeam.refused = 0;
   jobProcessSeams.beforeSpawn = undefined;
   jobProcessSeams.afterSpawn = undefined;
   for (const c of cleanups.splice(0).reverse()) await c();
@@ -721,5 +738,167 @@ describe("FR-879: an encrypted recording gets its unencrypted copy only when its
     expect(err).not.toBe("late");
     expect(httpRequests).toContain("POST /jobs");
     expect(await slotFree()).toBe(false);
+  });
+
+  it("12. a destruction in the same moment as the grant, of a work folder that cannot be moved aside: no copy is asked for (the folder is the destruction's to overwrite), nothing started, the slot free", async () => {
+    const give = await holdSlot();
+    const { p, input } = await encrypted();
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    const t = track(c.submit(p.id, tjob(input, true)));
+    await until(() => t.settled || withTmp().length === 1);
+    await pause(50);
+    const [dir] = workPaths();
+    renameSeam.fails = (from) => from === dir;
+    const d = beginDestruction(kit.lib.root, p.id);
+    coverPlan(d, [{ sourceId: "s1", assetId: "a1", path: relative(kit.lib.root, input).split(sep).join("/") }]);
+    // One step: the turn is granted, then the destruction ends the job (its stop is aborted before the job goes on).
+    give();
+    const ending = endJobsOn(d, 2_000);
+    expect(renameSeam.refused).toBe(1); // cut already, and left in place
+    expect(await within(t.run, 5_000)).toBeInstanceOf(JobEndedByDestructionError);
+    await ending;
+    await endDestruction(d, false, 2_000);
+    expect(copySeam.asked).toEqual([]);
+    expect(launcher.procs).toHaveLength(0);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    await until(() => workPaths().length === 0, 5_000).catch(() => {});
+    expect(workPaths()).toEqual([]);
+  });
+
+  it("13. a job stopped after its copy was made: its copy is gone before the next waiting job is granted the turn", async () => {
+    const { p, input } = await encrypted();
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    const ac = new AbortController();
+    let copy: string | undefined;
+    let copyThereAtGrant: boolean | undefined;
+    let next: Promise<void> | undefined;
+    copySeam.after = async (_src, dest) => {
+      copy = dest;
+      expect(existsSync(dest)).toBe(true);
+      // The next in the queue (as a second transcription's wait), then the person's stop.
+      next = acquireSlot(new AbortController().signal).then((release) => {
+        copyThereAtGrant = existsSync(dest);
+        release();
+      });
+      ac.abort();
+    };
+    const err = await within(c.submit(p.id, tjob(input, true, { signal: ac.signal })).catch((e: unknown) => e), 5_000);
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("CANCELLED");
+    expect(await within(next!, 3_000)).not.toBe("late");
+    expect(copy).toBeDefined();
+    expect(copyThereAtGrant).toBe(false);
+    expect(launcher.procs).toHaveLength(0);
+    expect(workPaths()).toEqual([]);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+  });
+
+  it("14. an input marked encrypted in a project that is not: refused at once, as before, not only when its turn comes", async () => {
+    const give = await holdSlot();
+    const a = await encrypted("A");
+    const pl = await plain("C");
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    const err = await within(c.submit(pl.p.id, tjob(a.input, true)).catch((e: unknown) => e), 3_000);
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect({ code: (err as WorkerJobError).code, message: (err as WorkerJobError).message }).toEqual({ code: "INPUT_NOT_DECRYPTABLE", message: "the input is encrypted but the project is not" });
+    expect((await statuses(pl.p.id)).map((s) => s[0])).toEqual(["queued", "failed"]);
+    expect(copySeam.asked).toEqual([]);
+    expect(launcher.procs).toHaveLength(0);
+    expect(workPaths()).toEqual([]);
+    expect(await slotFree()).toBe(false); // still the test's: the refused job took no turn
+    give();
+    expect(await slotFree()).toBe(true);
+  });
+
+  it("15. the caller's stop in the same moment as the grant: cancelled, no copy asked for, nothing started, the slot free", async () => {
+    const give = await holdSlot();
+    const { p, input } = await encrypted();
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    const ac = new AbortController();
+    const t = track(c.submit(p.id, tjob(input, true, { signal: ac.signal })));
+    await until(() => t.settled || withTmp().length === 1);
+    await pause(50);
+    give(); // granted
+    ac.abort(); // and stopped, before the job goes on
+    const err = await within(t.run, 5_000);
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("CANCELLED");
+    expect(copySeam.asked).toEqual([]);
+    expect(launcher.procs).toHaveLength(0);
+    expect(await statuses(p.id)).toEqual([
+      ["queued", undefined, true],
+      ["cancelled", "CANCELLED", false],
+    ]);
+    expect(workPaths()).toEqual([]);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+  });
+
+  it("16. the caller's stop and a lock together while it waits: the caller's stop decides (cancelled), no copy asked for, the slot untouched", async () => {
+    const give = await holdSlot();
+    const { p, input } = await encrypted();
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    const ac = new AbortController();
+    const t = track(c.submit(p.id, tjob(input, true, { signal: ac.signal })));
+    await until(() => t.settled || withTmp().length === 1);
+    await pause(50);
+    ac.abort();
+    const locked = kit.repo.lockProject(p.id);
+    const err = await within(t.run, 5_000);
+    await locked;
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect((err as WorkerJobError).code).toBe("CANCELLED");
+    expect(copySeam.asked).toEqual([]);
+    expect(launcher.procs).toHaveLength(0);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(false);
+    give();
+    expect(await slotFree()).toBe(true);
+  });
+
+  it("17. a first transcription whose finish step takes a while: its copy is gone when its process has exited, before the second makes its copy and starts", async () => {
+    const a = await encrypted("A");
+    const b = await encrypted("B");
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    let letFinish!: () => void;
+    const held = new Promise<void>((r) => (letFinish = r));
+    cleanups.push(() => letFinish());
+    let finishing = false;
+    const ja = tjob(a.input, true, {
+      finish: async () => {
+        finishing = true;
+        await held;
+      },
+    });
+    const copiesAtCopy: string[][] = [];
+    copySeam.after = async () => {
+      copiesAtCopy.push((await plainFiles()).map((f) => basename(f)));
+    };
+    const first = track(c.submit(a.p.id, ja));
+    await until(() => launcher.procs.length === 1);
+    const second = track(c.submit(b.p.id, tjob(b.input, true)));
+    await until(() => second.settled || withTmp().length === 2);
+    launcher.procs[0]!.finish();
+    await until(() => launcher.procs.length === 2);
+    await until(() => finishing);
+    expect(first.settled).toBe(false); // the first is still in its finish step
+    expect(copiesAtCopy).toEqual([["A-interview.m4a"], ["B-interview.m4a"]]);
+    expect((await plainFiles()).map((f) => basename(f))).toEqual(["B-interview.m4a"]);
+    letFinish();
+    expect(await within(first.run, 5_000)).toMatchObject({ encrypted: true });
+    launcher.procs[1]!.finish();
+    expect(await within(second.run, 5_000)).toMatchObject({ encrypted: true });
+    expect(launcher.most()).toBe(1);
+    expect(workPaths()).toEqual([]);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
   });
 });
