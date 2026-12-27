@@ -1,5 +1,7 @@
 # PLAN — finishing Phase 1
 
+**R1180 (27 December 2026 UTC).** Fifteen more repairs are joined on `wip/r1166-join` (`be6d06d2a`); the full verification passed but for what this machine cannot run; GitHub's run is under way. Next: the Mac proof for FR-1071 in GitHub's Mac hours, then the late form if the proof calls for it; the engine and service for earlier comments (plans f4, f5); the rest of FR-1153; FR-1208 (3), FR-1209 (1). 72 headings of questions wait. [R1180](handoff/LEDGER.md#r1180--fifteen-more-repairs-are-joined-27-december-2026-utc)
+
 **R1179 (27 December 2026 UTC).** Nine more repairs are joined on `wip/r1166-join` (`d71073cbf`); the full verification passed but for what this machine cannot run; GitHub's run is under way with a longer time limit. Next: plans, each checked by a second reader, then the builds: FR-826 (3), FR-1134, FR-1188 (5), FR-1198, FR-1071, the approved parts not built. 71 questions wait. [R1179](handoff/LEDGER.md#r1179--nine-more-repairs-are-joined-27-december-2026-utc)
 
 **R1178 (27 December 2026 UTC).** Eight more repairs are joined on `wip/r1166-join` (`a50234675`); the full verification passed but for what this machine cannot run. Nine more are being built (list in the ruling). Next: their join, then the settings that a split leaves behind (FR-1134), task 5 of 38 (b), FR-1071. 71 questions wait. [R1178](handoff/LEDGER.md#r1178--eight-repairs-are-joined-and-two-failures-on-github-are-explained-27-december-2026-utc)
