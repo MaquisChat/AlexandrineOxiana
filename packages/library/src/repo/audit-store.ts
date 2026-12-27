@@ -117,7 +117,7 @@ export async function auditSegments(dir: string): Promise<string[]> {
 }
 
 export class AuditStore {
-  /** FR-989: the writing of a line was begun and failed: it can be in the file all the same, and `head` not be the log's end. */
+  /** FR-989: the writing of a line failed and it could not be taken back: it can be in the file, and `head` not be the log's end. */
   private unsure = false;
 
   constructor(
@@ -207,9 +207,9 @@ export class AuditStore {
   }
 
   /**
-   * FR-989: after an append that failed, reads the log's end again from the files; nothing otherwise. Before every use of
-   * `head` that a further entry depends on. A log that does not verify, or that no longer holds the entry `head` names,
-   * throws, here and at the next call: the end is never guessed.
+   * FR-989: after an append that failed and may have left its line, reads the log's end again from the files; nothing
+   * otherwise. Before every use of `head` that a further entry depends on. A log that does not verify, or that no longer
+   * holds the entry `head` names, throws, here and at the next call: the end is never guessed.
    */
   async settle(): Promise<void> {
     if (!this.unsure) return;
@@ -258,12 +258,9 @@ export class AuditStore {
       await appendDurable(path, line.slice(0, line.length >> 1), undefined, onPlan);
       throw new SimulatedCrash("simulated crash while writing an audit line");
     }
-    const planned = async (plan: AppendUndo) => {
-      await onPlan?.(plan);
-      this.unsure = true; // from here the line is written; a refusal before it leaves the file as it was
-    };
-    const u = await appendDurable(path, `${JSON.stringify(event)}\n`, undefined, planned, mayUndo);
-    this.unsure = false;
+    const u = await appendDurable(path, `${JSON.stringify(event)}\n`, undefined, onPlan, mayUndo, () => {
+      this.unsure = true;
+    });
     this.head = { seq: event.seq, hash: event.hash };
     return {
       event,

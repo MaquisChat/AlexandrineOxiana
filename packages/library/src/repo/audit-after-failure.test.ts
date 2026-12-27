@@ -17,13 +17,17 @@ import { projectDataKey } from "./repo.js";
 import type { ProjectState, RepoCore } from "./state.js";
 
 /** The failing disk: `of` is part of the path of the file whose next append fails; each fault is used up once. */
-const disk = vi.hoisted(() => ({ of: "", fd: -1, cutTo: undefined as number | undefined, fsync: 0, undo: 0 }));
+const disk = vi.hoisted(() => ({ of: "", fd: -1, cutTo: undefined as number | undefined, fsync: 0, undo: 0, open: 0 }));
 const eio = () => Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
 vi.mock("node:fs", async (importOriginal) => {
   const m = await importOriginal<typeof import("node:fs")>();
   return {
     ...m,
     openSync: ((...a: Parameters<typeof m.openSync>) => {
+      if (disk.open > 0 && a[1] === "a" && String(a[0]).includes(disk.of)) {
+        disk.open--;
+        throw eio();
+      }
       const fd = m.openSync(...a);
       if (disk.of && a[1] === "a" && String(a[0]).includes(disk.of)) disk.fd = fd;
       return fd;
@@ -62,7 +66,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     truncate: (async (...a: Parameters<typeof m.truncate>) => (kept(a[0]), m.truncate(...a))) as typeof m.truncate,
   };
 });
-const well = () => Object.assign(disk, { of: "", fd: -1, cutTo: undefined, fsync: 0, undo: 0 });
+const well = () => Object.assign(disk, { of: "", fd: -1, cutTo: undefined, fsync: 0, undo: 0, open: 0 });
 
 let kit: Kit;
 const core = () => (kit.repo as unknown as { core: RepoCore }).core;
@@ -154,6 +158,17 @@ describe("FR-989: an audit line that stayed although its append failed", () => {
     expect(notes(await verified(st.audit.dir))).toEqual(["found", "b"]);
   });
 
+  it("a line that may not be taken back (the lock is lost, or cannot be asked about) is followed too", async () => {
+    const s = core().libraryAudit!;
+    Object.assign(disk, { of: "0001.jsonl", fsync: 1 });
+    await expect(s.append(entry("a"), undefined, async () => false)).rejects.toThrow("EIO");
+    Object.assign(disk, { fsync: 1 });
+    await expect(s.append(entry("b"), undefined, async () => Promise.reject(new Error("not known")))).rejects.toThrow("not known");
+    well();
+    await inLibrary("c");
+    expect(notes(await verified(libraryLog()))).toEqual(["a", "b", "c"]);
+  });
+
   it("a line that could be taken back is not there, and the next entry has its number", async () => {
     await inLibrary("a");
     Object.assign(disk, { of: "0001.jsonl", fsync: 1 });
@@ -161,6 +176,39 @@ describe("FR-989: an audit line that stayed although its append failed", () => {
     well();
     expect((await inLibrary("c")).seq).toBe(2);
     expect(notes(await verified(libraryLog()))).toEqual(["a", "c"]);
+  });
+
+  it("the log's first line: taken back, or left as an empty file, the next entry is number 1", async () => {
+    Object.assign(disk, { of: "0001.jsonl", fsync: 1 });
+    await expect(inLibrary("a")).rejects.toThrow("EIO");
+    Object.assign(disk, { cutTo: 0, undo: 1 });
+    await expect(inLibrary("b")).rejects.toThrow("EIO");
+    expect([disk.fsync, disk.undo, disk.cutTo]).toEqual([0, 0, undefined]);
+    well();
+    expect(await readFile(join(libraryLog(), "0001.jsonl"), "utf8")).toBe("");
+    expect((await inLibrary("c")).seq).toBe(1);
+    expect(notes(await verified(libraryLog()))).toEqual(["c"]);
+  });
+
+  it("a log that was damaged before goes on as before once the failed line is taken back or was never begun", async () => {
+    const p = await makeProject(kit);
+    const st = core().state(p.id);
+    const library = join(libraryLog(), "0001.jsonl");
+    const project = join(st.audit.dir, "0001.jsonl");
+    for (const [file, append] of [[library, inLibrary], [project, (n: string) => inProject(st, n)]] as const) {
+      await append("a");
+      await append("b");
+      await writeFile(file, (await readFile(file, "utf8")).replace('"n":"a"', '"n":"z"'));
+      for (const fault of [{ fsync: 1 }, { cutTo: 40 }, { open: 1 }]) {
+        const before = await readFile(file, "utf8");
+        Object.assign(disk, { of: file, ...fault });
+        await expect(append("lost")).rejects.toThrow("EIO");
+        well();
+        expect(await readFile(file, "utf8")).toBe(before);
+      }
+      await append("c");
+      expect(notes(await AuditStore.read(join(file, "..")))).toEqual(["z", "b", "c"]);
+    }
   });
 });
 
@@ -205,12 +253,15 @@ describe("FR-989: what cannot be known is refused, never guessed", () => {
   });
 });
 
-it("FR-989: the log is read again once after a failed append, and not when nothing failed or nothing was begun", async () => {
+it("FR-989: the log is read again once after a failed append whose line may have stayed, and not when nothing failed, nothing was begun or the line was taken back", async () => {
   await inLibrary("a");
   const load = vi.spyOn(AuditStore, "load");
   await inLibrary("b");
   const s = core().libraryAudit!;
   await expect(s.append(entry("x"), async () => Promise.reject(new Error("stopped before the line")))).rejects.toThrow("stopped before the line");
+  Object.assign(disk, { of: "0001.jsonl", fsync: 1 });
+  await expect(inLibrary("y")).rejects.toThrow("EIO");
+  well();
   await inLibrary("c");
   expect(load).not.toHaveBeenCalled();
   await failsAndStays("0001.jsonl", () => inLibrary("d"));

@@ -161,9 +161,9 @@ export class TornFileError extends Error {
 }
 
 /**
- * FR-989: an audit entry could not be written, and the log read again afterwards does not verify, or no longer holds the
- * last entry this app knows of: where the next entry belongs cannot be told, and nothing is written until the library is
- * opened again (or the log is back).
+ * FR-989: an audit entry could not be written and may have stayed, and the log read again afterwards does not verify, or
+ * no longer holds the last entry this app knows of: where the next entry belongs cannot be told, and nothing is written
+ * until the library is opened again (or the log is back).
  */
 export class AuditLogUncertainError extends Error {
   override name = "AuditLogUncertainError";
