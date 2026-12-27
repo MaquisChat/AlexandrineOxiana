@@ -12,15 +12,16 @@ import { IndexHandle } from "../index/db.js";
 import { createIndexSink } from "../index/sink.js";
 import { HttpClient } from "../lookup/index.js";
 import { executeMove, finishMoveAt, moveSeams } from "../move.js";
+import type { Library } from "../library.js";
 import { relinkMissing, relinkSeams } from "../reconnect.js";
 import { reasonMac } from "./audit-reasons.js";
 import { KEPT_WARNINGS_FILE } from "./kept-warnings.js";
 import { appendLibraryAuditWithReason, readLibraryAudit } from "./library-audit.js";
-import { publishRecorded } from "./repo.js";
+import { publishRecorded, type Repo } from "./repo.js";
 import { restoreSeams } from "./restore.js";
 import type { RepoCore } from "./state.js";
 import { SimulatedCrash, openTestRepo, seams } from "./testing.js";
-import { FAST, OPEN_GOV, PASS, REFUSED, SOON, at, cleanUp, computer, deps, gate, holdAt, holder, lockFile, lockOfB, log, makeProject, note, openLib, openRepoOn, root, said, silent, sleep10, start, text, w, wait } from "./sleep-test-kit.js";
+import { FAST, OPEN_GOV, PASS, REFUSED, SOON, at, cleanUp, computer, deps, gate, holdAt, holder, lockFile, lockOfB, log, makeProject, note, openLib, openRepoOn, root, said, silent, sleep10, soon, start, text, w, wait } from "./sleep-test-kit.js";
 
 const env = { homeDir: "/nowhere", platform: "linux", mounts: [{ path: "/", removable: false, network: false }] } as never;
 const silentFor = (ms: number) => {
@@ -448,6 +449,94 @@ describe("a move of the library", () => {
     lockOfB();
     h.go();
     expect([await o, text("MOVED.json"), holder()]).toEqual(["old-copy-in-use", was, "dev-B"]);
+  });
+});
+
+describe("the old place's drive gives no answer from its mark on", () => {
+  /** From the moment the old place is marked, no call on its lock file is answered; the returned call ends that. */
+  function silentOnceMarked(): () => void {
+    let end = () => {};
+    w.after = (e) => {
+      if (e.name !== "rename" || e.path !== at("MOVED.json")) return;
+      w.after = undefined;
+      end = silent();
+    };
+    return () => end();
+  }
+  const move = (lib: Library, dest: string, repo?: Repo) =>
+    executeMove(lib, dest, { env, deps: deps("A", SOON), ...(repo ? { sourceRepo: repo } : {}) } as never).then((r) => r.verified, (e: Error & { code?: string }) => e.code ?? e.name);
+  /** The three ways a move answers; each gives the old place's lock back by itself. */
+  const WAYS: Array<[string, (dest: string) => Promise<() => Promise<unknown>>]> = [
+    ["a move from the open library", async (dest) => {
+      const A = await computer("A", SOON);
+      return () => move(A.lib, dest, A.repo);
+    }],
+    ["a stopped move finished at its new place", async (dest) => {
+      await stopped(dest);
+      return () => finishMoveAt(dest, deps("A", SOON)).then((r) => r?.verified);
+    }],
+    ["a stopped move asked for again from the old place", async (dest) => {
+      await stopped(dest);
+      const lib = await openLib("A", SOON);
+      return () => move(lib, dest);
+    }],
+  ];
+  async function stopped(dest: string) {
+    const A = await computer("A", SOON);
+    moveSeams.fail = { at: "journal", after: "mark-old" };
+    expect(await move(A.lib, dest, A.repo)).not.toBe(true);
+    await A.lib.close();
+    expect([existsSync(at("MOVED.json")), holder()]).toEqual([true, "none"]);
+  }
+  /** `way` asked with that silence: it has answered, and the lock file is there still. */
+  async function answered(way: (dest: string) => Promise<() => Promise<unknown>>): Promise<() => void> {
+    await start();
+    const go = await way(join(w.kit.tmp, "Moved"));
+    const end = silentOnceMarked();
+    expect(await soon(go(), 4_000)).toBe(true);
+    expect([existsSync(at("MOVED.json")), holder()]).toEqual([true, "dev-A"]);
+    return end;
+  }
+  it.each(WAYS)("%s: it answers, and the lock goes once the drive answers", async (_name, way) => {
+    const end = await answered(way);
+    end();
+    await vi.waitFor(() => expect(holder()).toBe("none"));
+  });
+  it.each(WAYS)("%s: another computer's lock laid there meanwhile stands", async (_name, way) => {
+    const end = await answered(way);
+    lockOfB();
+    end();
+    await wait(100);
+    expect(holder()).toBe("dev-B");
+  });
+  it.each(WAYS)("%s: the lock cannot be removed when the drive answers: nothing is thrown late", async (_name, way) => {
+    const late: unknown[] = [];
+    const told = (e: unknown) => void late.push(e);
+    process.on("unhandledRejection", told);
+    try {
+      const end = await answered(way);
+      const failed = gate();
+      end();
+      w.before = (e) => {
+        if (e.name !== "unlink" || e.path !== lockFile()) return undefined;
+        failed.go();
+        throw Object.assign(new Error("i/o error"), { code: "EIO" });
+      };
+      expect(await soon(failed.at.then(() => "failed"))).toBe("failed");
+      await wait(50);
+      expect([late, holder()]).toEqual([[], "dev-A"]);
+    } finally {
+      process.off("unhandledRejection", told);
+    }
+  });
+  it("an ordinary close waits for the drive as ever", async () => {
+    await start();
+    const lib = await openLib("A", SOON);
+    const end = silent();
+    const closing = lib.close().then(() => "closed");
+    expect(await Promise.race([closing, wait(600).then(() => "waits")])).toBe("waits");
+    end();
+    expect([await closing, holder()]).toEqual(["closed", "none"]);
   });
 });
 

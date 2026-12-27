@@ -15,6 +15,7 @@ import {
   readLock,
   releaseLock,
   startHeartbeat,
+  withinLockAnswer,
   type LockInfo,
 } from "./lock.js";
 import { logAsMoved, logsMovedFrom, movedToFor, staleMoveCopyAt, unfinishedSplitFrom, unmarkedMoveCopyAt, type MovedTo } from "./old-copies.js";
@@ -103,9 +104,11 @@ export interface Library {
    * Refuses every further write, waits for the change in its store turn (and a backup in flight) and for a repository
    * that is being opened on the handle (FR-1131), then releases the lock (R247 c, d; R546 1). `beforeRelease` runs after
    * that wait and before the release (R551 M7: the index, which the change still updated, is closed there — its file is in
-   * the library). A second call returns the first's promise.
+   * the library). A second call returns the first's promise. `limitRelease` (FR-1188, a move's old place once it is marked):
+   * a drive that gives no answer as the lock is given back is waited for only as long as a check of the lock waits
+   * (`Deps.lockAnswerMs`); the giving back then goes on by itself. Every other close ends only when the lock is given back.
    */
-  close(opts?: { beforeRelease?: () => void | Promise<void> }): Promise<void>;
+  close(opts?: { beforeRelease?: () => void | Promise<void>; limitRelease?: boolean }): Promise<void>;
 }
 
 export class NotALibraryError extends Error {
@@ -612,7 +615,7 @@ interface HandleControl {
    * (FR-1131), without a time limit (R247 d).
    */
   drains: Array<CloseDrain>;
-  /** FR-749 (R551 M1): the first `close()`'s promise; every later call returns it (never before the lock is released). */
+  /** FR-749 (R551 M1): the first `close()`'s promise; every later call returns it (never before the lock is released, but for `limitRelease`). */
   closing?: Promise<void>;
   /** The mode and reason before the library went offline. */
   beforeOffline?: { mode: Library["mode"]; reason?: Library["readOnlyReason"] };
@@ -665,7 +668,8 @@ function makeHandle(
         } catch {
           // the caller's own step; the lock is released all the same
         }
-        await release?.();
+        const released = release?.();
+        await (released && opts?.limitRelease ? withinLockAnswer(released, deps) : released);
       })();
       return ctl.closing;
     },
