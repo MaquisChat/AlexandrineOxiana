@@ -603,6 +603,26 @@ describe("download runs", { timeout: 120_000 }, () => {
       onDownloadOf(ttId(3), () => writeFile(join(lib.root, q.folder, "governance.yaml"), GOV));
       expect(await both.start(q.id, newRunId(), TT_PROFILE, OPTS, control().ctl)).toMatchObject({ state: "paused-disk", done: 1, failed: 0 });
     });
+
+    it("the question where the tool works gets no answer: that disk is left out, and the run goes on", async () => {
+      const env = { homeDir: "/home/person", platform: "linux", mountsKnown: true, mounts: [{ path: "/", removable: true, network: false }] } as LocationEnv;
+      let refused = 0;
+      // Only the run's own question, which follows its look at the library's disk: the download asks the same one.
+      Object.defineProperty(workingCopySeams, "locationEnv", {
+        configurable: true,
+        get: () => {
+          if (asked.length === refused) return env;
+          refused++;
+          throw new Error("no answer");
+        },
+      });
+      onTestFinished(() => void Object.defineProperty(workingCopySeams, "locationEnv", { configurable: true, enumerable: true, writable: true, value: undefined }));
+      work = 1;
+      const p = await project(`${GOV}residency:\n  allowed: [removable]\n`);
+      expect(await both.start(p.id, newRunId(), TT_PROFILE, OPTS, control().ctl)).toMatchObject({ state: "finished", done: 3, failed: 0 });
+      expect(refused).toBe(3);
+      expect(asked).toEqual([lib.root, lib.root, lib.root]);
+    });
   });
 
   const runLinesOf = async (folder: string) =>
