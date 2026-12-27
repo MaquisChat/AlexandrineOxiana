@@ -2227,6 +2227,14 @@ describe("FR-755 (R583): split moves, the check before finishing, and what canno
     await refusedAsChanged(f);
   });
 
+  it("FR-1188 (6): an earlier move's mark that still fits the project does not hide work laid there", async () => {
+    const f = await halfMarked(await splitFixture());
+    await writeFile(join(f.lib.root, f.b.folder, "by-hand.txt"), "mine");
+    const projectSha256 = createHash("sha256").update(await readFile(join(f.lib.root, f.b.folder, "project.json"))).digest("hex");
+    await earlierMark(f, f.b.folder, { projectSha256 });
+    await refusedAsChanged(f);
+  });
+
   it("FR-1188 (6): a move of the whole library that an older version marked, by a clock set back since, still ends (green before too)", async () => {
     const f = await fixture();
     const dest = join(tmp, "Dest");
@@ -2438,6 +2446,19 @@ describe("FR-755 (R583): split moves, the check before finishing, and what canno
       }
     });
   }
+
+  it("FR-1188 (8): the library still open for writing here, a project taken by a second split that stopped too: a source saved in it since is not left behind", async () => {
+    const f = await halfMarked(await splitFixture(), false);
+    now = new Date(now.getTime() + 60_000);
+    moveSeams.fail = { at: "split-mark", afterFolders: 1 };
+    await expect(executeMove(f.lib, join(tmp, "Dest2"), { deps: mkDeps(), env, excludeProjectIds: [f.c.id] })).rejects.toMatchObject({ code: "ENOSPC" });
+    expect([f.lib.mode, isClosed(f.lib), await marked(f.lib.root, f.b.folder)]).toEqual(["read-write", false, true]);
+    await f.repo.createSource(f.b.id, draft("Late"), [{ path: pdf, role: "original", handling: "copy" }], { provenance: provenance() });
+    const was = [await hashes(f.lib.root), await hashes(f.dest)];
+    await expect(moveSplit(f)).rejects.toBeInstanceOf(MoveVerificationError);
+    expect([await hashes(f.lib.root), await hashes(f.dest)]).toEqual(was);
+    await f.lib.close();
+  });
 
   it("FR-1188 (8): the same with nothing changed since: the move asked again ends", async () => {
     const f = await halfMarked(await splitFixture(), false);
