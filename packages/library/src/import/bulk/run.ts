@@ -3608,7 +3608,9 @@ async function spaceOfScan(repo: Repo, projectId: string, adapter: ImportSourceA
  *
  * FR-826 (decision 38 b): for an encrypted project that work folder (`batch-dry-<id>`) lies in this app's private folder
  * on this computer, outside the library, as a run's does (`chooseWorkPlace`); otherwise in `<library>/.tmp`, as before.
- * No path in a private folder leaves with an error (`leaveOutPlaces`).
+ * No path in a private folder leaves with an error (`leaveOutPlaces`). A work folder that is not there any more (the
+ * system cleared the temporary place) is no error of the scan: the source says of it what it said before the folder
+ * moved (an archive that could not be read, an entry passed over; `goneInTrialScan`).
  */
 export async function dryRun(
   deps: BulkImportDeps,
@@ -3693,7 +3695,8 @@ async function dryRunOf(
         // FR-826: no private folder could be made: the scan stops here, where it first needs one; never in the library.
         if (dir === null) throw place.error;
         if (made) {
-          // FR-826: the system may have cleared the temporary place: the scan's condition, never an item's.
+          // FR-826: the system may have cleared the temporary place. The sources tell a trial scan's missing folder in
+          // the words they had before (`goneInTrialScan`): this error does not leave the scan.
           if (madeId !== null && !(await workFolderStill(dir, madeId))) throw cutAtLock || lockStop.aborted ? lockStop.reason : new WorkFolderGoneError();
         } else {
           activeTemp.add(name);

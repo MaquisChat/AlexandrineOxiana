@@ -29,6 +29,7 @@ import type { ImportSourceAdapter, ScanContext, ScanItem } from "./bulk/scan.js"
 import { folderListing, scanRead } from "./bulk/scan-read.js";
 import { SourceFolderNotAnsweringError } from "../fs/source-stop.js";
 import { isDiskFull } from "./bulk/space.js";
+import { goneInTrialScan } from "../tmp-registry.js";
 import { CopyNoSpace, CopyTooLarge, CopyUnstable, CopyUnusual, UNUSUAL_STATE_REASON, cappedRows, columnsOf, copyDatabases, openCopy, plainTables, t64 } from "./sqlite-copy.js";
 import { arxivOf, exportIdentity, isbnsOf, recordItem, skippedNote, tagList, text, doiOf, issnOf, type RecordFields } from "./refman.js";
 
@@ -292,9 +293,10 @@ async function* scanCalibre(libraryDir: string, signal: AbortSignal, ctx: ScanCo
     // resumable (copyDatabases has removed its folder). Never "missing or damaged".
     if (isDiskFull(err)) throw err;
     // FR-826: the work folder's own error leaves as it is; and the engine is asked for the folder again, so that one
-    // cleared during the copy is told as that (WorkFolderGoneError). Never "missing or damaged".
-    if (noWork) throw (noWork as { err: unknown }).err;
-    if (hadWork) await ctx.workDir();
+    // cleared during the copy is told as that (WorkFolderGoneError). Never "missing or damaged". Only a trial scan whose
+    // folder is gone answers as it did before, with the line below.
+    if (noWork && !goneInTrialScan(ctx, (noWork as { err: unknown }).err)) throw (noWork as { err: unknown }).err;
+    if (hadWork && !ctx.dryRun) await ctx.workDir();
     yield err instanceof CalibreUnreadable ? { ...fail(), unreadable: err.reason } : fail();
     return;
   }

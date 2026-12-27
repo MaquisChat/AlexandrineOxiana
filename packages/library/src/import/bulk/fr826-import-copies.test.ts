@@ -8,7 +8,7 @@
  * unpacking's room check), never for a time. The marked bytes are a PDF comment, or a row of the source's database that
  * no import brings in, so nothing of them is ever in a stored file.
  */
-import { existsSync, lstatSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -35,10 +35,11 @@ import { useMemorySecrets } from "../../secrets-testing.js";
 import { activeTemp, heldTemp } from "../../tmp-registry.js";
 import { privateFolder, workingCopySeams } from "../../working-copies.js";
 import { ownTempPlace, readable, type OwnTempPlace } from "../../working-copies-testing.js";
+import { dropStoredCopies } from "../../stored-copies.js";
 import { calibreAdapter } from "../calibre.js";
 import { bibtexAdapter } from "../refman.js";
 import { zoteroLocalAdapter } from "../zotero-local.js";
-import { startZoteroWebImport } from "../zotero-web.js";
+import { startZoteroWebImport, zoteroWebAdapter } from "../zotero-web.js";
 import { readBatchAt, readJournal } from "./batch.js";
 import { createBulkImport, folderAdapter, zipAdapter, type BatchHandle, type BulkImport, type ImportSourceAdapter, type ScanItem } from "./index.js";
 import { bulkSpaceSeams, zoteroCopyBytes } from "./space.js";
@@ -52,6 +53,11 @@ const seams = vi.hoisted(() => ({
   beforeRm: undefined as undefined | ((path: string) => Promise<void>),
   /** Awaited before the app's private folder is asked for. */
   beforePrivate: undefined as undefined | (() => Promise<void>),
+  /** Awaited before, and after, each folder is made (`fs/promises` mkdir), with its path. */
+  beforeMkdir: undefined as undefined | ((path: string) => Promise<void>),
+  afterMkdir: undefined as undefined | ((path: string) => Promise<void>),
+  /** Awaited after an archive was unpacked, with the folder it was unpacked into. */
+  afterUnpack: undefined as undefined | ((dest: string) => Promise<void>),
   /** A destruction counts as in progress in every project. */
   destroying: false,
   /** The files overwritten (`shredPath`). */
@@ -72,7 +78,24 @@ vi.mock("node:fs/promises", async (orig) => {
     await seams.beforeRm?.(String(path));
     return (real.rm as (...a: unknown[]) => Promise<void>)(path, ...rest);
   }) as typeof real.rm;
-  return { ...real, default: { ...real, rm }, rm };
+  const mkdir = (async (path: unknown, ...rest: unknown[]) => {
+    await seams.beforeMkdir?.(String(path));
+    const made = await (real.mkdir as (...a: unknown[]) => Promise<string | undefined>)(path, ...rest);
+    await seams.afterMkdir?.(String(path));
+    return made;
+  }) as typeof real.mkdir;
+  return { ...real, default: { ...real, rm, mkdir }, rm, mkdir };
+});
+vi.mock("../../extract/zip.js", async (orig) => {
+  const real = await orig<typeof import("../../extract/zip.js")>();
+  return {
+    ...real,
+    extractArchive: (async (...a: Parameters<typeof real.extractArchive>) => {
+      const entries = await real.extractArchive(...a);
+      await seams.afterUnpack?.(a[1]);
+      return entries;
+    }) as typeof real.extractArchive,
+  };
 });
 vi.mock("../../working-copies.js", async (orig) => {
   const real = await orig<typeof import("../../working-copies.js")>();
@@ -115,6 +138,10 @@ const WEB_MARK = "FR826-zotero-download-Ns2Xb7";
 const HELD_MARK = "FR826-another-jobs-copy-Rf5Gy2";
 const MARKS = [M1, M2, DB_MARK, WEB_MARK, HELD_MARK];
 const NOT_FOUND_NOTE = "The import stopped because a file was not found; resume the batch to continue.";
+const ARCHIVE_LINE = "The archive could not be read, so it was not imported.";
+const ZOTERO_LINE = "The Zotero library could not be read (its zotero.sqlite is missing or damaged), so nothing was imported from it.";
+const CALIBRE_LINE = "The Calibre library could not be read (its metadata.db is missing or damaged), so nothing was imported from it.";
+const ZOTERO_WEB_LINE = "Zotero's online service could not be reached or answered with an error, so nothing was imported. Try again later.";
 const NO_FOLDER_NOTE = "The import stopped because of an unexpected error (NoPrivateFolderError); resume the batch to continue.";
 
 let tmp: string;
@@ -154,6 +181,9 @@ afterEach(async () => {
   seams.beforeStore = undefined;
   seams.beforeRm = undefined;
   seams.beforePrivate = undefined;
+  seams.beforeMkdir = undefined;
+  seams.afterMkdir = undefined;
+  seams.afterUnpack = undefined;
   seams.destroying = false;
   for (const k of Object.keys(bulkSpaceSeams) as Array<keyof typeof bulkSpaceSeams>) delete bulkSpaceSeams[k];
   workingCopySeams.locationEnv = undefined;
@@ -560,6 +590,26 @@ describe("FR-826 (3): no private folder can be made (the temporary place lies in
     expect(await notesOf(p.id, h.batchId)).not.toContain(NO_FOLDER_NOTE);
   });
 
+  for (const [what, adapter] of [
+    ["Zotero on this computer", async () => zoteroLocalAdapter(await zoteroFolder())],
+    ["Calibre", async () => calibreAdapter(await calibreFolder())],
+  ] as Array<[string, () => Promise<ImportSourceAdapter>]>) {
+    it(`4c. ${what}: the import stops with the same note; nothing is failed as "missing or damaged", and no copy of the database is in the library`, async () => {
+      const p = await encrypted();
+      const a = await adapter();
+      insideLibrary();
+      const seen = watch();
+      const h = await bulk.startBatch(p.id, a);
+      const r = await h.done;
+      expect([r.state, r.counts.failed, r.counts.items]).toEqual(["failed", 0, 0]);
+      expect(await notesOf(p.id, h.batchId)).toEqual([NO_FOLDER_NOTE]);
+      const report = await bulk.batchReport(p.id, h.batchId);
+      expect(JSON.stringify([report, await readJournal(repo, p.id, await dirOf(p.id, h.batchId))])).not.toMatch(/missing or damaged/u);
+      expect([[...seen.library], await inLibrary(), libraryBatches()]).toEqual([[], [], []]);
+      expect(repo.listSourceIds(p.id)).toEqual([]);
+    });
+  }
+
   it("4b. the trial scan of a ZIP fails in the same state, writes nothing readable in the library, and its error names no place", async () => {
     const p = await encrypted();
     const zip = await twoEntryZip();
@@ -612,6 +662,22 @@ describe("FR-826 (3): in the private place a stored entry's copy goes at once", 
       expect(await inLibrary()).toEqual([]);
     });
   }
+});
+
+describe("FR-826 (3): only a work folder directly in the private folder is served", () => {
+  it("6b. a stored file in a folder two levels below the private folder is left alone; one level below, it is removed", async () => {
+    const p = await encrypted();
+    const priv = await privateFolder(lib.root);
+    const direct = join(priv, "batch-synthetic");
+    const deeper = join(priv, "another-job", "batch-synthetic");
+    mkdirSync(deeper, { recursive: true });
+    mkdirSync(direct);
+    writeFileSync(join(deeper, "a.pdf"), HELD_MARK);
+    writeFileSync(join(direct, "a.pdf"), HELD_MARK);
+    await dropStoredCopies({ root: lib.root, projectId: p.id, work: deeper, paths: [join(deeper, "a.pdf")] });
+    await dropStoredCopies({ root: lib.root, projectId: p.id, work: direct, paths: [join(direct, "a.pdf")] });
+    expect([existsSync(join(deeper, "a.pdf")), existsSync(join(direct, "a.pdf"))]).toEqual([true, false]);
+  });
 });
 
 // ---------- 7 ----------
@@ -799,9 +865,94 @@ describe("FR-826 (3): the system clears the temporary place under an import: the
     expect(repo.listSourceIds(p.id)).toEqual([]);
   });
 
-  it("8e. the trial scan: the private folder gone during an unpacking is no unreadable archive; the scan fails as for a file that was not found", async () => {
+  it("8g. a Zotero Web download that cannot be written because its own folder is gone: the run stops; the item is neither failed nor stored without its file", async () => {
+    const p = await encrypted();
+    const { options } = await zoteroWeb(1);
+    // The folder of the attached file was just made; the download into it follows.
+    let cleared = false;
+    seams.afterMkdir = async (path) => {
+      if (!cleared && /[\\/]zotero-web[\\/][A-Z0-9]+$/u.test(path)) {
+        cleared = true;
+        await clearTemporaryPlace();
+      }
+    };
+    const h = await startZoteroWebImport(importDeps(), p.id, options);
+    const r = await h.done;
+    expect(cleared).toBe(true);
+    expect([r.state, r.counts.failed, r.counts.created + r.counts.needsReview]).toEqual(["failed", 0, 0]);
+    expect(await notesOf(p.id, h.batchId)).toEqual([NOT_FOUND_NOTE]);
+    expect(await assetCounts(p.id)).toEqual([]);
+
+    seams.afterMkdir = undefined;
+    const again = await (await startZoteroWebImport(importDeps(), p.id, options)).done;
+    expect([again.state, again.counts.failed]).toEqual(["finished", 0]);
+    expect(await assetCounts(p.id)).toEqual([1]);
+  });
+
+  it("8h. the private folder is no longer closed to others between the choice of the place and its first use: the run stops and unpacks nothing there; resumed, every entry is in once", async () => {
     const p = await encrypted();
     const zip = await twoEntryZip();
+    let old: string | undefined;
+    seams.beforePrivate = async () => {
+      // Asked a second time (the first answer chose the place): the folder chosen is not safe any more.
+      if (old === undefined && existsSync(temp.copies())) {
+        old = temp.copies();
+        chmodSync(old, 0o755);
+      }
+    };
+    const seen = watch();
+    const h = await bulk.startBatch(p.id, zipAdapter(zip));
+    const r = await h.done;
+    expect(old).toBeDefined();
+    expect([r.state, r.counts.failed, r.counts.items]).toEqual(["failed", 0, 0]);
+    expect(await notesOf(p.id, h.batchId)).toEqual([NOT_FOUND_NOTE]);
+    expect(readdirSync(old!)).toEqual([]);
+    expect([[...seen.private], [...seen.library]]).toEqual([[], []]);
+    expect(batchNames(activeTemp)).toEqual([]);
+
+    seams.beforePrivate = undefined;
+    const again = await (await bulk.resumeBatch(p.id, h.batchId, zipAdapter(zip))).done;
+    expect([again.state, again.counts.failed]).toEqual(["finished", 0]);
+    expect(await assetCounts(p.id)).toEqual([1, 1]);
+  });
+
+  it("8i. the private folder removed in the moment the work folder is made: the run stops, and no folder above the work folder is made again", async () => {
+    const p = await encrypted();
+    const zip = await twoEntryZip();
+    let old: string | undefined;
+    seams.beforeMkdir = async (path) => {
+      if (old === undefined && basename(path).startsWith("batch-") && path.startsWith(temp.dir)) {
+        old = temp.copies();
+        await clearTemporaryPlace();
+      }
+    };
+    const h = await bulk.startBatch(p.id, zipAdapter(zip));
+    const r = await h.done;
+    expect(old).toBeDefined();
+    expect([r.state, r.counts.failed, r.counts.items]).toEqual(["failed", 0, 0]);
+    expect(await notesOf(p.id, h.batchId)).toEqual([NOT_FOUND_NOTE]);
+    expect(existsSync(old!)).toBe(false);
+    expect(await inPrivate()).toEqual([]);
+  });
+});
+
+// ---------- 8, the trial scan ----------
+
+describe("FR-826 (3): a trial scan whose work folder is gone answers as a trial scan did before: a summary in the words it had, never a new error", () => {
+  let restoreNet: () => void;
+  beforeAll(() => {
+    restoreNet = guardNetwork();
+  });
+  afterAll(() => {
+    restoreNet();
+  });
+  const clearTemporaryPlace = () => rm(temp.copies(), { recursive: true, force: true });
+  const reasons = (s: { unreadable: Array<{ reason: string }> }) => s.unreadable.map((u) => u.reason);
+
+  it("8e. the private folder gone during an unpacking, and still gone at the next archive: each archive has the line it had, and the scan answers", async () => {
+    const p = await encrypted();
+    await twoEntryZip();
+    await writeFile(join(tmp, "src", "y.zip"), buildZip([{ name: "c.pdf", data: await marked("Third notes", M1) }]));
     const unpacking = gate();
     const letGo = gate();
     let held = false;
@@ -813,14 +964,59 @@ describe("FR-826 (3): the system clears the temporary place under an import: the
       }
       return Number.MAX_SAFE_INTEGER;
     };
-    const dry = bulk.dryRun(p.id, zipAdapter(zip));
+    const dry = bulk.dryRun(p.id, folderAdapter(join(tmp, "src")));
     dry.catch(() => {});
     await unpacking.opened;
     await clearTemporaryPlace();
     letGo.open();
-    await expect(dry).rejects.toMatchObject({ name: "WorkFolderGoneError", code: "ENOENT", message: "ENOENT: no such file or directory" });
+    const summary = await dry;
+    expect(held).toBe(true);
+    expect([summary.items, reasons(summary)]).toEqual([2, [ARCHIVE_LINE, ARCHIVE_LINE]]);
     expect(batchNames(activeTemp)).toEqual([]);
+    expect([await inLibrary(), await inPrivate(), privateBatches()]).toEqual([[], [], []]);
   });
+
+  for (const kind of ["encrypted", "not encrypted"] as const) {
+    it(`8j. a project that is ${kind}: an unpacked entry that is gone before it is read is passed over, as before`, async () => {
+      const p = kind === "encrypted" ? await encrypted() : await open();
+      const zip = await twoEntryZip();
+      let removed = false;
+      seams.afterUnpack = async (dest) => {
+        removed = true;
+        await rm(join(dest, "b.pdf"), { force: true });
+      };
+      const summary = await bulk.dryRun(p.id, zipAdapter(zip));
+      expect(removed).toBe(true);
+      expect([summary.items, summary.unreadable]).toEqual([1, []]);
+      expect(batchNames(activeTemp)).toEqual([]);
+    });
+  }
+
+  const sources: Array<[string, () => Promise<ImportSourceAdapter>, string]> = [
+    ["a ZIP", async () => zipAdapter(await twoEntryZip()), ARCHIVE_LINE],
+    ["Zotero on this computer", async () => zoteroLocalAdapter(await zoteroFolder()), ZOTERO_LINE],
+    ["Calibre", async () => calibreAdapter(await calibreFolder()), CALIBRE_LINE],
+    ["Zotero Web", async () => zoteroWebAdapter((await zoteroWeb(1)).options), ZOTERO_WEB_LINE],
+  ];
+  for (const [what, adapter, line] of sources) {
+    it(`8k. ${what}: the private folder cleared between the choice of the place and its first use: the source's own line, and the scan answers`, async () => {
+      const p = await encrypted();
+      const a = await adapter();
+      let cleared = false;
+      seams.beforePrivate = async () => {
+        // Asked a second time (the first answer chose the place).
+        if (!cleared && existsSync(temp.copies())) {
+          cleared = true;
+          await clearTemporaryPlace();
+        }
+      };
+      const summary = await bulk.dryRun(p.id, a);
+      expect(cleared).toBe(true);
+      expect(reasons(summary)).toEqual([line]);
+      expect(batchNames(activeTemp)).toEqual([]);
+      expect([await inLibrary(), await inPrivate(), privateBatches()]).toEqual([[], [], []]);
+    });
+  }
 });
 
 // ---------- 9 ----------

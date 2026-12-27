@@ -97,7 +97,7 @@ import { extractArchive } from "../extract/zip.js";
 import { USER_AGENT, retryAfterMs } from "../lookup/http.js";
 import { statfsFree } from "./sqlite-copy.js";
 import { NoRoomError, isDiskFull } from "./bulk/space.js";
-import { WorkFolderGoneError } from "../tmp-registry.js";
+import { WorkFolderGoneError, goneInTrialScan } from "../tmp-registry.js";
 import { recordZoteroWebLibraryVersion, type Repo } from "../repo/repo.js";
 import { SecretStoreUnavailableError, getSecret, type SecretName } from "../secrets.js";
 import type { ImportSourceAdapter, ScanAnnotation, ScanContext, ScanFile, ScanItem } from "./bulk/scan.js";
@@ -1258,7 +1258,16 @@ async function* scanWeb(
   let pendingDownloads = 0;
   let filesOff = 0;
   let groupLinked = 0;
-  const work = join(await ctx.workDir(), "zotero-web");
+  let base: string;
+  try {
+    base = await ctx.workDir();
+  } catch (err) {
+    // FR-826: a trial scan whose work folder is gone answers as for any failure before its first item; a run stops.
+    if (!goneInTrialScan(ctx, err)) throw err;
+    yield failOn(err);
+    return;
+  }
+  const work = join(base, "zotero-web");
   await makeInside(dirname(work), work, 0o700);
   // Gone from Zotero: only items known here (an item never imported is neither content nor gone), and
   // only after every page was read (a failure has returned above). Decided here, before the items, from what the
@@ -1483,7 +1492,7 @@ async function* scanWeb(
     if (isDiskFull(err)) throw err;
     // FR-826: so is the downloads' folder gone (the temporary place was cleared under the batch): never "unavailable",
     // and never an item brought in without its file.
-    if (err instanceof WorkFolderGoneError || (await folderGone(work))) throw err instanceof WorkFolderGoneError ? err : new WorkFolderGoneError();
+    if (!ctx.dryRun && (err instanceof WorkFolderGoneError || (await folderGone(work)))) throw err instanceof WorkFolderGoneError ? err : new WorkFolderGoneError();
     // A refused key mid-scan (revoked while importing): the rest cannot be read.
     yield failOn(err);
     return;

@@ -18,10 +18,20 @@ export class WorkFolderGoneError extends Error {
   override name = "WorkFolderGoneError";
   readonly code = "ENOENT";
   constructor() {
-    // The system's own words for its code, and no path: where an error's message is shown as it is (the command line's
-    // trial scan), no sentence of the app's is added.
-    super("ENOENT: no such file or directory");
+    // No words of its own: a run tells it by its code (the note of a file that was not found), and a trial scan never
+    // lets it out (`goneInTrialScan`), so nothing here can be shown as it is.
+    super("");
   }
+}
+
+/**
+ * FR-826: a TRIAL scan (`dryRun`) whose work folder is not there any more answers as it did before the folder moved out
+ * of the library: the source's own existing line in the summary (an archive that could not be read, a database that is
+ * missing or damaged), an entry passed over; never this error, for which no place that shows a trial scan's failure has
+ * words. Whether `err` is that case for the scan context `ctx`.
+ */
+export function goneInTrialScan(ctx: { dryRun?: boolean } | undefined, err: unknown): boolean {
+  return ctx?.dryRun === true && err instanceof WorkFolderGoneError;
 }
 
 /**
