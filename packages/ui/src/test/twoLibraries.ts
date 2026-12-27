@@ -20,15 +20,23 @@ export interface Sent {
   refused: boolean;
 }
 
+/**
+ * No test of these pages has more refusals than this. A page that asks again and again for a library that went would
+ * otherwise never come to rest and the test would hang; past this number a request is still noted as refused but is
+ * let through to the open library, so the page settles and the test's own count of refusals fails.
+ */
+export const MOST_REFUSALS = 12;
+
 export function twoLibraries(first: string = LIB_A) {
   let open: string | null = first;
+  let refusals = 0;
   let holding: Promise<void> | undefined;
   const sent: Sent[] = [];
   const door = http.all(`${BASE}/*`, async ({ request }) => {
     const named = request.headers.get(LIBRARY_HEADER);
     const refused = named !== null && named !== open;
     sent.push({ method: request.method, path: new URL(request.url).pathname, named, refused });
-    if (!refused) return undefined;
+    if (!refused || ++refusals > MOST_REFUSALS) return undefined;
     await holding;
     return HttpResponse.json({ error: { code: "LIBRARY_CLOSED", message: LIBRARY_CLOSED_TEXT, reason: "other-library" } }, { status: 409 });
   });
