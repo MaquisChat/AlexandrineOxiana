@@ -2100,6 +2100,14 @@ describe("FR-1072, FR-1120: a post that was saved in part is completed when it i
     expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "duplicate" });
   });
 
+  it("every file of the post was destroyed and only a dropped picture is left: nothing of the post is fetched again", async () => {
+    const { p, id, sf } = await inPart();
+    await drop(p.id, id, { "mine.jpg": "\xff\xd8\xff\xe0 fake my photo" });
+    await destroyRaw(repo, p.id, sf.assets.map((a) => a.id), "tester");
+    expect(await capture.captureUrl(p.id, IG, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: id });
+    expect(downloads()).toEqual([]);
+  });
+
   it("the only video of a post that comes whole is the one that is there, also in other bytes: not stored a second time", async () => {
     const p = await project();
     const out = await capture.captureUrl(p.id, YT, { transcribe: false });
