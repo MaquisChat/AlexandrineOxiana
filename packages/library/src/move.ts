@@ -1846,7 +1846,24 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
 async function whereStayed(oldRoot: string, j: Journal): Promise<Array<{ libraryId: string; projectIds: string[] }>> {
   const sw = j.switch!;
   const given = sw.remainingLibraryId!;
-  const all = [{ libraryId: given, projectIds: sw.excludedProjectIds }];
+  const ours = [...sw.movedFolders.map((f) => ({ folder: f.slice("Projects/".length) })), ...sw.movedProjectIds.map((project) => ({ project }))];
+  return whereNow(oldRoot, j, given, sw.excludedProjectIds, ours);
+}
+
+/**
+ * The one reader of "which library holds each of these projects now" (FR-1150, FR-1153), by what the folder `oldRoot`
+ * says: `given` is the number the projects `ids` were left under there, `j.libraryId` the number of the library they
+ * were of before, whose marks say nothing new of a project, and `ours` what that library's `movedAway` keys must name
+ * (or `splitFrom` name `given`) for a library with another number there to count as coming from it.
+ */
+async function whereNow(
+  oldRoot: string,
+  j: { libraryId: string },
+  given: string,
+  ids: string[],
+  ours: Array<{ folder: string } | { project: string }>,
+): Promise<Array<{ libraryId: string; projectIds: string[] }>> {
+  const all = [{ libraryId: given, projectIds: ids }];
   let meta: Partial<LibraryJson> | null;
   try {
     meta = JSON.parse(await fsp.readFile(join(oldRoot, "library.json"), "utf8")) as Partial<LibraryJson> | null;
@@ -1857,11 +1874,10 @@ async function whereStayed(oldRoot: string, j: Journal): Promise<Array<{ library
   if (typeof present !== "string" || present === given || !outboxTakes(present)) return all;
   // `splitFrom` names the split before only; `movedAway` keeps what every earlier one took (FR-1138), this one's too.
   const listed = Array.isArray(meta!.movedAway) ? meta!.movedAway : [];
-  const ours = [...sw.movedFolders.map((f) => ({ folder: f.slice("Projects/".length) })), ...sw.movedProjectIds.map((project) => ({ project }))];
   if (meta!.splitFrom !== given && !ours.some((by) => listed.includes(movedAwayKey(j.libraryId, by)))) return all;
   const folders = await projectFolders(oldRoot);
   const groups = new Map<string, string[]>();
-  for (const id of sw.excludedProjectIds) {
+  for (const id of ids) {
     const folder = folders.get(id);
     let at = given;
     if (folder !== undefined && !(await projectMovedAway(oldRoot, basename(folder)))) at = present;
