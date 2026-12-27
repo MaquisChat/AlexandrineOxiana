@@ -1,5 +1,5 @@
 /** FR-1188: the writes into the library that a change's own checks do not cover: each asks for the lock directly before it. */
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Project } from "@ao/core";
@@ -14,7 +14,7 @@ import { createIndexSink } from "../index/sink.js";
 import { appendJobRecords, claimJobRecord, compactJobJournal, markLegacyJobs, upgradeLegacyJobs, type JobRecord } from "../job-journal.js";
 import { createRun, discardRun, recordRunItem, requeueFailedItems, setRunItems, setRunState, setRunTitle } from "../lists/run-journal.js";
 import { addToTranscriptionList, markTranscriptionEntry, readTranscriptionList, setTranscriptionListState, stopTranscriptionList } from "../lists/transcription-list.js";
-import { MOVE_JOURNAL, holdLibrary, holdsLibrary } from "../library.js";
+import { MOVE_JOURNAL, giveUpLock, holdLibrary, holdsLibrary } from "../library.js";
 import { deleteOldCopy, executeMove, finishMoveAt, moveSeams } from "../move.js";
 import { reconnect } from "../reconnect.js";
 import { destroyRaw, recordOldCopyDeleted, resumeDestruction } from "../retention.js";
@@ -842,8 +842,45 @@ describe("the old copy of a move", () => {
   });
   it("such a file that a crash left there goes with the old copy", async () => {
     const { press } = await split({}, true);
-    writeFileSync(tempPathFor(lockFile()), "{}");
+    writeFileSync(tempPathFor(lockFile()), '{"deviceId":"dev-A","hos');
+    writeFileSync(tempPathFor(lockFile()), "");
     expect([await press(), existsSync(root())]).toEqual([{ kept: [], leftovers: [], warnings: [], rootRemoved: true }, false]);
+  });
+  it.each(["a file", "a link"])("%s of the person's under such a name is none: it stays and is named, with what makes the old copy a library", async (what) => {
+    const { press } = await split({}, true);
+    const name = ".lock.tmp-0123456789abcdef";
+    if (what === "a file") writeFileSync(at(name), "mine");
+    else symlinkSync("elsewhere", at(name));
+    expect(await press()).toMatchObject({ leftovers: [name], rootRemoved: false, warnings: [expect.stringContaining("1 file(s)")] });
+    expect([lstatSync(at(name)).isFile(), existsSync(at("library.json")), existsSync(at("MOVED.json"))]).toEqual([what === "a file", true, true]);
+  });
+  it("a lock file of this computer's that nobody holds any more (it could not be removed) is taken anew, and goes at the end", async () => {
+    const { press, beats } = await split({}, true);
+    const was = beats.begun;
+    writeFileSync(lockFile(), JSON.stringify({ deviceId: "dev-A", hostname: "host-A", pid: deps("A").pid, openedAt: "2026-11-10T09:00:00.000Z", heartbeatAt: "2026-11-10T09:00:00.000Z" }));
+    expect([was, await press(), existsSync(root())]).toEqual([was, { kept: [], leftovers: [], warnings: [], rootRemoved: true }, false]);
+  });
+  it("the library that stayed is open here and gave its lock up for want of an answer: the old copy can be deleted all the same", async () => {
+    const { p, del } = await split();
+    const A = await computer("A");
+    giveUpLock(A.lib);
+    expect(A.lib.mode).toBe("read-only");
+    expect([await del({ remainingRepo: A.repo }), existsSync(at(p.folder))]).toEqual([expect.objectContaining({ kept: [] }), false]);
+  });
+  it("the library that stayed is closed here in the middle, and another computer opens it: nothing more is deleted, and it can be asked again", async () => {
+    const { p, del, press } = await split();
+    const A = await computer("A");
+    const h = holdAt(inOld(p), "after");
+    const o = del({ remainingRepo: A.repo });
+    expect(await Promise.race([h.there.then(() => "there"), o])).toBe("there");
+    await A.lib.close();
+    expect(await holdsLibrary(A.lib)).toBe(false);
+    lockOfB();
+    const was = files(p.folder);
+    h.go();
+    expect([await o, holder(), files(p.folder)]).toEqual(["old-copy-taken", "dev-B", was]);
+    rmSync(lockFile());
+    expect([await press(), existsSync(at(p.folder))]).toEqual([expect.objectContaining({ kept: [], leftovers: [] }), false]);
   });
   it("nobody else came: it ends as always, its heartbeat with it, and the lock is given back", async () => {
     const { p, del, beats } = await split();

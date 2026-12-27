@@ -1804,6 +1804,11 @@ export class ServiceState {
     return this.move;
   }
 
+  /** FR-1188: the deletion of this move's old copy was stopped part-way: it can be asked again for as long as after the move. */
+  keepMove(m: PendingMove): void {
+    if (!this.move || this.move.confirmToken === m.confirmToken) this.recordMove(m);
+  }
+
   /** The finished move whose old copy may still be deleted, while its token is valid. */
   pendingMove(): PendingMove | undefined {
     if (this.move && Date.parse(this.move.expiresAt) <= this.opts.now().getTime()) this.move = undefined;

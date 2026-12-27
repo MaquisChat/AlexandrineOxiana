@@ -26,7 +26,7 @@ import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
 import { beforePlace, copyFileAtomic, isTempNameOf, removeTempFilesOf, writeFileAtomic } from "./fs/atomic.js";
 import { checkpointTruncate, INDEX_FILE, type IndexHandle } from "./index/db.js";
-import { FINDER_FILES, MOVED_MARKER, MOVE_JOURNAL, entriesBesidesFinderFiles, holdLibrary, holdsLibrary, holdsLibraryOnceAnswered, isClosed, lockLost, lockSure, movedAwayKey, openLibraryInternal, projectIdIn, projectMovedAway, type Library, type LibraryJson } from "./library.js";
+import { FINDER_FILES, MOVED_MARKER, MOVE_JOURNAL, entriesBesidesFinderFiles, holdLibrary, holdsLibrary, holdsLibraryOnceAnswered, isClosed, openForWriting, lockLost, lockSure, movedAwayKey, openLibraryInternal, projectIdIn, projectMovedAway, type Library, type LibraryJson } from "./library.js";
 import { classifyLocation, type Location, type LocationEnv } from "./location.js";
 import { acquireLock, lockStamp, peekLock, readLock, releaseLock, startHeartbeat } from "./lock.js";
 import {
@@ -1530,6 +1530,19 @@ async function takeOldCopyLock(oldRoot: string, deps: Deps): Promise<OldCopyLock
   return acquireOldCopyLock(oldRoot, deps, () => new MoveNotAllowedError("old-copy-in-use", "The old copy of the library is open on another computer, so the move cannot be finished now"));
 }
 
+/** A temporary file of the lock's own writing, whole or cut off, or gone again by now; not a file or link of the person's under such a name. */
+async function isLockTemp(path: string): Promise<boolean> {
+  try {
+    const st = await fsp.lstat(path);
+    if (!st.isFile() || st.size > 4096) return false;
+    const text = await fsp.readFile(path, "utf8");
+    const begins = '{"deviceId":"';
+    return text.startsWith(begins) || begins.startsWith(text);
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
 /** Whether the lock file at `oldRoot` names this process. */
 async function lockOfThisProcess(oldRoot: string, deps: Deps): Promise<boolean> {
   const held = await readLock(oldRoot);
@@ -1962,11 +1975,13 @@ export async function deleteOldCopy(
     const meta = await fsp.readFile(join(root, "library.json"), "utf8").then((t) => JSON.parse(t) as Partial<LibraryJson>, () => null);
     if (meta !== null && meta.libraryId !== rec.libraryId) throw new InvalidConfirmTokenError("wrong-root");
   }
-  // The old folder's lock for the whole deletion; held by this process already (the remaining library is open here) is fine.
+  // The old folder's lock for the whole deletion; held already by a library open for writing here is fine. A lock file that
+  // names this process without one (its opening gave the lock up, or could not remove the file) is taken anew.
   if (await peekLock(root, deps)) throw new MoveNotAllowedError("old-copy-in-use", "The old copy is open on a device; close it there first");
   const inUse = () => new MoveNotAllowedError("old-copy-in-use", "The old copy is open on a device; close it there first");
-  const own = (await lockOfThisProcess(root, deps)) ? undefined : await acquireOldCopyLock(root, deps, inUse).catch(() => Promise.reject(inUse()));
-  const openHere = opts.remainingRepo && resolve(repoLibrary(opts.remainingRepo).root) === root ? repoLibrary(opts.remainingRepo) : undefined;
+  const own = (await openForWriting(root)) ? undefined : await acquireOldCopyLock(root, deps, inUse).catch(() => Promise.reject(inUse()));
+  const at = opts.remainingRepo && repoLibrary(opts.remainingRepo);
+  const openHere = at && at.mode === "read-write" && resolve(at.root) === root ? at : undefined;
   /**
    * FR-1188: awaited directly before each step that changes the old folder. Asleep since the last one, another computer may
    * have opened the library that stayed there: then the deletion ends here. A drive that gives no answer is waited for, as
@@ -2014,7 +2029,9 @@ export async function deleteOldCopy(
     const movedAway = rec.split ? [] : (rec.movedAway ?? []);
     const scan = await scanOldCopy(root, rec.split ? rec.movedFolders : [""], movedAway);
     // Nor are the lock's own temporary files (the heartbeat may be writing one now); one left by a crash goes at the end.
-    const unverified = [...scan.files.filter((rel) => !ignorable.has(rel) && !isTempNameOf(rel, ".lock") && !(rel in hashes.files)), ...scan.unreadable].sort();
+    const lockTemps = new Set<string>();
+    for (const rel of scan.files) if (isTempNameOf(rel, ".lock") && (await isLockTemp(join(root, rel)))) lockTemps.add(rel);
+    const unverified = [...scan.files.filter((rel) => !ignorable.has(rel) && !lockTemps.has(rel) && !(rel in hashes.files)), ...scan.unreadable].sort();
     movedAwayKept = scan.movedAwayPresent;
     leftovers = unverified.slice(0, 50);
     if (scan.unreadable.length > 0) {

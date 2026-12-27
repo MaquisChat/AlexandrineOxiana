@@ -204,6 +204,11 @@ const nearestHeld = (claim: Claim | undefined): Claim | undefined => {
   return claim;
 };
 
+/** FR-1188, package-internal: a handle of this process has the folder's lock (a lock file that names us can be a leftover). */
+export async function openForWriting(root: string): Promise<boolean> {
+  return !!nearestHeld(claims.get(await realpath(root).catch(() => root)));
+}
+
 export class AlreadyALibraryError extends Error {
   constructor(root: string) {
     super(`Folder already contains a library: ${root}`);
@@ -488,6 +493,8 @@ export async function openLibraryInternal(
 
   const lib = makeHandle(meta, root, deps, state, undefined, async () => {
     claim.held = false;
+    const c = made && controls.get(made);
+    if (c) c.released = true;
     await hb?.stop();
     await release();
   });
@@ -572,6 +579,8 @@ interface HandleControl {
   closed: boolean;
   /** FR-1151: the lock was lost: another computer may have the library. Nothing begun here is finished or undone. */
   lost?: boolean;
+  /** FR-1188: closed, and the lock is being given back: from here on another computer may have the library. */
+  released?: boolean;
   /** FR-1151, read-write handles only: see `Heartbeat`. */
   sure?: () => boolean;
   confirm?: () => Promise<void>;
@@ -751,11 +760,11 @@ export async function confirmLock(lib: Library): Promise<void> {
 }
 /**
  * FR-1151, package-internal: the lock is surely the handle's now, asked after a gap. False once it is lost or gives no
- * answer. For work outside a repository's queue; inside it, `RepoCore.holdLock`.
+ * answer, or once a close has given it back. For work outside a repository's queue; inside it, `RepoCore.holdLock`.
  */
 export async function holdsLibrary(lib: Library): Promise<boolean> {
   await confirmLock(lib);
-  return lib.mode === "read-write" && !lockLost(lib) && lockSure(lib);
+  return lib.mode === "read-write" && !lockLost(lib) && lockSure(lib) && !controls.get(lib)?.released;
 }
 /** `holdsLibrary` for a step that is refused without the lock (FR-1188): awaited directly before it writes. */
 export async function holdLibrary(lib: Pick<Library, "mode" | "readOnlyReason">): Promise<void> {
