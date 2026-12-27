@@ -7,13 +7,13 @@
  * Which codes a given route can answer is not declared as a type: the request modules name, in
  * comments, the refusals a handler itself makes. Besides those, any route can answer 401
  * UNAUTHORIZED and 403 FORBIDDEN (token, host, origin), 400 VALIDATION (a malformed body), 413
- * PAYLOAD_TOO_LARGE, 503 UNAVAILABLE while the service shuts down, and 500 INTERNAL; a route that
- * reads the open library also 503 LIBRARY_OFFLINE; a request that changes the library (and some reads) also 409
- * LIBRARY_CLOSED when the library it began with was closed before its change was made (R551 M5), as does a read or save
- * of a project's rules (R1088), a destruction of its raw files (FR-839), or another request of the Governance page (the
- * time zone, the approval documents, a backup, the certificates; FR-1013), that names a library other than
- * the open one (reason `other-library`); and a request other than GET, HEAD or OPTIONS also 503 MOVE_IN_PROGRESS while the library is
- * being moved.
+ * PAYLOAD_TOO_LARGE, 503 UNAVAILABLE while the service shuts down, and 500 INTERNAL; a route that reads the open
+ * library also 503 LIBRARY_OFFLINE; a request that changes the library (and some reads) also 409 LIBRARY_CLOSED when
+ * the library it began with was closed before its change was made (R551 M5), as does a read or save of a project's
+ * rules (R1088), a destruction of its raw files (FR-839), or another request of the Governance page (the time zone, the
+ * approval documents, a backup, the certificates, the automatic transcription switch; FR-1013), that names a library
+ * other than the open one (reason `other-library`); and a request other than GET, HEAD or OPTIONS also 503
+ * MOVE_IN_PROGRESS while the library is being moved.
  */
 
 /** Every code the service answers with. */

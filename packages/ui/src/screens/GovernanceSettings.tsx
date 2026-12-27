@@ -930,7 +930,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
       </div>
 
       {background && !projectLocked ? (
-        <AutomaticTranscription background={background} projectId={projectId} firstReadMs={firstReadMs} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
+        <AutomaticTranscription key={`switch-${libraryKey}`} {...ofLibrary} background={background} projectId={projectId} firstReadMs={firstReadMs} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
       ) : null}
 
       <BackUpNow key={`backup-${libraryKey}`} api={api} projectId={projectId} {...ofLibrary} {...(readOnlyReason ? { whyId: `${rawId}-why` } : {})} />
@@ -996,16 +996,39 @@ function AutomaticTranscription({
   projectId,
   whyId,
   firstReadMs,
+  libraryId,
+  onOtherLibrary,
 }: {
   background: Pick<BackgroundApi, "automation" | "setAutomation">;
   projectId: string;
   whyId?: string;
   firstReadMs: number;
-}) {
+} & OfLibrary) {
+  const tellRoute = useOtherLibrary(onOtherLibrary);
   const id = useId();
   const heading = useRef<HTMLHeadingElement>(null);
-  const read = useCallback(async (signal: AbortSignal) => (await background.automation(projectId, { signal })).transcribeNewMedia === true, [background, projectId]);
-  const save = useCallback(async (on: boolean) => (await background.setAutomation(projectId, { transcribeNewMedia: on })).transcribeNewMedia === true, [background, projectId]);
+  const read = useCallback(
+    async (signal: AbortSignal) => {
+      try {
+        return (await background.automation(projectId, { signal, libraryId })).transcribeNewMedia === true;
+      } catch (err) {
+        if (!signal.aborted) tellRoute(err); // the switch says its own sentence of a failed read
+        throw err;
+      }
+    },
+    [background, projectId, libraryId, tellRoute],
+  );
+  const save = useCallback(
+    async (on: boolean) => {
+      try {
+        return (await background.setAutomation(projectId, { transcribeNewMedia: on }, libraryId)).transcribeNewMedia === true;
+      } catch (err) {
+        tellRoute(err);
+        throw err;
+      }
+    },
+    [background, projectId, libraryId, tellRoute],
+  );
   return (
     <section className="ao-card" aria-labelledby={id}>
       <h2 id={id} ref={heading} tabIndex={-1}>

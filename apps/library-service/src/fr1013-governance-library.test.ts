@@ -1,6 +1,6 @@
 /**
  * FR-1013, as R1088 for the rules and FR-839 for a destruction: the other requests of the Governance page (the time zone,
- * the approval documents, "Back up now", the certificates) name the library whose
+ * the approval documents, "Back up now", the certificates, the automatic transcription switch) name the library whose
  * rules the page shows. One that names another library than the open one is refused before anything of the open one is
  * read or written; one that names none is served as before (an older screen).
  * Synthetic data: two libraries that hold the same project, as after its folder was copied between them outside the app.
@@ -148,11 +148,20 @@ const changes: Change[] = [
     wrong: () => [{}, { paths: ["approval.txt"] }, { paths: "approval.txt" }],
   },
   { what: "a backup", method: "POST", at: "backups", body: () => undefined, made: { backup: { warnings: [] } }, wrong: () => [] },
+  {
+    what: "the automatic transcription switch",
+    method: "PUT",
+    at: "automation",
+    body: () => ({ transcribeNewMedia: true }),
+    made: { transcribeNewMedia: true },
+    wrong: () => [{}, { transcribeNewMedia: "yes" }],
+  },
 ];
 /** The lists and values it reads, each with the key its answer has. */
 const reads = [
   ["the approval documents", "protocol/documents", "documents"],
   ["the certificates", "retention/certificates", "certificates"],
+  ["the automatic transcription switch", "automation", "transcribeNewMedia"],
 ] as const;
 
 const send = (pid: string, c: Change, named: Record<string, unknown> = {}) => {
@@ -255,6 +264,8 @@ it("an encrypted project locked in the open library: another library's requests 
   for (const c of changes) refusedAsOther(await send(pid, c, { libraryId }));
   for (const [, at] of reads) refusedAsOther(await read(pid, at, `?libraryId=${libraryId}`));
   expect(await contents(otherPath)).toEqual(before);
+  // Without a library's name the switch of the locked project answers as before.
+  expect((await read(pid, "automation")).statusCode).toBe(423);
 });
 
 it("a library named in a malformed way never counts as none: refused, nothing changed", async () => {
@@ -291,7 +302,7 @@ it.each([
     expect(done.json(), c.what).toMatchObject(c.made);
   }
   const answers = await Promise.all(reads.map(([, at]) => read(pid, at, named ? `?libraryId=${libraryId}` : "")));
-  expect(answers.map((a) => a.json())).toMatchObject([{ documents: [{ name: "approval.txt" }] }, { certificates: [] }]);
+  expect(answers.map((a) => a.json())).toMatchObject([{ documents: [{ name: "approval.txt" }] }, { certificates: [] }, { transcribeNewMedia: true }]);
 });
 
 it("a body that is not an object names no library: refused for what it is, as before", async () => {

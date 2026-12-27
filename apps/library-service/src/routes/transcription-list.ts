@@ -10,8 +10,10 @@
  *   GET | PUT /settings/background                            BackgroundSettings (app setting file background.json)
  *
  * The desktop app only (none is an extension route, server.ts). The list's routes, `untranscribed` and the automation
- * GET answer a locked project 423 before anything else (R684, R692); the ones that change the list are `requireWritable` and publish
- * `background.progress { transcriptions }` before they answer (R679).
+ * GET answer a locked project 423 before anything else (R684, R692), except that an automation request (GET or PUT)
+ * naming another library than the open one is refused first (FR-1013: 409 LIBRARY_CLOSED, reason `other-library`); the
+ * ones that change the list are `requireWritable` and publish `background.progress { transcriptions }` before they
+ * answer (R679).
  */
 import type { FastifyInstance } from "fastify";
 import { AppSettingUnreadableError, addToTranscriptionList, readAppSettingStrict, setProjectAutomation, untranscribedSources, updateAppSettingStrict } from "@ao/library";
@@ -29,7 +31,7 @@ import {
 import { ApiError, badRequest } from "../errors.js";
 import type { Session } from "../state.js";
 import { requireUnlocked } from "./capture.js";
-import { bodyAs, bodyOf, optStr, projectParam, type Ctx } from "./util.js";
+import { bodyAs, bodyOf, optStr, projectParam, refuseOtherLibrary, type Ctx, type Obj } from "./util.js";
 
 export const BACKGROUND_FILE = "background.json";
 export const DEFAULT_BACKGROUND: BackgroundSettings = { keepAwake: true };
@@ -112,12 +114,19 @@ export function registerTranscriptionList(app: FastifyInstance, ctx: Ctx): void 
   });
 
   app.get("/projects/:id/automation", async (req): Promise<ProjectAutomation> => {
+    // FR-1013: one asked of another library is answered as such before the open one's own 404 and 423.
+    refuseOtherLibrary(state.requireSession(), (req.query ?? {}) as Obj);
     const { s, projectId } = unlocked(req); // 423 first, like the PUT (R692 I2)
     return { transcribeNewMedia: s.repo.getProject(projectId).automation?.transcribeNewMedia === true };
   });
 
   app.put("/projects/:id/automation", async (req): Promise<ProjectAutomation> => {
-    const s = state.requireWritable();
+    // FR-1013: in the order of a save of the rules (routes/governance.ts).
+    state.assertNotMoving();
+    const s = state.requireSession();
+    const raw: unknown = req.body;
+    if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) refuseOtherLibrary(s, raw as Obj);
+    state.requireWritable();
     const projectId = projectParam(ctx, req);
     const v = bodyOf(req).transcribeNewMedia;
     if (typeof v !== "boolean") throw badRequest('"transcribeNewMedia" must be true or false.');
