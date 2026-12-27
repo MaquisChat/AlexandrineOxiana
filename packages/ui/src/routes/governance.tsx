@@ -99,8 +99,6 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
   const [listOf, setListOf] = useState<{ from: string | undefined; turn: number }>({ from: undefined, turn: 0 });
   /** The same library, and the page shown, as of the last render: read when a refusal arrives. */
   const shown = useRef<{ listFrom: string | undefined; path: string }>({ listFrom: undefined, path: "" });
-  /** The library whose refusal already made the list be read again; cleared when a list is taken. */
-  const refusedFor = useRef<string | undefined>(undefined);
   // The last explicit identity, null while closed, undefined before the service identifies it.
   const libraryId = useRef<string | null | undefined>(undefined);
   const [libraryIdentityPending, setLibraryIdentityPending] = useState(true);
@@ -222,7 +220,6 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
         // FR-1198: in the same step, whose list it is. An answer that names none (an older service) leaves it as it is.
         const from = r.libraryId;
         if (typeof from === "string") setListOf((was) => (was.from === from ? was : { from, turn: was.from === undefined ? was.turn : was.turn + 1 }));
-        refusedFor.current = undefined;
         setLibraryIdentityPending(!listLibrary);
         setListError(undefined);
         setListUnreachable(false);
@@ -373,13 +370,12 @@ export function GovernanceRoutes({ client, loc, firstReadMs = FIRST_READ_TIMEOUT
    * open. When that is the library whose list is still shown, and one of those two pages is the one shown, the page
    * takes the path of a library change it has seen: the screen goes at once (no project is chosen while the list is
    * null) and the list is read again, from the library open now. It needs no read of the libraries and no event stream,
-   * so it works on the Audit log too. Several refusals of one library make one read. A refusal that comes after the
-   * list is another library's, or after the page was changed to another, changes nothing.
+   * so it works on the Audit log too. Each further refusal of that library starts the list's read afresh (the one out
+   * is given up), until a list from another library is taken. A refusal that comes after the list is another
+   * library's, or after the page was changed to another, changes nothing.
    */
   const otherLibraryRefused = useCallback((named: string) => {
     if (shown.current.listFrom !== named || (shown.current.path !== PATHS.fieldwork && shown.current.path !== PATHS.audit)) return;
-    if (refusedFor.current === named) return;
-    refusedFor.current = named;
     setProjects(null);
     setStateSeq((n) => n + 1);
   }, []);
