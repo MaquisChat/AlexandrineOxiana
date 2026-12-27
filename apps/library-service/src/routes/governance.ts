@@ -286,7 +286,8 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
     const paths = strArray(bodyOf(req), "paths", { max: 50 });
     if (paths.some((p) => !isLocalAbsolutePath(p))) throw badRequest('"paths" must be absolute paths.');
     // One result per file (R117 I6): a refused file does not stop the others.
-    const results = (await addProtocolDocuments(s.repo, projectId, paths)).map((r) => (r.reason ? { ...r, reason: scrubPaths(r.reason, state.roots) } : r));
+    // In the library session's closing scope, as a consent form is (FR-780): a close lets go of a picture that is being read (FR-1136).
+    const results = (await whileOpen(s.lib, s.closing.signal, () => addProtocolDocuments(s.repo, projectId, paths))).map((r) => (r.reason ? { ...r, reason: scrubPaths(r.reason, state.roots) } : r));
     return { results, documents: await listProtocolDocuments(s.repo, projectId) };
   });
 
