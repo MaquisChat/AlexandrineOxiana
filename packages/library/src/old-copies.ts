@@ -13,7 +13,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import { realpath as realpathCb } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { Deps } from "./deps.js";
 import { raiseDeviceNotice } from "./device-notices.js";
@@ -265,9 +265,12 @@ const movedToOf = (r: PendingOldCopy, state: MoveFinished): MovedTo => ({
   ...(state === "damaged" ? { journalDamaged: true as const } : {}),
 });
 
+/** FR-1188: the mark says it was made before `recordedAt`. One without a time that can be read does not say so. */
+export const markedBefore = (mark: { movedAt?: unknown }, recordedAt: string): boolean => typeof mark.movedAt === "string" && Date.parse(mark.movedAt) < Date.parse(recordedAt);
+
 /**
  * R590 N1: this device's record shows an unfinished SPLIT out of the folder `root` (real path) for the library
- * `libraryId`, and at least one moved project there is already marked: the old library is then to open read-only as
+ * `libraryId`, and at least one moved project there is already marked by that split: the old library is then to open read-only as
  * moved, the projects that stayed included, until the new place has finished the move. (Once every moved project is
  * marked, its library.json carries the remaining library's id, and this no longer matches; while no project is marked
  * the move cannot be finished at the new place, and the old library is still the library.)
@@ -279,8 +282,11 @@ export async function unfinishedSplitFrom(deps: CfgDeps, root: string, libraryId
   if (state === "finished") return undefined;
   for (const f of r.movedFolders) {
     try {
-      const m = JSON.parse(await fsp.readFile(join(root, ...f.split("/"), "MOVED.json"), "utf8")) as { libraryId?: unknown };
-      if (m.libraryId === libraryId) return movedToOf(r, state);
+      const m = JSON.parse(await fsp.readFile(join(root, ...f.split("/"), "MOVED.json"), "utf8")) as { libraryId?: unknown; moveId?: unknown; toHint?: unknown; movedAt?: unknown };
+      // FR-1188: an earlier move's mark is not this split's. One without an id (an older build's) is, unless it names another
+      // place or is older than this split's record.
+      const ofThis = m.moveId === undefined ? (typeof m.toHint !== "string" || m.toHint.endsWith(`:${basename(r.newRoot)}`)) && !markedBefore(m, r.createdAt) : m.moveId === r.moveId;
+      if (m.libraryId === libraryId && ofThis) return movedToOf(r, state);
     } catch {
       // not marked
     }

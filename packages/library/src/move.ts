@@ -24,7 +24,7 @@ import { MOVE_FOLDER_STALE_COPY_TEXT, MOVE_FOLDER_UNFINISHED_TEXT } from "@ao/sh
 import { scrubPaths } from "./app-settings.js";
 import { KeyRing } from "./crypto/keys.js";
 import type { Deps } from "./deps.js";
-import { beforePlace, copyFileAtomic, writeFileAtomic } from "./fs/atomic.js";
+import { beforePlace, copyFileAtomic, isTempNameOf, writeFileAtomic } from "./fs/atomic.js";
 import { checkpointTruncate, INDEX_FILE, type IndexHandle } from "./index/db.js";
 import { FINDER_FILES, MOVED_MARKER, MOVE_JOURNAL, entriesBesidesFinderFiles, holdsLibrary, isClosed, lockLost, lockSure, movedAwayKey, openLibraryInternal, projectIdIn, projectMovedAway, type Library, type LibraryJson } from "./library.js";
 import { classifyLocation, type Location, type LocationEnv } from "./location.js";
@@ -40,6 +40,7 @@ import {
   markPendingComplete,
   readVerifiedHashes,
   markPendingDeleted,
+  markedBefore,
   sameFolder,
   type PendingOldCopy,
 } from "./old-copies.js";
@@ -1191,13 +1192,15 @@ export async function executeMove(lib: Library, destRoot: string, opts: MoveOpti
     moveSeams.crashAfter = undefined;
     throw new SimulatedMoveCrash("simulated crash after the switching journal was written");
   }
-  const res = await runSwitch(dest, j, rec, deps, { source: lib, index: opts.index, tz: opts.tz, actor: opts.actor, destRepo: opts.destRepo });
+  const res = await runSwitch(dest, j, rec, deps, { source: lib, compared: true, index: opts.index, tz: opts.tz, actor: opts.actor, destRepo: opts.destRepo });
   return { ...res, filesCopied };
 }
 
 interface SwitchContext {
   /** The source library handle, when this process still has it open. */
   source?: Library;
+  /** The move itself just compared the old place with what it copied; else a split's old place is compared before it is marked (FR-1188). */
+  compared?: boolean;
   /** The source's open index: closed with the source, before its lock is released (R570 b). */
   index?: IndexHandle;
   tz?: string;
@@ -1261,7 +1264,8 @@ export class MoveFinishRefusedError extends Error {
  * Before anything is written it checks the new place again against the checksums the move recorded (every file present;
  * the same content, except library.json and the projects' audit logs, which the switch's own steps may have written:
  * present), and for a split whose marking stopped part-way, that the moved projects not yet marked are unchanged in the
- * library they came from. Either failing, it refuses (MoveFinishRefusedError) and writes nothing.
+ * library they came from. Either failing, it refuses (MoveFinishRefusedError) and writes nothing. The second is asked once
+ * more directly before the marks, as a synced folder may deliver while the new place is opened: then no mark is written.
  *
  * It holds the destination's lock for every step (the destination is opened read-write, ignoring the journal; held by
  * another, it refuses) and, when the old copy must be marked again, that copy's own lock for that step. A step that fails
@@ -1289,9 +1293,10 @@ export async function finishMoveAt(destRoot: string, deps: Deps, opts: { tz?: st
   // R590 N3: every mark the journal records as made is still there (one removed by hand would let the old copy take
   // changes the finishing leaves behind). An old copy that cannot be reached is not looked at (R583 M4: finished without it).
   if (!markAgain && (await fsp.stat(rec.oldRoot).then((st) => st.isDirectory(), () => false))) {
-    const marks = rec.split ? sw.movedFolders.map((f) => join(rec.oldRoot, ...f.split("/"), MOVED_MARKER)) : [join(rec.oldRoot, MOVED_MARKER)];
-    for (const m of marks) {
-      if (!(await markNames(m, j.libraryId))) throw new MoveFinishRefusedError("mark-missing", "A mark the move recorded in its old copy is no longer there", { oldRoot: rec.oldRoot });
+    // A split's by its own marks: an earlier move's in their place may not hold the project back (FR-1188).
+    const there = rec.split ? sw.movedFolders.map(async (f) => (await projectMarkedBy(rec, j, f)) || (await leftLater(rec, j, f))) : [markNames(join(rec.oldRoot, MOVED_MARKER), j.libraryId)];
+    for (const mark of await Promise.all(there)) {
+      if (!mark) throw new MoveFinishRefusedError("mark-missing", "A mark the move recorded in its old copy is no longer there", { oldRoot: rec.oldRoot });
     }
   }
 
@@ -1320,7 +1325,7 @@ export async function finishMoveAt(destRoot: string, deps: Deps, opts: { tz?: st
   try {
     // Only now that the lock is ours: whoever works there while the files are compared would be missed (FR-1151).
     if (oldLock && (await changedSinceCopied(rec, j)).length > 0) {
-      throw new MoveFinishRefusedError("source-changed", "Projects not yet marked as moved were changed in the library they came from", { oldRoot: rec.oldRoot });
+      throw sourceChanged(rec);
     }
     lib = await openLibraryInternal(dest, deps, {}, { ignoreMoveJournal: true });
     if (lib.readOnlyReason === "locked-by-other-device") throw new MoveNotAllowedError("in-use", "The library's new place is open elsewhere");
@@ -1336,16 +1341,59 @@ export async function finishMoveAt(destRoot: string, deps: Deps, opts: { tz?: st
   }
 }
 
+const sourceChanged = (rec: PendingOldCopy) =>
+  new MoveFinishRefusedError("source-changed", "Projects not yet marked as moved were changed in the library they came from", { oldRoot: rec.oldRoot });
+
 /**
- * A split marked part-way: the moved projects not yet marked could have been opened and changed in the old library. Their
- * files there that are no longer what was copied; none for a move of the whole library. Asked under the old copy's lock.
+ * A split marked part-way: the moved projects not yet marked could have been opened and changed in the old library; with
+ * `every`, the marked ones too (that library is still open for writing here since before the marks, and takes work in
+ * them). Their files there that are no longer what was copied, or, all of them being so, the ones that came since, laid by
+ * hand or by a synced folder (FR-1188), or the project's folder when it holds a folder that may not be read (it could be
+ * when it was copied); none for a move of the whole library. Asked under the old copy's lock. No work are the Finder's own
+ * files (with the companions `._…` they have on some drives), and the mark itself with what a cut-off writing of it left
+ * (never copied, and written anew). A project that has gone elsewhere since took its later work along (leftLater).
  */
-async function changedSinceCopied(rec: PendingOldCopy, j: Journal): Promise<string[]> {
+async function changedSinceCopied(rec: PendingOldCopy, j: Journal, every = false): Promise<string[]> {
   if (!rec.split) return [];
-  const unmarked: string[] = [];
-  for (const f of j.switch!.movedFolders) if (!(await markNames(join(rec.oldRoot, ...f.split("/"), MOVED_MARKER), j.libraryId))) unmarked.push(f);
+  const asked: string[] = [];
+  for (const f of j.switch!.movedFolders) if (!(await leftLater(rec, j, f)) && (every || !(await projectMarkedBy(rec, j, f)))) asked.push(f);
   const verified = (await readVerifiedHashes(rec)).files;
-  return notMatching(rec.oldRoot, Object.fromEntries(Object.entries(verified).filter(([rel]) => unmarked.some((f) => rel.startsWith(`${f}/`)))), () => "same");
+  const work = (rel: string) => !FINDER_FILES.has(basename(rel).replace(/^\._/, ""));
+  const bad = await notMatching(rec.oldRoot, Object.fromEntries(Object.entries(verified).filter(([rel]) => work(rel) && asked.some((f) => rel.startsWith(`${f}/`)))), () => "same");
+  if (bad.length > 0) return bad;
+  for (const f of asked) {
+    try {
+      const now = await walk(abs(rec.oldRoot, f), (rel) => rel === MOVED_MARKER || isTempNameOf(rel, MOVED_MARKER));
+      bad.push(...[...now.files.map((x) => x.rel).filter(work), ...now.odd].map((rel) => `${f}/${rel}`).filter((rel) => !Object.hasOwn(verified, rel)));
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "EACCES" && code !== "EPERM") throw err;
+      bad.push(f);
+    }
+  }
+  return bad;
+}
+
+/**
+ * FR-1188: the moved project's folder `f` at the old place is marked by THIS split: its mark names the library and carries
+ * the move's id, or, written by an older build, none, this move's destination and a time not before the move's record. An
+ * earlier move's mark does not count.
+ */
+const projectMarkedBy = (rec: PendingOldCopy, j: Journal, f: string): Promise<boolean> =>
+  markOfMove(join(rec.oldRoot, ...f.split("/"), MOVED_MARKER), j.libraryId, j.switch!.moveId, j.switch!.details.toHint, rec.createdAt);
+
+/**
+ * FR-1188: another split has taken the moved project out of the folder `f` since this one stopped (another computer, which
+ * does not know of this one, opens the old library and splits it): the mark there is a later move's, and the project
+ * still counts as moved away. That mark stays, and nothing done in the project is left behind there.
+ */
+async function leftLater(rec: PendingOldCopy, j: Journal, f: string): Promise<boolean> {
+  try {
+    const m = JSON.parse(await fsp.readFile(join(rec.oldRoot, ...f.split("/"), MOVED_MARKER), "utf8")) as { libraryId?: unknown; moveId?: unknown; movedAt?: unknown };
+    return m.libraryId === j.libraryId && typeof m.moveId === "string" && m.moveId !== j.switch!.moveId && !markedBefore(m, rec.createdAt) && (await projectMovedAway(rec.oldRoot, basename(f)));
+  } catch {
+    return false;
+  }
 }
 
 /** Files a split writes at the new place from the old place's own (splitExtras): at the old place they differ by design. */
@@ -1449,7 +1497,7 @@ async function oldCopyShowsMark(rec: PendingOldCopy, j: Journal, unnamed: "id-on
   // FR-760 (2), R641 B2: a mark without an id counts only where the folder's own record of the move (its journal) agrees
   // on where that move went: the mark's toHint is the journal's (every build wrote the mark's toHint from it). An older
   // build's later move to another folder marked the old copy too; that mark is not this move's.
-  const ofThisMove = (p: string) => markOfMove(p, j.libraryId, sw.moveId, unnamed === "id-or-none" ? sw.details.toHint : undefined);
+  const ofThisMove = (p: string) => markOfMove(p, j.libraryId, sw.moveId, unnamed === "id-or-none" ? sw.details.toHint : undefined, rec.split ? rec.createdAt : undefined);
   if (!rec.split) return ofThisMove(join(rec.oldRoot, MOVED_MARKER));
   for (const f of sw.movedFolders) if (await ofThisMove(join(rec.oldRoot, ...f.split("/"), MOVED_MARKER))) return true;
   try {
@@ -1462,12 +1510,13 @@ async function oldCopyShowsMark(rec: PendingOldCopy, j: Journal, unnamed: "id-on
 
 /**
  * The moved marker at `p` names the library `libraryId` and carries the move's id `moveId` (or, with `unnamedTo` given,
- * no move id and the destination hint `unnamedTo`).
+ * no move id, the destination hint `unnamedTo`, and a time not before `recordedAt`, a split's record: a move is recorded
+ * before it marks, so an older mark is an earlier move's to a folder of the same name, FR-1188).
  */
-async function markOfMove(p: string, libraryId: string, moveId: string, unnamedTo: unknown): Promise<boolean> {
+async function markOfMove(p: string, libraryId: string, moveId: string, unnamedTo: unknown, recordedAt?: string): Promise<boolean> {
   try {
-    const m = JSON.parse(await fsp.readFile(p, "utf8")) as { libraryId?: unknown; moveId?: unknown; toHint?: unknown };
-    return m.libraryId === libraryId && (m.moveId === undefined ? unnamedTo !== undefined && m.toHint === unnamedTo : m.moveId === moveId);
+    const m = JSON.parse(await fsp.readFile(p, "utf8")) as { libraryId?: unknown; moveId?: unknown; toHint?: unknown; movedAt?: unknown };
+    return m.libraryId === libraryId && (m.moveId === undefined ? unnamedTo !== undefined && m.toHint === unnamedTo && !(recordedAt && markedBefore(m, recordedAt)) : m.moveId === moveId);
   } catch {
     return false;
   }
@@ -1572,16 +1621,29 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
     await writeFileAtomic(p, data, { ...(mode === undefined ? {} : { mode }), [beforePlace]: sourceHeld });
   };
 
+  /** The library is open for writing here since before its marks: it takes work in every project, a marked one too. */
+  const sourceOpen = () => ctx.source !== undefined && resolve(ctx.source.root) === oldRoot && ctx.source.mode === "read-write" && !isClosed(ctx.source);
+  /** FR-1188: what was done at a split's old place since it was copied would stay behind: refused before anything is marked. */
+  const compare = async () => {
+    if (ctx.compared) return;
+    const changed = await changedSinceCopied(rec, j, sourceOpen());
+    if (changed.length === 0) return;
+    throw ctx.oldLock ? sourceChanged(rec) : new MoveVerificationError(changed.slice(0, MAX_LISTED), changed.length, VERIFICATION_FAILED);
+  };
+  if (sw.done.includes("mark-old") && sourceOpen()) await compare();
+
   // The old copy is marked first, so it can never be opened read-write after the switch began.
   // Written only under the old copy's lock (R247 c): the source's, when this process has it open; otherwise its own,
   // taken for this step and released after it (refused when another holds it).
   await step("mark-old", async () => {
     await sourceHeld();
-    if (oldLock || (ctx.source && resolve(ctx.source.root) === oldRoot && ctx.source.mode === "read-write" && !isClosed(ctx.source))) return markOld();
+    if (oldLock || sourceOpen()) {
+      await compare();
+      return markOld();
+    }
     const own = (oldLock = await takeOldCopyLock(oldRoot, deps));
     try {
-      const changed = await changedSinceCopied(rec, j);
-      if (changed.length > 0) throw new MoveVerificationError(changed.slice(0, MAX_LISTED), changed.length, VERIFICATION_FAILED);
+      await compare();
       await markOld();
     } finally {
       oldLock = undefined;
@@ -1609,6 +1671,7 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
     // also when the marking is finished later). Without that record the mark is an older build's, judged by the times.
     const verified = (await readVerifiedHashes(rec).catch(() => undefined))?.files;
     for (const [i, f] of sw.movedFolders.entries()) {
+      if (await leftLater(rec, j, f)) continue;
       // FR-1138: with the project's id, so that a later split knows a copy of the mark laid into another project.
       const projectId = await projectIdIn(join(oldRoot, ...f.split("/")));
       const projectSha256 = verified?.[`${f}/project.json`];
