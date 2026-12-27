@@ -246,13 +246,16 @@ export class PageScroller {
   /** The text in the window now, from top to bottom: that of the column which takes most of it, without small labels. */
   private textInWindow(): PageScroller["lastSeen"] {
     const found: Array<PageScroller["lastSeen"][number] & { left: number; right: number; height: number }> = [];
+    const known: Parameters<PageScroller["showsThrough"]>[1] = new Map();
     for (const el of shownElements(this.root)) {
       const nodes = Array.from(childrenOf(el)).filter((node) => typeOf(node) === 3 && node.nodeValue?.trim());
       if (!nodes.length || !el.checkVisibility({ visibilityProperty: true })) continue;
       const { left, right } = el.getBoundingClientRect();
       for (const node of nodes) {
         const { top, bottom } = this.placeOf(node);
-        const height = Math.min(bottom, this.win.innerHeight) - Math.max(top, 0);
+        const seen = bottom > 0 && top < this.win.innerHeight && this.showsThrough(el, known);
+        if (!seen) continue;
+        const height = Math.min(bottom, seen.bottom) - Math.max(top, seen.top);
         if (height > 0) found.push({ node, text: node.nodeValue, top: top + this.win.scrollY, left, right, height });
       }
     }
@@ -266,6 +269,28 @@ export class PageScroller {
       if (area(all) > most) [column, most] = [all, area(all)];
     }
     return column.sort((a, b) => a.top - b.top);
+  }
+
+  /**
+   * Between which lines of the window the text of `el` can be seen: what is around it can cut it off. Null for text that
+   * does not go with the page: what is fixed to the window, and what stands in a small box that scrolls by itself.
+   */
+  private showsThrough(el: Element, known: Map<Element, { top: number; bottom: number } | null>): { top: number; bottom: number } | null {
+    const before = known.get(el);
+    if (before !== undefined) return before;
+    const outer = around(el);
+    let seen = outer ? this.showsThrough(outer, known) : { top: 0, bottom: this.win.innerHeight };
+    if (seen && el !== this.root && el !== this.body) {
+      const s = this.css(el);
+      if (s.position === "fixed" && !this.heldByPart(el)) seen = null;
+      else if (/^(?:auto|scroll)$/.test(s.overflowY) && el.scrollHeight > el.clientHeight + 1) seen = null;
+      else if (s.overflowY !== "visible") {
+        const { top, bottom } = el.getBoundingClientRect();
+        seen = { top: Math.max(seen.top, top), bottom: Math.min(seen.bottom, bottom) };
+      }
+    }
+    known.set(el, seen);
+    return seen;
   }
 
   private placeOf(node: Node): DOMRect {
@@ -284,8 +309,17 @@ export class PageScroller {
    */
   private readonly hold = (): void => {
     if (this.over) return;
-    const first = this.lastSeen.find(({ node, text }) => node.isConnected && node.nodeValue === text && this.placeOf(node).height);
-    const by = first ? this.placeOf(first.node).top + this.win.scrollY - first.top : 0;
+    const moves: number[] = [];
+    for (const { node, text, top } of this.lastSeen) {
+      const place = node.isConnected && node.nodeValue === text && this.placeOf(node);
+      if (!place || !place.height) continue;
+      const by = Math.round(place.top + this.win.scrollY - top);
+      moves.push(by);
+      // Text that moves by itself (a headline that slides) takes nothing with it: the next piece has not moved as far.
+      if (!by || Math.abs(by - moves.at(-2)!) <= 1) break;
+    }
+    const last = moves.at(-1) ?? 0;
+    const by = !last || Math.abs(last - moves.at(-2)!) <= 1 ? last : moves[0]!;
     if (Math.abs(by) >= 1) {
       for (const seen of this.lastSeen) seen.top += by;
       this.passedOver += by;
