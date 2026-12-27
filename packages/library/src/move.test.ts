@@ -2601,6 +2601,39 @@ describe("FR-755 (R583): split moves, the check before finishing, and what canno
     await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: 1, oldWhole: false } });
   });
 
+  it("FR-1143: a link, then a folder, named .DS_Store at the old place: the old copy is not called whole (green before too)", async () => {
+    const { lib, a, dest } = await stoppedWithFinderFiles();
+    await writeFile(join(dest, a.folder, await aPdf(dest, a.folder)), "changed");
+    const at = join(lib.root, a.folder, ".DS_Store");
+    await rm(at);
+    await symlink("project.json", at);
+    await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: 1, oldWhole: false } });
+    await rm(at);
+    await mkdir(at);
+    await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: 1, oldWhole: false } });
+    await rm(at, { recursive: true });
+    await writeFile(at, "two");
+    await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: 1, oldWhole: true } });
+  });
+
+  it("FR-1143: a file inside a folder named .DS_Store, and a file named .ds_store, are a person's files: changed, they differ (green before too)", async () => {
+    const f = await fixture();
+    await mkdir(join(f.lib.root, f.a.folder, ".DS_Store"));
+    await writeFile(join(f.lib.root, f.a.folder, ".DS_Store", "note.txt"), "one");
+    await writeFile(join(f.lib.root, f.a.folder, "Sources", ".ds_store"), "one");
+    const dest = join(tmp, "Dest");
+    moveSeams.crashAfter = "close-source";
+    await expect(executeMove(f.lib, dest, { deps: mkDeps(), env })).rejects.toBeInstanceOf(SimulatedMoveCrash);
+    await f.lib.close();
+    await writeFile(join(dest, f.a.folder, ".DS_Store", "note.txt"), "two");
+    await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: 1 } });
+    await writeFile(join(dest, f.a.folder, ".DS_Store", "note.txt"), "one");
+    await writeFile(join(dest, f.a.folder, "Sources", ".ds_store"), "two");
+    await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: 1 } });
+    await writeFile(join(dest, f.a.folder, "Sources", ".ds_store"), "one");
+    expect((await finishMoveAt(dest, mkDeps()))?.verified).toBe(true);
+  });
+
   it("the old copy's day-long offer of deletion runs from the finishing of a move finished later", async () => {
     const { lib, dest } = await stopped();
     now = new Date(Date.parse(NOW) + 3 * 24 * 3600_000);
