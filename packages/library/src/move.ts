@@ -1595,7 +1595,7 @@ async function isLockTemp(path: string): Promise<boolean> {
 /** Whether the lock file at `oldRoot` names this process. */
 async function lockOfThisProcess(oldRoot: string, deps: Deps): Promise<boolean> {
   const held = await readLock(oldRoot);
-  return held !== null && held !== "corrupt" && held.deviceId === deps.deviceId && held.pid === deps.pid;
+  return held !== null && typeof held !== "string" && held.deviceId === deps.deviceId && held.pid === deps.pid;
 }
 
 /** The old copy's lock with its heartbeat; `inUse`: what is thrown when another holds it, now or later. */
