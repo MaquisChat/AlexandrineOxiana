@@ -10,7 +10,7 @@
  * text from a log or a mark goes through UserText.
  */
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { eventDay } from "@ao/core/dates";
+import { eventDay, eventInstant } from "@ao/core/dates";
 import type { AttentionMarkView, AuditCheck, AuditEvent, AuditPage, GovernanceApi, LibraryAuditPage } from "../api/governance";
 import { FIRST_READ_TIMEOUT_MS, isUnreachable, readWithin } from "../api/firstRead";
 import { DialogShell } from "../components/ReasonDialog";
@@ -82,10 +82,10 @@ function whatOf(e: { action: string; details?: Record<string, unknown> | undefin
 /** "Happened …; recorded late on … by …" for an event recorded after the fact (Task 50). */
 function WhenCell({ e }: { e: AuditEvent }) {
   const late = e.details?.recordedLate as { occurredAt?: unknown; interrupted?: unknown; by?: unknown } | undefined;
-  if (!late || typeof late !== "object") return <>{e.at}</>;
+  if (!late || typeof late !== "object") return <>{eventInstant(e.at)}</>;
   return (
     <>
-      Happened <UserText>{String(late.occurredAt ?? "?")}</UserText>; recorded late on {e.at}
+      Happened <UserText>{eventInstant(String(late.occurredAt ?? "?"))}</UserText>; recorded late on {eventInstant(e.at)}
       {typeof late.by === "string" ? (
         <>
           {" "}
@@ -116,7 +116,7 @@ function markText(m: AttentionMarkView): ReactNode {
       (<UserText>{m.action}</UserText>)
     </>
   ) : null;
-  const when = m.occurredAt ? <> on <UserText>{m.occurredAt}</UserText></> : null;
+  const when = m.occurredAt ? <> on <UserText>{eventInstant(m.occurredAt)}</UserText></> : null;
   switch (m.kind) {
     case "audit-unrecorded":
       return (
@@ -183,7 +183,7 @@ function MarkSummary({ mark }: { mark: unknown }) {
   const of = rec ? (
     <>
       {" "}
-      (<UserText>{String(rec.action ?? "?")}</UserText>, <UserText>{String(rec.occurredAt ?? "?")}</UserText>)
+      (<UserText>{String(rec.action ?? "?")}</UserText>, <UserText>{eventInstant(String(rec.occurredAt ?? "?"))}</UserText>)
     </>
   ) : null;
   switch (m.kind) {
@@ -448,7 +448,7 @@ function LibraryAudit({ api }: { api: GovernanceApi }) {
               {page.events.map((e) => (
                 <tr key={e.seq}>
                   <td>{e.seq}</td>
-                  <td>{e.at}</td>
+                  <td>{eventInstant(e.at)}</td>
                   <td>
                     <UserText>{e.actor}</UserText>
                   </td>

@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { dayIn, eventDay, eventDayForFolderName, eventStamp, formatModified } from "./dates.js";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { dayIn, eventDay, eventDayForFolderName, eventInstant, eventStamp, formatModified } from "./dates.js";
 import * as dates from "./dates.js";
 import * as project from "./model/project.js";
 import { formatModified as fromNaming } from "./naming.js";
@@ -46,5 +46,75 @@ describe("FR-807, decision 37 (c): the day an instant means is the UTC day, and 
     expect(eventDay("0999-01-01T00:00:00.000Z")).toBe("0999-01-01 UTC");
     expect(eventDayForFolderName("0999-01-01T00:00:00.000Z")).toBe("0999-01-01");
     expect(eventStamp("0042-06-30T12:34:00.000Z")).toBe("0042-06-30 1234 UTC");
+  });
+});
+
+/**
+ * FR-807 (1), decision 37 (c): where a screen shows a stored instant whole (the audit log, a destruction certificate),
+ * the text stays as it is and the word "UTC" follows it. Only a whole ISO instant ending in "Z" is called UTC: some of
+ * these texts come from files a person could have altered.
+ */
+describe("FR-807 (1): eventInstant keeps the stored instant as written and says UTC after it", () => {
+  for (const at of [
+    "2026-12-03T08:43:12.123Z",
+    "2026-12-03T08:43:12Z",
+    "2026-12-03T23:59:59.9Z",
+    "2026-12-03T08:43:12.123456789Z", // a finer clock than today's
+    "2024-02-29T00:00:00.000Z",
+  ]) {
+    it(`${at}: the same text, then the word`, () => {
+      expect(eventInstant(at)).toBe(`${at} UTC`);
+    });
+  }
+
+  for (const [what, at] of [
+    ["an offset", "2026-12-03T08:43:12+01:00"],
+    ["an offset of zero", "2026-12-03T08:43:12.000+00:00"],
+    ["a bare day", "2026-12-03"],
+    ["no seconds", "2026-12-03T08:43Z"],
+    ["no zone", "2026-12-03T08:43:12.123"],
+    ["a small z", "2026-12-03T08:43:12.123z"],
+    ["a space for the T", "2026-12-03 08:43:12.123Z"],
+    ["ten digits after the dot", "2026-12-03T08:43:12.1234567890Z"],
+    ["a dot and no digit", "2026-12-03T08:43:12.Z"],
+    ["an empty text", ""],
+    ["the screen's question mark", "?"],
+    ["words", "yesterday"],
+    ["a trailing space", "2026-12-03T08:43:12.123Z "],
+    ["a leading space", " 2026-12-03T08:43:12.123Z"],
+    ["a trailing line break", "2026-12-03T08:43:12.123Z\n"],
+    ["a second line", "2026-12-03T08:43:12.123Z\nand more"],
+    ["a second line that is an instant", "not a time\n2026-12-03T08:43:12.123Z"],
+    ["the word already there", "2026-12-03T08:43:12.123Z UTC"],
+    ["a month that does not exist", "2026-13-03T08:43:12.123Z"],
+    ["an hour that does not exist", "2026-12-03T25:43:12.123Z"],
+    ["a day that month does not have", "2026-02-30T08:43:12.123Z"],
+    ["29 February of a common year", "2026-02-29T00:00:00.000Z"],
+    ["hour 24", "2026-12-03T24:00:00.000Z"],
+    ["what a damaged log's object reads as", "[object Object]"],
+  ] as const) {
+    it(`${what}: shown as written, without the word`, () => {
+      expect(eventInstant(at)).toBe(at);
+    });
+  }
+
+  it("takes the text alone and never throws", () => {
+    expect(eventInstant.length).toBe(1);
+    expect(() => eventInstant("\u0000")).not.toThrow();
+  });
+
+  it("the whole text must be the instant, whatever the engine's date parser lets pass", () => {
+    // This engine's parser refuses these by itself; another one (the desktop app's, a browser's) may be laxer.
+    const lax = vi.spyOn(Date, "parse").mockReturnValue(Date.UTC(2026, 11, 3, 8, 43, 12, 123));
+    onTestFinished(() => lax.mockRestore());
+    for (const at of ["2026-12-03T08:43:12.123Z ", "2026-12-03T08:43:12.123Z (local)", "2026-12-03T08:43:12.123Z\nUTC", " 2026-12-03T08:43:12.123Z", "on 2026-12-03T08:43:12.123Z"]) {
+      expect(eventInstant(at)).toBe(at);
+    }
+    expect(eventInstant("2026-12-03T08:43:12.123Z")).toBe("2026-12-03T08:43:12.123Z UTC");
+  });
+
+  it("is exported beside eventStamp and eventDay", async () => {
+    const index = await import("./index.js");
+    expect(index.eventInstant).toBe(eventInstant);
   });
 });
