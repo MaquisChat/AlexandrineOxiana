@@ -579,6 +579,8 @@ describe("Governance settings", () => {
       ["2026-11-11T09:30:02.000Z", "2026-11-11T09:30:02.000Z UTC", "2026-11-11T09:30:02.000Z UTC — Backups holding them: at least one listed backup is still to be removed; the app will try again."],
       ["2026-11-12T08:00:00.000Z", "2026-11-12T08:00:00.000Z UTC", "2026-11-12T08:00:00.000Z UTC — Backups holding them: none is left that holds them; the app removed each one that did."],
     ]);
+    // FR-807 (1): the first line, straight after the destruction, says UTC after its time too (the same reading as in the list).
+    expect(cert.textContent).toContain("1 file destroyed on 2026-11-11T09:30:00.000Z UTC by ");
     for (const code of ["unknown-pending", "pending", "deleted"]) expect(cert.textContent).not.toMatch(new RegExp(`(^|[^-\\w])${code}([^-\\w]|$)`));
     // The researcher's name is outside text, shown with UserText; nothing of it is logged.
     expect(within(cert).getByText("Dr. Nadia ‏حداد").getAttribute("dir")).toBe("auto");
