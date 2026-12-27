@@ -763,7 +763,12 @@ type HistoryFile = { v: 1; libraries: Record<string, ZoteroSyncRun[]> };
  * to `to`; a record of `from` whose back-off still runs at `now` (ms), whatever its project, is copied to `to` and also
  * stays: Zotero's back-off is for this computer's key, and both halves must know of it. What `to` has comes first, then
  * the carried records in their present order ("written last" is what the order means; nothing is sorted), an id once,
- * cut to the limit. The records are carried as stored. Pure: the file's edit may run twice.
+ * cut to the limit; a record whose back-off still runs is never the one cut (the oldest others give way), so a link
+ * does not arrive where its back-off is not known. Other carried records that find no room are dropped, as the oldest
+ * runs always are. The records are carried as stored. Pure: the file's edit may run twice.
+ *
+ * "Still runs" is judged at `now`: a call repeated while the back-off runs changes nothing, and one repeated after it
+ * has run out takes the named project's record, already under `to`, from `from` (it holds nothing back any more).
  */
 function historyCarried(cur: HistoryFile | undefined, from: string, to: string, named: ReadonlySet<string>, now: number): HistoryFile | undefined {
   const mine = own(cur?.libraries, from);
@@ -778,8 +783,9 @@ function historyCarried(cur: HistoryFile | undefined, from: string, to: string, 
     known.add(r.id);
     next.push(r);
   }
-  const kept = next.slice(0, ZOTERO_SYNC_HISTORY_MAX);
-  if (staying.length === mine.length && kept.length === there.length) return undefined;
+  let room = ZOTERO_SYNC_HISTORY_MAX - next.filter(holds).length;
+  const kept = next.filter((r) => holds(r) || room-- > 0).slice(0, ZOTERO_SYNC_HISTORY_MAX);
+  if (staying.length === mine.length && kept.length === there.length && kept.every((r, i) => r === there[i])) return undefined;
   // A change always leaves a record under `to` (one arrived, or it had some), so no empty entry is made there.
   return { v: 1, libraries: { ...cur.libraries, [from]: staying, [to]: kept } };
 }
@@ -823,7 +829,9 @@ function settingsCarried(cur: SettingsFile | undefined, from: string, to: string
  * nothing is stored, and a second call rewrites nothing. The history goes first, in one write, then the settings in
  * one write (never both locks together): a link never arrives where the back-off is not known. So a history that cannot
  * be read or written, or was written by a newer version, ends the carry before the settings (it throws as the module's
- * other writes do); it is taken up by the next call. Damaged content is set aside as on every read. Nothing is done
+ * other writes do); it is taken up by the next call. Damaged content is set aside as on every read, and settings of a
+ * newer version are told of as on every read (the notices that exist, once per process), so either can come at a split
+ * when no other reading met the file first. Nothing is done
  * when the numbers are the same, no project is named, or a number is not one the files accept.
  */
 export async function carryZoteroSync(dir: string, from: string, to: string, projectIds: readonly string[], now: Date, o: ZoteroSyncFileOptions = {}): Promise<void> {
