@@ -23,7 +23,7 @@ import type { Asset, Creator, FieldEvidence, ImportBatch, SourceDraft } from "@a
 import { UnsafeFileError } from "../../extract/errors.js";
 import { extractArchive } from "../../extract/zip.js";
 import { SourceFolderNotAnsweringError } from "../../fs/source-stop.js";
-import { activeTemp, heldTemp, releasePlace } from "../../tmp-registry.js";
+import { WorkFolderGoneError, activeTemp, heldTemp, releasePlace } from "../../tmp-registry.js";
 import { calibreAdapter } from "../calibre.js";
 import { deviceAdapter } from "../device.js";
 import { bibtexAdapter, cslJsonAdapter, risAdapter } from "../refman.js";
@@ -391,6 +391,9 @@ async function* zipItems(zipPath: string, key: string, folderPath: string[], sig
     // R436 a: a full disk (or a quota) while unpacking is the batch's condition, not the archive's: it ends the scan
     // (the run stops the batch, resumable, nothing recorded as failed) instead of making the archive "unreadable".
     if (isDiskFull(err)) throw err;
+    // FR-826: nor is a work folder that is not there any more (the temporary place was cleared under the batch): the
+    // engine is asked for it again, and says so (WorkFolderGoneError), before the archive is called unreadable.
+    await ctx.workDir();
     yield { key, files: [], unreadable: err instanceof UnsafeFileError ? `${err.message}, so it was not imported.` : ARCHIVE_UNREADABLE };
     return;
   }
@@ -406,7 +409,16 @@ async function* zipItems(zipPath: string, key: string, folderPath: string[], sig
         continue;
       }
       const f = await sniff(e.path, signal);
-      if (!f) continue;
+      if (!f) {
+        // FR-826: an entry this scan unpacked whose file is not there any more is the batch's condition, never passed
+        // over (its item would be missing without a word): at a stop the stop's own reason, else the batch stops.
+        const there = await scanRead(signal, "stat", e.path, () => fsp.lstat(e.path).then(() => true, (err: NodeJS.ErrnoException) => err.code !== "ENOENT"));
+        if (!there) {
+          signal.throwIfAborted();
+          throw new WorkFolderGoneError();
+        }
+        continue;
+      }
       yield { key: `${key}!/${e.name}`, files: [f], folderPath: [...folderPath, stem, ...segs.slice(0, -1)] };
     }
     ctx.containerRead?.(key); // FR-800: opened and listed, whatever it held

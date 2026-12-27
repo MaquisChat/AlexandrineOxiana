@@ -10,6 +10,21 @@ import { basename } from "node:path";
 export const activeTemp = new Set<string>();
 
 /**
+ * FR-826 (decision 38 b): a work folder of this process is not there any more while its work still runs (the system
+ * cleared the temporary place under a paused import, say). The work's own condition, never one item's: it stops as for
+ * any file that was not found (`ENOENT`) and is taken up again in a new folder. Its words name no place.
+ */
+export class WorkFolderGoneError extends Error {
+  override name = "WorkFolderGoneError";
+  readonly code = "ENOENT";
+  constructor() {
+    // The system's own words for its code, and no path: where an error's message is shown as it is (the command line's
+    // trial scan), no sentence of the app's is added.
+    super("ENOENT: no such file or directory");
+  }
+}
+
+/**
  * FR-825 (R852): names of work folders a lock removed whose place an EMPTY FILE holds, because something may still write
  * there (a media worker job that has not said it stopped, an archive unpacking that has not answered). Process-wide, as
  * `activeTemp`: every sweep skips them, for every project, until whoever waits for that writer removes the empty file
@@ -31,7 +46,7 @@ export function isStaleWorkDir(name: string): boolean {
 /**
  * FR-825: at the lock (inside `lockProject`: the lock stop's abort runs its listeners synchronously), a work folder is
  * removed and an empty file takes its place, so that nothing a late writer still writes there (it may make the folders
- * again, `mkdir -p`) lands under the library's folder; its name is held (`heldTemp`). Synchronous on purpose: when
+ * again, `mkdir -p`) lands there, under the library's folder or, FR-826, in the app's private folder; its name is held (`heldTemp`). Synchronous on purpose: when
  * `lockProject` has returned, nothing of the folder is left in the clear.
  *
  * FR-1014: a file call of another thread of this process may put a file into the folder in the very moment of its removal,

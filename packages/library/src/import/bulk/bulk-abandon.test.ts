@@ -38,6 +38,7 @@ import { batchDirs, readJournal } from "./batch.js";
 import { createBulkImport, folderAdapter, zipAdapter, type BatchHandle, type BulkImport, type ImportSourceAdapter, type ScanItem } from "./index.js";
 import { bulkRunTest } from "./run.js";
 import { folderListing } from "./scan-read.js";
+import { ownTempPlace, type OwnTempPlace } from "../../working-copies-testing.js";
 
 /**
  * R724 I2: the real file-system calls this process makes (the library's own modules; a dependency that opens a file
@@ -98,6 +99,8 @@ function manualClock(): SourceClock & { fire(): void; armed(): number } {
 }
 
 let tmp: string;
+/** FR-826: the test's own temporary place; the app's private folder, where an encrypted project's work folders lie, is made in it. */
+let temp: OwnTempPlace;
 let lib: Library;
 let ring: KeyRing;
 let repo: Repo;
@@ -127,6 +130,7 @@ const deps = (): Deps => ({
 
 beforeEach(async () => {
   tmp = await realpath(await mkdtemp(join(tmpdir(), "ao-bulk-abandon-")));
+  temp = ownTempPlace(tmp);
   ring = new KeyRing();
   lib = await createLibrary(join(tmp, "Lib"), "Lib", deps());
   handle = new IndexHandle(lib.root);
@@ -155,6 +159,7 @@ afterEach(async () => {
   handle.close();
   await lib.close();
   ring.clear();
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 afterAll(async () => {
@@ -1256,8 +1261,9 @@ describe("unpacking a ZIP lets go at a cancel or the lock (R729 N2)", () => {
     await writeFile(zip, buildZip(entries));
     return zip;
   }
-  /** What this batch has in the library's work folder (`<Library>/.tmp/batch-<id>…`). */
-  const workLeft = async (batchId: string) => (await readdir(join(lib.root, ".tmp")).catch(() => [] as string[])).filter((n) => n.startsWith(`batch-${batchId}`));
+  /** What this batch has in the library's work folder (`<Library>/.tmp/batch-<id>…`) and, FR-826, in the app's private folder (an encrypted project's). */
+  const workLeft = async (batchId: string) =>
+    [...(await readdir(join(lib.root, ".tmp")).catch(() => [] as string[])), ...(await readdir(temp.copies()).catch(() => [] as string[]))].filter((n) => n.startsWith(`batch-${batchId}`));
 
   it.each([
     ["three PDFs", 3],

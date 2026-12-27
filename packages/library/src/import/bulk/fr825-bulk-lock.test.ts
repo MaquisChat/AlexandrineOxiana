@@ -1,6 +1,7 @@
 /**
  * FR-825 (ruling 6), Bulk Import's lock case (FR-824 P7): a ZIP imported into an ENCRYPTED project is unpacked in the
- * clear into `<library>/.tmp/batch-<id>/`. The run is held at its first store of an item (the archive is unpacked by
+ * clear into `batch-<id>/` in the app's private folder on this computer (FR-826, decision 38 b; before that, into
+ * `<library>/.tmp/batch-<id>/`, where a project that is not encrypted still works). Both places are looked at. The run is held at its first store of an item (the archive is unpacked by
  * then); the project is locked; every file under the library's folder is read when the lock has answered, and again
  * once the run has ended. The run's work folder is removed at the lock itself (its lock stop), not when the run next
  * notices the lock; the run then ends as it does for a lock. A project that is not encrypted keeps its folder.
@@ -23,6 +24,7 @@ import { openTestRepo } from "../../repo/testing.js";
 import { createBulkImport, folderAdapter, zipAdapter, type BulkImport } from "./index.js";
 import { bulkSpaceSeams } from "./space.js";
 import { activeTemp, heldTemp, isStaleWorkDir } from "../../tmp-registry.js";
+import { ownTempPlace, type OwnTempPlace } from "../../working-copies-testing.js";
 
 /** Test seam: told each time a held place is released (FR-825, R852 7). */
 const releaseSeam: { on?: (path: string) => void } = {};
@@ -71,6 +73,8 @@ processing:
 `;
 
 let tmp: string;
+/** FR-826: the test's own temporary place; the app's private folder is made in it. */
+let temp: OwnTempPlace;
 let lib: Library;
 let ring: KeyRing;
 let repo: Repo;
@@ -119,13 +123,24 @@ async function plainFiles(): Promise<string[]> {
       // gone since the walk
     }
   }
+  // FR-826: and under the app's private folder, where an encrypted project's work folders lie ("<private>/...").
+  for (const rel of await walk(temp.copies())) {
+    try {
+      if ((await readFile(join(temp.copies(), rel))).includes(MARK)) found.push(`<private>/${rel.replace(UUID, "<id>")}`);
+    } catch {
+      // gone since the walk
+    }
+  }
   return found.sort();
 }
-/** Every `.tmp/batch-*` entry (a folder, or the empty file that holds a removed folder's place). */
-const batchDirs = async () => (await readdir(join(lib.root, ".tmp")).catch(() => [] as string[])).filter((n) => n.startsWith("batch-"));
-/** The place of `.tmp/<name>`: an empty regular file (held), a folder, or nothing. */
+/** The entries of a folder, none when it is not there. */
+const entriesOf = async (dir: string) => readdir(dir).catch(() => [] as string[]);
+/** Every `batch-*` entry, in the library's `.tmp` and in the private folder (a folder, or the empty file that holds a removed folder's place). */
+const batchDirs = async () => [...(await entriesOf(join(lib.root, ".tmp"))), ...(await entriesOf(temp.copies()))].filter((n) => n.startsWith("batch-"));
+/** The place of `<private folder>/<name>` (FR-826): an empty regular file (held), a folder, or nothing. Nothing may lie at `.tmp/<name>`. */
 async function placeOf(name: string): Promise<"held" | "folder" | "none" | "other"> {
-  const st = await stat(join(lib.root, ".tmp", name)).catch(() => undefined);
+  expect(await stat(join(lib.root, ".tmp", name)).catch(() => undefined)).toBeUndefined();
+  const st = await stat(join(temp.copies(), name)).catch(() => undefined);
   if (!st) return "none";
   if (st.isDirectory()) return "folder";
   return st.isFile() && st.size === 0 ? "held" : "other";
@@ -133,6 +148,7 @@ async function placeOf(name: string): Promise<"held" | "folder" | "none" | "othe
 
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-fr825-bulk-"));
+  temp = ownTempPlace(tmp);
   ring = new KeyRing();
   lib = await createLibrary(join(tmp, "Lib"), "Lib", deps());
   handle = new IndexHandle(lib.root);
@@ -150,6 +166,7 @@ afterEach(async () => {
   handle.close();
   await lib.close();
   ring.clear();
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 afterAll(async () => {
@@ -180,7 +197,7 @@ describe("FR-825, Bulk Import: a lock during a run that has unpacked an archive"
     await atStore;
     expect(await batchDirs()).toHaveLength(1);
     const during = await plainFiles();
-    expect(during).toEqual([".tmp/batch-<id>/zip-1/notes.pdf"]);
+    expect(during).toEqual(["<private>/batch-<id>/zip-1/notes.pdf"]);
 
     const [dir] = await batchDirs();
     expect(await placeOf(dir!)).toBe("folder");
@@ -321,7 +338,7 @@ describe("FR-825, Bulk Import: a lock during a run that has unpacked an archive"
     const h2 = await bulk.resumeBatch(p.id, h.batchId, folderAdapter(src2));
     await atStore;
     expect(await placeOf(dir!)).toBe("folder");
-    const resumedFiles = await walk(join(lib.root, ".tmp", dir!));
+    const resumedFiles = await walk(join(temp.copies(), dir!));
     expect(resumedFiles).toEqual([expect.stringMatching(/^zip-\d+\/notes\.pdf$/)]);
 
     // The old unpacking answers late: the held name is released, but the resumed run's folder and files are left.
@@ -330,7 +347,7 @@ describe("FR-825, Bulk Import: a lock during a run that has unpacked an archive"
     expect(basename(await released)).toBe(dir);
     expect(heldTemp.has(dir!)).toBe(false);
     expect(await placeOf(dir!)).toBe("folder");
-    expect(await walk(join(lib.root, ".tmp", dir!))).toEqual(resumedFiles);
+    expect(await walk(join(temp.copies(), dir!))).toEqual(resumedFiles);
 
     release();
     const r2 = await h2.done;

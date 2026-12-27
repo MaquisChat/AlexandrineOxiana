@@ -52,6 +52,7 @@ import { LookupCancelledError } from "../../lookup/index.js";
 import { LibraryClosedError, ProjectLockedError, RecoveryPendingError } from "../../repo/errors.js";
 import { readJournal } from "./batch.js";
 import { failedReason } from "./run.js";
+import { ownTempPlace, type OwnTempPlace } from "../../working-copies-testing.js";
 import type { BatchHandle } from "./index.js";
 
 const hooks = vi.hoisted(() => ({
@@ -159,6 +160,8 @@ processing:
 const MARKS = ["FR837-entry-one-Hq3Vx7", "FR837-entry-two-Pw8Lc2", "FR837-entry-three-Tn5Rb9"] as const;
 
 let tmp: string;
+/** FR-826: the test's own temporary place; the app's private folder is made in it. */
+let temp: OwnTempPlace;
 let lib: Library;
 let ring: KeyRing;
 let repo: Repo;
@@ -185,6 +188,7 @@ function deps(): Deps {
 
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-fr837-bulk-"));
+  temp = ownTempPlace(tmp);
   ring = new KeyRing();
   lib = await createLibrary(join(tmp, "Lib"), "Lib", deps());
   handle = new IndexHandle(lib.root);
@@ -218,6 +222,7 @@ afterEach(async () => {
   handle.close();
   await lib.close();
   ring.clear();
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 afterAll(async () => {
@@ -259,17 +264,25 @@ async function walk(dir: string, base = ""): Promise<string[]> {
 
 const tmpDir = () => join(lib.root, ".tmp");
 
-/** Every file under `<library>/.tmp` whose bytes hold `mark`. */
+/**
+ * Every file under `<library>/.tmp` whose bytes hold `mark`; and, FR-826, under the app's private folder, where the work
+ * folder of an import into an encrypted project lies ("<private>/...").
+ */
 async function inTmp(mark: string): Promise<string[]> {
   const found: string[] = [];
   for (const rel of await walk(tmpDir())) {
     const b = await readFile(join(tmpDir(), rel)).catch(() => null);
     if (b?.includes(mark)) found.push(rel);
   }
+  for (const rel of await walk(temp.copies())) {
+    const b = await readFile(join(temp.copies(), rel)).catch(() => null);
+    if (b?.includes(mark)) found.push(`<private>/${rel}`);
+  }
   return found.sort();
 }
 
-const batchDirs = async () => (await readdir(tmpDir()).catch(() => [] as string[])).filter((n) => n.startsWith("batch-"));
+/** The `batch-*` entries of both places. */
+const batchDirs = async () => [...(await readdir(tmpDir()).catch(() => [] as string[])), ...(await readdir(temp.copies()).catch(() => [] as string[]))].filter((n) => n.startsWith("batch-"));
 
 /** A hard link (outside the library) to `path`: an overwrite in place shows through it, an unlink does not. */
 async function linkTo(path: string): Promise<{ link: string; size: number; bytes: Buffer }> {
@@ -1609,7 +1622,7 @@ processing:
       const afterLock: string[] = [];
       if (at === "drop") {
         fsHooks.onCall = (op, path) => {
-          if (lockedAt !== undefined && /[/\\]\.tmp[/\\]batch-[^/\\]+[/\\]/u.test(path)) afterLock.push(`${op} ${path}`);
+          if (lockedAt !== undefined && /[/\\](?:\.tmp|ao-copies-[^/\\]+)[/\\]batch-[^/\\]+[/\\]/u.test(path)) afterLock.push(`${op} ${path}`);
         };
         fsHooks.beforeRm = async (path) => {
           if (lockedAt !== undefined || !/[/\\]b\.pdf$/u.test(path)) return;

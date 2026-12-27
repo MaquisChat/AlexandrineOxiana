@@ -11,6 +11,12 @@
  *
  * The free room is read with statfs (`statfsFree`, as the Zotero copy and Zotero Web's downloads do); a disk that
  * cannot tell skips the checks.
+ *
+ * FR-826 (decision 38 b): the working copies of an import into an ENCRYPTED project (the Zotero database's copy, a ZIP's
+ * entries, Zotero Web's downloads) lie in the private folder of this computer, not in the library's. Each disk is asked
+ * only for what goes there: when that folder is on another disk than the library (`onAnotherDisk`), the database copy
+ * is not counted on the library's disk in (a), and it leaves free, where it lies, the margin alone. On one disk, and for
+ * a project that is not encrypted, nothing differs.
  */
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
@@ -27,7 +33,13 @@ export const FILE_MARGIN = 200e6;
  * Test seams, honoured only when NODE_ENV is "test" (R47): the free room, and smaller margins (so a tiny temporary
  * file system can stand for a full disk).
  */
-export const bulkSpaceSeams: { freeSpace?: (dir: string) => Promise<number>; minMargin?: number; fileMargin?: number } = {};
+export const bulkSpaceSeams: {
+  freeSpace?: (dir: string) => Promise<number>;
+  minMargin?: number;
+  fileMargin?: number;
+  /** In place of the system's answer to `onAnotherDisk`. */
+  anotherDisk?: (libraryRoot: string, place: string) => boolean;
+} = {};
 const seamsOn = () => process.env.NODE_ENV === "test";
 
 /** The margin kept free beyond `bytes` copied: 10% of them, at least MIN_MARGIN (R413 a). */
@@ -44,6 +56,20 @@ export function fileMargin(): number {
 /** Free bytes on the disk that holds `dir`; Infinity when it cannot tell. */
 export function freeRoom(dir: string): Promise<number> {
   return seamsOn() && bulkSpaceSeams.freeSpace ? bulkSpaceSeams.freeSpace(dir) : statfsFree(dir);
+}
+
+/**
+ * FR-826: whether `place` (this computer's temporary place) lies on another disk than the library at `libraryRoot`.
+ * When the system cannot say, they count as one disk, as before.
+ */
+export async function onAnotherDisk(libraryRoot: string, place: string): Promise<boolean> {
+  if (seamsOn() && bulkSpaceSeams.anotherDisk) return bulkSpaceSeams.anotherDisk(libraryRoot, place);
+  try {
+    const [lib, other] = await Promise.all([fsp.stat(libraryRoot), fsp.stat(place)]);
+    return lib.dev !== other.dev;
+  } catch {
+    return false;
+  }
 }
 
 /** A size in the interface's style (watch.ts `sizeText`, packages/ui `formatSize`): "300 bytes", "4 kB", "12 MB", "3.2 GB". */
