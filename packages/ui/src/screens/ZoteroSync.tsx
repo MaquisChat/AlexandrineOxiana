@@ -47,6 +47,7 @@ import { FIRST_READ_TIMEOUT_MS, isUnreachable, readWithin } from "../api/firstRe
 import { useLeaveSignal } from "../components/leaveSignals";
 import { importApi, isValidId, type ProjectInfo } from "../api/import";
 import { libraryApi, type LibraryState } from "../api/library";
+import { namingLibrary } from "../api/oneLibrary";
 import { zoteroSyncApi, zoteroSyncEventOf } from "../api/zoteroSync";
 import { UserText } from "../components/UserText";
 import { ZoteroKeyField } from "../components/ZoteroKeyField";
@@ -133,9 +134,20 @@ function refusedField(message: string, links: ZoteroSyncSettingsRequest["links"]
 /** `firstReadMs` (FR-750, R579): how long a read of the state and the history is waited for before it is given up. */
 /** `streamOpenMs` (FR-756 C, R597): how long the event stream is waited for to open before it is closed and tried afresh after the screen's pause (STREAM_OPEN_TIMEOUT_MS; smaller in tests); an open stream is never ended by it. */
 export function ZoteroSync({ client, firstReadMs = FIRST_READ_TIMEOUT_MS, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS }: { client: ApiClient; firstReadMs?: number; streamOpenMs?: number; streamQuietMs?: number }) {
-  const api = useMemo(() => zoteroSyncApi(client), [client]);
-  const imp = useMemo(() => importApi(client), [client]);
-  const lib = useMemo(() => libraryApi(client), [client]);
+  /** The open library, as the event stream last named it; none after a close, or after a refusal until the stream names one. */
+  const libraryId = useRef<string | undefined>(undefined);
+  const libraryMode = useRef<string | undefined>(undefined);
+  /** FR-1209: what a refusal for another library does; filled while the screen is shown. */
+  const otherLibrary = useRef<((named: string) => void) | null>(null);
+  /**
+   * FR-1209: every request of the library names the library this screen holds, so the service refuses one made after
+   * another library took its place unheard, before anything of that one is read or changed. Made once for the client
+   * (new api objects would make the first reads repeat); the event stream keeps the plain client.
+   */
+  const named = useMemo(() => namingLibrary(client, { library: () => libraryId.current, refused: (id) => otherLibrary.current?.(id) }), [client]);
+  const api = useMemo(() => zoteroSyncApi(named), [named]);
+  const imp = useMemo(() => importApi(named), [named]);
+  const lib = useMemo(() => libraryApi(named), [named]);
   const ids = useId();
 
   const [state, setState] = useState<ZoteroSyncStateResponse | undefined>();
@@ -187,8 +199,6 @@ export function ZoteroSync({ client, firstReadMs = FIRST_READ_TIMEOUT_MS, stream
   const checkBusy = useRef(false);
   const saveBusy = useRef(false);
   const runningRef = useRef<RunView | null>(null);
-  const libraryId = useRef<string | undefined>(undefined);
-  const libraryMode = useRef<string | undefined>(undefined);
   const noLibraryRef = useRef(false);
   const lastShownAt = useRef(-Infinity);
   const progressTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -357,7 +367,27 @@ export function ZoteroSync({ client, firstReadMs = FIRST_READ_TIMEOUT_MS, stream
     readProjects();
   }, [read, readProjects]);
 
-  // ---- live updates: zotero.sync, and the library's own state ----
+  /**
+   * FR-1209: a request named for the library held here was refused because another one is open. The screen takes the way
+   * it takes when the stream says so: nothing of the library that went stays, and what is open is read afresh. The
+   * library is let go of first, so those reads name none. This runs before the refused request's own handler, which then
+   * finds `gen` moved on and writes nothing. A refusal for a library the screen has already left changes nothing.
+   */
+  useEffect(() => {
+    otherLibrary.current = (id) => {
+      if (id !== libraryId.current) return;
+      libraryId.current = undefined;
+      libraryMode.current = undefined;
+      forget();
+      setNoLibrary(false);
+      void read();
+      readProjects();
+    };
+    return () => {
+      otherLibrary.current = null;
+    };
+  }, [forget, setNoLibrary, read, readProjects]);
+
   useEffect(() => {
     const ac = new AbortController();
     let retry: ReturnType<typeof setTimeout> | undefined;

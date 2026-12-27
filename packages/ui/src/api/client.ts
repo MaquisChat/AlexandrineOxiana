@@ -121,9 +121,9 @@ export interface ApiClient {
    * thrown as they are; a 416 (no body) as VALIDATION with the file's length as `reason`. An answer
    * whose signal was aborted meanwhile is never returned (AbortError). Same path rules as
    * request(); bad arguments throw before anything is sent. `onAnswer` (FR-756) is called once the service's answer has
-   * begun (its headers arrived), before its body is read.
+   * begun (its headers arrived), before its body is read. `library` (FR-1209): as RequestOptions'.
    */
-  byteRange(path: string, start: number, end: number, opts?: { signal?: AbortSignal; onAnswer?: () => void }): Promise<{ bytes: Uint8Array; start: number; end: number; total: number }>;
+  byteRange(path: string, start: number, end: number, opts?: { signal?: AbortSignal; onAnswer?: () => void; library?: string }): Promise<{ bytes: Uint8Array; start: number; end: number; total: number }>;
 }
 
 /** The options of `events()`. */
@@ -586,13 +586,13 @@ export function createClient(baseUrl: string, token: string, opts: ClientOptions
     })();
   }
 
-  async function byteRange(path: string, start: number, end: number, o: { signal?: AbortSignal; onAnswer?: () => void } = {}): Promise<{ bytes: Uint8Array; start: number; end: number; total: number }> {
+  async function byteRange(path: string, start: number, end: number, o: { signal?: AbortSignal; onAnswer?: () => void; library?: string } = {}): Promise<{ bytes: Uint8Array; start: number; end: number; total: number }> {
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
       throw new Error("A byte range needs whole numbers with 0 ≤ start ≤ end.");
     }
     const url = urlFor(path); // throws on a bad path or a credential in the URL
     const mismatch = () => new ApiClientError(502, { code: "INTERNAL", message: "The library service answered with another part of the file than was asked for." });
-    const init: RequestInit = { method: "GET", headers: { ...auth, Accept: "*/*", Range: `bytes=${start}-${end}` }, cache: "no-store" };
+    const init: RequestInit = { method: "GET", headers: { ...auth, Accept: "*/*", Range: `bytes=${start}-${end}`, ...naming(o.library) }, cache: "no-store" };
     if (o.signal) init.signal = o.signal;
     let res: Response;
     try {

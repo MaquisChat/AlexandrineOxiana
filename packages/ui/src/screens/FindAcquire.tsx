@@ -106,6 +106,7 @@ import {
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent } from "react";
 import { ApiClientError, SERVICE_NO_ANSWER, SERVICE_UNREACHABLE, STREAM_OPEN_TIMEOUT_MS, STREAM_QUIET_TIMEOUT_MS, type ApiClient, type ServiceEvent } from "../api/client";
 import { findApi, findHref, findProgressOf, type FindApi } from "../api/find";
+import { namingLibrary } from "../api/oneLibrary";
 import { FIRST_READ_TIMEOUT_MS, isUnreachable, readWithin } from "../api/firstRead";
 import { PageReads, usePageHost } from "../components/PageReads";
 import { isValidId } from "../api/import";
@@ -343,9 +344,21 @@ interface QueueBus {
  * after the screen's pause (STREAM_OPEN_TIMEOUT_MS; smaller in tests); an open stream is never ended by it.
  */
 export function FindAcquire({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS }: { client: ApiClient; loc: AppLocation; firstReadMs?: number; streamOpenMs?: number; streamQuietMs?: number }) {
-  const api = useMemo(() => findApi(client), [client]);
-  const libApi = useMemo(() => findLibraryApi(client), [client]);
-  const lib = useMemo(() => libraryApi(client), [client]);
+  /** The open library, as the event stream last named it; none after a close, or after a refusal (FR-1209) until the stream names one. */
+  const known = useRef<string | undefined>(undefined);
+  /** FR-1209: what a refusal for another library does; filled while the screen is shown. */
+  const otherLibrary = useRef<((named: string) => void) | null>(null);
+  /**
+   * FR-1209: every request of the library names the library this screen holds, so the service refuses one made after
+   * another library took its place unheard, before anything of that one is read or changed. Made once for the client
+   * (new api objects would make the first reads repeat); the event stream keeps the plain client. The remembered
+   * settings (`/find/screen`) are of this computer and name none. The queue, the unlock form and the record panel get
+   * these apis and are covered with them.
+   */
+  const named = useMemo(() => namingLibrary(client, { library: () => known.current, refused: (id) => otherLibrary.current?.(id) }), [client]);
+  const api = useMemo(() => findApi(named), [named]);
+  const libApi = useMemo(() => findLibraryApi(named), [named]);
+  const lib = useMemo(() => libraryApi(named), [named]);
   const ids = useId();
   const [projects, setProjects] = useState<ProjectSummary[] | undefined>();
   const [projectsError, setProjectsError] = useState<string | undefined>();
@@ -592,7 +605,24 @@ export function FindAcquire({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
     setEpoch((e) => e + 1);
   }, []);
 
-  // ---- the one event stream: the library's state here, the queue's events passed on ----
+  /**
+   * FR-1209: a request named for the library held here was refused because another one is open. The screen takes the way
+   * it takes when the stream says so: nothing of the library that went is kept, and everything starts afresh (the reads
+   * through `epoch`, the queue mounted anew). The library is let go of first, so those reads name none. This runs before
+   * the refused request's own handler. A refusal for a library the screen has already left changes nothing.
+   */
+  useEffect(() => {
+    otherLibrary.current = (id) => {
+      if (id !== known.current) return;
+      known.current = undefined;
+      forgetLibrary();
+      setNoLibrary(false);
+    };
+    return () => {
+      otherLibrary.current = null;
+    };
+  }, [forgetLibrary]);
+
   const noLibraryRef = useRef(false);
   noLibraryRef.current = noLibrary;
   /** The project shown is known plain (the list said `encrypted: false`): `projectsLocked` does not touch it. */
@@ -601,7 +631,9 @@ export function FindAcquire({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
     const ac = new AbortController();
     let retry: ReturnType<typeof setTimeout> | undefined;
     let opened = false;
-    let known: string | undefined;
+    // Each run of this effect starts without a library, as before (a library kept from an earlier run would be taken
+    // for "the same library" at the first state, which reads again).
+    known.current = undefined;
     const listen = async () => {
       try {
         const onOpen = () => {
@@ -638,14 +670,14 @@ export function FindAcquire({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
           if (ev.type === "library.state" && ev.data && typeof ev.data === "object") {
             const d = ev.data as LibraryState;
             if (d.open === false) {
-              known = undefined;
+              known.current = undefined;
               forgetLibrary();
               setNoLibrary(true);
               continue;
             }
-            if (d.libraryId && known !== undefined && d.libraryId !== known) {
+            if (d.libraryId && known.current !== undefined && d.libraryId !== known.current) {
               // Another library opened in its place, as on the Watched folders screen.
-              known = d.libraryId;
+              known.current = d.libraryId;
               forgetLibrary();
               setNoLibrary(false);
               continue;
@@ -663,8 +695,8 @@ export function FindAcquire({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
               if (!projectsRead_ok.current && !freshProjects) readProjects();
               if (!screenRead_ok.current) readScreen();
             };
-            if (d.libraryId && known === undefined) {
-              known = d.libraryId;
+            if (d.libraryId && known.current === undefined) {
+              known.current = d.libraryId;
               if (noLibraryRef.current || nothingRead) {
                 forgetLibrary();
                 setNoLibrary(false);

@@ -33,6 +33,7 @@ import { ApiClientError, STREAM_LISTEN_AGAIN_MS, STREAM_OPEN_TIMEOUT_MS, STREAM_
 import { allOrCancel, FIRST_READ_TIMEOUT_MS, isNoAnswerInTime, readWithin } from "../api/firstRead";
 import { libraryApi, type Asset, type LibraryState, type ProjectSummary, type SourceAvailability } from "../api/library";
 import { libraryFolderOf } from "../api/sourceWait";
+import { namingLibrary } from "../api/oneLibrary";
 import { readerApi, type AnnotationRecord } from "../api/reader";
 import { isReadablePdf } from "../components/ReaderLink";
 import { UserText } from "../components/UserText";
@@ -67,7 +68,7 @@ const missingNow = (a: Asset): boolean => {
 type Loaded =
   | { kind: "loading" }
   | { kind: "failed"; state: ReaderStateKind | "no-source" }
-  | { kind: "ready"; title: string; files: ReaderFile[]; availability?: SourceAvailability; readOnly: boolean; libraryId?: string };
+  | { kind: "ready"; title: string; files: ReaderFile[]; availability?: SourceAvailability; readOnly: boolean; libraryId?: string; /** FR-1209: the address (project and source) this was loaded for. */ loadedFor: string };
 
 /** Why the reader was ended while it was shown (A9). */
 type Ended = "locked" | "closed" | "gone";
@@ -118,8 +119,19 @@ function failureOf(err: unknown): ReaderStateKind | "no-source" {
  * waited for to open before it is closed and tried afresh after the usual pause.
  */
 export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, streamOpenMs = STREAM_OPEN_TIMEOUT_MS, streamQuietMs = STREAM_QUIET_TIMEOUT_MS }: { client: ApiClient; loc: AppLocation; firstReadMs?: number; streamOpenMs?: number; streamQuietMs?: number }) {
-  const api = useMemo(() => readerApi(client), [client]);
-  const library = useMemo(() => libraryApi(client), [client]);
+  /**
+   * FR-1209: the library the source on screen was read from, named on every request of the library (the source's
+   * highlights and notes, the parts of its PDF, the project question), so the service refuses one made after another
+   * library took its place unheard. Set in the render, below: only while a source is shown, nothing has ended, and what
+   * is loaded was loaded for the address now shown; otherwise none, so the first reads of a source name nothing.
+   */
+  const held = useRef<string | undefined>(undefined);
+  /** FR-1209: ends the reader as closed when a request named for its library was refused; filled while it listens. */
+  const otherLibrary = useRef<((named: string) => void) | undefined>(undefined);
+  /** Made once for the client (new api objects would make the reads repeat); the event stream is the client's own. */
+  const named = useMemo(() => namingLibrary(client, { library: () => held.current, refused: (id) => otherLibrary.current?.(id) }), [client]);
+  const api = useMemo(() => readerApi(named), [named]);
+  const library = useMemo(() => libraryApi(named), [named]);
   const q = new URLSearchParams(loc.search);
   const projectId = q.get("project") ?? "";
   const sourceId = q.get("source") ?? "";
@@ -128,6 +140,9 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
   const [loaded, setLoaded] = useState<Loaded>({ kind: "loading" });
   const [ended, setEnded] = useState<Ended | undefined>(undefined);
   const key = `${projectId}\n${sourceId}`;
+  // This route is not mounted anew for another source: in the render of a new address `loaded` is still the earlier
+  // source's, and the first reads of the new one must not name the earlier one's library.
+  held.current = loaded.kind === "ready" && !ended && loaded.loadedFor === key ? loaded.libraryId : undefined;
   /** Task R12: the words of a search hit, held until the screen has them. */
   const [find, setFind] = useState<{ key: string; words: string } | undefined>(undefined);
   /** Task R12: the file that holds the first match or the annotation asked for, once asked (none: the first file). */
@@ -221,6 +236,8 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
     const ac = new AbortController();
     setLoaded({ kind: "loading" });
     setEnded(undefined);
+    // FR-1209: the reads below are first reads (of a source, or of the same one again): they name no library.
+    held.current = undefined;
     // FR-756: both reads are given up together if they have not both settled within the limit (the requests cancelled);
     // the failure of one cancels the other at once (R605 M6).
     readWithin((signal) => allOrCancel(signal, [(sg) => library.sources.get(projectId, sourceId, { signal: sg }), (sg) => library.libraries.list({ signal: sg })]), firstReadMs, ac.signal)
@@ -249,6 +266,7 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
           // No library open, or one open read-only: nothing can be changed.
           readOnly: libs.current?.mode !== "read-write",
           ...(libs.current?.libraryId ? { libraryId: libs.current.libraryId } : {}),
+          loadedFor: k,
         });
       })
       .catch((err: unknown) => {
@@ -299,7 +317,7 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
       ac.signal.addEventListener("abort", stop, { once: true });
       const giveUp = setTimeout(() => rq.abort(), QUESTION_TIMEOUT_MS);
       try {
-        const { projects } = await client.request<{ projects: ProjectSummary[] }>("GET", "/projects", { signal: rq.signal });
+        const { projects } = await named.request<{ projects: ProjectSummary[] }>("GET", "/projects", { signal: rq.signal });
         if (ac.signal.aborted) return true;
         const mine = projects.find((p) => p.id === projectId);
         if (mine) encrypted.current = { projectId, encrypted: mine.encrypted === true };
@@ -390,12 +408,21 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
     void listen();
     askNow.current = () => void ask();
     lockNow.current = () => end("locked");
+    // FR-1209: a request named for this library was refused because another one is open: the reader ends as it does
+    // when the stream says so. Only while that library is still the one named (a late refusal changes nothing); the
+    // name goes at once, so nothing more is sent for it. This runs before the refused request's own handler.
+    otherLibrary.current = (id) => {
+      if (id !== watching || held.current !== id) return;
+      held.current = undefined;
+      end("closed");
+    };
     return () => {
       askNow.current = undefined;
       lockNow.current = undefined;
+      otherLibrary.current = undefined;
       ac.abort();
     };
-  }, [client, library, projectId, watching, streamOpenMs, streamQuietMs]);
+  }, [named, library, projectId, watching, streamOpenMs, streamQuietMs]);
 
   if (!projectId || !sourceId) {
     return (
