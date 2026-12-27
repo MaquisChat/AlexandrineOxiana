@@ -460,6 +460,17 @@ describe("nothing of it outlives the library", () => {
     expect(runs.filter((r) => r.handle === s.index)).toHaveLength(1);
   });
 
+  it("the service began to stop and still waits for requests, the library open: the wait ends without a rebuild", async () => {
+    await begin();
+    instead = endsMarked(true);
+    await rebuildNow();
+    const s = session();
+    await svc.state.beginClosing(s);
+    expect(session()).toBe(s);
+    fire(s);
+    await nothingMore(s, 1);
+  });
+
   it("a library that became read-only: the wait ends without a rebuild", async () => {
     await begin();
     instead = endsMarked(true);
