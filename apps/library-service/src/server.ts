@@ -78,6 +78,8 @@ export interface ServiceOptions {
   afterRequestDrain?: () => void;
   /** Rebuilds the index when needed (test seam). */
   rebuildIndexIfNeeded?: typeof rebuildIndexIfNeeded;
+  /** Test seam (only when NODE_ENV is exactly "test", R47): the first quiet time before the service rebuilds a marked index again (FR-898). */
+  indexQuietMs?: number;
   /** Test seam (a fake clock) for GET /libraries' wait at start. */
   startupTimer?: (fire: () => void, ms: number) => () => void;
   /** Runs right before a move starts copying (test seam). */
@@ -253,6 +255,7 @@ export async function createService(opts: ServiceOptions): Promise<LibraryServic
     ...(process.env.NODE_ENV === "test" && opts.transcriptionListTimer ? { transcriptionListTimer: opts.transcriptionListTimer } : {}),
     ...(process.env.NODE_ENV === "test" && opts.watchLibraryFolder ? { watchLibraryFolder: opts.watchLibraryFolder } : {}),
     ...(process.env.NODE_ENV === "test" && opts.folderGone ? { folderGone: opts.folderGone } : {}),
+    ...(process.env.NODE_ENV === "test" && opts.indexQuietMs !== undefined ? { indexQuietMs: opts.indexQuietMs } : {}),
     // The logger itself (R775): every call of it is one the log-fields guard reads.
     log: app.log,
   });

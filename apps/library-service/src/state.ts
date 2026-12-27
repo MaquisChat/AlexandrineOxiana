@@ -254,6 +254,11 @@ export interface Session {
   indexStatus?: IndexStatus;
   /** The rebuild running now (stopped when the library closes or moves). */
   indexRebuild?: { ac: AbortController; done: Promise<unknown> };
+  /**
+   * FR-898: a rebuild that waits until the work has stopped (`followUpIndexLater`). `writes`: the index writes begun when
+   * the wait began.
+   */
+  indexFollowUp?: { timer: ReturnType<typeof setTimeout>; writes: number };
   /** While on, index writes record no change stamps: from the open until the staleness check has run (M6). */
   stampHold: { on: boolean };
   /**
@@ -321,6 +326,8 @@ export interface StateOptions {
   closeGraceMs?: number;
   /** Rebuilds the index when needed (test seam; default the library's rebuildIndexIfNeeded). */
   rebuildIndexIfNeeded?: typeof rebuildIndexIfNeeded;
+  /** Test seam (honoured only when NODE_ENV is exactly "test", R47): the first quiet time before an index follow-up (default INDEX_QUIET_MS). */
+  indexQuietMs?: number;
   /** Test seam (a fake clock): starts the timer of GET /libraries' wait at start; returns its cancel. */
   startupTimer?: (fire: () => void, ms: number) => () => void;
   /** Test seam: the tick of the automatic Zotero sync's scheduler (Task Z10; default 60,000 ms). Not an environment variable. */
@@ -431,6 +438,11 @@ export interface WorkControl {
 
 /** A transcription running now, whatever started it: one asked for here, or a rerun of a pending one (R466 I1). */
 const isTranscribing = (w: { kind: string; ctl: WorkControl }): boolean => w.kind === "transcription" || (w.kind === "worker-resume" && w.ctl.transcribing === true);
+
+/** FR-898: how long no index write may have begun before the service rebuilds a marked index again; doubled for each follow-up in a row that was disturbed too. */
+export const INDEX_QUIET_MS = 30_000;
+/** The longest such quiet time. */
+const INDEX_QUIET_MAX_MS = 15 * 60_000;
 
 /** How long a close waits for registered work before abandoning what can be (default; Task 62). */
 export const CLOSE_GRACE_MS = 30_000;
@@ -1196,14 +1208,21 @@ export class ServiceState {
    * `failed` with a plain reason (also sent as `job.progress` with ok:false). Resolves with the
    * result (undefined when the index was current); rejects when it failed. One at a time: while one
    * runs, a second is refused (409).
+   *
+   * FR-898: a normal end is not always a repaired index: when changes came during every pass, the index stays marked.
+   * That, and a rebuild a move stopped although the library then stays open, is made up for by a further rebuild once the
+   * work has stopped (`followUpIndexLater`). This one's result does not wait for it. `followUp`: this is such a rebuild,
+   * the one of that round.
    */
-  async rebuildIndex(s: Session, force: boolean, how: { atOpen?: boolean } = {}): Promise<RebuildResult | undefined> {
+  async rebuildIndex(s: Session, force: boolean, how: { atOpen?: boolean; followUp?: number } = {}): Promise<RebuildResult | undefined> {
     const index = s.index;
     if (!index || s.lib.mode !== "read-write") throw new ApiError(409, "READ_ONLY", "This library is open read-only, so its index cannot be rebuilt.", s.lib.readOnlyReason ?? "read-only");
     if (s.indexRebuild) throw new ApiError(409, "CONFLICT", "The library's index is already being rebuilt.");
     const ac = new AbortController();
     const rebuild = this.opts.rebuildIndexIfNeeded ?? rebuildIndexIfNeeded;
     const live = () => this.session === s && !ac.signal.aborted;
+    const writes = index.writesBegun;
+    const before = { status: s.indexStatus, db: index.isOpen ? index.db : undefined };
     // Whether the live index holds only part of the library (its mark says so until a rebuild completes).
     const partialOf = (): { partial?: true } => (index.isOpen && indexIsPartial(index.db) ? { partial: true } : {});
     const run = (async () => {
@@ -1226,18 +1245,30 @@ export class ServiceState {
             this.events.publish("job.progress", { kind: "index", done, total });
           },
         });
-        if (live()) {
+        // Also when a move asked it to stop too late: it is complete, and the library may stay open.
+        if (live() || this.mayFollowUpIndex(s)) {
           const wasShown = s.indexStatus !== undefined;
           s.indexStatus = undefined;
           if (r?.errors.length) this.opts.log.warn({ errors: r.errors.length }, "index rebuild: some folders could not be read");
           if (wasShown || r) this.publishState();
           s.findIndexErrors = this.findIndexErrorCount(s);
         }
+        // `dirty` is not enumerable: read here, never from a copy. A follow-up that nothing disturbed is not repeated:
+        // a mark that no rebuild can clear would have the whole library read again for ever.
+        const disturbed = r?.dirty === true || index.writesBegun !== writes;
+        if (this.indexMarked(index) && (how.followUp === undefined || disturbed)) this.followUpIndexLater(s, how.followUp === undefined ? 0 : how.followUp + 1);
+        else this.dropIndexFollowUp(s);
         return r;
       } catch (err) {
+        // Stopped by a move (after a close or a stop of the session's work, none is waited for); a failure is not retried.
+        if (ac.signal.aborted) this.followUpIndexLater(s, how.followUp ?? 0, true);
+        else this.dropIndexFollowUp(s);
         // FR-833 (R868 4): the rebuild an open makes for the "destroyed-text" mark alone fails silently: that index is
-        // complete and searchable as it is; the mark stays, so the next open tries again.
-        const quiet = how.atOpen === true && index.isOpen && getMeta(index.db, "needsRebuild") === "destroyed-text";
+        // complete and searchable as it is; the mark stays, so the next open tries again. So does a follow-up of it.
+        // FR-898: nobody asked for a follow-up. One that fails before it replaced the index leaves it as it was, so where
+        // nothing was said before it, nothing is said after it, and Find goes on. (A swap opens a new connection.)
+        const untouched = how.followUp !== undefined && before.status === undefined && index.isOpen && index.db === before.db;
+        const quiet = untouched || ((how.atOpen === true || how.followUp !== undefined) && index.isOpen && getMeta(index.db, "needsRebuild") === "destroyed-text");
         if (live() && quiet) {
           const wasShown = s.indexStatus !== undefined;
           s.indexStatus = undefined;
@@ -1261,7 +1292,7 @@ export class ServiceState {
     return run;
   }
 
-  /** `rebuildIndex` in the background (work registry); a failure is in the state, never thrown. */
+  /** `rebuildIndex` in the background (work registry); a failure is in the state, never thrown (nor tried again by itself). */
   startIndexRebuild(s: Session, force: boolean, how: { atOpen?: boolean } = {}): void {
     if (s.indexRebuild) {
       // One already runs: a forced one follows it.
@@ -1274,6 +1305,52 @@ export class ServiceState {
     void this.startWork("index", async () => {
       await this.rebuildIndex(s, force, how).catch(() => {});
     });
+  }
+
+  /** Whether an index follow-up may wait and run: `s` is the open library, may be written and is not being closed. */
+  private mayFollowUpIndex(s: Session): boolean {
+    return this.session === s && !this.shuttingDown && !s.closing.signal.aborted && s.lib.mode === "read-write";
+  }
+
+  /** Whether the live index says that it needs rebuilding (never throws: it is asked from a timer). */
+  private indexMarked(index: IndexHandle): boolean {
+    try {
+      return index.isOpen && getMeta(index.db, "needsRebuild") !== undefined;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * FR-898: rebuilds the index of `s` once more when no index write has begun for a quiet time, counted anew whenever one
+   * did. One wait per session; it is not registered work (nothing waits for it), only the rebuild itself is. `stopped`: a
+   * move stopped the rebuild; it is then made up for whatever the mark says, since between two passes the mark is away.
+   * A move keeps the wait: nothing starts while it holds the library, and a completed one closes this session.
+   */
+  private followUpIndexLater(s: Session, round: number, stopped = false): void {
+    this.dropIndexFollowUp(s);
+    const index = s.index;
+    if (!index || !this.mayFollowUpIndex(s)) return;
+    const quiet = (process.env.NODE_ENV === "test" ? this.opts.indexQuietMs : undefined) ?? INDEX_QUIET_MS;
+    const timer = setTimeout(() => {
+      const f = s.indexFollowUp;
+      if (f?.timer !== timer) return;
+      s.indexFollowUp = undefined;
+      if (!this.mayFollowUpIndex(s)) return;
+      if (this.startsHeld || s.indexRebuild || !index.isOpen || index.writesActive || index.writesBegun !== f.writes) return this.followUpIndexLater(s, round, stopped);
+      if (!stopped && !this.indexMarked(index)) return;
+      // Nothing is waited for between the look above and the start.
+      void this.startWork("index", async () => {
+        await this.rebuildIndex(s, true, { followUp: round }).catch(() => {});
+      });
+    }, Math.min(quiet * 2 ** round, INDEX_QUIET_MAX_MS));
+    timer.unref();
+    s.indexFollowUp = { timer, writes: index.writesBegun };
+  }
+
+  private dropIndexFollowUp(s: Session): void {
+    clearTimeout(s.indexFollowUp?.timer);
+    s.indexFollowUp = undefined;
   }
 
   /** Stops a running rebuild between sources (the old index stays) and waits for it to end. */
@@ -1683,7 +1760,8 @@ export class ServiceState {
     if (this.session === s) this.pageCaptures.endAll("close");
     // A ticket never outlives the library where it was issued (R135 2): ended as the move starts.
     this.media.revokeAll();
-    // An index rebuild stops between sources (the library at its new place checks its index again).
+    // An index rebuild stops between sources (the library at its new place checks its index again; if the move is refused
+    // or fails with the library kept open, the rebuild is made up for: FR-898).
     await this.stopIndexRebuild(s);
     await this.zoteroSync.stopScheduler();
     await this.profileChecks.stopScheduler();
@@ -1940,6 +2018,7 @@ export class ServiceState {
     for (const w of stoppable) w.ctl.stopping = true;
     // A live transcription is resumable: abandoned at once rather than after the grace period (M7).
     for (const w of stoppable) if (w.kind === "transcription") w.ctl.interrupt?.();
+    this.dropIndexFollowUp(s);
     await this.stopIndexRebuild(s);
     // A Zotero sync stops first, with its record, its batch suspended (Task Z8): nothing of it is written after the lock goes.
     // Its scheduler before it (Task Z10): no automatic run can start once the holder has stopped.
