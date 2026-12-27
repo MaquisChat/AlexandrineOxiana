@@ -283,6 +283,83 @@ describe("risAdapter", () => {
     expect(title(i)).toBe("A title that goes on");
     expect(i!.files.map((f) => f.path)).toEqual([abs]);
   });
+
+  /**
+   * zotero.ris is what Zotero's own export program for RIS (RIS.js of 2026-12-07) writes for invented works. The tags of the
+   * other two are those of the samples that program is tested with: Springer (the series in T2, the volume beside it) and
+   * Taylor & Francis (the date in Y1, PY and DA).
+   */
+  describe("FR-1046: dates, series and number of pages", () => {
+    const read = async (text: string) => (await collect(risAdapter(await writeExport("one.ris", text))))[0]!.referenceMetadata!;
+    const dated = async (ty: string, ...lines: string[]) => (await read([`TY  - ${ty}`, "TI  - A Title", ...lines, "ER  - ", ""].join("\n"))).issued;
+
+    it("a file by Zotero: month and day from DA beside the year in PY; a book's series and number of pages; the rest as before", async () => {
+      const items = await collect(risAdapter(join(exp, "zotero.ris")));
+      const of = (t: string) => byTitle(items, t)!.referenceMetadata!;
+      const article = of("Night Markets of the Lagoon");
+      expect(article).toMatchObject({ issued: "2024-03-05", volume: "12", issue: "3", page: "45-67", collectionTitle: "New Series" });
+      expect(primary(article.container!)).toBe("Journal of Invented Cities");
+      expect(of("Prices Rise at the Harbour").issued).toBe("2024-05-01");
+      const book = of("Boats and Memory");
+      expect(book).toMatchObject({ issued: "2019", volume: "2", edition: "2nd", collectionTitle: "Harbour Studies", numberOfPages: "310", publisherPlace: "Ibadan" });
+      expect(book).not.toHaveProperty("container");
+      expect(book).not.toHaveProperty("page");
+      const chapter = of("A Chapter on Nets");
+      expect(chapter).toMatchObject({ page: "1-20", collectionTitle: "Quay Readers" });
+      expect(primary(chapter.container!)).toBe("Collected Harbour Essays");
+    });
+
+    it("the files of two publishers", async () => {
+      const springer = await read("TY  - BOOK\nSN  - 9783642002304\nT1  - Law of the Quay\nT2  - Library of Harbours\nPY  - 2009\nVL  - 7\nER  - \n");
+      expect(springer).toMatchObject({ issued: "2009", collectionTitle: "Library of Harbours", volume: "7" });
+      expect(springer).not.toHaveProperty("container");
+      const taylor = await read("TY  - JOUR\nT1  - Talking Boats\nY1  - 2014/06/01\nPY  - 2014\nDA  - 2014/06/01\nT2  - Harbour and Speech\nJO  - Harb Speech\nSP  - 99\nEP  - 105\nER  - \n");
+      expect(taylor).toMatchObject({ issued: "2014-06-01", page: "99-105" });
+      expect(primary(taylor.container!)).toBe("Harbour and Speech");
+    });
+
+    it("the most exact date counts only when its year is the one read before", async () => {
+      expect(await dated("JOUR", "PY  - 2024", "DA  - 2023/12/30/")).toBe("2024"); // another year: online first, or looked at
+      expect(await dated("JOUR", "PY  - 2024", "Y1  - 2024/03//", "DA  - 2023/12/30/")).toBe("2024-03");
+      expect(await dated("JOUR", "DA  - 2024/03/05/", "Y1  - 2024/03", "PY  - 2024")).toBe("2024-03-05");
+      expect(await dated("JOUR", "PY  - 2024/02/01/", "DA  - 2024/03/05/")).toBe("2024-02-01"); // as exact: the first one, as before
+      expect(await dated("JOUR", "PY  - 2024", "DA  - Mar 5")).toBe("2024"); // no year of its own
+      expect(await dated("JOUR", "PY  - in press", "DA  - 2024/03/05/")).toBeUndefined();
+      expect(await dated("JOUR", "DA  - 2024/03/05/")).toBe("2024-03-05");
+    });
+
+    it("the fourth part of a date is a word about it; a day without its month is left out", async () => {
+      expect(await dated("JOUR", "PY  - 2019/03/05/Spring")).toBe("2019-03-05");
+      expect(await dated("JOUR", "PY  - 2019///Spring")).toBe("2019");
+      expect(await dated("JOUR", "PY  - 2019//05/")).toBe("2019");
+    });
+
+    it("a span of months or days gives no day that nobody wrote", async () => {
+      expect(await dated("JOUR", "PY  - 2024", "DA  - 2024/03-04")).toBe("2024");
+      expect(await dated("JOUR", "PY  - 2024/03-04")).toBe("2024");
+      expect(await dated("JOUR", "PY  - 2024", "DA  - 2024/03/04-05/")).toBe("2024-03");
+      expect(await dated("JOUR", "PY  - 2024", "DA  - 2024/3/5 10:00")).toBe("2024-03-05"); // a time of day is no span
+    });
+
+    // In the field table of EndNote, kept with the program's samples, DA of these is the day it was looked at or collected.
+    it("a day on which it was looked at is not its date", async () => {
+      for (const ty of ["EJOUR", "EBOOK", "CASE", "DATA"]) expect(await dated(ty, "PY  - 2024", "DA  - 2024/11/30/"), ty).toBe("2024");
+    });
+
+    it("a book with T2 and T3 keeps both as before; pages of a book from one to another stay pages; an article's SP alone is its page", async () => {
+      const both = await read("TY  - EBOOK\nTI  - A Book\nT2  - Second Title\nT3  - A Series\nSP  - 12-30\nER  - \n");
+      expect(both).toMatchObject({ collectionTitle: "A Series", page: "12-30" });
+      expect(primary(both.container!)).toBe("Second Title");
+      expect(both).not.toHaveProperty("numberOfPages");
+      const range = await read("TY  - BOOK\nTI  - A Book\nSP  - 12\nEP  - 30\nER  - \n");
+      expect(range.page).toBe("12-30");
+      expect(range).not.toHaveProperty("numberOfPages");
+      expect(await read("TY  - BOOK\nTI  - A Book\nSP  - xii, 310 p.\nER  - \n")).toMatchObject({ numberOfPages: "xii, 310 p." });
+      const article = await read("TY  - JOUR\nTI  - An Article\nSP  - 12\nER  - \n");
+      expect(article.page).toBe("12");
+      expect(article).not.toHaveProperty("numberOfPages");
+    });
+  });
 });
 
 describe("cslJsonAdapter", () => {
@@ -356,6 +433,102 @@ describe("zoteroRdfAdapter", () => {
     const items = await collect(zoteroRdfAdapter(await writeExport("loose.rdf", text)));
     expect(items.map(title)).toContain("Loose PDF");
     expect(byTitle(items, "Loose PDF")!.files.map((f) => f.path)).toEqual([join(exp, "files/okafor2024feeding.pdf")]);
+  });
+
+  /**
+   * zotero-2026.rdf is what Zotero's own export program (Zotero_RDF.js of 2026-03-06, with Zotero's own RDF writer) writes for
+   * invented works, unchanged: every element and namespace in it, prism and vcard with them, is Zotero's. The program of
+   * 2021-01-25 writes the same file but for the place of the attached file (`earlier`).
+   */
+  describe("FR-1043: an export of a present-day Zotero", () => {
+    const FILE = "files/13/Okafor - Märkte & Nacht.pdf";
+    let present: string;
+    const earlier = (rdf: string) => rdf.replace("<z:path rdf:resource=", "<rdf:resource rdf:resource=");
+    beforeEach(async () => {
+      present = await readFile(join(exp, "zotero-2026.rdf"), "utf8");
+      await writeFile(join(exp, FILE), pdfs["files/13/okafor2024feeding.pdf"]!);
+    });
+    const of = async (t: string, text = present) => byTitle(await collect(zoteroRdfAdapter(await writeExport("Zotero.rdf", text))), t)!.referenceMetadata!;
+    const people = (m: ScanItem["referenceMetadata"]) => m!.creators?.map((c) => `${c.family} ${c.role}`);
+
+    it("the attached file is found under z:path, and under the name of an earlier export", async () => {
+      expect(earlier(present)).not.toBe(present);
+      const both = present.replace("<z:path ", '<rdf:resource rdf:resource="files/okafor2024feeding.pdf"/><z:path ');
+      for (const text of [present, earlier(present), both]) {
+        const item = byTitle(await collect(zoteroRdfAdapter(await writeExport("Zotero.rdf", text))), "Night Markets of the Lagoon")!;
+        expect(item.files.map((f) => f.path)).toEqual([join(exp, FILE)]);
+        expect(item.fileNotes).toBeUndefined();
+      }
+      const loose = present.replace('<link:link rdf:resource="#item_13"/>', "");
+      expect(byTitle(await collect(zoteroRdfAdapter(await writeExport("Zotero.rdf", loose))), "Full Text PDF")!.files).toHaveLength(1);
+    });
+
+    it("volume, issue, pages, edition, place, series and number go where the app has them", async () => {
+      const article = await of("Night Markets of the Lagoon");
+      expect(article).toMatchObject({ volume: "12", issue: "3", page: "45-67", collectionTitle: "New Series", identifiers: { doi: "10.5555/ao.lagoon.2024.3", issn: "1234-5679" } });
+      expect(article).not.toHaveProperty("number");
+      const book = await of("Boats and Memory");
+      expect(book).toMatchObject({ volume: "2", edition: "2nd", publisher: "Lagoon University Press", publisherPlace: "Ibadan", collectionTitle: "Harbour Studies", collectionNumber: "7", numberOfPages: "310" });
+      for (const none of ["container", "page", "medium"]) expect(book, none).not.toHaveProperty(none); // "Hardcover" is its format
+      const chapter = await of("A Chapter on Nets");
+      expect(chapter).toMatchObject({ volume: "4", page: "1-20", publisherPlace: "London", collectionTitle: "Quay Readers" });
+      expect(primary(chapter.container!)).toBe("Collected Harbour Essays");
+      expect(chapter.identifiers?.isbn).toBeUndefined(); // its book's
+      const report = await of("Report on the Quay");
+      expect(report).toMatchObject({ number: "77", genre: "Working paper", publisherPlace: "Accra", collectionTitle: "Quay Papers", collectionNumber: "5" });
+      expect(report).not.toHaveProperty("issue");
+      expect(await of("Episode of the Quay")).toMatchObject({ number: "14", collectionTitle: "The Quay Show" });
+      expect((await of("A Loom for Nets")).number).toBe("XX245");
+      expect(await of("The Long Pier")).toMatchObject({ genre: "Documentary", medium: "16 mm" });
+      expect(await of("A Thesis on Rope")).toMatchObject({ genre: "PhD thesis", numberOfPages: "250" });
+      expect(await of("Tide Tables")).not.toHaveProperty("edition"); // the version of a program
+      expect(await of("Tides Before Print")).not.toHaveProperty("number"); // its place in an archive
+    });
+
+    it("a newspaper article appeared in the newspaper, not in its section", async () => {
+      const news = await of("Prices Rise at the Harbour");
+      expect(primary(news.container!)).toBe("The Invented Times");
+      expect(news).toMatchObject({ edition: "Late", page: "A4", identifiers: { issn: "2345-6787" } });
+      // The newspaper written inside the section, as Zotero does without an ISSN; and one without a name.
+      const inside = (paper: string) => present.replace('<dcterms:isPartOf rdf:resource="urn:issn:2345-6787"/>', `<dcterms:isPartOf><bib:Newspaper>${paper}</bib:Newspaper></dcterms:isPartOf>`);
+      expect(primary((await of("Prices Rise at the Harbour", inside("<dc:title>The Quay Post</dc:title>"))).container!)).toBe("The Quay Post");
+      expect(await of("Prices Rise at the Harbour", inside(""))).not.toHaveProperty("container");
+    });
+
+    it("every person is read, with the role the import from Zotero's folder gives", async () => {
+      expect(people(await of("The Long Pier"))).toEqual(["Sarr author", "Vance contributor", "Lind contributor"]); // director, contributor, producer
+      expect(people(await of("A Talk on Tides"))).toEqual(["Speaker author"]);
+      expect(people(await of("Episode of the Quay"))).toEqual(["Host author", "Gast contributor"]);
+      expect(people(await of("A Loom for Nets"))).toEqual(["Weaver author"]);
+      expect(people(await of("Tide Tables"))).toEqual(["Coder author"]);
+      expect(people(await of("Boats and Memory"))).toEqual(["Adebayo author", "Roe editor", "Klein translator"]);
+      expect(people(await of("A Chapter on Nets"))).toEqual(["Doe author", "Roe editor", "Poe contributor"]);
+      expect(people(await of("On the Pier"))).toEqual(["Doe interviewer", "Mensah interviewee"]);
+      expect(people(await of("Hearing on the Harbour"))).toEqual(["Board author"]);
+    });
+
+    // Made by hand: Zotero itself writes lists as rdf:Seq, and a volume in one place only.
+    it("people in an rdf:Bag or rdf:Alt are read as those in an rdf:Seq", async () => {
+      for (const list of ["Bag", "Alt"]) {
+        const text = present.replaceAll("rdf:Seq>", `rdf:${list}>`);
+        expect(text).not.toBe(present);
+        expect(people(await of("Boats and Memory", text)), list).toEqual(["Adebayo author", "Roe editor", "Klein translator"]);
+      }
+    });
+
+    it("a work's own volume goes before that of the work it is in, whose ISBN is added", async () => {
+      const book = `<bib:Book><dc:title>Quay Papers Collected</dc:title><prism:volume>9</prism:volume><dc:identifier>ISBN 9780262033848</dc:identifier></bib:Book>`;
+      const item = (volume: string) => `<rdf:Description rdf:about="#item_900"><z:itemType>document</z:itemType><dc:title>A Paper of Two Volumes</dc:title>${volume}<dcterms:isPartOf>${book}</dcterms:isPartOf></rdf:Description></rdf:RDF>`;
+      const read = (volume: string) => of("A Paper of Two Volumes", present.replace("</rdf:RDF>", item(volume)));
+      expect(await read("<prism:volume>4</prism:volume>")).toMatchObject({ volume: "4", identifiers: { isbn: ["9780262033848"] } });
+      expect((await read("")).volume).toBe("9");
+    });
+
+    it("parts that name each other, or many parts, end", async () => {
+      const ring = `<bib:Part rdf:about="#a"><dcterms:isPartOf rdf:resource="#b"/></bib:Part><bib:Part rdf:about="#b"><dcterms:isPartOf rdf:resource="#a"/><dcterms:isPartOf rdf:resource="#b"/></bib:Part>`;
+      const text = present.replace('<dcterms:isPartOf rdf:resource="urn:issn:2345-6787"/>', '<dcterms:isPartOf rdf:resource="#a"/>').replace("</rdf:RDF>", `${ring}</rdf:RDF>`);
+      expect(await of("Prices Rise at the Harbour", text)).not.toHaveProperty("container");
+    });
   });
 
   it("refuses a DOCTYPE or ENTITY declaration before parsing (no entity expansion)", async () => {
@@ -981,6 +1154,13 @@ describe("adversarial inputs: linear parsing (1 MB each, < 1 s)", () => {
     "BibTeX: unterminated entries on lines": { ext: "bib", adapter: bibtexAdapter, make: (n) => "@a{k, t={\n".repeat(n), unreadable: true },
     "BibTeX: many entries": { ext: "bib", adapter: bibtexAdapter, make: (n) => "@misc{k, title={x}}\n".repeat(n) },
     "RIS: many records": { ext: "ris", adapter: risAdapter, make: (n) => "TY  - JOUR\nTI  - x\nER  - \n".repeat(n) },
+    // FR-1043: every article names one journal, and the journal has as many children as there are articles.
+    "Zotero RDF: one journal of many articles": {
+      ext: "rdf",
+      adapter: zoteroRdfAdapter,
+      make: (n) => `${H.replace(">", ' xmlns:dcterms="http://purl.org/dc/terms/">')}<bib:Journal rdf:about="#j">${"<dc:identifier/>".repeat(n)}</bib:Journal>${'<bib:Article><dc:title>t</dc:title><dcterms:isPartOf rdf:resource="#j"/></bib:Article>'.repeat(n)}</rdf:RDF>`,
+      n: 5_000,
+    },
     "Zotero RDF: many items": { ext: "rdf", adapter: zoteroRdfAdapter, make: (n) => H + '<bib:Book rdf:about="#x"><dc:title>t</dc:title></bib:Book>'.repeat(n) + "</rdf:RDF>", n: 50_000, below: 5.5 },
   };
   /** The best of three processor times of one parse, in ms: this thread's own, which does all but read the file (FR-931). */
@@ -1047,6 +1227,7 @@ describe("adversarial inputs: linear parsing (1 MB each, < 1 s)", () => {
   }
   const H = '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:bib="http://purl.org/net/biblio#">';
   const rdf: Record<string, string> = {
+    "one journal of many articles": "", // by its ratio alone
     "less-than signs": H + "<".repeat(N) + "</rdf:RDF>",
     "unclosed start tags": H + "<a".repeat(N / 2),
     "deep nesting": H + "<a>".repeat(N / 3) + "</rdf:RDF>",
@@ -1106,7 +1287,7 @@ describe("through the Bulk Import engine", () => {
   containsIdentifiable: false
 encryption:
   atRest: optional
-captureMethods: [refman_import, calibre_import, manual_upload]
+captureMethods: [refman_import, zotero_import, calibre_import, manual_upload]
 processing:
   metadata_lookup: []
 `;
@@ -1256,6 +1437,88 @@ processing:
         expect(collections.find((c) => c.name === "Food")?.parentId).toBe(urban!.id);
       }
     }
+  });
+
+  it("FR-1043: a file that a present-day Zotero export names outside its folder is not taken without approval", async () => {
+    const outside = join(tmp, "elsewhere", "x.pdf");
+    await mkdir(dirname(outside), { recursive: true });
+    await writeFile(outside, await buildPdf({ extra: "elsewhere" }));
+    const text = await readFile(join(exp, "zotero-2026.rdf"), "utf8");
+    const bulk = bulkImport();
+    for (const place of ["../elsewhere/x.pdf", outside, pathToFileURL(outside).href]) {
+      const rdf = await writeExport("out.rdf", text.replace(/<z:path rdf:resource="[^"]*"/u, `<z:path rdf:resource="${place}"`));
+      const p = await project();
+      expect((await bulk.dryRun(p.id, zoteroRdfAdapter(rdf))).outsideFiles.map((f) => f.file), place).toEqual([await realpath(outside)]);
+      const h = await bulk.startBatch(p.id, zoteroRdfAdapter(rdf));
+      expect((await h.done).counts, place).toMatchObject({ items: 14, failed: 0 });
+      const sfs = await Promise.all(repo.listSourceIds(p.id).map((id) => repo.getSource(p.id, id)));
+      expect(sfs.flatMap((sf) => sf.assets), place).toEqual([]);
+      expect((await bulk.batchReport(p.id, h.batchId)).fileNotes.map((n) => n.note), place).toEqual(["attached file is outside the export's folder and was not approved"]);
+    }
+    const address = await writeExport("web.rdf", text.replace(/<z:path rdf:resource="[^"]*"/u, '<z:path rdf:resource="https://example.org/x.pdf"'));
+    expect((await collect(zoteroRdfAdapter(address))).flatMap((i) => i.files)).toEqual([]);
+  });
+
+  describe("FR-1043, FR-1046: a second import of the same file", () => {
+    /** The works with an attached file, a DOI or an ISBN: those a second import surely knows again. */
+    const KNOWN = ["Boats and Memory", "Night Markets of the Lagoon"];
+    beforeEach(async () => {
+      await writeFile(join(exp, "files/13/Okafor - Märkte & Nacht.pdf"), pdfs["files/13/okafor2024feeding.pdf"]!);
+    });
+    const sources = async (p: Project) => new Map((await Promise.all(repo.listSourceIds(p.id).map((id) => repo.getSource(p.id, id)))).map((sf) => [sf.source.id, sf] as const));
+    const known = async (p: Project) => [...(await sources(p)).values()].filter((sf) => KNOWN.includes(primary(sf.source.title)));
+    /** `adapter`, its items read by `was` as this app read them before. */
+    const readBefore = (adapter: ImportSourceAdapter, was: (i: ScanItem) => ScanItem): ImportSourceAdapter => ({
+      ...adapter,
+      async *scan(signal, c) {
+        for await (const { formerFamily: _family, ...i } of adapter.scan(signal, c)) yield was(i);
+      },
+    });
+
+    for (const [kind, adapter] of [["RDF", () => zoteroRdfAdapter(join(exp, "zotero-2026.rdf"))], ["RIS", () => risAdapter(join(exp, "zotero.ris"))]] as const) {
+      it(`${kind}: the same sources are met, and nothing of them changes, a correction by hand neither`, async () => {
+        const p = await project();
+        const bulk = bulkImport();
+        await (await bulk.startBatch(p.id, adapter())).done;
+        const book = (await known(p)).find((sf) => primary(sf.source.title) === "Boats and Memory")!;
+        await repo.updateSource(p.id, book.source.id, { collectionTitle: "Harbour Studies, new edition", volume: "3", creators: [{ family: "Adebayo", given: "T.", role: "author" }] });
+        const before = await known(p);
+        expect(before).toHaveLength(2);
+        const { counts } = await (await bulk.startBatch(p.id, adapter())).done;
+        expect(counts.failed).toBe(0);
+        const after = await known(p);
+        const what = (sf: (typeof after)[number]) => {
+          const { modifiedAt: _at, ...rest } = sf.source as typeof sf.source & { modifiedAt?: string };
+          return { source: rest, assets: sf.assets, annotations: sf.annotations };
+        };
+        expect(after.map(what)).toEqual(before.map(what));
+      });
+    }
+
+    it("RDF: works that came in as they were read before are met as before; what they lacked is added, what they have stays", async () => {
+      const first = readBefore(zoteroRdfAdapter(join(exp, "zotero-2026.rdf")), (i) => {
+        const { volume: _v, issue: _i, page: _p, edition: _e, publisherPlace: _pl, collectionTitle: _c, collectionNumber: _n, numberOfPages: _np, genre: _g, medium: _m, number: _no, creators, ...ref } = i.referenceMetadata!;
+        const t = title(i);
+        const old = t === "The Long Pier" ? creators!.filter((c) => c.family === "Vance") : t === "Boats and Memory" ? creators!.filter((c) => c.family !== "Roe") : creators;
+        return { ...i, files: [], referenceMetadata: { ...ref, ...(old ? { creators: old } : {}), ...(t === "Prices Rise at the Harbour" ? { container: { variants: [{ lang: "und", kind: "original", value: "Opinion" }] } } : {}) } };
+      });
+      const p = await project();
+      const bulk = bulkImport();
+      await (await bulk.startBatch(p.id, first)).done;
+      const before = await sources(p);
+      const h = await bulk.startBatch(p.id, zoteroRdfAdapter(join(exp, "zotero-2026.rdf")));
+      expect((await h.done).counts).toMatchObject({ merged: 2, failed: 0 });
+      const after = await sources(p);
+      const named = (t: string) => [...before.values()].filter((sf) => primary(sf.source.title) === t).map((sf) => after.get(sf.source.id)!)[0]!;
+      expect(named("Night Markets of the Lagoon")).toMatchObject({ source: { volume: "12", issue: "3", page: "45-67" }, assets: [expect.anything()] });
+      const book = named("Boats and Memory").source;
+      expect(book).toMatchObject({ edition: "2nd", publisherPlace: "Ibadan" });
+      expect(book.creators.map((c) => c.family)).toEqual(["Adebayo", "Klein"]);
+      // A film known by its contributor alone, whose director comes first now, is still told as a likely duplicate.
+      const likely = (await bulk.listReview(p.id, h.batchId)).flatMap((e) => (e.duplicateOf ? [primary(before.get(e.duplicateOf.sourceId)!.source.title)] : []));
+      expect(likely).toEqual(expect.arrayContaining(["The Long Pier", "Prices Rise at the Harbour", "A Thesis on Rope"]));
+      expect(primary(named("Prices Rise at the Harbour").source.container!)).toBe("Opinion"); // what is there is never overwritten
+    });
   });
 
   it("a Calibre library creates sources with calibre_import provenance", async () => {

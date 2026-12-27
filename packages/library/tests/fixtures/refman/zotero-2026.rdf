@@ -1,0 +1,444 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rdf:RDF
+ xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+ xmlns:z="http://www.zotero.org/namespaces/export#"
+ xmlns:dcterms="http://purl.org/dc/terms/"
+ xmlns:bib="http://purl.org/net/biblio#"
+ xmlns:foaf="http://xmlns.com/foaf/0.1/"
+ xmlns:link="http://purl.org/rss/1.0/modules/link/"
+ xmlns:dc="http://purl.org/dc/elements/1.1/"
+ xmlns:prism="http://prismstandard.org/namespaces/1.2/basic/"
+ xmlns:vcard="http://nwalsh.com/rdf/vCard#">
+    <bib:Article rdf:about="#item_11">
+        <z:itemType>journalArticle</z:itemType>
+        <dcterms:isPartOf rdf:resource="urn:issn:1234-5679"/>
+        <bib:authors>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Okafor</foaf:surname>
+                        <foaf:givenName>Ngozi</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </bib:authors>
+        <dcterms:isReferencedBy rdf:resource="#item_12"/>
+        <link:link rdf:resource="#item_13"/>
+        <dc:subject>food</dc:subject>
+        <dc:title>Night Markets of the Lagoon</dc:title>
+        <bib:pages>45-67</bib:pages>
+        <dc:date>2024-03-05</dc:date>
+        <z:citationKey>okafor2024night</z:citationKey>
+    </bib:Article>
+    <bib:Journal rdf:about="urn:issn:1234-5679">
+        <dcterms:isPartOf>
+           <bib:Series><dc:title>New Series</dc:title></bib:Series>
+        </dcterms:isPartOf>
+        <dc:title>Journal of Invented Cities</dc:title>
+        <prism:volume>12</prism:volume>
+        <prism:number>3</prism:number>
+        <dc:identifier>DOI 10.5555/ao.lagoon.2024.3</dc:identifier>
+        <dc:identifier>ISSN 1234-5679</dc:identifier>
+    </bib:Journal>
+    <bib:Memo rdf:about="#item_12">
+        <rdf:value>&lt;p&gt;My &lt;b&gt;reading&lt;/b&gt; note&lt;/p&gt;</rdf:value>
+    </bib:Memo>
+    <z:Attachment rdf:about="#item_13">
+        <z:itemType>attachment</z:itemType>
+        <z:path rdf:resource="files/13/Okafor - Märkte &amp; Nacht.pdf"/>
+        <dc:title>Full Text PDF</dc:title>
+        <link:type>application/pdf</link:type>
+    </z:Attachment>
+    <bib:Article rdf:about="#item_14">
+        <z:itemType>newspaperArticle</z:itemType>
+        <dcterms:isPartOf>
+            <bib:Part>
+                <dc:title>Opinion</dc:title>
+                <dcterms:isPartOf rdf:resource="urn:issn:2345-6787"/>
+            </bib:Part>
+        </dcterms:isPartOf>
+        <bib:authors>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Bello</foaf:surname>
+                        <foaf:givenName>Ada</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </bib:authors>
+        <dc:title>Prices Rise at the Harbour</dc:title>
+        <prism:edition>Late</prism:edition>
+        <bib:pages>A4</bib:pages>
+        <dc:date>2024-05-01</dc:date>
+    </bib:Article>
+    <bib:Newspaper rdf:about="urn:issn:2345-6787">
+        <dc:title>The Invented Times</dc:title>
+        <dc:identifier>ISSN 2345-6787</dc:identifier>
+    </bib:Newspaper>
+    <bib:Book rdf:about="urn:isbn:978-0-306-40615-7">
+        <z:itemType>book</z:itemType>
+        <dcterms:isPartOf>
+            <bib:Series>
+                <dc:title>Harbour Studies</dc:title>
+                <dc:identifier>7</dc:identifier>
+            </bib:Series>
+        </dcterms:isPartOf>
+        <dc:publisher>
+            <foaf:Organization>
+                <foaf:name>Lagoon University Press</foaf:name>
+                <vcard:adr>
+                    <vcard:Address>
+                       <vcard:locality>Ibadan</vcard:locality>
+                    </vcard:Address>
+                </vcard:adr>
+            </foaf:Organization>
+        </dc:publisher>
+        <bib:authors>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Adebayo</foaf:surname>
+                        <foaf:givenName>Tunde</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </bib:authors>
+        <z:seriesEditors>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Roe</foaf:surname>
+                        <foaf:givenName>Richard</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </z:seriesEditors>
+        <z:translators>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Klein</foaf:surname>
+                        <foaf:givenName>Mia</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </z:translators>
+        <dc:title>Boats and Memory</dc:title>
+        <prism:edition>2nd</prism:edition>
+        <prism:volume>2</prism:volume>
+        <z:numPages>310</z:numPages>
+        <dc:identifier>ISBN 978-0-306-40615-7</dc:identifier>
+        <dc:date>2019</dc:date>
+        <z:medium>Hardcover</z:medium>
+    </bib:Book>
+    <bib:BookSection rdf:about="urn:isbn:9780262033848">
+        <z:itemType>bookSection</z:itemType>
+        <dcterms:isPartOf>
+            <bib:Book>
+                <dcterms:isPartOf>
+                   <bib:Series><dc:title>Quay Readers</dc:title></bib:Series>
+                </dcterms:isPartOf>
+                <dc:title>Collected Harbour Essays</dc:title>
+                <prism:volume>4</prism:volume>
+                <dc:identifier>ISBN 9780262033848</dc:identifier>
+            </bib:Book>
+        </dcterms:isPartOf>
+        <dc:publisher>
+            <foaf:Organization>
+                <foaf:name>Quay Press</foaf:name>
+                <vcard:adr>
+                    <vcard:Address>
+                       <vcard:locality>London</vcard:locality>
+                    </vcard:Address>
+                </vcard:adr>
+            </foaf:Organization>
+        </dc:publisher>
+        <bib:authors>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Doe</foaf:surname>
+                        <foaf:givenName>Jane</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </bib:authors>
+        <bib:editors>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Roe</foaf:surname>
+                        <foaf:givenName>Richard</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </bib:editors>
+        <z:bookAuthors>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Poe</foaf:surname>
+                        <foaf:givenName>Ina</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </z:bookAuthors>
+        <dc:title>A Chapter on Nets</dc:title>
+        <bib:pages>1-20</bib:pages>
+        <dc:date>2020</dc:date>
+    </bib:BookSection>
+    <bib:MotionPicture rdf:about="#item_17">
+        <z:itemType>film</z:itemType>
+        <dc:publisher>
+            <foaf:Organization>
+               <foaf:name>Quay Pictures</foaf:name>
+            </foaf:Organization>
+        </dc:publisher>
+        <bib:contributors>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Vance</foaf:surname>
+                        <foaf:givenName>Ola</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </bib:contributors>
+        <z:directors>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Sarr</foaf:surname>
+                        <foaf:givenName>Awa</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </z:directors>
+        <z:producers>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Lind</foaf:surname>
+                        <foaf:givenName>Per</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </z:producers>
+        <dc:title>The Long Pier</dc:title>
+        <dc:date>1999</dc:date>
+        <z:type>Documentary</z:type>
+        <z:medium>16 mm</z:medium>
+    </bib:MotionPicture>
+    <bib:ConferenceProceedings rdf:about="#item_18">
+        <z:itemType>presentation</z:itemType>
+        <z:presenters>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Speaker</foaf:surname>
+                        <foaf:givenName>Sam</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </z:presenters>
+        <dc:title>A Talk on Tides</dc:title>
+        <dc:date>2021</dc:date>
+        <z:type>Keynote</z:type>
+    </bib:ConferenceProceedings>
+    <bib:Recording rdf:about="#item_19">
+        <z:itemType>podcast</z:itemType>
+        <dcterms:isPartOf>
+            <bib:Series>
+               <dcterms:alternative>The Quay Show</dcterms:alternative>
+            </bib:Series>
+        </dcterms:isPartOf>
+        <z:podcasters>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Host</foaf:surname>
+                        <foaf:givenName>Hana</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </z:podcasters>
+        <z:guests>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Gast</foaf:surname>
+                        <foaf:givenName>Gil</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </z:guests>
+        <dc:title>Episode of the Quay</dc:title>
+        <prism:number>14</prism:number>
+    </bib:Recording>
+    <bib:Patent rdf:about="#item_20">
+        <z:itemType>patent</z:itemType>
+        <z:inventors>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Weaver</foaf:surname>
+                        <foaf:givenName>Joan</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </z:inventors>
+        <dc:title>A Loom for Nets</dc:title>
+        <dc:date>1981</dc:date>
+        <prism:number>XX245</prism:number>
+    </bib:Patent>
+    <bib:Report rdf:about="#item_21">
+        <z:itemType>report</z:itemType>
+        <dcterms:isPartOf>
+            <bib:Series>
+                <dcterms:alternative>Quay Papers</dcterms:alternative>
+                <dc:identifier>5</dc:identifier>
+            </bib:Series>
+        </dcterms:isPartOf>
+        <dc:publisher>
+            <foaf:Organization>
+                <foaf:name>Quay Institute</foaf:name>
+                <vcard:adr>
+                    <vcard:Address>
+                       <vcard:locality>Accra</vcard:locality>
+                    </vcard:Address>
+                </vcard:adr>
+            </foaf:Organization>
+        </dc:publisher>
+        <bib:authors>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Writer</foaf:surname>
+                        <foaf:givenName>Will</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </bib:authors>
+        <dc:title>Report on the Quay</dc:title>
+        <prism:number>77</prism:number>
+        <z:type>Working paper</z:type>
+        <dc:date>2020</dc:date>
+    </bib:Report>
+    <bib:Data rdf:about="#item_22">
+        <z:itemType>computerProgram</z:itemType>
+        <dc:publisher>
+           <foaf:Organization><foaf:name>Quay Soft</foaf:name></foaf:Organization>
+        </dc:publisher>
+        <z:programmers>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Coder</foaf:surname>
+                        <foaf:givenName>Cy</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </z:programmers>
+        <prism:edition>1.4</prism:edition>
+        <dc:title>Tide Tables</dc:title>
+        <dc:date>2022</dc:date>
+    </bib:Data>
+    <bib:Interview rdf:about="#item_23">
+        <z:itemType>interview</z:itemType>
+        <z:interviewees>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Mensah</foaf:surname>
+                        <foaf:givenName>Kofi</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </z:interviewees>
+        <z:interviewers>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Doe</foaf:surname>
+                        <foaf:givenName>Jane</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </z:interviewers>
+        <dc:title>On the Pier</dc:title>
+        <dc:date>2018</dc:date>
+        <z:medium>Tape</z:medium>
+    </bib:Interview>
+    <bib:Report rdf:about="#item_24">
+        <z:itemType>hearing</z:itemType>
+        <bib:contributors>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Board</foaf:surname>
+                        <foaf:givenName>Harbour</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </bib:contributors>
+        <dc:title>Hearing on the Harbour</dc:title>
+        <dc:date>2017</dc:date>
+        <prism:number>9</prism:number>
+    </bib:Report>
+    <rdf:Description rdf:about="#item_25">
+        <z:itemType>preprint</z:itemType>
+        <dc:publisher>
+           <foaf:Organization><foaf:name>arXiv</foaf:name></foaf:Organization>
+        </dc:publisher>
+        <bib:authors>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Early</foaf:surname>
+                        <foaf:givenName>Eve</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </bib:authors>
+        <dc:title>Tides Before Print</dc:title>
+        <prism:number>arXiv:2401.01234</prism:number>
+        <dc:date>2024</dc:date>
+    </rdf:Description>
+    <bib:Thesis rdf:about="#item_26">
+        <z:itemType>thesis</z:itemType>
+        <dc:publisher>
+            <foaf:Organization>
+               <foaf:name>Lagoon University</foaf:name>
+            </foaf:Organization>
+        </dc:publisher>
+        <bib:authors>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Rope</foaf:surname>
+                        <foaf:givenName>Rita</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </bib:authors>
+        <bib:contributors>
+            <rdf:Seq>
+                <rdf:li>
+                    <foaf:Person>
+                        <foaf:surname>Guide</foaf:surname>
+                        <foaf:givenName>Gus</foaf:givenName>
+                    </foaf:Person>
+                </rdf:li>
+            </rdf:Seq>
+        </bib:contributors>
+        <dc:title>A Thesis on Rope</dc:title>
+        <z:type>PhD thesis</z:type>
+        <z:numPages>250</z:numPages>
+        <dc:date>2016</dc:date>
+    </bib:Thesis>
+    <z:Collection rdf:about="#collection_1">
+       <dc:title>Harbour</dc:title><dcterms:hasPart rdf:resource="#item_11"/>
+    </z:Collection>
+</rdf:RDF>
+

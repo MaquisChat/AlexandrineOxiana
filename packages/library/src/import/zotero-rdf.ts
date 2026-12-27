@@ -11,16 +11,19 @@
  *
  * Mapping: `bib:Article`, `bib:Book`, `bib:BookSection` (and any other top-level node that carries a
  * `z:itemType` other than attachment/note) become items; their `link:link` references to
- * `z:Attachment` nodes give the files (the attachment's `rdf:resource`, relative to the export
- * file); `dc:subject` (plain or `z:AutomaticTag`) become tags; membership of `z:Collection` nodes
+ * `z:Attachment` nodes give the files (the attachment's `z:path`, in exports of an earlier Zotero its
+ * `rdf:resource`, relative to the export file); `dc:subject` (plain or `z:AutomaticTag`) become tags; membership of `z:Collection` nodes
  * (nested through `dcterms:hasPart`) becomes `folderPath` (the first collection in document order
  * when an item is in several). A `z:Attachment` that no item links to is an item of its own.
+ * What a work is in (`dcterms:isPartOf`) gives its container, volume, issue and series (partOf); every list of
+ * people is read, with the role the import from Zotero's folder gives them (creatorsOf). Child notes
+ * (`bib:Memo`) are not read. Element names and namespaces: Zotero's own export program (Zotero_RDF.js).
  * Citation keys come from `z:citationKey` or a "Citation Key: …" line in `dc:description` (Better
  * BibTeX keeps them in Zotero's Extra field).
  */
 import { createHash } from "node:crypto";
 import { DOMParser, type Element } from "@xmldom/xmldom";
-import type { Creator, SourceType } from "@ao/core";
+import { biblioOf, type Creator, type SourceType } from "@ao/core";
 import type { ImportSourceAdapter } from "./bulk/scan.js";
 import {
   ExportUnreadable,
@@ -36,6 +39,7 @@ import {
   text,
   type RecordFields,
 } from "./refman.js";
+import { CREATOR_ROLES, ownValue } from "./zotero-common.js";
 
 const NS = {
   rdf: "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
@@ -45,6 +49,8 @@ const NS = {
   bib: "http://purl.org/net/biblio#",
   foaf: "http://xmlns.com/foaf/0.1/",
   link: "http://purl.org/rss/1.0/modules/link/",
+  prism: "http://prismstandard.org/namespaces/1.2/basic/",
+  vcard: "http://nwalsh.com/rdf/vCard#",
 } as const;
 
 export const RDF_REASONS = {
@@ -201,34 +207,41 @@ const ITEM_TYPES: Record<string, SourceType> = {
 };
 const ELEMENT_TYPES: Record<string, SourceType> = { Article: "article-journal", Book: "book", BookSection: "chapter" };
 
-const CREATOR_LISTS: Array<[string, string, Creator["role"]]> = [
-  [NS.bib, "authors", "author"],
-  [NS.bib, "editors", "editor"],
-  [NS.z, "translators", "translator"],
-  [NS.bib, "contributors", "contributor"],
-  [NS.z, "interviewers", "interviewer"],
-  [NS.z, "interviewees", "interviewee"],
-];
+/** People by role, in this order; within a role as the file has them. */
+const ROLE_ORDER: Array<Creator["role"]> = ["author", "editor", "translator", "contributor", "interviewer", "interviewee"];
+/** The lists of people that were read before FR-1043, in the order they were read. */
+const FORMER_LISTS = ["authors", "editors", "translators", "contributors", "interviewers", "interviewees"];
+const MAX_CREATORS = 1000;
 
-function creatorsOf(item: Element): Creator[] {
-  const out: Creator[] = [];
-  for (const [ns, local, role] of CREATOR_LISTS) {
-    for (const list of children(item, ns, local)) {
-      for (const seq of children(list, NS.rdf)) {
-        for (const li of children(seq, NS.rdf, "li")) {
-          for (const p of children(li)) {
-            const family = childText(p, NS.foaf, "surname") || childText(p, NS.foaf, "family_name");
-            const given = childText(p, NS.foaf, "givenName") || childText(p, NS.foaf, "givenname");
-            const name = childText(p, NS.foaf, "name");
-            if (family) out.push(given ? { family, given, role } : { family, role });
-            else if (name || given) out.push({ literal: name || given, role });
-            if (out.length >= 1000) return out;
-          }
+/**
+ * Every list of people of an item (FR-1043): Zotero writes one for each kind, named after it ("bib:authors", "z:directors",
+ * "z:bookAuthors"). `formerFamily`: the first one's family name as it was read before, where that is another one now.
+ */
+function creatorsOf(item: Element, itemType: string): { creators: Creator[]; formerFamily?: string } {
+  const found: Array<{ c: Creator; list: string }> = [];
+  for (const list of children(item)) {
+    const local = list.localName ?? "";
+    if ((list.namespaceURI !== NS.bib && list.namespaceURI !== NS.z) || !local.endsWith("s")) continue;
+    const kind = local.slice(0, -1);
+    // As in recordFields: "contributor" is the one role a hearing has, there it is the author.
+    const role = itemType === "hearing" && kind === "contributor" ? "author" : (ownValue(CREATOR_ROLES, kind) ?? "contributor");
+    for (const seq of children(list, NS.rdf)) {
+      for (const li of children(seq, NS.rdf, "li")) {
+        for (const p of children(li)) {
+          if (found.length >= MAX_CREATORS) break;
+          const family = childText(p, NS.foaf, "surname") || childText(p, NS.foaf, "family_name");
+          const given = childText(p, NS.foaf, "givenName") || childText(p, NS.foaf, "givenname");
+          const name = childText(p, NS.foaf, "name");
+          if (family) found.push({ c: given ? { family, given, role } : { family, role }, list: local });
+          else if (name || given) found.push({ c: { literal: name || given, role }, list: local });
         }
       }
     }
   }
-  return out;
+  const familyOf = (c: Creator | undefined) => c?.family ?? c?.literal;
+  const creators = ROLE_ORDER.flatMap((role) => found.filter((x) => x.c.role === role).map((x) => x.c));
+  const former = familyOf(FORMER_LISTS.flatMap((l) => found.find((x) => x.list === l) ?? [])[0]?.c);
+  return { creators, ...(former && former !== familyOf(creators[0]) ? { formerFamily: former } : {}) };
 }
 
 /** "DOI 10…", "ISBN …", "ISSN …" texts and dcterms:URI values of a node's dc:identifier children. */
@@ -271,8 +284,118 @@ function citekeyOf(item: Element): string | undefined {
   return undefined;
 }
 
+/** What one node of `dcterms:isPartOf` says of the works in it. */
+interface Part {
+  kind: "series" | "section" | "container";
+  title: string;
+  volume: string;
+  number: string;
+  /** Whether its number is an issue: that of a journal, magazine or newspaper. */
+  numbered: boolean;
+  ids: RecordFields;
+  /** The nodes it is itself in. */
+  within: Element[];
+}
+const PERIODICALS = new Set(["Journal", "Periodical", "Newspaper"]);
+/** Nodes looked at for one work: a section, its newspaper and a series are three. */
+const MAX_PARTS = 50;
+
+/** The nodes an item or a part is in: named (rdf:resource) or written inside. */
+function* isPartOf(e: Element, byAbout: Map<string, Element>): Generator<Element> {
+  for (const part of children(e, NS.dcterms, "isPartOf")) {
+    const r = resourceOf(part);
+    const node = r ? byAbout.get(r) : (children(part).next().value as Element | undefined);
+    if (node) yield node;
+  }
+}
+
+function readPart(node: Element, byAbout: Map<string, Element>): Part {
+  const kind = is(node, NS.bib, "Series") ? "series" : is(node, NS.bib, "Part") ? "section" : "container";
+  const ids: RecordFields = {};
+  if (kind === "container") identifiersOf(node, ids);
+  const within: Element[] = [];
+  for (const e of isPartOf(node, byAbout)) if (within.push(e) >= MAX_PARTS) break;
+  return {
+    kind,
+    title: childText(node, NS.dc, "title") || (kind === "series" ? childText(node, NS.dcterms, "alternative") : ""),
+    volume: childText(node, NS.prism, "volume"),
+    number: kind === "series" ? childText(node, NS.dc, "identifier") : childText(node, NS.prism, "number"),
+    numbered: node.namespaceURI === NS.bib && PERIODICALS.has(node.localName ?? ""),
+    ids,
+    within,
+  };
+}
+
+/** Types whose `prism:number` is no number of the work (Zotero's archive ID and identifier). */
+const NO_NUMBER = new Set(["preprint", "dataset"]);
+/** Types whose `prism:edition` is the version of a program or of data. */
+const NO_EDITION = new Set(["computerProgram", "dataset"]);
+/** Types whose `z:medium` is a file format or a binding, which the import from Zotero's folder does not read either. */
+const NO_MEDIUM = new Set(["book", "bookSection", "dataset"]);
+
+/** The place of a publisher: vcard:adr → vcard:Address → vcard:locality. */
+function placeOf(org: Element | undefined): string {
+  const adr = org && child(org, NS.vcard, "adr");
+  const address = adr && child(adr, NS.vcard, "Address");
+  return address ? childText(address, NS.vcard, "locality") : "";
+}
+
+/**
+ * Container, volume, issue, pages, edition, place and series of an item (FR-1043). The container is the first work with a
+ * title it is in; the section of a newspaper is none, but leads to it. `partOf`: a part as read once, however many are in it.
+ */
+function placeInWorks(e: Element, itemType: string, place: string, f: RecordFields, byAbout: Map<string, Element>, partOf: (node: Element) => Part): void {
+  let volume = childText(e, NS.prism, "volume");
+  let number = childText(e, NS.prism, "number");
+  let issue = "";
+  let series: Part | undefined;
+  const todo: Element[] = [];
+  for (const node of isPartOf(e, byAbout)) if (todo.push(node) >= MAX_PARTS) break;
+  const seen = new Set<Element>();
+  for (let i = 0; i < todo.length && i < MAX_PARTS; i++) {
+    const node = todo[i]!;
+    if (seen.has(node)) continue;
+    seen.add(node);
+    const p = partOf(node);
+    if (p.kind === "series") {
+      series ??= p;
+      continue;
+    }
+    if (p.kind === "container") {
+      if (f.container) continue;
+      if (p.title) f.container = p.title;
+      f.doi ??= p.ids.doi;
+      f.issn ??= p.ids.issn;
+      f.url ||= p.ids.url;
+      if (p.ids.isbn) f.isbn = [...new Set([...(f.isbn ?? []), ...p.ids.isbn])];
+      volume ||= p.volume;
+      if (p.numbered) issue ||= p.number;
+      else number ||= p.number;
+    }
+    todo.push(...p.within);
+  }
+  Object.assign(
+    f,
+    biblioOf({
+      volume,
+      issue,
+      page: childText(e, NS.bib, "pages"),
+      edition: NO_EDITION.has(itemType) ? "" : childText(e, NS.prism, "edition"),
+      publisherPlace: place,
+      collectionTitle: series?.title,
+      collectionNumber: series?.number,
+      numberOfPages: childText(e, NS.z, "numPages"),
+      genre: childText(e, NS.z, "type") || childText(e, NS.dc, "type"),
+      medium: NO_MEDIUM.has(itemType) ? "" : childText(e, NS.z, "medium") || childText(e, NS.dcterms, "medium"),
+      number: NO_NUMBER.has(itemType) ? "" : number,
+    }),
+  );
+}
+
 interface RdfRecord {
   key: string;
+  /** ScanItem.formerFamily. */
+  formerFamily?: string;
   fields: RecordFields;
   files: string[];
   folderPath: string[];
@@ -321,9 +444,16 @@ export function rdfRecords(src: string): RdfRecord[] {
     return out;
   };
 
+  // FR-1043: where Zotero writes it now; before, under rdf:resource.
   const attachmentPath = (a: Element) => {
-    const res = child(a, NS.rdf, "resource");
-    return res ? resourceOf(res) : "";
+    const [now, before] = [child(a, NS.z, "path"), child(a, NS.rdf, "resource")];
+    return (now && resourceOf(now)) || (before ? resourceOf(before) : "");
+  };
+  const parts = new Map<Element, Part>();
+  const partOf = (node: Element) => {
+    let p = parts.get(node);
+    if (!p) parts.set(node, (p = readPart(node, byAbout)));
+    return p;
   };
   const linked = new Set<string>();
   const out: RdfRecord[] = [];
@@ -335,26 +465,18 @@ export function rdfRecords(src: string): RdfRecord[] {
     const f: RecordFields = { type: (Object.hasOwn(ITEM_TYPES, itemType) ? ITEM_TYPES[itemType] : undefined) ?? (Object.hasOwn(ELEMENT_TYPES, e.localName ?? "") ? ELEMENT_TYPES[e.localName ?? ""] : undefined) ?? "other" };
     const title = childText(e, NS.dc, "title");
     if (title) f.title = title;
-    const creators = creatorsOf(e);
+    const { creators, formerFamily } = creatorsOf(e, itemType);
     if (creators.length) f.creators = creators;
     const date = childText(e, NS.dc, "date");
     if (date) f.issued = date;
     const pub = child(e, NS.dc, "publisher");
+    const org = pub && (children(pub).next().value as Element | undefined);
     if (pub) {
-      const org = children(pub).next().value as Element | undefined;
       const name = org ? childText(org, NS.foaf, "name") : content(pub);
       if (name) f.publisher = name;
     }
     identifiersOf(e, f);
-    for (const part of children(e, NS.dcterms, "isPartOf")) {
-      const r = resourceOf(part);
-      const node = r ? byAbout.get(r) : (children(part).next().value as Element | undefined);
-      if (!node || is(node, NS.bib, "Series")) continue;
-      const t = childText(node, NS.dc, "title");
-      if (t && !f.container) f.container = t;
-      identifiersOf(node, f);
-      if (f.container) break;
-    }
+    placeInWorks(e, itemType, placeOf(org), f, byAbout, partOf);
     // The container's ISBN (a chapter's book) is not the item's own.
     if (f.type === "chapter" || f.type === "article-journal") delete f.isbn;
     const citekey = citekeyOf(e);
@@ -384,7 +506,7 @@ export function rdfRecords(src: string): RdfRecord[] {
     }
     const about = aboutOf(e);
     const coll = firstColl.get(about);
-    out.push({ key: citekey ?? keyOfAbout(about), fields: f, files, folderPath: coll ? collPath(coll) : [] });
+    out.push({ key: citekey ?? keyOfAbout(about), fields: f, files, folderPath: coll ? collPath(coll) : [], ...(formerFamily ? { formerFamily } : {}) });
   }
   // Stand-alone attachments.
   for (const e of tops) {
@@ -406,9 +528,10 @@ export function rdfRecords(src: string): RdfRecord[] {
 
 /** Zotero RDF export (Zotero's "Export Library…" → Zotero RDF, with files). */
 export function zoteroRdfAdapter(path: string): ImportSourceAdapter {
-  const inner = exportAdapter("zotero-rdf", path, rdfRecords, async (r, keys, baseDir, signal) =>
-    recordItem(keys.next(r.key || undefined), r.fields, r.files.map((p) => linkFromPath(p, baseDir)), { folderPath: r.folderPath, signal }),
-  );
+  const inner = exportAdapter("zotero-rdf", path, rdfRecords, async (r, keys, baseDir, signal) => {
+    const item = await recordItem(keys.next(r.key || undefined), r.fields, r.files.map((p) => linkFromPath(p, baseDir)), { folderPath: r.folderPath, signal });
+    return item && r.formerFamily ? { ...item, formerFamily: r.formerFamily } : item;
+  });
   return {
     ...inner,
     async *scan(signal, ctx) {

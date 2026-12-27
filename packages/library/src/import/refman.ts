@@ -1022,6 +1022,33 @@ export function* parseRisRecords(src: string): Generator<RisRecord> {
   if (rec) yield rec;
 }
 
+/** Kinds whose DA is, for EndNote, the day the work was looked at or its data collected: no date of the work beside PY or Y1. */
+const RIS_DA_NOT_ISSUED = new Set(["AGGR", "CASE", "DATA", "DBASE", "EBOOK", "EJOUR", "MULTI"]);
+
+/** A RIS date, "year/month/day/a word about it" with empty places ("2019///", "2019/03/01/") → 2019, 2019-03-01; any other text as it is. */
+function risDate(v: string): string {
+  const parts = splitOn(v.slice(0, 100), "/");
+  if (parts.length < 2 || !/^\d{4}$/u.test(parts[0]!)) return v;
+  // Ends at the first part that is not a month or a day (a time may follow it): "03-04" is a span, of which no day is known.
+  const gap = parts.findIndex((x, i) => i > 0 && !/^\s*\d{1,2}(?=$|[T\s])/u.test(x));
+  return parts.slice(0, Math.min(3, gap < 0 ? 3 : gap)).join("-");
+}
+
+/**
+ * When it was published (FR-1046): PY, else Y1, else DA, as before; but programs also keep the year alone in PY and the
+ * whole date in another of the three. So the most exact one is taken, where its year is the same.
+ */
+function risIssued(r: RisRecord, ty: string): string | undefined {
+  const values = (...tags: string[]) => tags.flatMap((t) => r.get(t) ?? []).filter(Boolean).slice(0, 20).map(risDate);
+  const dates = values("PY", "Y1");
+  if (!dates.length || !RIS_DA_NOT_ISSUED.has(ty)) dates.push(...values("DA"));
+  const read = dates.map((d) => normalizeDate(d) ?? "");
+  if (!read[0]) return dates[0];
+  let best = 0;
+  for (let i = 1; i < read.length; i++) if (read[i]!.slice(0, 4) === read[0].slice(0, 4) && read[i]!.length > read[best]!.length) best = i;
+  return dates[best];
+}
+
 export function risFields(r: RisRecord): RecordFields {
   const all = (...tags: string[]) => tags.flatMap((t) => r.get(t) ?? []).filter(Boolean);
   const first = (...tags: string[]) => all(...tags)[0];
@@ -1033,19 +1060,20 @@ export function risFields(r: RisRecord): RecordFields {
   const title = first("TI", "T1") ?? (type === "book" ? first("BT") : undefined);
   if (title) f.title = title;
   if (creators.length) f.creators = creators;
-  const date = first("PY", "Y1", "DA");
-  if (date) {
-    // "2019///" and "2019/03/01/" → 2019, 2019-03-01
-    const parts = splitOn(date.slice(0, 100), "/").filter(Boolean);
-    f.issued = parts.length > 1 && /^\d{4}$/u.test(parts[0]!) ? parts.join("-") : date;
-  }
-  const container = first("T2", "JO", "JF", "JA", "J2") ?? (type !== "book" ? first("BT") : undefined);
+  const issued = risIssued(r, ty);
+  if (issued) f.issued = issued;
+  // FR-1046: a book is in no other work: its T2 is its series, unless T3 names that, and SP alone its number of pages.
+  const book = type === "book";
+  const series = first("T3") ?? (book ? first("T2") : undefined);
+  const container = first(...(book && !first("T3") ? [] : ["T2"]), "JO", "JF", "JA", "J2") ?? (book ? undefined : first("BT"));
   if (container) f.container = container;
   const publisher = first("PB");
   if (publisher) f.publisher = publisher;
+  const page = risPages(first("SP"), first("EP"));
+  const wholeBook = book && !first("EP") && !/\d\s*[-–]\s*\d/u.test(page ?? "");
   Object.assign(
     f,
-    biblioOf({ volume: first("VL"), issue: first("IS"), page: risPages(first("SP"), first("EP")), edition: first("ET"), publisherPlace: first("CY"), collectionTitle: first("T3") }),
+    biblioOf({ volume: first("VL"), issue: first("IS"), [wholeBook ? "numberOfPages" : "page"]: page, edition: first("ET"), publisherPlace: first("CY"), collectionTitle: series }),
   );
   const doi = doiOf(first("DO"));
   if (doi) f.doi = doi;
