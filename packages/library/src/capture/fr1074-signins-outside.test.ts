@@ -18,12 +18,14 @@ import { Transform, type Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project } from "@ao/core";
 import { OPEN_GOV, PASS, makeKit, makeProject, type Kit } from "../export/test-kit.js";
-import { isDiskFull } from "../fs/disk-full.js";
 import type { LocationEnv } from "../location.js";
-import { copiesInPrivateFolder } from "../repo/repo.js";
+import { decryptBytes } from "../repo/io.js";
+import { copiesInPrivateFolder, projectDataKey } from "../repo/repo.js";
 import { heldHelper, ownTempPlace, readable, secondApp, type HeldHelper, type HeldHelperJob, type OwnTempPlace, type SecondApp } from "../working-copies-testing.js";
 import { clearWorkingCopies, workingCopySeams } from "../working-copies.js";
 import { JobInterruptedError, WorkerClient, WorkerJobError, publishSeams, type JobResult } from "../worker-client.js";
+import { journalPath } from "../job-journal.js";
+import { plainReason } from "./errors.js";
 import { createLinkCapture } from "./link-capture.js";
 
 const disks = vi.hoisted(() => ({
@@ -33,7 +35,19 @@ const disks = vi.hoisted(() => ({
   copied: [] as string[],
   /** The library's disk is full after the first bytes of the file with this ending. */
   fullAt: undefined as string | undefined,
+  /** This computer's own disk is full: no private folder can be made. */
+  noFolder: false,
 }));
+vi.mock("../working-copies.js", async (orig) => {
+  const real = await orig<typeof import("../working-copies.js")>();
+  return {
+    ...real,
+    privateFolder: async (root: string) => {
+      if (disks.noFolder) throw Object.assign(new Error("ENOSPC: no space left on device, mkdtemp"), { code: "ENOSPC" });
+      return real.privateFolder(root);
+    },
+  };
+});
 vi.mock("../fs/atomic.js", async (orig) => {
   const real = await orig<typeof import("../fs/atomic.js")>();
   const outside = (path: string) => path.includes("ao-copies-");
@@ -113,6 +127,7 @@ afterEach(async () => {
   disks.apart = false;
   disks.copied = [];
   disks.fullAt = undefined;
+  disks.noFolder = false;
   publishSeams.afterFile = undefined;
   workingCopySeams.locationEnv = undefined;
   await app?.kill();
@@ -252,6 +267,13 @@ describe("FR-1074: while a link is saved into a project that is not encrypted, n
     const assets = (await kit.repo.getSource(p.id, kit.repo.listSourceIds(p.id)[0]!)).assets;
     expect(assets.some((a) => a.path.endsWith(".mp4"))).toBe(true);
     await nothingLeft();
+    // Nor is the file that stayed behind named among what the download handed over.
+    const again = download(client(), p);
+    await until(() => helper.jobs.length === 2);
+    helper.jobs[1]!.released = true;
+    const r = (await again) as JobResult;
+    expect(r.meta.infoJson).toEqual([]);
+    expect(r.files).toEqual([join(r.output, `${ID}.mp4`)]);
   });
 
   it("the app is killed in the middle: nothing in the library, and the private folder goes at the next start", async () => {
@@ -274,8 +296,9 @@ describe("FR-1074: what a download hands over", () => {
     await helper.close();
     await start(
       async (job) => {
-        await writeAsTool(job, JSON.stringify({ ...details(), entries: [{ id: "x", cookies: SIGN_IN, title: "kept" }] }));
+        await writeAsTool(job, JSON.stringify({ ...details(), entries: [{ id: "x", cookies: SIGN_IN, title: "kept" }], Cookie: SIGN_IN, _http_headers: { "X-Session": SIGN_IN } }));
         await writeFile(join(job.body.output, "picture.jpg.json"), plain);
+        await writeFile(join(job.body.output, "second.jpg.json"), JSON.stringify({ id: "b", cookies: { sessionid: SIGN_IN } }));
         await writeFile(join(job.body.output, `${ID}.comments.json`), comments);
       },
       (job) => done(job),
@@ -288,8 +311,22 @@ describe("FR-1074: what a download hands over", () => {
     const read = (name: string) => readFile(join(r.output, name), "utf8");
     expect(await read("picture.jpg.json")).toBe(plain);
     expect(await read(`${ID}.comments.json`)).toBe(comments);
+    expect(JSON.parse(await read("second.jpg.json"))).toEqual({ id: "b" });
     const { cookies: _c, formats, ...rest } = details();
     expect(JSON.parse(await read(infoName))).toEqual({ ...rest, formats: formats.map(({ cookies: _x, http_headers: _h, ...f }) => f), entries: [{ id: "x", title: "kept" }] });
+  });
+
+  it("from an encrypted project too: what is under the seal has no sign-in", async () => {
+    const p = await makeProject(kit, OPEN_GOV, true);
+    const out = download(client(), p);
+    await isHeld();
+    helper.jobs[0]!.released = true;
+    const r = (await out) as JobResult;
+    expect(r.encrypted).toBe(true);
+    const [sealed] = r.meta.infoJson as string[];
+    const text = (await decryptBytes(() => projectDataKey(kit.repo, p.id)!.key, await readFile(sealed!))).toString("utf8");
+    expect(JSON.parse(text)).toMatchObject({ id: ID, title: TITLE });
+    expect(text).not.toContain(SIGN_IN);
   });
 
   it("the private folder on another disk: the files are copied over whole, without the sign-in", async () => {
@@ -305,19 +342,50 @@ describe("FR-1074: what a download hands over", () => {
     await nothingLeft();
   });
 
-  it("the same, and the library's disk is full in the middle of the video: told as a full disk; no half file is met under its name, nothing is stored and nothing is left", async () => {
+  for (const encrypted of [false, true]) {
+    it(`the library's disk is full in the middle of the video (${encrypted ? "an encrypted project" : "the private folder on another disk"}): told as the helper's own full disk; no half file is met under its name, nothing is stored and nothing is left`, async () => {
+      disks.apart = true;
+      disks.fullAt = ".mp4";
+      const p = await makeProject(kit, OPEN_GOV, encrypted);
+      const out = capture(client()).captureUrls(p.id, [TT], { transcribe: false });
+      await isHeld();
+      const met: string[] = [];
+      publishSeams.afterFile = async (dest) => void met.push(basename(dest));
+      helper.jobs[0]!.released = true;
+      expect(await out).toEqual([{ url: TT, status: "failed", errorCode: "DISK_FULL", reason: plainReason("DISK_FULL") }]);
+      expect(met).toEqual([infoName]);
+      expect(kit.repo.listSourceIds(p.id)).toEqual([]);
+      if (!encrypted) expect(await readFile(journalPath(kit.lib.root, p.folder), "utf8")).toContain('"DISK_FULL"');
+      await nothingLeft();
+    });
+  }
+
+  it("this computer's own disk is full when the private folder is to be made: told as a full disk, and the helper is never asked", async () => {
+    disks.noFolder = true;
+    const p = await makeProject(kit, OPEN_GOV);
+    expect(await capture(client()).captureUrls(p.id, [TT], { transcribe: false })).toEqual([{ url: TT, status: "failed", errorCode: "DISK_FULL", reason: plainReason("DISK_FULL") }]);
+    expect(helper.jobs).toEqual([]);
+    await nothingLeft();
+  });
+
+  it("the library's disk is full in the middle of a profile's first video: the run pauses on the disk and asks for no other video", async () => {
     disks.apart = true;
     disks.fullAt = ".mp4";
+    const profile = "https://www.tiktok.com/@fake.dancer";
+    const list = { _type: "playlist", id: "990001", title: "fake.dancer", webpage_url: profile, extractor_key: "TikTokUser", entries: [ID, "7300000000000000002"].map((id) => ({ _type: "url", id, url: `${profile}/video/${id}`, title: TITLE, timestamp: 1767312000 })) };
+    await helper.close();
+    await start(async (job) => {
+      if (job.body.params.flatList) {
+        await mkdir(job.body.output, { recursive: true });
+        await writeFile(join(job.body.output, infoName), JSON.stringify(list)); // a list has no video
+      } else await writeAsTool(job);
+      job.released = true;
+    });
     const p = await makeProject(kit, OPEN_GOV);
-    const out = settled(capture(client()).captureUrl(p.id, TT, { transcribe: false }));
-    await isHeld();
-    const met: string[] = [];
-    publishSeams.afterFile = async (dest) => void met.push(basename(dest));
-    helper.jobs[0]!.released = true;
-    expect(isDiskFull(await out)).toBe(true);
-    expect(met).not.toContain(`${ID}.mp4`);
-    expect(kit.repo.listSourceIds(p.id)).toEqual([]);
-    await nothingLeft();
+    const r = await capture(client()).captureProfile(p.id, profile, { transcribe: false }, undefined, { hooks: { afterItem: async () => {} } });
+    expect(r).toMatchObject({ status: "paused-disk", errorCode: "DISK_FULL", reason: plainReason("DISK_FULL"), created: 0, failed: 0 });
+    expect(helper.jobs.filter((j) => !j.body.params.flatList)).toHaveLength(1);
+    expect(await inLibrary()).toEqual([]);
   });
 });
 

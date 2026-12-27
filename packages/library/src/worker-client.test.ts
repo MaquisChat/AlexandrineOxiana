@@ -292,6 +292,27 @@ describe("WorkerClient.submit", () => {
     expect(r.meta).toEqual(meta);
   });
 
+  it("FR-826 (1): when the look at the finished file fails, the job fails with that error, and nothing is handed over", async () => {
+    const { project } = await repo.createProject({ name: "P", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
+    const input = join(files, "a.png");
+    const output = join(files, "o.jpg");
+    await writeFile(input, "png");
+    const worker = await stubWorker(async (job) => {
+      await writeFile(job.body.output, "jpeg");
+      return { status: "done", result: { output: job.body.output, meta: {} } };
+    });
+    const seen: string[] = [];
+    const check = async (path: string) => {
+      seen.push(await readFile(path, "utf8"));
+      throw new WorkerJobError("FAILED", "it could not be looked at");
+    };
+    await expect(new WorkerClient({ repo, worker, index: { db }, pollMs: 10 }).submit(project.id, { type: "image.proxy", input, output, params: {}, check })).rejects.toThrow("it could not be looked at");
+    expect(seen).toEqual(["jpeg"]);
+    expect(existsSync(output)).toBe(false);
+    expect(jobRows().map((r) => r.status)).toEqual(["failed"]);
+    expect(await workerTempDirs()).toEqual([]);
+  });
+
   it("cancels the worker job when the signal aborts", async () => {
     const { project } = await repo.createProject({ name: "P", governanceYaml: OPEN_GOV, encryption: { enabled: false } });
     const input = join(files, "a.png");

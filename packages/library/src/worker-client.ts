@@ -1052,7 +1052,10 @@ export class WorkerClient {
         await this.transition(id, "done", undefined, false, false);
         return result;
       });
-    } catch (err) {
+    } catch (caught) {
+      // FR-1074: the app itself takes a download's files into the library: a disk full then (or for the private folder) is
+      // told as the helper tells its own, by the same code.
+      const err = job.type === "capture.download" && isDiskFull(caught) ? new WorkerJobError("DISK_FULL", "the job failed") : caught;
       const recorded = this.records.get(id)?.status;
       // FR-825: whatever else ended a job the lock cut (a step refused in its removed work folder), it ends as a lock
       // ends it (R142: cancelled-locked; its job kept only with a finish step, R850 (A)), unless the caller's own abort came too.
