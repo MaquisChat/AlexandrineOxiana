@@ -197,8 +197,6 @@ async function walkFiles(dir: string, base = ""): Promise<string[]> {
 }
 
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
-/** The check of a viewing copy reads it unsealed beside the sealed one until task 4 (decision 38 b, FR-826 (1)). */
-const TASK_4 = /^\.tmp\/worker-proxy-<id>\/check\./;
 
 /** The files under `root` that hold one of `marks` in the clear (ids left out of the names). */
 async function plainFiles(root: string, marks: Array<string | Buffer> = [IN_MARK, OUT_MARK]): Promise<string[]> {
@@ -207,7 +205,7 @@ async function plainFiles(root: string, marks: Array<string | Buffer> = [IN_MARK
     const raw = await readFile(join(root, rel)).catch(() => null);
     if (raw && marks.some((m) => raw.includes(m))) found.push(rel.replace(UUID, "<id>"));
   }
-  return found.filter((f) => !TASK_4.test(f)).sort();
+  return found.sort();
 }
 const plainInLibrary = (marks?: Array<string | Buffer>) => plainFiles(kit.lib.root, marks);
 /** The same under the temporary place, its private folders shown as "<folder>". */

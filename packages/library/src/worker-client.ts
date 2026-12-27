@@ -22,7 +22,8 @@
  *      into it (0600), and the worker writes its outputs there. Decision 38 (b): for an encrypted project this folder is
  *      `worker-<id>/` in the private folder of this computer (working-copies.ts), never under the library's folder, but
  *      for the one case `copiesArePrivate` leaves there; a result that goes into the job's own folder of the library (a
- *      transcription's) goes, sealed, into `<Library>/.tmp/worker-sealed-<id>/`.
+ *      transcription's) goes, sealed, into `<Library>/.tmp/worker-sealed-<id>/`. FR-1074: a download of ANY project works
+ *      there too (the browser's sign-ins lie where the tool works); its details files come over without them (`withoutSignIns`).
  *   4. polling every 500 ms, progress forwarded; an aborted signal cancels the worker job.
  *   5. outputs are moved to the caller's `output` (encrypted with the project key when the project
  *      is encrypted or the decision requires it); the temp folder is removed in `finally`.
@@ -59,7 +60,7 @@ import { closingSignal, holdLibrary, holdsLibraryOnceAnswered, isClosed, onClose
 import { beingDestroyed, enterJob, removeStaleEntry, setAsideAndHold, type JobHandle } from "./destroy-jobs.js";
 import { shredPath } from "./fs/shred.js";
 import { encryptBytes, makeInside } from "./repo/io.js";
-import { authorizeProcessing, copiesInPrivateFolder, projectDataKey, projectEncrypted, repoLibrary, type Repo } from "./repo/repo.js";
+import { authorizeProcessing, copiesInPrivateFolder, downloadsInPrivateFolder, projectDataKey, projectEncrypted, repoLibrary, type Repo } from "./repo/repo.js";
 import { clearWorkingCopies, leaveOutPlaces, privateFolder, withoutPrivatePlaces } from "./working-copies.js";
 import { acquireSlot, devWorkerPython, jobProcessSeams, withTelemetryOff, workerArgv, type JobProcess, type JobProcessLauncher, type JobProcessRequest } from "./job-process.js";
 
@@ -112,6 +113,12 @@ export interface WorkerJob {
   id?: string;
   /** What the job is for (recorded on every line of it, Task 62). */
   about?: JobAbout;
+  /**
+   * FR-826 (1): looks at each finished file where the worker wrote it, before it is sealed and handed over (in an
+   * encrypted project no second readable copy is made for it). A lock or a destruction does not wait for it. It only
+   * looks, and says itself what it found; when it throws, the job fails. Not recorded: a rerun after a restart has none.
+   */
+  check?: (path: string) => Promise<void>;
   /**
    * Runs once the outputs are in place and before the job is recorded done (Task 62): e.g. storing
    * them in the library. When it throws, the job is recorded failed and the error is thrown. A crash
@@ -863,7 +870,8 @@ export class WorkerClient {
     try {
       await makeInside(root, join(root, ".tmp"));
       // Decision 38 (b): asked once, here; every step below works with what was answered.
-      if (dataKey && (await copiesInPrivateFolder(this.repo, projectId))) {
+      const isDownload = job.type === "capture.download";
+      if (isDownload ? await downloadsInPrivateFolder(this.repo, projectId) : dataKey && (await copiesInPrivateFolder(this.repo, projectId))) {
         tmp = await privatePlace(root, `worker-${id}`);
         if (sealed !== undefined) {
           sealedDir = sealed.folder;
@@ -980,6 +988,10 @@ export class WorkerClient {
       // FR-825 point 4: asked for its texts, the worker handed over neither texts nor files: failed (never done with
       // nothing stored, never pending to run again for ever).
       if (inMemory && !texts && (await walkFiles(outDir).catch(() => [])).length === 0) throw new WorkerJobError("FAILED", "the job failed");
+      if (job.check) {
+        await unlessStopped(checkEach(job.check, outDir), stop);
+        await endIfCut();
+      }
       // Publishing, the finish step and the `done` line are one guarded write (M8, M9): a closed
       // client starts none of them (the job stays pending), and `close()` waits for all of them.
       // FR-834 (R891 1): publishing and the finish step read the work folder and do not end at a stop: a destruction
@@ -999,12 +1011,14 @@ export class WorkerClient {
           await this.cancelForLock(id, projectId, job, false);
         };
         let files: string[];
+        let kept: string[] = []; // FR-1074: details files that stay behind
         try {
+          if (isDownload) kept = await withoutSignIns(outDir);
           // FR-825 point 4: texts handed over in memory are sealed from it; files (an older worker's) are published.
           checkCapture?.();
           files = texts
             ? await sealTexts(root, texts, finalBase, dataKey!, written, checkCapture)
-            : await publish(root, outDir, finalBase, dataKey, written, checkCapture);
+            : await publish(root, outDir, finalBase, dataKey, written, checkCapture, kept);
           checkCapture?.();
           texts = undefined;
         } catch (err) {
@@ -1014,7 +1028,7 @@ export class WorkerClient {
         // FR-834 (R891 1): the check before the finish step: a job cut (by a destruction or a lock) does not call it.
         if (endedBy()) await unpublish();
         const meta = rewritePaths(state.result?.meta ?? {}, outDir, finalBase) as Record<string, unknown>;
-        if (job.type === "capture.download") keepOwnFiles(meta, finalBase);
+        if (isDownload) keepOwnFiles(meta, finalBase, kept.map((f) => join(finalBase, relative(outDir, f))));
         const result: JobResult = { id, type: job.type, output, files, meta, encrypted: dataKey !== null };
         if (job.finish) {
           try {
@@ -1038,7 +1052,10 @@ export class WorkerClient {
         await this.transition(id, "done", undefined, false, false);
         return result;
       });
-    } catch (err) {
+    } catch (caught) {
+      // FR-1074: the app itself takes a download's files into the library: a disk full then (or for the private folder) is
+      // told as the helper tells its own, by the same code.
+      const err = job.type === "capture.download" && isDiskFull(caught) ? new WorkerJobError("DISK_FULL", "the job failed") : caught;
       const recorded = this.records.get(id)?.status;
       // FR-825: whatever else ended a job the lock cut (a step refused in its removed work folder), it ends as a lock
       // ends it (R142: cancelled-locked; its job kept only with a finish step, R850 (A)), unless the caller's own abort came too.
@@ -1805,9 +1822,78 @@ async function outputInWork(root: string, job: Pick<WorkerJob, "type" | "output"
   return real !== work && insideFolder(work, real);
 }
 
-/** Moves (or encrypts) every file under `from` to the same relative path under `to`. */
-async function publish(root: string, from: string, to: string, dataKey: { key: Uint8Array; keyId: string } | null, written: string[], check?: () => void): Promise<string[]> {
+/** FR-826 (1): `check` on each file the worker wrote. */
+async function checkEach(check: (path: string) => Promise<void>, outDir: string): Promise<void> {
+  for (const f of await walkFiles(outDir)) await check(f);
+}
+
+/** Resolves when `p` has ended, or as soon as `stop` is aborted (what `p` then comes to is left alone). */
+function unlessStopped(p: Promise<void>, stop: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const end = () => resolve();
+    if (stop.aborted) end();
+    else stop.addEventListener("abort", end, { once: true });
+    p.then(resolve, reject).finally(() => stop.removeEventListener("abort", end));
+  });
+}
+
+/** What names a sign-in in the details file of a download: the cookies, and the headers a request was sent with. */
+const SIGN_IN_KEYS = new Set(["cookies", "cookie", "http_headers", "_http_headers"]);
+/** A details file, or one the tool has not given its name yet (`<name>.info.json.<letters>.tmp`). */
+const DETAILS = /\.json(?:(?:\..*)?\.(?:tmp|temp|part))?$/i;
+
+/** `value` without the sign-ins in it, at every depth; `value` itself when it holds none. */
+function dropSignIns(value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  let changed = false;
+  const drop = (v: unknown) => {
+    const out = dropSignIns(v);
+    if (out !== v) changed = true;
+    return out;
+  };
+  if (Array.isArray(value)) {
+    const list = value.map(drop);
+    return changed ? list : value;
+  }
+  const kept = Object.entries(value).filter(([k]) => !SIGN_IN_KEYS.has(k.toLowerCase()));
+  if (kept.length < Object.keys(value).length) changed = true;
+  const out = Object.fromEntries(kept.map(([k, v]) => [k, drop(v)]));
+  return changed ? out : value;
+}
+
+/**
+ * FR-1074: takes the browser's sign-ins out of the details files of a download, where the tool wrote them, before anything
+ * is handed over. A file without one is not touched. Gives the files that must stay behind: one that cannot be read
+ * (cut off while it was written: what is in it cannot be known, and a capture can read nothing from it either), and one
+ * the tool had not finished.
+ */
+async function withoutSignIns(outDir: string): Promise<string[]> {
+  const behind: string[] = [];
+  for (const f of await walkFiles(outDir)) {
+    if (!DETAILS.test(basename(f))) continue;
+    if (!/\.json$/i.test(f)) {
+      behind.push(f);
+      continue;
+    }
+    const raw = await fsp.readFile(f);
+    let clean: string | undefined;
+    try {
+      const value: unknown = JSON.parse(raw.toString("utf8"));
+      const out = dropSignIns(value);
+      if (out !== value) clean = JSON.stringify(out);
+    } catch {
+      behind.push(f);
+      continue;
+    }
+    if (clean !== undefined) await fsp.writeFile(f, clean);
+  }
+  return behind;
+}
+
+/** Moves (or encrypts) every file under `from`, but for those in `behind`, to the same relative path under `to`. */
+async function publish(root: string, from: string, to: string, dataKey: { key: Uint8Array; keyId: string } | null, written: string[], check?: () => void, behind: readonly string[] = []): Promise<string[]> {
   for (const src of await walkFiles(from)) {
+    if (behind.includes(src)) continue;
     const dest = join(to, relative(from, src));
     check?.();
     await makeInside(root, dirname(dest));
@@ -1897,11 +1983,12 @@ function rewritePaths(value: unknown, from: string, to: string): unknown {
  * of the computer is dropped. A file of that folder that is not there stays listed, and the capture does with it what it
  * always did (a missing recording fails it): dropped here, the rest would be saved without a word.
  * FR-998: a Mac's companion file is dropped too: the worker lists it like any other, and the job does not hand it over.
+ * FR-1074: so is a details file that stayed behind (`behind`).
  */
-function keepOwnFiles(meta: Record<string, unknown>, into: string): void {
+function keepOwnFiles(meta: Record<string, unknown>, into: string, behind: readonly string[]): void {
   for (const list of ["files", "infoJson", "comments"]) {
     const named = meta[list];
-    if (Array.isArray(named)) meta[list] = named.filter((f) => typeof f === "string" && within(into, f) && !isCompanion(f));
+    if (Array.isArray(named)) meta[list] = named.filter((f) => typeof f === "string" && within(into, f) && !isCompanion(f) && !behind.includes(f));
   }
 }
 

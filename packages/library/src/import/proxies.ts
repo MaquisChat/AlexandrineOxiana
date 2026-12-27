@@ -11,7 +11,7 @@
  * The jobs are written to the source's source.json (`pendingProxies`, sealed in encrypted
  * projects) in the same change that stores the original (R31), so a job queued while no media
  * worker is configured (the source is "proxy pending", LOCATION_REASON) or interrupted by a quit
- * is run later (`resumePending`). A finished proxy is re-read (exiftool) before it is recorded:
+ * is run later (`resumePending`). A finished proxy is re-read (exiftool) where the worker wrote it, before it is sealed:
  * if its location does not match the rule it is discarded and the job fails (LOCATION_MISMATCH);
  * else it is recorded as a derived asset (kind `proxy`, named by derivedFileName) in the change
  * that removes the job.
@@ -21,13 +21,11 @@ import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import type { Asset, PendingProxy, SourceFile } from "@ao/core";
 import { newId } from "@ao/core";
-import { decryptStream } from "../crypto/format.js";
 import { extractMetadata } from "../extract/index.js";
 import { checkProxyLocation } from "../extract/exif.js";
-import { copyFileAtomic } from "../fs/atomic.js";
 import { stricterLocation } from "../repo/assets.js";
 import { PolicyDeniedError, ProxyRecordRefusedError, isLockedRefusal } from "../repo/errors.js";
-import { addProxyAsset, currentProjectLocationMode, editPendingProxies, projectDataKey, repoLibrary, type Repo } from "../repo/repo.js";
+import { addProxyAsset, currentProjectLocationMode, editPendingProxies, repoLibrary, type Repo } from "../repo/repo.js";
 import { isClosed, outsideClosingScope, type Library } from "../library.js";
 import { activeTemp } from "../tmp-registry.js";
 import { enterJob, storeSeam } from "../destroy-jobs.js";
@@ -322,6 +320,7 @@ export class ProxyQueue {
     const held = enterJob({ root, projectId, inputAsset: { sourceId, assetId: asset.id }, folder: work });
     if (!held) return { ...base, ok: false, code: "PENDING" };
     activeTemp.add(name);
+    let verdict: Awaited<ReturnType<typeof checkProxyLocation>> | undefined;
     try {
       await makeInside(root, work, 0o700);
       if (process.platform !== "win32") await fsp.chmod(work, 0o700);
@@ -334,18 +333,15 @@ export class ProxyQueue {
         output: join(work, `proxy.${ext}`),
         params: { location: mode },
         entity: { type: "asset", id: asset.id },
+        // The proxy's location is checked on the file itself before it is recorded (R83); on the worker's own, before it is
+        // sealed, so that no second readable copy is made (FR-826 (1)).
+        check: async (path) => {
+          if (verdict === undefined || verdict.ok) verdict = await checkProxyLocation(path, mode);
+        },
       });
       const file = r.files[0];
       if (!file) return await this.fail(projectId, sourceId, job, "NO_OUTPUT", attempts);
-      // The proxy's location is checked on the file itself before it is recorded (R83).
-      let check = file;
-      if (r.encrypted) {
-        const k = projectDataKey(this.repo, projectId);
-        if (!k) return await this.fail(projectId, sourceId, job, "NOT_DECRYPTABLE", attempts);
-        check = join(work, `check.${ext}`);
-        await copyFileAtomic(file, check, { transform: (rs) => rs.pipe(decryptStream((id) => (id === k.keyId ? k.key : undefined))), mode: 0o600 });
-      }
-      const verdict = await checkProxyLocation(check, mode);
+      if (verdict === undefined) throw new Error("the copy was not looked at");
       if (!verdict.ok) {
         this.debug?.(`viewing proxy discarded: ${verdict.reason}`);
         return await this.fail(projectId, sourceId, job, "LOCATION_MISMATCH", attempts);

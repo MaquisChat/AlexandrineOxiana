@@ -68,8 +68,18 @@ export interface HeldHelper {
   close(): Promise<void>;
 }
 
-/** Writes `words` as the outputs of a transcription, in the clear, where it was asked to, and holds the job ("running") until released or cancelled. */
-export async function heldHelper(words: string): Promise<HeldHelper> {
+export interface HelperParts {
+  /** Writes the job's files in place of the transcription's. */
+  write?: (job: HeldHelperJob) => Promise<void>;
+  /** What a released job ends with, in place of a finished transcription (`status` and `result` or `error`). */
+  end?: (job: HeldHelperJob) => Record<string, unknown>;
+}
+
+/**
+ * Writes `words` as the outputs of a transcription, in the clear, where it was asked to (or what `parts` says), and holds
+ * the job ("running") until released or cancelled.
+ */
+export async function heldHelper(words: string, parts: HelperParts = {}): Promise<HeldHelper> {
   const jobs: HeldHelperJob[] = [];
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
@@ -80,9 +90,12 @@ export async function heldHelper(words: string): Promise<HeldHelper> {
     };
     if (req.method === "POST" && req.url === "/jobs") {
       const job: HeldHelperJob = { id: `h${jobs.length + 1}`, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as HeldHelperJob["body"], polls: 0, cancelled: false, released: false };
-      await mkdir(job.body.output, { recursive: true }).catch(() => {});
-      await writeFile(join(job.body.output, "transcript.vtt"), `WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n${words}\n`).catch(() => {});
-      await writeFile(join(job.body.output, "segments.json"), JSON.stringify([{ start: 0, end: 1, text: words }])).catch(() => {});
+      if (parts.write) await parts.write(job);
+      else {
+        await mkdir(job.body.output, { recursive: true }).catch(() => {});
+        await writeFile(join(job.body.output, "transcript.vtt"), `WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n${words}\n`).catch(() => {});
+        await writeFile(join(job.body.output, "segments.json"), JSON.stringify([{ start: 0, end: 1, text: words }])).catch(() => {});
+      }
       jobs.push(job);
       return send(202, { id: job.id });
     }
@@ -96,6 +109,7 @@ export async function heldHelper(words: string): Promise<HeldHelper> {
     job.polls++;
     if (job.cancelled) return send(200, { id: job.id, status: "cancelled", progress: 0.5 });
     if (!job.released) return send(200, { id: job.id, status: "running", progress: 0.5 });
+    if (parts.end) return send(200, { id: job.id, progress: 1, ...parts.end(job) });
     return send(200, { id: job.id, status: "done", progress: 1, result: { output: job.body.output, meta: { model: "tiny", detectedLanguages: ["en"], flaggedCount: 0 } } });
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -114,12 +128,13 @@ export async function heldHelper(words: string): Promise<HeldHelper> {
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
-/** What the second process runs: it opens the library, unlocks the project and starts a transcription; a line on its input ends it. */
+/** What the second process runs: it opens the library, unlocks the project and starts a transcription (or saves a link); a line on its input ends it. */
 const APP = `
 import { randomUUID } from "node:crypto";
 import { KeyRing } from ${JSON.stringify(join(HERE, "crypto/keys.ts"))};
 import { openLibrary } from ${JSON.stringify(join(HERE, "library.ts"))};
 import { openTestRepo } from ${JSON.stringify(join(HERE, "repo/testing.ts"))};
+import { createLinkCapture } from ${JSON.stringify(join(HERE, "capture/link-capture.ts"))};
 import { transcriptionJob } from ${JSON.stringify(join(HERE, "transcription-jobs.ts"))};
 import { WorkerClient } from ${JSON.stringify(join(HERE, "worker-client.ts"))};
 const o = JSON.parse(process.argv[2]);
@@ -128,10 +143,12 @@ const isPidAlive = (p) => { try { process.kill(p, 0); return true; } catch { ret
 const lib = await openLibrary(o.root, { clock: () => new Date(), deviceId: "dev-B", hostname: o.hostname, pid: process.pid, isPidAlive, appConfigDir: o.config, settleMs: 0 });
 if (lib.mode !== "read-write") throw new Error("the library opened " + lib.mode);
 const repo = await openTestRepo(lib, new KeyRing(), { actor: "tester" });
-await repo.unlockProject(o.project, o.passphrase);
+if (o.passphrase !== undefined) await repo.unlockProject(o.project, o.passphrase);
 process.stdin.once("data", () => process.exit(0));
-new WorkerClient({ repo, worker: o.helper, pollMs: 20 })
-  .submit(o.project, await transcriptionJob(repo, o.project, o.source, { model: "tiny" }, { id: randomUUID() }))
+const worker = new WorkerClient({ repo, worker: o.helper, pollMs: 20 });
+(o.link !== undefined
+  ? createLinkCapture({ repo, worker }).captureUrl(o.project, o.link, { transcribe: false })
+  : worker.submit(o.project, await transcriptionJob(repo, o.project, o.source, { model: "tiny" }, { id: randomUUID() })))
   .catch((e) => process.stderr.write("the second app's job failed: " + e.message + "\\n"));
 `;
 
@@ -147,10 +164,10 @@ export interface SecondApp {
 
 /**
  * A second copy of the app, a real process: it opens the library at `root` (closed by then), unlocks the project with
- * `passphrase` and transcribes the source. Resolves once it is in the middle of the job: the helper has written its words
+ * `passphrase` (left out: it is not encrypted) and transcribes `source`, or saves the post at `link`. Resolves once it is in the middle of the job: the helper has written its words
  * and holds it. `scratch` is where its script goes; `temporary` its temporary place; `hostname` the computer it says it is.
  */
-export async function secondApp(o: { scratch: string; temporary: string; root: string; project: string; source: string; passphrase: string; hostname: string; helper: HeldHelper }): Promise<SecondApp> {
+export async function secondApp(o: { scratch: string; temporary: string; root: string; project: string; source?: string; link?: string; passphrase?: string; hostname: string; helper: HeldHelper }): Promise<SecondApp> {
   const script = join(o.scratch, "second-app.mts");
   await writeFile(script, APP);
   const { helper, scratch, ...rest } = o;

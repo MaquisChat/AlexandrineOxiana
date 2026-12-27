@@ -1055,7 +1055,7 @@ describe("FR-834 (Ruling R882 A): a destruction covers the OCR and viewing-copy 
     });
 
     for (const encrypted of kind === "proxy" ? [false, true] : [false]) {
-      it(`${kind} (ii)${encrypted ? " ENCRYPTED" : ""}: after its worker job, before the store: the published files${encrypted ? " and the decrypted check copy" : ""} overwritten then removed; nothing under .tmp when the destruction returns`, async () => {
+      it(`${kind} (ii)${encrypted ? " ENCRYPTED" : ""}: after its worker job, before the store: the published files overwritten then removed; nothing under .tmp when the destruction returns`, async () => {
         const p = await makeProject(kit, GOVQ(encrypted), encrypted);
         const worker = await heldWorker(writeAny, "ok");
         const { c } = client(worker);
@@ -1072,7 +1072,8 @@ describe("FR-834 (Ruling R882 A): a destruction covers the OCR and viewing-copy 
         const [qdir] = await queueEntries(kind);
         const links = await linksTo(join(tmpDir(), qdir!));
         expect(links.length).toBeGreaterThan(0);
-        if (encrypted) expect(links.map((l) => l.name)).toContain("check.jpg");
+        // FR-826 (1): no readable copy for the check beside the sealed one.
+        if (encrypted) expect(await plainInTmp()).toEqual([]);
         else expect((await plainInTmp([OUT_MARK])).length).toBeGreaterThan(0);
         kit.clock.now = DAY;
         const destroying = destroyRaw(kit.repo, p.id, [original.id], "tester");
