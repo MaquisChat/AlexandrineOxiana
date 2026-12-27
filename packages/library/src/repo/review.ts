@@ -611,7 +611,7 @@ export interface HoldInput {
   entry: FindEntry;
   /** The source made for the entry (the record the file was checked against). */
   sourceId: string;
-  /** The downloaded file (in the library's `.tmp/find-<entryId>/`). */
+  /** The downloaded file (in the work's `find-<entryId>/` folder: in the library's `.tmp`, or in the private folder of this computer). */
   fromPath: string;
   facts: HeldFileFacts;
   /**

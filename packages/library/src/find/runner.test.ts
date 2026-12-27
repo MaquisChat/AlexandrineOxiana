@@ -11,6 +11,7 @@ import { Dispatcher, MockAgent, getGlobalDispatcher, setGlobalDispatcher } from 
 import { buildPdf } from "../../../../tests/fixtures/generate.mjs";
 import { crossrefSearchAnswer } from "../../tests/crossref-double.js";
 import { activeTemp } from "../tmp-registry.js";
+import { ownTempPlace, type OwnTempPlace } from "../working-copies-testing.js";
 import { FIND_HELD_MAX, holdMismatchedFile, readReviewEntries, resolveHeldFile } from "../repo/review.js";
 import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { Deps } from "../deps.js";
@@ -87,6 +88,8 @@ processing:
 ${extra}`;
 
 let tmp: string;
+/** The test's own temporary place: an encrypted project's work folder lies in the private folder in it (FR-826). */
+let temp: OwnTempPlace;
 let lib: Library;
 let ring: KeyRing;
 let handle: IndexHandle;
@@ -309,6 +312,7 @@ function mockServices(): void {
 beforeEach(async () => {
   slept = 0;
   tmp = await mkdtemp(join(tmpdir(), "ao-find-runner-"));
+  temp = ownTempPlace(tmp);
   ring = new KeyRing();
   lib = await createLibrary(join(tmp, "Lib"), "Lib", mkDeps());
   handle = new IndexHandle(lib.root);
@@ -349,6 +353,7 @@ afterEach(async () => {
   handle.close();
   await lib.close();
   ring.clear();
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 
@@ -4056,11 +4061,12 @@ describe("F11: the free copy of a record the queue completed", () => {
   }
   const pendingReviews = async (p: Project) => (await readReviewEntries(coreOf(), coreOf().state(p.id))).filter((e) => e.status === "pending");
   const heldDirOf = (p: Project) => join(lib.root, p.folder, "find", "held");
-  const folderOf = (eid: string) => join(lib.root, ".tmp", `find-${eid}`);
-  const exists = (path: string) => readdir(path).then(
-    () => true,
-    () => false,
-  );
+  /** The entry's work folder, in the library's folder or (an encrypted project's) in the private one. */
+  const folderOf = (eid: string) => [join(lib.root, ".tmp"), temp.copies()].map((place) => join(place, `find-${eid}`));
+  const exists = async (path: string | string[]) => {
+    for (const p of [path].flat()) if (await readdir(p).then(() => true, () => false)) return true;
+    return false;
+  };
 
   it("cleanAcquiredAddress removes the user name, password, query and fragment", () => {
     expect(cleanAcquiredAddress("https://user:secret@europepmc.org/articles/PMC1?pdf=render&token=abc#page=2")).toBe("https://europepmc.org/articles/PMC1");
@@ -4661,6 +4667,7 @@ describe("F11: the free copy of a record the queue completed", () => {
       holdFiles.add("https://arxiv.org/pdf/2101.00001");
       const { p, r, eid } = await recordMade({ encrypted: true });
       await until(() => heldFiles.length === 1, "the download to start");
+      expect(await exists(folderOf(eid))).toBe(true);
       const queueBytes = await readFile(join(lib.root, p.folder, "find", "queue.jsonl"));
       const auditBefore = await auditText(p);
       if (how === "lock") {
@@ -6254,12 +6261,11 @@ describe("F15: a fetch through the researcher's library", () => {
       expect(t).toEqual({ projectId: p.id, entryId: e.id });
       return { p, e, r, ticket };
     }
-    const tmpFolderOf = (eid: string) => join(lib.root, ".tmp", `find-${eid}`);
-    const exists = async (path: string) =>
-      readdir(path).then(
-        () => true,
-        () => false,
-      );
+    const tmpFolderOf = (eid: string) => [join(lib.root, ".tmp"), temp.copies()].map((place) => join(place, `find-${eid}`));
+    const exists = async (path: string | string[]) => {
+      for (const p of [path].flat()) if (await readdir(p).then(() => true, () => false)) return true;
+      return false;
+    };
     const reviewsOf = async (p: Project) => (await readReviewEntries(coreOf(), coreOf().state(p.id))).filter((x) => x.status === "pending");
     const deferred = () => {
       let open!: () => void;

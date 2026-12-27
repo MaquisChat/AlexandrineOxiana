@@ -35,6 +35,7 @@ import { FindEntryStateError, createFindRunner, type FindRunner } from "./runner
 import type { HandedFile } from "./runner.js";
 import type { LibraryAccess } from "./where.js";
 import { DEFAULT_SEARCH_SETTINGS, type FindEntry, type FindState, type SearchSettings } from "./types.js";
+import { ownTempPlace, type OwnTempPlace } from "../working-copies-testing.js";
 
 const NOW = Date.parse("2026-11-23T10:00:00.000Z");
 const GOV = `identifiability:
@@ -56,6 +57,8 @@ const goodPdf = () =>
   buildPdf({ title: TITLE, author: "Mirabel Quillfeather", lines: ["Journal of Invented Studies 4 (1999)", TITLE, "Mirabel Quillfeather", `doi:${DOI}`, "Abstract. A grammar of habitus, invented for these tests, with enough words.", ...PAGE] });
 
 let tmp: string;
+/** The test's own temporary place, with the app's private folder in it (decision 38 b). */
+let temp: OwnTempPlace;
 let lib: Library;
 let ring: KeyRing;
 let handle: IndexHandle;
@@ -90,6 +93,7 @@ const mkDeps = (): Deps => ({
 
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-find-linked-"));
+  temp = ownTempPlace(tmp);
   ring = new KeyRing();
   lib = await createLibrary(join(tmp, "Lib"), "Lib", mkDeps());
   handle = new IndexHandle(lib.root);
@@ -137,6 +141,7 @@ afterEach(async () => {
   handle.close();
   await lib.close();
   ring.clear();
+  temp.restore();
   await rm(tmp, { recursive: true, force: true });
 });
 

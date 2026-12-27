@@ -62,9 +62,11 @@ import { InvalidInputError, NotFoundError, PolicyDeniedError, ProjectLockedError
 import { holdsLibrary } from "../library.js";
 import {
   appendFindEntriesIn,
+  copiesInPrivateFolder,
   createSourceRefusing,
   lookupPolicyInfo,
   projectCollectionsAndTags,
+  projectEncrypted,
   projectPolicy,
   recoveryPendingProjects,
   recoveryPendingReason,
@@ -91,6 +93,8 @@ import { FREE_COPY_ELSEWHERE_MAX, FREE_COPY_MAX_BYTES, FREE_COPY_SOURCES, findFr
 import { FIND_CHOOSE_WORKS_MAX, FindPeopleError, authorOfferProbe, childTyped, fetchWork, fitAuthorEntry, fitPeople, hasInitial, isPersonId, isWorkId, peopleSearchWanted, sameWork, searchPeople, titleCovered, worksOf, type PersonDecision } from "./people.js";
 import { FindQueueUnreadableError, sanitizeEntry, type FindStartMethod } from "./queue-store.js";
 import { makeInside } from "../repo/io.js";
+import { activeTemp, heldTemp, holdPlace, releasePlace } from "../tmp-registry.js";
+import { privateFolder } from "../working-copies.js";
 import { parseReference, type Reference } from "./reference.js";
 import { decideMatch, openAlexSearchPausedUntil, scoreCandidate, searchWorks, type SearchSource } from "./search.js";
 import {
@@ -801,6 +805,8 @@ export interface FindRunner {
    * constant time). Nothing is ended or changed: the seam does that, after the file has arrived.
    */
   browserTicketWaits(ticket: unknown): boolean;
+  /** FR-1014: the project that ticket is for, by the same test; null when `browserTicketWaits` is false. Nothing changes. */
+  browserTicketProject(ticket: unknown): string | null;
   /**
    * Task F20a round 2 (R353 d): the last browser extension was unpaired — the work waiting in the BROWSER (its open
    * ticket is the browser's) returns to exactly what it was, as by "Cancel" (`libraryCancel`'s write, change and audit).
@@ -918,6 +924,16 @@ interface Run {
 
 /** The run was stopped (or the project's generation moved on) while waiting: nothing more is done. */
 class Abandoned extends Error {}
+/** The folder one publication is fetched, checked and stored from (`findPlace`). */
+interface FindPlace {
+  folder: string;
+  /** In the private folder of this computer, not in the library's `.tmp`. */
+  inPrivate: boolean;
+  /** Whether a lock of the project removed it. */
+  cut(): boolean;
+  /** The work has ended: the folder goes, whatever happened, with its name and the empty file of a lock. */
+  end(): Promise<void>;
+}
 /** An outside call did not answer within its time limit. */
 class TimedOut extends Error {}
 class CollectionGone extends Error {}
@@ -2153,6 +2169,56 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
   }
 
   /**
+   * The work folder of a publication (`find-<entry id>`), for the copy part and for a file handed over, chosen once for
+   * the whole piece of work: in the library's `.tmp`, or, for an encrypted project, in the private folder of this computer
+   * (FR-826, decision 38 b; `copiesInPrivateFolder` says when). FR-1014: at the lock of an encrypted project the folder is
+   * gone, an empty file in its place, when `lockProject` has returned; then `onCut`. Its name is held in use from the
+   * call on, before the first download, until the file is stored or dropped (R257 b, R261 e): `end()`, whatever happened.
+   */
+  async function findPlace(pid: string, eid: string, onCut: () => void = () => {}): Promise<FindPlace> {
+    const name = `find-${eid}`;
+    const release = holdFindTemp(name);
+    let lockStop: AbortSignal | undefined;
+    let folder: string | undefined;
+    let inPrivate = false;
+    let cut = false;
+    // Once the library's lock is released nothing is written in its folder (the next open sweeps what is left, R59); the
+    // private folder is always the app's.
+    const ours = () => inPrivate || !released;
+    const atLock = () => {
+      cut = true;
+      if (folder !== undefined && ours()) holdPlace(folder);
+      onCut();
+    };
+    const end = async () => {
+      release();
+      if (folder !== undefined) {
+        // The private folder outlives this runner: the same entry's work after a new opening may be in this folder by now.
+        const another = inPrivate && activeTemp.has(name);
+        if (ours() && !another) await fsp.rm(folder, { recursive: true, force: true }).catch(() => {});
+      }
+      lockStop?.removeEventListener("abort", atLock);
+      if (cut && folder !== undefined) {
+        if (ours()) releasePlace(folder);
+        else heldTemp.delete(name);
+      }
+    };
+    try {
+      if (projectEncrypted(repo, pid)) lockStop = repo.lockStopOf(pid);
+      if (lockStop?.aborted) throw new Abandoned();
+      const { root } = repoLibrary(repo);
+      inPrivate = lockStop !== undefined && (await copiesInPrivateFolder(repo, pid));
+      folder = inPrivate ? join(await privateFolder(root), name) : join(root, ".tmp", name);
+      lockStop?.addEventListener("abort", atLock, { once: true });
+      if (lockStop?.aborted) throw new Abandoned(); // while the place was looked for: such a listener never runs
+      return { folder, inPrivate, cut: () => cut, end };
+    } catch (err) {
+      await end();
+      throw err;
+    }
+  }
+
+  /**
    * One download, bounded AS A WHOLE (its wait for a place included) by FIND_DOWNLOAD_TIMEOUT_MS, and aborted through
    * its signal at a stop, a lock or a close. F10 removes what it wrote on every ending but success.
    */
@@ -2317,16 +2383,13 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
     if (!(await finish({ state: "fetching" }, ["nextTryAt", "reason", "offers"]))) return;
 
     const record = { title: primary(sf.source.title) ?? "", creators: sf.source.creators, ...(sf.source.identifiers.doi ? { doi: sf.source.identifiers.doi } : {}), ...(sf.source.container && primary(sf.source.container) ? { container: primary(sf.source.container)! } : {}) };
-    const folderName = `find-${eid}`;
-    const folder = join(repoLibrary(repo).root, ".tmp", folderName);
-    // The folder is held in use from before the first download until the file is stored or dropped (R257 b, R261 e).
-    const release = holdFindTemp(folderName);
     const stop = new AbortController();
     void r.stopSignal.then(() => stop.abort(new Abandoned()));
     // R282 g: removing the entry (M2), or its record (M1, looked at every FIND_SOURCE_WATCH_MS), aborts the download.
     const dk = keyOfRun(pid, eid);
     downloads.set(dk, stop);
     let gone = false;
+    let place: FindPlace | undefined;
     let watch: unknown;
     const look = () => {
       watch = timers.setTimeout(() => {
@@ -2337,6 +2400,8 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
       }, FIND_SOURCE_WATCH_MS);
     };
     look();
+    /** Still this work's, and its files still there (a lock removes them, FR-1014). */
+    const uncut = () => live() && !place?.cut();
     const removedRecord = () => finish({ state: "no-open-copy", reason: RECORD_REMOVED }, ["nextTryAt", "offers"]);
     let held: { path: string; offer: CopyOffer; check: FileCheckResult } | undefined;
     /** R379 (FR-A17): some offer failed for a reason that may pass (a time-out, the network, a 429, a 5xx…). */
@@ -2344,10 +2409,19 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
     /** R411 b: what the services and the file hosts asked the app to wait (raw Retry-After values). */
     const retryAfter = [...(found.retryAfter ?? [])];
     try {
+      try {
+        // A lock removes the folder and ends the download.
+        place = await findPlace(pid, eid, () => stop.abort(new Abandoned()));
+      } catch (err) {
+        if (err instanceof Abandoned) throw err;
+        // No private folder can be made: nothing falls back to the library's. As when no download can be written: it may pass.
+        passing = true;
+        debug(`find: there is no place for a free copy (${errName(err)})`);
+      }
       let n = 0;
-      for (const offer of found.offers) {
+      for (const offer of place ? found.offers : []) {
         if (!live()) return;
-        const into = join(folder, `${++n}.${offer.kind}`);
+        const into = join(place!.folder, `${++n}.${offer.kind}`);
         let got: Awaited<ReturnType<typeof fetchFile>>;
         try {
           got = await download(offer.url, into, stop.signal);
@@ -2381,7 +2455,7 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
           // researcher like any other, with the advice that it looks right; a file kept before it that did not match is
           // dropped (one held file per entry).
           if (held) await fsp.rm(held.path, { force: true });
-          await holdOne(pid, eid, r, live, version, sid, sf.source.provenance, { path: got.path, offer, check });
+          await holdOne(pid, eid, r, uncut, version, sid, sf.source.provenance, { path: got.path, offer, check });
           return;
         }
         // A file that fails the check is dropped — except the first, kept until every offer was tried (R277 b).
@@ -2390,7 +2464,7 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
       }
       if (!live()) return;
       if (held) {
-        await holdOne(pid, eid, r, live, version, sid, sf.source.provenance, held);
+        await holdOne(pid, eid, r, uncut, version, sid, sf.source.provenance, held);
         return;
       }
       // Nothing could be downloaded; the addresses stay as links for the researcher.
@@ -2410,14 +2484,17 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
       // Every offer refused for good: no open copy here — unless a service could not be reached, which might have had a
       // working copy: then, as when nothing was offered (R282 e), it says so and accepts "Try again" (R411 a).
       await finish({ state: "no-open-copy", ...(found.failed.length ? { reason: { code: "copy-some-unreachable" } } : {}), ...(links?.length ? { offers: links } : {}) }, ["nextTryAt", "reason", "offers"]);
+    } catch (err) {
+      // FR-1014: the lock took the file from under the last step: no failure of the entry, which goes on at the unlock.
+      if (place?.cut()) return;
+      throw err;
     } finally {
       timers.clearTimeout(watch);
       if (downloads.get(dk) === stop) downloads.delete(dk);
       stop.abort(new Abandoned());
-      release();
       // The folder is removed when the entry is done (also at a stop or a close, while stopAll waits for the work in
-      // flight); once the library's lock is released nothing is written (the next open sweeps what is left, R59).
-      if (!released) await fsp.rm(folder, { recursive: true, force: true }).catch(() => {});
+      // flight).
+      await place?.end();
     }
   }
 
@@ -3351,10 +3428,11 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
     return timingSafeEqual(Buffer.from(ticket, "utf8"), Buffer.from(t.ticket, "utf8")) ? t : undefined;
   }
 
-  function browserTicketWaits(ticket: unknown): boolean {
+  function browserTicketProject(ticket: unknown): string | null {
     const t = openTicketIs(ticket);
-    return !!t && t.where === "browser" && now().getTime() < t.expires;
+    return t && t.where === "browser" && now().getTime() < t.expires ? t.projectId : null;
   }
+  const browserTicketWaits = (ticket: unknown): boolean => browserTicketProject(ticket) !== null;
 
   function browserWaiting(): { ticket: string; projectId: string; entryId: string; title: string } | null {
     const t = libTicket;
@@ -3496,9 +3574,7 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
     let taken = false;
     let written = false;
     let outcome: FindLibraryFileOutcome | undefined;
-    let folder: string | undefined;
-    let release: (() => void) | undefined;
-    const folderName = `find-${entryId}`;
+    let place: FindPlace | undefined;
     // R338 h: the check stops when the project is locked or the library closed, as the copy part's does.
     const r = runOf(projectId);
     // R338 f: every statement after the seam's mark is inside this `try`; the outer `finally` clears the mark and
@@ -3507,8 +3583,9 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
     try {
       await (async (): Promise<void> => {
         if (fromBrowser) kept = tabAddress(address);
-        folder = join(repoLibrary(repo).root, ".tmp", folderName);
-        release = holdFindTemp(folderName);
+        const at = await findPlace(projectId, entryId);
+        place = at;
+        const { folder } = at;
         // The address is the one this runner built at the start, never one the caller was told by anyone else. F20a
         // (R348 c, g): the side must be the one the hand-over was for; the browser's tab address must be an https one.
         if (via !== (fromBrowser ? "browser-extension" : "sign-in-window") || kept === null || (!fromBrowser && address !== kept)) {
@@ -3525,18 +3602,26 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
           if (err instanceof NotFoundError) return; // the record was deleted: nothing is held
           throw err;
         }
-        await makeInside(repoLibrary(repo).root, folder, 0o700);
+        // The private folder's own entry only: never a folder above it.
+        if (at.inPrivate) {
+          await fsp.mkdir(folder, { mode: 0o700 }).catch((err: NodeJS.ErrnoException) => {
+            if (err.code !== "EEXIST") throw err;
+          });
+        } else await makeInside(repoLibrary(repo).root, folder, 0o700);
         const st = await fsp.lstat(folder);
         if (!st.isDirectory() || st.isSymbolicLink()) throw new Error("not a folder");
         const into = join(folder, "handed-over");
         taken = true;
         const got = await file.take(path, into, LIBRARY_FILE_MAX_BYTES);
+        // FR-1014: a lock took the file away: nothing is said about the file itself (the project may be unlocked again).
+        if (at.cut()) throw new Abandoned();
         if (!got.ok) {
           outcome = got.why;
           return;
         }
         // The type by the complete file's bytes, as for a downloaded copy: a file the shell called a PDF may be refused.
         const mime = await fileTypeByBytes(into).catch(() => undefined);
+        if (at.cut()) throw new Abandoned();
         if (!mime) {
           outcome = "not-pdf";
           return;
@@ -3555,6 +3640,7 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
         }
         const ev = check.evidence;
         await act(projectId, async () => {
+          if (at.cut()) throw new Abandoned();
           const cur = await current(projectId, entryId);
           // R329 c: only if the entry is still the one that waited.
           if (!cur || cur.state !== "waiting-sign-in" || !sameVersion(cur, first)) return;
@@ -3601,8 +3687,7 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
       // R338 f: whatever was thrown, the handed file is discarded (if it was never taken) and the mark goes.
       try {
         if (!taken) await file.discard(path).catch(() => undefined);
-        if (folder !== undefined && !released) await fsp.rm(folder, { recursive: true, force: true }).catch(() => {});
-        release?.();
+        await place?.end();
       } finally {
         handed.delete(k);
       }
@@ -3649,6 +3734,7 @@ export function createFindRunner(deps: FindRunnerDeps): FindRunner {
     waitingIn,
     browserWaiting,
     browserTicketWaits,
+    browserTicketProject,
     endBrowserWait,
     libraryCancel,
     libraryHandedOver,
