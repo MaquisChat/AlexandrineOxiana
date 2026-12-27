@@ -225,7 +225,7 @@ function creatorsOf(item: Element, itemType: string): { creators: Creator[]; for
     const kind = local.slice(0, -1);
     // As in recordFields: "contributor" is the one role a hearing has, there it is the author.
     const role = itemType === "hearing" && kind === "contributor" ? "author" : (ownValue(CREATOR_ROLES, kind) ?? "contributor");
-    for (const seq of children(list, NS.rdf, "Seq")) {
+    for (const seq of children(list, NS.rdf)) {
       for (const li of children(seq, NS.rdf, "li")) {
         for (const p of children(li)) {
           if (found.length >= MAX_CREATORS) break;

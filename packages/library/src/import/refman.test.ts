@@ -334,6 +334,13 @@ describe("risAdapter", () => {
       expect(await dated("JOUR", "PY  - 2019//05/")).toBe("2019");
     });
 
+    it("a span of months or days gives no day that nobody wrote", async () => {
+      expect(await dated("JOUR", "PY  - 2024", "DA  - 2024/03-04")).toBe("2024");
+      expect(await dated("JOUR", "PY  - 2024/03-04")).toBe("2024");
+      expect(await dated("JOUR", "PY  - 2024", "DA  - 2024/03/04-05/")).toBe("2024-03");
+      expect(await dated("JOUR", "PY  - 2024", "DA  - 2024/3/5 10:00")).toBe("2024-03-05"); // a time of day is no span
+    });
+
     // In the field table of EndNote, kept with the program's samples, DA of these is the day it was looked at or collected.
     it("a day on which it was looked at is not its date", async () => {
       for (const ty of ["EJOUR", "EBOOK", "CASE", "DATA"]) expect(await dated(ty, "PY  - 2024", "DA  - 2024/11/30/"), ty).toBe("2024");
@@ -498,6 +505,23 @@ describe("zoteroRdfAdapter", () => {
       expect(people(await of("A Chapter on Nets"))).toEqual(["Doe author", "Roe editor", "Poe contributor"]);
       expect(people(await of("On the Pier"))).toEqual(["Doe interviewer", "Mensah interviewee"]);
       expect(people(await of("Hearing on the Harbour"))).toEqual(["Board author"]);
+    });
+
+    // Made by hand: Zotero itself writes lists as rdf:Seq, and a volume in one place only.
+    it("people in an rdf:Bag or rdf:Alt are read as those in an rdf:Seq", async () => {
+      for (const list of ["Bag", "Alt"]) {
+        const text = present.replaceAll("rdf:Seq>", `rdf:${list}>`);
+        expect(text).not.toBe(present);
+        expect(people(await of("Boats and Memory", text)), list).toEqual(["Adebayo author", "Roe editor", "Klein translator"]);
+      }
+    });
+
+    it("a work's own volume goes before that of the work it is in, whose ISBN is added", async () => {
+      const book = `<bib:Book><dc:title>Quay Papers Collected</dc:title><prism:volume>9</prism:volume><dc:identifier>ISBN 9780262033848</dc:identifier></bib:Book>`;
+      const item = (volume: string) => `<rdf:Description rdf:about="#item_900"><z:itemType>document</z:itemType><dc:title>A Paper of Two Volumes</dc:title>${volume}<dcterms:isPartOf>${book}</dcterms:isPartOf></rdf:Description></rdf:RDF>`;
+      const read = (volume: string) => of("A Paper of Two Volumes", present.replace("</rdf:RDF>", item(volume)));
+      expect(await read("<prism:volume>4</prism:volume>")).toMatchObject({ volume: "4", identifiers: { isbn: ["9780262033848"] } });
+      expect((await read("")).volume).toBe("9");
     });
 
     it("parts that name each other, or many parts, end", async () => {

@@ -1029,7 +1029,8 @@ const RIS_DA_NOT_ISSUED = new Set(["AGGR", "CASE", "DATA", "DBASE", "EBOOK", "EJ
 function risDate(v: string): string {
   const parts = splitOn(v.slice(0, 100), "/");
   if (parts.length < 2 || !/^\d{4}$/u.test(parts[0]!)) return v;
-  const gap = parts.findIndex((x) => !x.trim());
+  // Ends at the first part that is not a month or a day (a time may follow it): "03-04" is a span, of which no day is known.
+  const gap = parts.findIndex((x, i) => i > 0 && !/^\s*\d{1,2}(?=$|[T\s])/u.test(x));
   return parts.slice(0, Math.min(3, gap < 0 ? 3 : gap)).join("-");
 }
 
