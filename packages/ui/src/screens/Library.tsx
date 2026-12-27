@@ -184,7 +184,6 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   }, [api, current.libraryId, firstReadMs, pageNotices]);
   const [profiles, setProfiles] = useState<Record<string, ProfileId[]>>({});
   const [projectId, setProjectId] = useState<string | undefined>();
-  const [unlockedHere, setUnlockedHere] = useState<Set<string>>(new Set());
   const [collections, setCollections] = useState<Collection[]>([]);
   const [tags, setTags] = useState<{ tags: Tag[]; workspaceTags: Tag[] }>({ tags: [], workspaceTags: [] });
   const [filter, setFilter] = useState<{ text: string; collection?: string | undefined; tag?: string | undefined }>({ text: "" });
@@ -341,7 +340,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
 
   const readOnly = state.mode !== "read-write";
   const project = projects?.find((p) => p.id === projectId);
-  const locked = !!project && project.encrypted && !project.unlocked && !unlockedHere.has(project.id);
+  const locked = !!project && project.encrypted && !project.unlocked;
   const refresh = useCallback(() => setReload((n) => n + 1), []);
 
   /**
@@ -394,6 +393,11 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
     setSelection(undefined);
     setOutcomes(undefined);
   }, [staleMore]);
+  // FR-1204 (R114): however the selected project came to be shown locked (a list of projects says so: it was locked in
+  // another window), what was read from it is forgotten, so that none of it is shown again after the next unlock.
+  useEffect(() => {
+    if (locked) forgetDecrypted();
+  }, [locked, projectId, forgetDecrypted]);
   /**
    * FR-884, FR-1149: what this screen learned of the projects' locks, in order (no id: every encrypted project was locked
    * at once). A list of projects asked for before something was learned may still say otherwise: `showProjects`.
@@ -410,7 +414,6 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
         const ids = before.ids.filter(pid => pid !== id);
         return ids.length ? { ...before, ids, ...(before.projects && { projects: before.projects.filter(p => p.id !== id) }) } : undefined;
       });
-      setUnlockedHere((s) => new Set([...s].filter((x) => x !== id)));
       // The service says it is locked, so it is an encrypted project, whatever the list said.
       setProjects((list) => list?.map((p) => (p.id === id ? { ...p, encrypted: true, unlocked: false } : p)));
       forgetDecrypted();
@@ -425,7 +428,6 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
   const markGoneLocked = useCallback(() => {
     const selected = projectsRef.current?.find((p) => p.id === projectIdRef.current);
     locksLearned.current.push({ unlocked: false });
-    setUnlockedHere(new Set());
     setProjects((list) => list?.map((p) => (p.encrypted && p.unlocked ? { ...p, unlocked: false } : p)));
     if (selected?.encrypted) forgetDecrypted();
   }, [forgetDecrypted]);
@@ -1447,7 +1449,6 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
             project={project}
             onUnlocked={() => {
               locksLearned.current.push({ id: project.id, unlocked: true });
-              setUnlockedHere((s) => new Set([...s, project.id]));
               setProjects((list) => list?.map((p) => (p.id === project.id ? { ...p, unlocked: true } : p)));
               refresh();
             }}
