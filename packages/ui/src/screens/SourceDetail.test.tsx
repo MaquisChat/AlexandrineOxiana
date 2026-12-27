@@ -1567,6 +1567,55 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     CHANGES[0]!.shown(region);
   });
 
+  // ---- FR-1149 (2): the page's read and the "Try again" follow-up's are out together ----
+  const HARBOUR = { ...PROXY_FAILED_SOURCE.source, publisher: "Harbour Press" };
+  it("FR-1149: a read of the page, answered after a newer read of the 'Try again' follow-up, is not drawn; the saved comments come back all the same", async () => {
+    const service = serveChanges();
+    const { api, called, settled } = countedApi();
+    const view = render(<SourceDetail {...props(api)} sourceId="s1" refreshKey={0} retryPollMs={20} />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+    const older = service.holdNextRead();
+    view.rerender(<SourceDetail {...props(api)} sourceId="s1" refreshKey={1} retryPollMs={20} />);
+    await waitFor(() => expect(service.asked.reads).toBe(2));
+    service.change({ source: HARBOUR, pendingProxies: [] });
+    fireEvent.click(within(region).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(within(region).queryByText("Harbour Press")).not.toBeNull());
+    expect(commentsOf(region), "they wait for the page's own read").toBeNull();
+    older.open();
+    await readsEnded(called, settled);
+    expect(within(region).queryByText("Harbour Press")).not.toBeNull();
+    expect(within(region).queryByRole("region", { name: "Viewing copies and text recognition" })).toBeNull();
+    expect(commentsOf(region)).not.toBeNull();
+    expect(called.get).toBe(3);
+  });
+
+  it("FR-1149: a read of the 'Try again' follow-up, answered after a newer read of the page, is not drawn, and the follow-up goes on to its end", async () => {
+    const service = serveChanges();
+    const { api, called, settled } = countedApi();
+    const view = render(<SourceDetail {...props(api)} sourceId="s1" refreshKey={0} retryPollMs={20} />);
+    const region = await screen.findByRole("region", { name: "Source details" });
+    await waitFor(() => expect(lineOf(region, "one.m4a")).toBeTruthy());
+    const older = service.holdNextRead();
+    fireEvent.click(within(region).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(service.asked.reads).toBe(2));
+    service.change({ source: HARBOUR });
+    view.rerender(<SourceDetail {...props(api)} sourceId="s1" refreshKey={1} retryPollMs={20} />);
+    await waitFor(() => expect(within(region).queryByText("Harbour Press")).not.toBeNull());
+    // The follow-up's next read is held too: what is on the screen until then is what the older one left there.
+    const next = service.holdNextRead();
+    older.open();
+    await waitFor(() => expect(service.asked.reads).toBe(4));
+    expect(within(region).queryByText("Harbour Press")).not.toBeNull();
+    service.change({ pendingProxies: [] });
+    next.open();
+    await waitFor(() => expect(within(region).queryByRole("region", { name: "Viewing copies and text recognition" })).toBeNull());
+    await readsEnded(called, settled);
+    expect(within(region).queryByText("Harbour Press")).not.toBeNull();
+    expect(commentsOf(region)).not.toBeNull();
+    expect(called.get).toBe(5);
+  });
+
   // ---- FR-883 (a), (b): where the focus and the menu are after a real right click ----
   describe("FR-883: a right click as a browser makes it, inside the library's main part", () => {
     /** The panel inside the screen's main part, which a press on anything else in it gives the focus to. */

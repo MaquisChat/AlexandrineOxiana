@@ -393,6 +393,17 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
    * is not drawn once it has moved on.
    */
   const changes = useRef(0);
+  /**
+   * FR-1149 (2): the page's read and the "Try again" follow-up's can be out together. Each read of the record takes a
+   * number when it is sent; the answer of one sent before the read last drawn is not drawn.
+   */
+  const readsSent = useRef(0);
+  const readDrawn = useRef(0);
+  const showRead = (n: number, f: VerifiedSource) => {
+    if (n < readDrawn.current) return;
+    readDrawn.current = n;
+    showFile(f);
+  };
   /** Shows a change's answer. A read of the page still out is replaced by a new one (the saved comments wait for it). */
   const showChange = (f: VerifiedSource) => {
     changes.current++;
@@ -432,6 +443,7 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
     }
     const g = gen.current;
     const c = changes.current;
+    const n = ++readsSent.current;
     let live = true;
     // FR-756: given up after `firstReadMs` (its request cancelled), and cancelled when the panel is closed.
     const ac = new AbortController();
@@ -442,7 +454,7 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
         recordOut.current = false;
         setUnanswered(undefined);
         setConfirmedRecord(requestedRecord);
-        showFile(f as VerifiedSource);
+        showRead(n, f as VerifiedSource);
       })
       .catch((err: unknown) => {
         if (!live || g !== gen.current || c !== changes.current) return;
@@ -619,12 +631,13 @@ export function SourceDetail({ api, openComments, focusOnOpen, commentAccess = 0
     const t = setTimeout(
       () => {
         const c = changes.current;
+        const n = ++readsSent.current;
         apiRef.current.sources
           .get(projectId, sourceId)
           .then((f) => {
             if (g !== gen.current) return;
             // FR-873: a change answered since: not drawn, but counted as a read, so that the follow-up goes on.
-            if (c === changes.current) showFile(f as VerifiedSource);
+            if (c === changes.current) showRead(n, f as VerifiedSource);
             setRetry((r) => (r.state === "started" ? { ...r, reads: r.reads + 1 } : r));
           })
           .catch((err: unknown) => {

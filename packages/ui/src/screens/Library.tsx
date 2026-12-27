@@ -108,6 +108,18 @@ const noAnswerText = (err: unknown) => (err as ApiClientError).message;
 /** FR-756 B: the screen's reads that "Try again" (and a new opening of the event stream) can make again. */
 type FirstRead = "projects" | "collections" | "sources";
 
+/** Something the screen learned of the projects' locks: of one project, or (no id) that every encrypted one was locked. */
+type LockLearned = { id: string; unlocked: boolean } | { id?: undefined; unlocked: false };
+/**
+ * FR-1149: applies one such thing to a project of a list asked for before it was learned. `held`: the project as the
+ * screen holds it (a project once found locked is an encrypted one, whatever the list says).
+ */
+const applyLearned = (held: ProjectSummary | undefined) => (p: ProjectSummary, l: LockLearned): ProjectSummary => {
+  if (l.id === undefined) return p.encrypted || held?.encrypted ? { ...p, encrypted: true, unlocked: false } : p;
+  if (l.id !== p.id) return p;
+  return l.unlocked ? { ...p, unlocked: true } : { ...p, encrypted: true, unlocked: false };
+};
+
 /** Sources asked for per page; "Load more" asks for the next page by offset. */
 export const SOURCE_PAGE_SIZE = 100;
 const baseName = (p: string) => p.split(/[\\/]/).filter(Boolean).at(-1) ?? p;
@@ -374,13 +386,13 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
     setOutcomes(undefined);
   }, [staleMore]);
   /**
-   * FR-884: each time this screen learned that a project is locked, in order (null: every encrypted project at once). A
-   * list of projects asked for before that may still call the project unlocked (`reloadProjects`).
+   * FR-884, FR-1149: what this screen learned of the projects' locks, in order (no id: every encrypted project was locked
+   * at once). A list of projects asked for before something was learned may still say otherwise: `showProjects`.
    */
-  const locksLearned = useRef<Array<string | null>>([]);
+  const locksLearned = useRef<LockLearned[]>([]);
   const markLocked = useCallback(
     (id: string) => {
-      locksLearned.current.push(id);
+      locksLearned.current.push({ id, unlocked: false });
       setPageNotices(before => {
         if (!before?.ids.includes(id)) return before;
         const ids = before.ids.filter(pid => pid !== id);
@@ -400,7 +412,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
    */
   const markGoneLocked = useCallback(() => {
     const selected = projectsRef.current?.find((p) => p.id === projectIdRef.current);
-    locksLearned.current.push(null);
+    locksLearned.current.push({ unlocked: false });
     setUnlockedHere(new Set());
     setProjects((list) => list?.map((p) => (p.encrypted && p.unlocked ? { ...p, unlocked: false } : p)));
     if (selected?.encrypted) forgetDecrypted();
@@ -590,27 +602,24 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
 
   // ---- projects and their profile badges ----
   /**
-   * `lockedSince` (FR-884): the locks learned since this list was asked for. Whether such a project is locked is not
-   * taken from the list but stays as the screen holds it now: locked, or open again if it was unlocked meanwhile.
+   * `learned` (FR-884, FR-1149): how much of `locksLearned` was known when this list was asked for. What was learned since
+   * is applied to the list in its order, also to a project that only this list names; all else is as the list says.
    */
-  const showProjects = useCallback((list: ProjectSummary[], lockedSince: Array<string | null> = []) => {
-    setProjects((now) =>
-      list.map((p) => {
-        const held = lockedSince.includes(p.id) || lockedSince.includes(null) ? now?.find((x) => x.id === p.id) : undefined;
-        return held ? { ...p, encrypted: held.encrypted, unlocked: held.unlocked } : p;
-      }),
-    );
+  const showProjects = useCallback((list: ProjectSummary[], learned: number) => {
+    const since = locksLearned.current.slice(learned);
+    setProjects((now) => (since.length ? list.map((p) => since.reduce(applyLearned(now?.find((x) => x.id === p.id)), p)) : list));
     // The badges are the profiles the service reads from each project's rules (R118).
     setProfiles(Object.fromEntries(list.map((p) => [p.id, knownProfiles(p.profiles)])));
   }, []);
   useEffect(() => {
     const ac = new AbortController();
     out.current.add("projects");
+    const learned = locksLearned.current.length;
     readWithin((signal) => api.projects.list({ signal }), firstReadMs, ac.signal)
       .then(({ projects: list }) => {
         if (ac.signal.aborted) return;
         answered("projects");
-        showProjects(list);
+        showProjects(list, learned);
       })
       .catch((err: unknown) => {
         if (ac.signal.aborted) return;
@@ -638,7 +647,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
     const { projects: read } = await api.projects.list();
     // The project just created stays listed even if a read made before it was answered says otherwise.
     const list = keep && !read.some((p) => p.id === keep.id) ? [...read, keep] : read;
-    if (mounted.current) showProjects(list, locksLearned.current.slice(learned));
+    if (mounted.current) showProjects(list, learned);
     return list;
   }, [api, showProjects]);
 
@@ -1037,9 +1046,10 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
                     // A lock that failed: the screen shows what the service holds (the project list read again; its
                     // answer is dropped when a lock was pressed since, and a failure of the read changes nothing). The
                     // failure line follows, as before.
+                    const learned = locksLearned.current.length;
                     api.projects.list().then(
                       ({ projects: list }) => {
-                        if (pressed === lockEpoch.current && mounted.current) showProjects(list);
+                        if (pressed === lockEpoch.current && mounted.current) showProjects(list, learned);
                       },
                       () => {},
                     );
@@ -1385,6 +1395,7 @@ export function Library({ api, current, onSwitchLibrary, navigate, onClosed, pro
             api={api}
             project={project}
             onUnlocked={() => {
+              locksLearned.current.push({ id: project.id, unlocked: true });
               setUnlockedHere((s) => new Set([...s, project.id]));
               setProjects((list) => list?.map((p) => (p.id === project.id ? { ...p, unlocked: true } : p)));
               refresh();
