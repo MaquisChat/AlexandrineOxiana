@@ -1703,6 +1703,30 @@ describe("SourceDetail: hiding a destroyed file's line (FR-846 C)", () => {
     expect(called.get, "no further read").toBe(1);
   });
 
+  it("FR-1149 (3): a read of the 'Try again' follow-up, sent before the older answer came and answered after it, is not drawn", async () => {
+    const { service, recheck, region, called, settled } = await recheckThenConfirm();
+    await waitFor(() => CONFIRM.shown(region));
+    // The follow-up's read is sent now and held: it holds the record as it is at this moment.
+    service.change({ source: { ...service.record().source, publisher: "Tide Books" } });
+    const followUp = service.holdNextRead();
+    fireEvent.click(within(region).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(service.asked.reads).toBe(2));
+    service.change({ source: { ...service.record().source, publisher: "Harbour Press" } });
+    // The recheck's older answer arrives: it is not drawn and asks for the record again; that read is held too.
+    const again = service.holdNextRead();
+    recheck.open();
+    await within(region).findByText(/Rechecked\./);
+    await waitFor(() => expect(service.asked.reads).toBe(3));
+    followUp.open();
+    await settledTo(settled, "get", 2);
+    expect(within(region).queryByText("Tide Books"), "a read sent before the older change's answer is not drawn").toBeNull();
+    CONFIRM.shown(region);
+    again.open();
+    await within(region).findByText("Harbour Press");
+    CONFIRM.shown(region);
+    expect(called.get).toBe(3);
+  });
+
   it("FR-1149 (3): the older answer comes after another source was opened: nothing of it is drawn and nothing is read for it", async () => {
     const { recheck, region, called, settled, view, api, service } = await recheckThenConfirm();
     await waitFor(() => CONFIRM.shown(region));
