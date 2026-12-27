@@ -398,6 +398,19 @@ async function carriedKeys(repo: Repo, projectId: string): Promise<Set<string> |
   return carried;
 }
 
+/** A profile's record without these posts; undefined when there is none, or it is damaged. */
+function profileWithout(text: string | undefined, keys: ReadonlySet<string>): string | undefined {
+  if (!text) return undefined;
+  try {
+    const p = JSON.parse(text) as { knownPostIds?: string[]; knownPosts?: Record<string, unknown> };
+    p.knownPostIds = (p.knownPostIds ?? []).filter((id) => !keys.has(id));
+    if (p.knownPosts) p.knownPosts = Object.fromEntries(Object.entries(p.knownPosts).filter(([id]) => !keys.has(id)));
+    return JSON.stringify(p, null, 2);
+  } catch {
+    return undefined;
+  }
+}
+
 async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise<UndoResult> {
   const found = await findBatch(repo, projectId, batchId);
   if (!found) throw new NotFoundError("Import batch", batchId);
@@ -528,20 +541,21 @@ async function undoHeld(repo: Repo, projectId: string, batchId: string): Promise
     const keys = new Set(journal.filter((e) => e.sourceId && leaving.has(e.sourceId)).map((e) => e.key));
     const dir = `${projectRel}/${rec.source.location.replace(/^\/+|\/+$/gu, "")}`;
     if (keys.size && rec.source.location.startsWith("profiles/") && !rec.source.location.includes("..")) {
-      const profileText = await readProjectRel(repo, projectId, `${dir}/profile.json`);
-      const archiveText = await readProjectRel(repo, projectId, `${dir}/archive.txt`);
+      // A damaged file is left as it is: it must not keep the import from being undone.
+      const read = (name: string) =>
+        readProjectRel(repo, projectId, `${dir}/${name}`).catch((err: unknown) => {
+          if (isLockedRefusal(err) || typeof (err as NodeJS.ErrnoException).errno === "number") throw err;
+          return undefined;
+        });
+      const profile = profileWithout(await read("profile.json"), keys);
+      const archiveText = await read("archive.txt");
       await repo.mutate(
         projectId,
         BOOKKEEPING,
         async (tx) => {
           const o = { encrypt: tx.encrypted, ...(tx.encrypted ? {} : { mode: PRIVATE_MODE }) };
           const name = (n: string) => `${dir}/${tx.encrypted ? encName(n) : n}`;
-          if (profileText) {
-            const p = JSON.parse(profileText) as { knownPostIds?: string[]; knownPosts?: Record<string, unknown> };
-            p.knownPostIds = (p.knownPostIds ?? []).filter((id) => !keys.has(id));
-            if (p.knownPosts) p.knownPosts = Object.fromEntries(Object.entries(p.knownPosts).filter(([id]) => !keys.has(id)));
-            await tx.writeFile(name("profile.json"), JSON.stringify(p, null, 2), o);
-          }
+          if (profile !== undefined) await tx.writeFile(name("profile.json"), profile, o);
           if (archiveText !== undefined) {
             const lines = archiveText.split("\n").filter((l) => l.trim() && !keys.has(l.trim().split(/\s+/u).pop()!));
             await tx.writeFile(name("archive.txt"), lines.map((l) => `${l}\n`).join(""), o);

@@ -1001,6 +1001,25 @@ describe("undoing a profile run that was stopped (FR-1190)", { timeout: 120_000 
     expect(await known(p.folder, true)).toEqual([]);
   });
 
+  it.each([
+    ["open, torn", false, (whole: Buffer) => whole.subarray(0, 200)],
+    ["open, with something else in it", false, () => Buffer.from('{"knownPostIds":7}')],
+    ["encrypted, torn", true, (whole: Buffer) => whole.subarray(0, 60)],
+  ] as const)("a damaged profile record stays as it is and does not keep the run from being undone (%s)", async (_name, encrypted, damage) => {
+    await setProfile(small());
+    const p = await project(GOV, encrypted);
+    const r = await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false });
+    const dir = join(lib.root, p.folder, "profiles");
+    const end = encrypted ? ".enc" : "";
+    const f = join(dir, (await readdir(dir))[0]!, `profile.json${end}`);
+    const damaged = Buffer.from(damage(await readFile(f)));
+    await writeFile(f, damaged);
+    await undoBatch(repo, p.id, r.batchId!);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+    expect((await readFile(f)).equals(damaged)).toBe(true);
+    expect((await readMaybeEncrypted(join(dir, (await readdir(dir))[0]!, `archive.txt${end}`))).trim()).toBe("");
+  });
+
   it("stopped and not repeated: a post that still stands is found again as already there, and none is lost", async () => {
     await setProfile(small());
     const p = await project();
