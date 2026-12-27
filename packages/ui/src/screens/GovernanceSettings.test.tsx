@@ -9,9 +9,9 @@ import { createClient } from "../api/client";
 import { mockBackground } from "../test/backgroundService";
 import { CAPTURE_METHODS, parseGovernanceWithWarnings } from "@ao/core/governance/schema";
 import { GovernanceSettings, type GovernanceSettingsProps } from "./GovernanceSettings";
-import { CAPTURE_LABEL, DEFAULTS } from "./governanceModel";
+import { CAPTURE_LABEL, DEFAULTS, getPath } from "./governanceModel";
 import { ACQUIRE_LABEL } from "./governanceModel";
-import { SOCIAL_MEDIA_BASIS_LABEL, WEB_PAGE_BASIS_LABEL, GOVERNANCE_NEEDS_ENCRYPTION_REASON, GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON, GOVERNANCE_NOTE_LINES, GOVERNANCE_NOTE_UNKNOWN_TEXT, GOVERNANCE_UNMET_LINES, GOVERNANCE_UNMET_PSEUDONYM_WITH_ENCRYPTION_LINE, GOVERNANCE_UNMET_TEXT, andMoreText } from "@ao/shared";
+import { FILES_BASIS_LABEL, SOCIAL_MEDIA_BASIS_LABEL, WEB_PAGE_BASIS_LABEL, GOVERNANCE_NEEDS_ENCRYPTION_REASON, GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON, GOVERNANCE_NOTE_LINES, GOVERNANCE_NOTE_UNKNOWN_TEXT, GOVERNANCE_UNMET_LINES, GOVERNANCE_UNMET_PSEUDONYM_WITH_ENCRYPTION_LINE, GOVERNANCE_UNMET_TEXT, andMoreText } from "@ao/shared";
 
 useMsw();
 
@@ -2574,5 +2574,132 @@ describe("a rules file with an empty or unusual line: the screen stays (FR-1170)
     expect(field(WEB_PAGE_BASIS_LABEL).value).toBe("Public");
     leave(field(WEB_PAGE_BASIS_LABEL), "");
     expect([field(WEB_PAGE_BASIS_LABEL).value, raw().value]).toEqual(["", "a: &k web-page\nconsent:\n  defaultLegalBasis:\n    x: y\n"]);
+  });
+
+  // FR-1187 1: what a list field cannot show stays in the file, in its place and as it is written.
+  const kept = "    # Ours\n    - acme: { dpa: true } # agreed\n      region: EU\n";
+  it.each([
+    ["a name added", `${kept}    - local\n`, "local", "local, vendor-b", `${kept}    - local\n    - vendor-b\n`],
+    ["a name taken out before it", `    - local\n${kept}    - vendor-b\n`, "local, vendor-b", "vendor-b", `${kept}    - vendor-b\n`],
+    ["the names in another order", `    - local\n${kept}    - vendor-b\n`, "local, vendor-b", "vendor-b, local", `    - vendor-b\n    - local\n${kept}`],
+    ["the field emptied", `${kept}    - local\n`, "local", "", kept],
+    ["a list in the list", "    - [ a, b ] # two\n    - local\n", "local", "local, vendor-b", "    - [ a, b ] # two\n    - local\n    - vendor-b\n"],
+    ["an empty entry, a number and a name with a comma", '    - null # later\n    - 5\n    - "Smith, Jones"\n    - ""\n', "5, Smith, Jones", "5, Smith, Jones, vendor-b", '    - null # later\n    - 5\n    - "Smith, Jones"\n    - ""\n    - vendor-b\n'],
+  ])("a list field keeps what it cannot show: %s", async (_, before, shown, typed, after) => {
+    const yaml = (list: string) => `processing:\n  ocr:\n${list}audit: { enabled: true } # always\n`;
+    await open(yaml(before));
+    const ocr = field("Text recognition (OCR)");
+    expect(ocr.value).toBe(shown);
+    leave(ocr, typed);
+    if (screen.queryByRole("dialog")) record();
+    expect(raw().value).toBe(yaml(after));
+    expect(raw().value).not.toContain("[object");
+    expect(ocr.value).toBe(typed);
+  });
+
+  it("a name taken out beside a mapping is no loosening; a name added is one, and the save sends the mapping", async () => {
+    const cap = await open("processing:\n  ocr: [ { a: 1 }, local, vendor-b ]\n");
+    leave(field("Text recognition (OCR)"), "local");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(raw().value).toBe("processing:\n  ocr: [ { a: 1 }, local ]\n");
+    leave(field("Text recognition (OCR)"), "local, vendor-c");
+    record();
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(cap.puts.map((p) => p.body.yaml)).toEqual(["processing:\n  ocr: [ { a: 1 }, local, vendor-c ]\n"]));
+  });
+
+  // An empty entry left alone in the list would count as a value there: no reason asked, or every platform refused.
+  it.each([
+    ["Formats", "profiles: [ dmp ]\ndmp:\n  formats: ", "[ csv, '' ]", "csv", 'Funder DMP requires "a value" for dmp.formats. Setting it to [] is recorded as an exception with your reason.'],
+    ["Platforms", "protocol:\n  platforms: ", "[ x, '', null ]", "x", "Setting protocol.platforms to [] loosens the project's rules, so it needs a reason."],
+  ])("a list field emptied leaves no empty entry behind, and asks for a reason: %s", async (name, start, list, shown, message) => {
+    await open(`${start}${list}\n`);
+    expect(field(name).value).toBe(shown);
+    leave(field(name), "");
+    expect(within(screen.getByRole("dialog")).getByText(message)).toBeTruthy();
+    record();
+    expect(raw().value.startsWith(`${start}[]\n`)).toBe(true);
+    expect(field(name).value).toBe("");
+  });
+
+  it("a mapping that holds itself stops the edit: the file stays and the screen says so", async () => {
+    const yaml = "processing:\n  ocr: [ &a { self: *a }, local ]\n";
+    await open(yaml);
+    leave(field("Text recognition (OCR)"), "local, vendor-b");
+    expect(raw().value).toBe(yaml);
+    expect(screen.getByText("The rules could not be saved.")).toBeTruthy();
+    expect(field("Text recognition (OCR)").value).toBe("local");
+  });
+
+  // FR-1187 2
+  it.each(["[ local, ]", "[ local, null, acme ]", '[ "", local ]', '[ " local ", "a,b", "a", "b" ]', "[ { a: 1 }, [ b ], 5 ]", '[ "a\\nb", "," ]', "[ a, b, \"a, b\" ]", "[]", ""])("a list field left without typing changes nothing: %s", async (list) => {
+    const yaml = `protocol:\n  platforms:   ${list}\n  populations:   ${list}\nprocessing: { ocr:   ${list} }\ndmp: { formats:   ${list} }\n`;
+    await open(yaml);
+    for (const name of ["Text recognition (OCR)", "Platforms", "Populations", "Formats"]) {
+      fireEvent.keyDown(field(name), { key: "Enter" });
+      fireEvent.blur(field(name));
+    }
+    expect([screen.queryAllByRole("dialog").length, screen.queryByText("The rules could not be saved."), raw().value]).toEqual([0, null, yaml]);
+  });
+
+  // FR-1187 3
+  it.each([
+    ["consent.requireStatus", "Every source records its consent status"],
+    ["identifiability.containsIdentifiable", "This project holds identifiable data"],
+    ["audit.enabled", /append-only/],
+  ] as const)("an empty yes/no rule shows the default, as an empty section does, and turning it off asks for a reason: %s", async (path, name) => {
+    const [section, key] = path.split(".");
+    await open(`${section}:\n  ${key}: # soon\n`);
+    expect(box(name).checked).toBe(true);
+    fireEvent.click(box(name));
+    record();
+    expect(raw().value).toBe(`${section}:\n  ${key}: false # soon\n`);
+    expect(box(name).checked).toBe(false);
+  });
+
+  it("an empty yes/no rule whose default is off shows as off, and a text in one is not taken for the default", async () => {
+    await open("protocol: { requireBeforeCapture: }\naudit: { enabled: text }\n");
+    expect([box("A protocol record is required before capture").checked, box(/append-only/).checked]).toEqual([false, false]);
+  });
+
+  it.each([
+    ["University IRB", "audit.enabled"],
+    ["University IRB", "identifiability.pseudonymizeFileNames"],
+    ["University IRB", "protocol.requireBeforeCapture"],
+    ["GDPR", "consent.requireLegalBasis"],
+    ["GDPR", "audit.enabled"],
+    ["HIPAA", "audit.enabled"],
+  ])("a profile turned on fills in an empty yes/no rule it requires: %s, %s", async (profile, path) => {
+    const [section, key] = path.split(".");
+    await open(`${section}:\n  ${key}: # soon\n`);
+    fireEvent.click(box(profile));
+    expect(raw().value.startsWith(`${section}:\n  ${key}: true # soon\n`)).toBe(true);
+    expect(getPath(parseGovernanceWithWarnings(raw().value).config, path)).toBe(true);
+  });
+
+  // FR-1187 4
+  it.each(["vendors: acme # agreed\n", "vendors: { id: acme }\n", "v: &v acme\nvendors: *v\n"])("Elicit is not ticked where the vendors are no list, and the screen says so: %j", async (vendors) => {
+    const yaml = `processing:\n  metadata_lookup: [ crossref ]\n${vendors}`;
+    await open(yaml);
+    fireEvent.click(box(/^Elicit/));
+    expect([screen.queryAllByRole("dialog").length, box(/^Elicit/).checked, raw().value]).toEqual([0, false, yaml]);
+    expect(screen.getByText("The rules could not be saved.")).toBeTruthy();
+  });
+
+  // FR-1187 5
+  it.each([
+    ["a list", "    manual-upload: [ a ] # ethics 12\n", "", "Consent"],
+    ["a mapping", "    manual-upload: { a: 1 }\n", "", "Consent"],
+    ["a list under the old name", "    manual_upload: [ a ]\n", "", "Consent"],
+    ["a list that another line has", "    x: &l [ a ]\n    manual-upload: *l\n", "", "Consent"],
+    ["a list under the old name beside a text", "    manual-upload: Public\n    manual_upload: [ a ]\n", "Public", "Consent"],
+    ["the same, emptied", "    manual-upload: Public\n    manual_upload: [ a ]\n", "Public", ""],
+  ])("the legal basis for files a person adds is not written over what its field does not show: %s", async (_, lines, shown, typed) => {
+    const yaml = `consent:\n  defaultLegalBasis:\n${lines}`;
+    await open(yaml);
+    expect(field(FILES_BASIS_LABEL).value).toBe(shown);
+    leave(field(FILES_BASIS_LABEL), typed);
+    expect([screen.queryAllByRole("dialog").length, field(FILES_BASIS_LABEL).value, raw().value]).toEqual([0, shown, yaml]);
+    expect(screen.getByText("The rules could not be saved.")).toBeTruthy();
   });
 });

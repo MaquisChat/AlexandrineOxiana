@@ -94,17 +94,19 @@ import {
   RESIDENCY_KINDS,
   RESIDENCY_LABEL,
   addException,
-  asText,
   belowProfile,
   editPictureComments,
   forProfile,
   getPath,
   hasException,
   isLooser,
+  listText,
+  listTyped,
   nowUtc,
   opened,
   ownLine,
   profileOnEntries,
+  readForProfile,
   readRules,
   requiredBy,
   setIn,
@@ -557,7 +559,7 @@ function ProjectRules({ api, projectId, libraryIdentityPending = false, requireI
     // so that a profiles list or a control just typed in the editor is neither overwritten nor missed.
     let now: Config;
     try {
-      now = readRules(text);
+      now = readForProfile(text);
     } catch {
       return;
     }
@@ -1383,7 +1385,7 @@ function writeElicit(text: string, on: boolean, current: string[], savedVendors:
       vendors.add(doc.createNode({ id: ELICIT }));
     } else if (vendors === undefined || vendors === null || (isScalar(vendors) && vendors.value === null)) {
       setLine(doc, ["vendors"], [{ id: ELICIT }]);
-    }
+    } else throw new Error("vendors is not a list"); // FR-1187: the lookup is not written without its vendor
   });
 }
 
@@ -1614,19 +1616,16 @@ function TextField({ label, value, onChange, disabled, type = "text" }: { label:
  * cancelled reason dialogs (and of resets when other rules are shown, FR-937): when it changes the draft goes back to the
  * rules as they are, so a list whose loosening was not recorded is not left showing it (FR-390). The field is not
  * remounted for this, so focus stays where it was (R468); the draft goes back in the commit that changed it (a layout
- * effect), as in `CommitInput`.
+ * effect), as in `CommitInput`. What the field cannot show (a mapping, an empty entry) stays in the list (FR-1187, `listTyped`).
  */
-function ListInput({ label, value, onCommit, disabled, reset, describedBy }: { label: string; value: string[]; onCommit: (v: string[]) => void; disabled?: boolean; reset: number; describedBy?: string }) {
+function ListInput({ label, value, onCommit, disabled, reset, describedBy }: { label: string; value: unknown[]; onCommit: (v: unknown[]) => void; disabled?: boolean; reset: number; describedBy?: string }) {
   const id = useId();
-  const joined = value.map((entry) => asText(entry) ?? "[object Object]").join(", "); // FR-1170: as any other mapping is shown
+  const joined = listText(value);
   const [draft, setDraft] = useState(joined);
   useLayoutEffect(() => setDraft(joined), [joined, reset]);
   const commit = () => {
-    const next = draft
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (next.join(", ") !== joined) onCommit(next);
+    const next = listTyped(value, draft);
+    if (next) onCommit(next);
   };
   return (
     <div className="ao-field">

@@ -222,9 +222,10 @@ export function readConfig(text: string): Config {
  * FR-1170: the rules as the screen can show them. An empty or unusual line (`consent:` with nothing under it, a text where
  * a list belongs) is for the service to refuse and for the person to correct here, so it must not stop the screen: a
  * section that is none counts as not written, a list that is none as empty, a legal basis that is no text as not there,
- * a value that cannot be made into a text as empty.
+ * a value that cannot be made into a text as empty. An empty yes/no rule counts as not written, as an empty section does
+ * (FR-1187); with `emptyStays` it stays empty.
  */
-function shaped(cfg: Config): Config {
+function shaped(cfg: Config, emptyStays = false): Config {
   const out: Record<string, unknown> = { ...cfg };
   for (const [name, preset] of Object.entries(DEFAULTS)) {
     if (Array.isArray(preset)) {
@@ -234,7 +235,8 @@ function shaped(cfg: Config): Config {
       for (const [key, value] of Object.entries(preset as Record<string, unknown>)) {
         if (Array.isArray(value)) {
           if (!Array.isArray(section[key])) section[key] = [];
-        } else if (asText(section[key]) === null) section[key] = null;
+        } else if (typeof value === "boolean" && section[key] === null && !emptyStays) section[key] = value;
+        else if (asText(section[key]) === null) section[key] = null;
       }
       out[name] = section;
     }
@@ -247,12 +249,59 @@ function shaped(cfg: Config): Config {
 }
 
 /** `value` as a field shows it; null when it has no text (a mapping with a line named `toString`). */
-export function asText(value: unknown): string | null {
+function asText(value: unknown): string | null {
   try {
     return [value].join();
   } catch {
     return null;
   }
+}
+
+/** The words of a list field: what stands between its commas (a field of one line has no line breaks). */
+const listWords = (text: string): string[] =>
+  text
+    .replace(/[\r\n]/g, "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+/** The words that stand for `entry` in a list field; none for what it cannot show: a mapping, a list, an empty entry. */
+const entryWords = (entry: unknown): string[] => (entry === null || typeof entry === "object" ? [] : listWords(String(entry)));
+
+/** A list as its field shows it. */
+export const listText = (list: unknown[]): string =>
+  list
+    .filter((entry) => entryWords(entry).length)
+    .map(String)
+    .join(", ");
+
+/**
+ * FR-1187: `list` as the text `typed` in its field makes it; null when the words are those the field showed. An entry
+ * whose words are still there stays the entry it is (a number, a name with a comma in it), and one that the field cannot
+ * show stays behind the entry it stood behind. In a field emptied, only mappings and lists stay: an empty entry left alone
+ * would count as a value (every platform refused, a required list taken for filled in).
+ */
+export function listTyped(list: unknown[], typed: string): unknown[] | null {
+  const words = listWords(typed);
+  const shown = list.map(entryWords);
+  if (words.join() === shown.flat().join()) return null;
+  if (!words.length) return list.filter((entry) => typeof entry === "object" && entry !== null);
+  /** The entries shown and not yet found in the text, those of more words first. */
+  const left = shown.flatMap((w, i) => (w.length ? [i] : [])).sort((a, b) => shown[b]!.length - shown[a]!.length);
+  /** The new list, each entry with its place in `list` (-1: typed). */
+  const next: Array<{ was: number; entry: unknown }> = [];
+  for (let at = 0; at < words.length; ) {
+    const k = left.findIndex((i) => shown[i]!.every((word, n) => word === words[at + n]));
+    const was = k < 0 ? -1 : left.splice(k, 1)[0]!;
+    next.push({ was, entry: was < 0 ? words[at] : list[was] });
+    at += was < 0 ? 1 : shown[was]!.length;
+  }
+  list.forEach((entry, i) => {
+    if (shown[i]!.length) return;
+    const before = Math.max(...next.map(({ was }) => (was < i ? was : -1)), -1);
+    next.splice(before < 0 ? 0 : next.findIndex(({ was }) => was === before) + 1, 0, { was: i, entry });
+  });
+  return next.map(({ entry }) => entry);
 }
 
 /** What `table` holds for a profile the rules name, which can be any word or no word at all (`profiles: [__proto__]`). */
@@ -262,9 +311,23 @@ export const forProfile = <T>(table: Partial<Record<Profile, T>>, profile: unkno
 /** `readConfig`, as the screen can show it (`shaped`). */
 export const readRules = (text: string): Config => shaped(readConfig(text));
 
+/** `readRules` to turn a profile on from: an empty yes/no rule is not taken for its default, so the profile fills it in (FR-1187). */
+export const readForProfile = (text: string): Config => shaped(readConfig(text), true);
+
 /** Profiles (selected) that require something of `control`. */
 export function requiredBy(cfg: Config, control: string): Array<{ profile: Profile; req: Requirement }> {
   return cfg.profiles.flatMap((profile) => (forProfile(PROFILE_REQUIREMENTS, profile) ?? []).filter((r) => r.control === control).map((req) => ({ profile, req })));
+}
+
+/** Whether `list` has `entry`; a mapping or a list in it is the same entry when it reads the same (FR-1187). */
+function among(list: unknown[], entry: unknown): boolean {
+  if (typeof entry !== "object" || entry === null) return list.includes(entry);
+  try {
+    const text = JSON.stringify(entry);
+    return list.some((x) => JSON.stringify(x) === text);
+  } catch {
+    return false; // it holds itself
+  }
 }
 
 const rank = (order: readonly string[], v: unknown) => order.indexOf(v as string); // lower index = stricter
@@ -284,7 +347,7 @@ export function isLooser(control: string, prev: unknown, next: unknown): boolean
   if (control === "protocol.platforms") {
     const a = (prev as string[]) ?? [];
     const b = (next as string[]) ?? [];
-    return (a.length > 0 && b.length === 0) || b.some((x) => !a.includes(x));
+    return (a.length > 0 && b.length === 0) || b.some((x) => !among(a, x));
   }
   if (control === "consent.instagramPictureComments") return prev !== true && next === true;
   // A new or changed default legal basis lets captures through without one being stated (core merge.ts).
@@ -292,7 +355,7 @@ export function isLooser(control: string, prev: unknown, next: unknown): boolean
   if (Array.isArray(prev) || Array.isArray(next)) {
     // residency.allowed, processing.*: allowing more is looser.
     const a = (prev as string[]) ?? [];
-    return ((next as string[]) ?? []).some((x) => !a.includes(x));
+    return ((next as string[]) ?? []).some((x) => !among(a, x));
   }
   if (typeof prev === "boolean" || typeof next === "boolean") return prev === true && next !== true;
   return false;
@@ -503,24 +566,40 @@ function refuseUnseen(was: unknown, value: unknown, path: string[]): void {
 
 /** Whether `node`, an entry of a list, reads as `entry`. */
 function readsAs(doc: Document, node: unknown, entry: unknown): boolean {
-  const value = isAlias(node) ? node.resolve(doc) : node;
-  return isCollection(value) ? JSON.stringify(value.toJS(doc)) === JSON.stringify(entry) : isScalar(value) && value.value === entry;
+  const part = isAlias(node) ? node.resolve(doc) : node;
+  const value: unknown = isCollection(part) ? part.toJS(doc) : isScalar(part) ? part.value : undefined;
+  // Two readings of a mapping, a list or a value of a type of its own (`!!binary`) are never the same object.
+  return typeof value === "object" && value !== null ? JSON.stringify(value) === JSON.stringify(entry) : value === entry;
 }
 
-/** Sets `path` to `value`, with the comments of its line; in a list, the entries that stay keep theirs. */
+/**
+ * Sets `path` to `value`, with the comments of its line; in a list, the entries that stay keep theirs. An alias to a text
+ * is written out there; one to what a list field cannot show (a mapping) stays as it is (FR-1187).
+ */
 export function setLine(doc: Document, path: string[], value: unknown): void {
   const was = ownLine(doc, path, "set");
   refuseUnseen(was, value, path);
   if (!Array.isArray(value) || !isSeq(was)) return doc.setIn(path, instead(was, doc.createNode(value) as Node));
-  const rest = [...was.items];
-  const items = value.map((entry) => {
-    const i = rest.findIndex((n) => readsAs(doc, n, entry));
-    if (i < 0) return doc.createNode(entry);
-    const [kept] = rest.splice(i, 1);
-    return isAlias(kept) ? instead(kept, doc.createNode(entry) as Node) : kept;
+  const rest = was.items.map((_, i) => i);
+  /** The place each entry had in the list (-1: none). */
+  const places = value.map((entry) => {
+    const k = rest.findIndex((i) => readsAs(doc, was.items[i], entry));
+    return k < 0 ? -1 : rest.splice(k, 1)[0]!;
   });
-  releaseAliases(doc, rest); // an entry that stays may point to one that goes
-  was.items = items;
+  releaseAliases(doc, rest.map((i) => was.items[i])); // an entry that stays may point to one that goes
+  const targets = new Map<Alias, Node | undefined>();
+  visit(was, { Alias: (_, alias) => void targets.set(alias, alias.resolve(doc)) });
+  was.items = places.map((i, n) => {
+    const kept = i < 0 ? undefined : was.items[i];
+    return i < 0 || (isAlias(kept) && entryWords(value[n]).length) ? instead(kept, doc.createNode(value[n]) as Node) : kept;
+  });
+  // In the new order an alias can stand before what it points to, or mean another line: that one is written out.
+  visit(was, {
+    Alias(_, alias) {
+      const target = targets.get(alias);
+      return target && alias.resolve(doc) !== target ? writtenOut(doc, alias, target) : undefined;
+    },
+  });
 }
 
 /**
@@ -591,6 +670,7 @@ export function setIn(text: string, path: string, value: unknown): string {
  * renamed where it stands. A changed text keeps the comments at its line; a line taken out takes its own along. Every
  * other line stays, and with nothing to take out the file stays letter for letter. A line that points to a name or
  * value replaced or taken out here (a YAML alias) gets it written out: without its anchor the file could not be written.
+ * A list or a mapping under either name, which the field does not show, is not written over (FR-1187).
  */
 export function writeFilesBasis(text: string, basis: string | null): string {
   const doc = opened(text);
@@ -600,6 +680,7 @@ export function writeFilesBasis(text: string, basis: string | null): string {
   const line = (name: string) => (isMap(bases) ? lineNamed(doc, bases, name) : undefined);
   const now = line(FILES_LEGAL_CATEGORY);
   const old = line(OLD_FILES_LEGAL_CATEGORY);
+  for (const pair of basis === null ? [now && old] : [now, old]) refuseUnseen(isAlias(pair?.value) ? pair.value.resolve(doc) : (pair?.value ?? undefined), basis, path);
   releaseAliases(doc, [basis === null ? now?.key : null, now?.value, old?.key, old?.value, isScalar(bases) ? bases : null]);
   if (basis === null) {
     if (!now && !old) return text;
