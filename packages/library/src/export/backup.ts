@@ -92,14 +92,14 @@ import { unwrapKey, unwrapWithRecovery, WrongPassphraseError } from "../crypto/k
 import { openSealedZip } from "../crypto/random-access.js";
 import { UnsafeFileError } from "../extract/errors.js";
 import { extractArchive, readArchiveEntry, type ZipSource } from "../extract/zip.js";
-import { writeFileAtomic } from "../fs/atomic.js";
+import { beforePlace, writeFileAtomic } from "../fs/atomic.js";
 import { shredPath } from "../fs/shred.js";
 import { scrubPaths } from "../app-settings.js";
 import { defaultLocationEnv, type LocationEnv } from "../location.js";
 import { candidates, locate } from "../move.js";
 import { AuditStore, auditSegments } from "../repo/audit-store.js";
 import { LibraryClosedError, PolicyDeniedError, ProjectLockedError, ReadOnlyLibraryError } from "../repo/errors.js";
-import { holdsLibrary, isClosed, movedAwayKey, onClose, projectIdIn as folderProjectId, type Library, type LibraryJson } from "../library.js";
+import { holdLibrary, holdsLibrary, isClosed, movedAwayKey, onClose, projectIdIn as folderProjectId, type Library, type LibraryJson } from "../library.js";
 import { GOVERNANCE_NEEDS_ENCRYPTION_REASON, backupClosedSentence } from "@ao/shared";
 import { SimulatedCrash } from "../repo/seams.js";
 import { foldName, namesIn, readMaybe } from "../repo/io.js";
@@ -339,7 +339,7 @@ function withManifest<T>(repo: Repo, fn: (m: BackupManifest) => Promise<T>): Pro
     const out = await fn(m);
     // (Never into a library this computer does not hold for writing: its readers change nothing. Nor into a closed one,
     // R560 M1: kept in memory only.)
-    if (JSON.stringify(m) !== before && repoLibrary(repo).mode === "read-write") await whileOpenOrWaited(repoLibrary(repo), () => writeManifest(dir, m));
+    if (JSON.stringify(m) !== before && repoLibrary(repo).mode === "read-write") await whileOpenOrWaited(repoLibrary(repo), () => writeManifest(repo, dir, m));
     return out;
   });
   manifestLocks.set(
@@ -362,6 +362,16 @@ function whileOpenOrWaited(lib: Library, write: () => Promise<unknown>): Promise
 }
 
 /**
+ * FR-1188: `whileOpenOrWaited` for what a reading of the list tidies there. Asleep since that reading, the library may be
+ * another computer's: then nothing is written, and the reading stands in memory, as in every library not held for writing.
+ */
+function tidyWhileHeld(lib: Library, write: () => Promise<unknown>): Promise<void> {
+  return whileOpenOrWaited(lib, () => holdLibrary(lib).then(write)).catch((err: unknown) => {
+    if (!(err instanceof ReadOnlyLibraryError)) throw err;
+  });
+}
+
+/**
  * R796 (round 22): makes the library's `Backups` folder itself, never its parents. A library whose folder is gone (renamed,
  * its disk removed) after it was opened gets the error it would have had without this (ENOENT), and nothing is created at
  * its old place: re-created there, an empty folder under the old name would keep the library from being renamed back.
@@ -374,9 +384,12 @@ async function makeBackupsDir(dir: string): Promise<void> {
   }
 }
 
-const writeManifest = async (dir: string, m: BackupManifest) => {
+/** FR-1188: the lock is asked before the list goes to its place; without it the list there stands, and this throws. */
+const writeManifest = async (repo: Repo, dir: string, m: BackupManifest) => {
+  const hold = () => holdLibrary(repoLibrary(repo));
+  await hold();
   await makeBackupsDir(dir);
-  await writeFileAtomic(join(dir, BACKUPS_MANIFEST), `${JSON.stringify(m, null, 2)}\n`, { mode: 0o600 });
+  await writeFileAtomic(join(dir, BACKUPS_MANIFEST), `${JSON.stringify(m, null, 2)}\n`, { mode: 0o600, [beforePlace]: hold });
 };
 
 /**
@@ -396,7 +409,7 @@ async function loadManifest(repo: Repo): Promise<BackupManifest> {
     const rebuilt = await rebuildManifest(repo);
     // Nothing to list: nothing is written (a library that never made a backup keeps no manifest).
     if (!rebuilt.backups.length && !rebuilt.unresolved?.length) return { formatVersion: 1, backups: [] };
-    if (mayWrite) await whileOpenOrWaited(repoLibrary(repo), () => writeManifest(dir, rebuilt));
+    if (mayWrite) await tidyWhileHeld(repoLibrary(repo), () => writeManifest(repo, dir, rebuilt));
     return rebuilt;
   }
   let m: BackupManifest;
@@ -409,9 +422,9 @@ async function loadManifest(repo: Repo): Promise<BackupManifest> {
       ...(Array.isArray(parsed.unresolved) ? { unresolved: parsed.unresolved.filter((x) => typeof x === "string") } : {}),
     };
   } catch {
-    if (mayWrite) await whileOpenOrWaited(repoLibrary(repo), () => fsp.rename(join(dir, BACKUPS_MANIFEST), join(dir, `${BACKUPS_MANIFEST}.unreadable-${Date.now()}`)).catch(() => {}));
+    if (mayWrite) await tidyWhileHeld(repoLibrary(repo), () => fsp.rename(join(dir, BACKUPS_MANIFEST), join(dir, `${BACKUPS_MANIFEST}.unreadable-${Date.now()}`)).catch(() => {}));
     const rebuilt = await rebuildManifest(repo);
-    if (mayWrite) await whileOpenOrWaited(repoLibrary(repo), () => writeManifest(dir, rebuilt));
+    if (mayWrite) await tidyWhileHeld(repoLibrary(repo), () => writeManifest(repo, dir, rebuilt));
     return rebuilt;
   }
   // Files a rebuild could not read are tried again every time (R94): e.g. a sealed backup whose
@@ -442,7 +455,7 @@ async function loadManifest(repo: Repo): Promise<BackupManifest> {
     if (moved) {
       if (still.length) m.unresolved = still;
       else delete m.unresolved;
-      if (mayWrite) await whileOpenOrWaited(repoLibrary(repo), () => writeManifest(dir, m));
+      if (mayWrite) await tidyWhileHeld(repoLibrary(repo), () => writeManifest(repo, dir, m));
     }
   }
   return m;
@@ -598,30 +611,32 @@ async function readState(dir: string): Promise<BackupState> {
  * Reads, edits and writes the state; the caller holds the manifest's queue. The one writer of the state file (R555 4):
  * refused once the library is closed (LibraryClosedError, "cannot run now" for every caller) — except by work the close is
  * already waiting for — and counted in the close's wait while it is being made (`inFlight`), so the file never changes
- * after `close()` resolved.
+ * after `close()` resolved. FR-1188: refused too (ReadOnlyLibraryError) once the lock is not surely this computer's.
  */
 function editStateNow(repo: Repo, dir: string, fn: (s: BackupState) => void, dropIfEmpty = false): Promise<void> {
   const lib = repoLibrary(repo);
   // Checked and registered in the same tick: no gap between the check and the close's wait. Work the close already waits
   // for (a backup or a destruction's step begun while the library was open) still finishes its own writes in that wait.
   if (isClosed(lib) && !waitedForByClose(lib)) return Promise.reject(new LibraryClosedError());
-  return inFlight(lib, () => writeState(dir, fn, dropIfEmpty));
+  return inFlight(lib, () => writeState(lib, dir, fn, dropIfEmpty));
 }
 
-async function writeState(dir: string, fn: (s: BackupState) => void, dropIfEmpty = false): Promise<void> {
+async function writeState(lib: Library, dir: string, fn: (s: BackupState) => void, dropIfEmpty = false): Promise<void> {
   const s = await readState(dir);
   await backupSeams.stateWrite?.();
   fn(s);
   // R560 M4: a record put back where there was no state file before leaves none, when nothing else is kept in it.
   if (dropIfEmpty && isEmptyState(s)) {
+    await holdLibrary(lib);
     await fsp.rm(join(dir, BACKUPS_STATE), { force: true });
     return;
   }
   // Written only when it holds something (R379): a library with no such note keeps the file as before.
   const { oldCopiesUndestroyed, ...rest } = s;
   const out = Object.keys(oldCopiesUndestroyed).length ? s : rest;
+  await holdLibrary(lib);
   await makeBackupsDir(dir);
-  await writeFileAtomic(join(dir, BACKUPS_STATE), `${JSON.stringify(out, null, 2)}\n`, { mode: 0o600 });
+  await writeFileAtomic(join(dir, BACKUPS_STATE), `${JSON.stringify(out, null, 2)}\n`, { mode: 0o600, [beforePlace]: () => holdLibrary(lib) });
 }
 
 /** Nothing is kept in the state: as a library with no state file reads. */
@@ -1410,6 +1425,7 @@ function reserveName(repo: Repo, backupId: string, wanted: string, tmp?: string)
  * that is being made of it.
  */
 async function placeExclusive(repo: Repo, tmp: string, final: string, making?: string): Promise<boolean> {
+  await holdLibrary(repoLibrary(repo)); // FR-1188, here and before the rename
   try {
     await fsp.link(tmp, final);
     return true;
@@ -1426,6 +1442,7 @@ async function placeExclusive(repo: Repo, tmp: string, final: string, making?: s
         const p = s.pending[making];
         if (p?.kind === "create") p.renamed = true;
       });
+    await holdLibrary(repoLibrary(repo));
     await fsp.rename(tmp, final);
     return true;
   });
@@ -2001,7 +2018,8 @@ async function backupRun(repo: Repo, projectId: string, opts: BackupOptions, hol
     // FR-1142: committed, but it could not be listed (a full disk, a refused write): it is made. Its archive and its record
     // stay, and the next backup operation or opening lists it; the older backups are left for the next backup.
     if (made) return { path: join(dir, made.entry.file), sha256: made.entry.sha256, bytes: made.entry.bytes, pruned: [], warnings };
-    if (recorded && !undecided) {
+    // FR-1188: nor in a library that may be another computer's by now: its opening settles this backup, as after a crash.
+    if (recorded && !undecided && (await holdsLibrary(lib))) {
       // Nothing was committed: anything left of it goes.
       const p = (await readState(dir)).pending[backupId];
       // Not all of it could go: the record stays, and the next backup operation or opening goes on by what the log says (FR-1142).
@@ -2187,6 +2205,7 @@ export async function removeHoldingBackups(
           other.push(f);
           return;
         }
+        await holdLibrary(repoLibrary(repo)); // FR-1188
         if (present) await shredPath(abs);
         forget(m, f);
         (present ? removed : gone).push(f);
@@ -2292,14 +2311,14 @@ async function readMovedAwayRecord(dir: string): Promise<MovedAwayRecord> {
 /**
  * Package-internal (move, FR-799): records, in the Backups folder of the library at `root` (the one that stayed after a
  * split), the names of the moved backups about to be removed there, beside those of a record not yet acted on.
- * Atomic (written whole or not at all); throws when it cannot be written.
+ * Atomic (written whole or not at all); throws when it cannot be written. `hold` (FR-1188) is asked before it goes to its place.
  */
-export async function recordMovedAwayBackups(root: string, files: string[]): Promise<void> {
+export async function recordMovedAwayBackups(root: string, files: string[], hold: () => Promise<void>): Promise<void> {
   const dir = join(root, "Backups");
   const earlier = await readMovedAwayRecord(dir);
   const names = [...new Set([...(earlier.state === "valid" ? earlier.names : []), ...files.filter(isBackupFileName)])].sort();
   if (!names.length) return;
-  await writeFileAtomic(join(dir, MOVED_AWAY_RECORD), `${JSON.stringify({ formatVersion: 1, forget: names }, null, 2)}\n`, { mode: 0o600 });
+  await writeFileAtomic(join(dir, MOVED_AWAY_RECORD), `${JSON.stringify({ formatVersion: 1, forget: names }, null, 2)}\n`, { mode: 0o600, [beforePlace]: hold });
 }
 
 /**
@@ -2335,11 +2354,12 @@ export async function forgetRecordedMovedAwayBackups(repo: Repo): Promise<void> 
   }
   crashPoint("moved-away-before-record-removed");
   // Removed only while it is the record acted on (a later one is left for the next opening).
-  await whileOpenOrWaited(repoLibrary(repo), async () => {
+  await tidyWhileHeld(repoLibrary(repo), async () => {
     const now = await readMovedAwayRecord(dir);
     if (now.state === "absent" || now.state === "unreadable" || now.state === "not-a-file") return;
     if (rec.state === "valid" && (now.state !== "valid" || now.raw !== rec.raw)) return;
     if (rec.state === "invalid" && now.state !== "invalid") return;
+    await holdLibrary(repoLibrary(repo));
     await fsp.rm(join(dir, MOVED_AWAY_RECORD), { force: true });
   });
 }

@@ -1238,7 +1238,7 @@ export async function recordOrMark(
         details,
         state: "ready",
         reason: reasonOf(err),
-      });
+      }, () => core.holdLock());
     } catch (e) {
       if (e instanceof SimulatedCrash) throw e;
       // The project folder cannot take it: kept on this device instead (R154 e, M1).
@@ -1269,13 +1269,13 @@ export async function recordOrMark(
 export async function writeProjectAttention(repo: Repo, projectId: string, rec: AttentionRecord): Promise<void> {
   const core = cores.get(repo)!;
   if (!(await holdsLock(core.library))) throw new Error("this computer does not hold the library's lock");
-  await writeAttention(core.root, core.state(projectId).rel, rec);
+  await writeAttention(core.root, core.state(projectId).rel, rec, () => core.holdLock());
 }
 
 /** Package-internal: removes a record written before an action, once its event is recorded. */
 export async function removeProjectAttention(repo: Repo, projectId: string, id: string): Promise<void> {
   const core = cores.get(repo)!;
-  await removeAttention(core.root, core.state(projectId).rel, id);
+  await removeAttention(core.root, core.state(projectId).rel, id, () => core.holdLock());
 }
 
 /** Package-internal (reconnect): points a linked asset at its new library-relative path, governed and audited. */

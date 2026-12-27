@@ -10,7 +10,7 @@ import {
   getMeta, indexLockedSource, indexProject, indexProjectEntities, indexSource, purgeProject, removeSource, setMeta, upsertReviewItem, type IndexDb, type IndexHandle,
 } from "./db.js";
 import { readIndexTexts, readSource, withAnnotations } from "./load.js";
-import { JOBS_FILE, refreshJobRows, upgradeLegacyJobs } from "../job-journal.js";
+import { JOBS_FILE, refreshJobRows, upgradeLegacyJobs, type Hold } from "../job-journal.js";
 import { isLockedRefusal } from "../repo/errors.js";
 import { maySourceFolder } from "../repo/io.js";
 
@@ -33,6 +33,8 @@ export async function indexUnlockedProject(
   root: string,
   keyRing: KeyRing,
   projectId: string,
+  /** Asked before the project's jobs of an older version go into its journal (FR-1188); refused, they stay in the index. */
+  hold: Hold,
   /** Test seam: runs after each source file is read (a lock may happen here). */
   hooks: { afterRead?: () => void | Promise<void> } = {},
 ): Promise<{ indexed: number; errors: Array<{ folder: string; message: string }> }> {
@@ -90,7 +92,7 @@ export async function indexUnlockedProject(
   // Job rows (R31): legacy rows of this project are written into its journal now that its key is
   // here, and the rows are made to match the journal (rows hold no payload: persistent is fine, R30).
   try {
-    out.errors.push(...(await upgradeLegacyJobs(db, root, keyRing)).errors);
+    out.errors.push(...(await upgradeLegacyJobs(db, root, keyRing, hold)).errors);
     if (!still()) return interrupted();
     await refreshJobRows(() => db, root, entry.rel, projectId, k);
   } catch (err) {
@@ -334,10 +336,10 @@ export function createIndexSink(
         await handle.withLiveDb((db) => upsertReviewItem(db, row));
       });
     },
-    projectUnlocked(projectId) {
+    projectUnlocked(projectId, hold) {
       return counted(async () => {
         if (!ctx) return;
-        await handle.loadOnLiveDb((db) => indexUnlockedProject(db, ctx.root, ctx.keyRing, projectId));
+        await handle.loadOnLiveDb((db) => indexUnlockedProject(db, ctx.root, ctx.keyRing, projectId, hold));
         await stamp(await info(projectId));
       });
     },

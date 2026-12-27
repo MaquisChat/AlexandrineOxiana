@@ -4,12 +4,13 @@
  * mark or refusal appears.
  */
 import { createHash } from "node:crypto";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { acquireLock, deviceDeps, restoreBackup, type Deps } from "@ao/library";
+import { MoveNotAllowedError, acquireLock, deviceDeps, restoreBackup, type Deps } from "@ao/library";
 import { toApiError } from "./errors.js";
 import { createService, type LibraryService } from "./server.js";
 
@@ -34,6 +35,10 @@ encryption:
 let tmp: string;
 let deps: Deps;
 let svc: LibraryService;
+/** How far the clock is ahead, and what happens as it is asked. */
+let ahead = 0;
+let asked: (() => void) | undefined;
+const now = () => new Date(Date.now() + ahead);
 
 type Inject = { method?: "GET" | "POST"; url: string; body?: unknown; headers?: Record<string, string> };
 async function call(r: Inject) {
@@ -60,9 +65,11 @@ async function pairToken(): Promise<string> {
 
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-svc-libaudit-"));
-  deps = { ...deviceDeps(join(tmp, "config")), settleMs: 0 };
+  ahead = 0;
+  asked = undefined;
+  deps = { ...deviceDeps(join(tmp, "config")), settleMs: 0, clock: () => (asked?.(), now()) };
   const logStream = new Writable({ write: (_c, _e, cb) => cb() });
-  svc = await createService({ token: TOKEN, deps, logStream, worker: null, pairing: { confirmPerMinute: 100 } });
+  svc = await createService({ token: TOKEN, deps, now, logStream, worker: null, pairing: { confirmPerMinute: 100 } });
   const r = await call({ method: "POST", url: "/libraries", body: { path: join(tmp, "Lib"), name: "Lib" } });
   expect(r.status, r.body).toBe(200);
 });
@@ -225,6 +232,35 @@ describe("N1 (R154 e): nothing is written into a library another device holds, o
     const outbox = await readdir(join(tmp, "config", "attention-outbox"));
     expect(outbox).toHaveLength(1);
   }, 60_000);
+
+  it("FR-1188: the computer slept through the deletion for longer than the confirmation counts, and another one opened the library that stayed: it can be asked again", async () => {
+    const ids: string[] = [];
+    for (const name of ["Study", "Stays"]) ids.push((await call({ method: "POST", url: "/projects", body: { name, governanceYaml: OPEN_GOV, encryption: { enabled: false } } })).json.project.id);
+    const moved = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved"), excludeProjectIds: [ids[1]] } });
+    const done = moved.body.trim().split("\n").map((l: string) => JSON.parse(l)).at(-1);
+    expect(done.done, moved.body).toBe(true);
+    const lock = join(tmp, "Lib", ".lock");
+    asked = () => {
+      if (!existsSync(lock) || JSON.parse(readFileSync(lock, "utf8")).deviceId !== deps.deviceId) return;
+      asked = undefined;
+      ahead = 20 * 60_000;
+      writeFileSync(lock, JSON.stringify({ deviceId: "dev-B", hostname: "host-B", pid: 1, openedAt: now().toISOString(), heartbeatAt: now().toISOString() }));
+    };
+    const press = () => call({ method: "POST", url: "/libraries/move/delete-old", body: { token: done.result.confirmToken } });
+    const first = await press();
+    expect([first.status, first.json.error.message]).toEqual([409, "Something changed in the meantime."]);
+    expect(existsSync(join(tmp, "Lib", "Projects", "Study", "project.json"))).toBe(true);
+    rmSync(lock);
+    const second = await press();
+    expect(second.status, second.body).toBe(200);
+    expect(existsSync(join(tmp, "Lib", "Projects", "Study"))).toBe(false);
+    expect((await press()).status).toBe(400);
+  }, 60_000);
+
+  it("FR-1188: an old copy opened elsewhere in the middle of its deletion is not said to be a move refused, nor that nothing was changed", () => {
+    const e = toApiError(new MoveNotAllowedError("old-copy-taken", "The old copy is open on a device; close it there first"));
+    expect([e.status, e.code, e.message, e.reason]).toEqual([409, "CONFLICT", "Something changed in the meantime.", undefined]);
+  });
 });
 
 describe("a refused restore (Task 50b): recorded where the audit screen reads, and answered in plain words", () => {

@@ -798,9 +798,9 @@ describe("fix round 2", () => {
     const a = await encProject("E1", "First Wolfsbane");
     const b = await encProject("E2", "Second Wolfsbane");
     const res = await rebuildIndex(handle, ring, lib, undefined, {
-      reloadProject: async (db, root, keyRing, pid) => {
+      reloadProject: async (db, root, keyRing, pid, hold) => {
         if (pid === a.pid) throw new Error("reload boom");
-        return indexUnlockedProject(db, root, keyRing, pid);
+        return indexUnlockedProject(db, root, keyRing, pid, hold);
       },
     });
     expect(res.errors).toEqual([{ folder: "Projects/E1", message: "reload boom" }]);
@@ -815,7 +815,7 @@ describe("fix round 2", () => {
     await repo.unlockProject(pid, "pw");
     expect(search(handle.db, { text: "racy" }).total).toBe(2);
     let reads = 0;
-    await indexUnlockedProject(handle.db, lib.root, ring, pid, {
+    await indexUnlockedProject(handle.db, lib.root, ring, pid, async () => {}, {
       afterRead: () => {
         if (++reads === 1) repo.lockProject(pid);
       },
@@ -834,7 +834,7 @@ describe("fix round 2", () => {
     await writeFile(join(sources, ".DS_Store"), "the Finder's own file\n");
     purgeProject(handle.db, pid);
     expect(search(handle.db, { text: "wolfsbane" }).total).toBe(0);
-    expect(await indexUnlockedProject(handle.db, lib.root, ring, pid)).toMatchObject({ indexed: 1, errors: [] });
+    expect(await indexUnlockedProject(handle.db, lib.root, ring, pid, async () => {})).toMatchObject({ indexed: 1, errors: [] });
     expect(search(handle.db, { text: "wolfsbane" }).items).toEqual([expect.objectContaining({ id: sf.source.id, locked: false })]);
   });
 

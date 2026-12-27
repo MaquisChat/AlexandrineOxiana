@@ -40,7 +40,7 @@ import { createHash, randomBytes } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { AuditEvent } from "@ao/core";
-import { writeFileAtomic } from "../fs/atomic.js";
+import { beforePlace, writeFileAtomic } from "../fs/atomic.js";
 import { absPath, assertContained, makeInside, readMaybe } from "./io.js";
 import { isClosed, projectMovedAway, type Library } from "../library.js";
 import { readLock } from "../lock.js";
@@ -111,20 +111,25 @@ export function reasonOf(err: unknown): string {
 
 const dirOf = (root: string, projectRel: string) => absPath(root, `${projectRel}/${ATTENTION_DIR}`);
 
-/** Writes (or replaces) one record in `<root>/<projectRel>/attention/`. */
-export async function writeAttention(root: string, projectRel: string, rec: AttentionRecord): Promise<void> {
+/**
+ * Writes (or replaces) one record in `<root>/<projectRel>/attention/`. `hold` (FR-1188, here and in `removeAttention`) is
+ * awaited directly before each write: it throws when the library may be another computer's by now.
+ */
+export async function writeAttention(root: string, projectRel: string, rec: AttentionRecord, hold?: () => Promise<void>): Promise<void> {
   const dir = dirOf(root, projectRel);
   const file = join(dir, `${rec.id}.json`);
   const projectDir = absPath(root, projectRel);
   await assertContained(projectDir, file);
+  await hold?.();
   await makeInside(projectDir, dir);
   await assertContained(projectDir, file);
-  await writeFileAtomic(file, JSON.stringify(rec, null, 2), { mode: MODE });
+  await writeFileAtomic(file, JSON.stringify(rec, null, 2), { mode: MODE, ...(hold ? { [beforePlace]: hold } : {}) });
 }
 
-export async function removeAttention(root: string, projectRel: string, id: string): Promise<void> {
+export async function removeAttention(root: string, projectRel: string, id: string, hold?: () => Promise<void>): Promise<void> {
   const file = join(dirOf(root, projectRel), `${id}.json`);
   await assertContained(absPath(root, projectRel), file);
+  await hold?.();
   await fsp.unlink(file).catch((err: NodeJS.ErrnoException) => {
     if (err.code !== "ENOENT") throw err;
   });
@@ -365,6 +370,7 @@ async function restrictSource(core: RepoCore, st: ProjectState, sourceId: string
     const next = cur & RESTRICTED_MODE;
     if (attentionSeams.failRestrict) throw Object.assign(new Error("permission change refused (simulated)"), { code: "EPERM" });
     if (next !== cur) {
+      await core.holdLock(); // FR-1188
       await fsp.chmod(abs, next);
       changed++;
     }
@@ -473,14 +479,14 @@ export async function settleAttention(core: RepoCore, st: ProjectState, events: 
     }
     const r = await settleOne(core, st, e.record, events, recorded, at);
     if (r === true) settled++;
-    else if (r === false) await writeAttention(core.root, st.rel, e.record); // kept with the project from now on
+    else if (r === false) await writeAttention(core.root, st.rel, e.record, () => core.holdLock()); // kept with the project from now on
     await removeOutbox(core.library.appConfigDir, core.library.id, e.record.id);
   }
   const { records } = await readAttention(core.root, st.rel);
   for (const rec of records) {
     const r = await settleOne(core, st, rec, events, recorded, at);
     if (r === false) continue;
-    await removeAttention(core.root, st.rel, rec.id);
+    await removeAttention(core.root, st.rel, rec.id, () => core.holdLock());
     if (r === true) settled++;
   }
   return settled;
@@ -496,7 +502,7 @@ export async function moveOutboxIntoProject(core: RepoCore, st: ProjectState): P
   for (const e of await readOutbox(core.library.appConfigDir, core.library.id)) {
     if (e.projectId !== st.project.id) continue;
     try {
-      await writeAttention(core.root, st.rel, e.record);
+      await writeAttention(core.root, st.rel, e.record, () => core.holdLock());
       crashPoint("outbox-moved");
       await removeOutbox(core.library.appConfigDir, core.library.id, e.record.id);
     } catch (err) {
@@ -579,8 +585,10 @@ export async function markForSetAside(
       // Containment of the folders only: the item itself may be a link, which is moved (renamed), not followed.
       await assertContained(projectDir, join(dirname(src), ".probe"));
       await assertContained(projectDir, dest);
+      await core.holdLock(); // FR-1188, here and before the item goes
       await makeInside(projectDir, asideDir, 0o700);
       await assertContained(projectDir, dest);
+      await core.holdLock();
       await fsp.rename(src, dest);
     },
   };

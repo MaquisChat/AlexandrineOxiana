@@ -23,6 +23,7 @@ import {
   reconnect,
   relinkMissing,
   LibraryClosedError,
+  MoveNotAllowedError,
   ReadOnlyLibraryError,
   acceptMovePlan,
   isClosed,
@@ -521,6 +522,9 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
       // The open library is passed as both: the move's own library is told the old copy went (destRepo); the library that
       // stayed after a split, when it is the one open, forgets the moved backups through its own writer (R772 M1).
       r = await deleteOldCopy(m.oldRoot, token, { deps: state.deps, ...(state.session ? { destRepo: state.session.repo, remainingRepo: state.session.repo } : {}), tz: state.tz });
+    } catch (err) {
+      if (err instanceof MoveNotAllowedError && err.code === "old-copy-taken") state.keepMove(m);
+      throw err;
     } finally {
       // A mark may have appeared (Task 50): the banner follows.
       state.publishState();

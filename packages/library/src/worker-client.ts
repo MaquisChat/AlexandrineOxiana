@@ -55,7 +55,7 @@ import {
 import { NotFoundError, PolicyDeniedError, ProjectLockedError } from "./repo/errors.js";
 import { activeTemp, heldTemp, holdPlace, isStaleWorkDir, releasePlace } from "./tmp-registry.js";
 import { holdRemoveAndOwn } from "./lock-overwrites.js";
-import { closingSignal, isClosed, onClose, type Library } from "./library.js";
+import { closingSignal, holdLibrary, holdsLibraryOnceAnswered, isClosed, onClose, type Library } from "./library.js";
 import { beingDestroyed, enterJob, removeStaleEntry, setAsideAndHold, type JobHandle } from "./destroy-jobs.js";
 import { shredPath } from "./fs/shred.js";
 import { encryptBytes, makeInside } from "./repo/io.js";
@@ -544,9 +544,10 @@ export class WorkerClient {
   ): Promise<Array<{ id: string; projectId: string; result?: JobResult; error?: unknown }>> {
     const library = repoLibrary(this.repo);
     if (library.mode !== "read-write" || this.closed) return [];
+    const hold = () => holdLibrary(library); // FR-1188
     await this.removeStaleTemp();
     const db = this.db();
-    if (db) await this.write(() => upgradeLegacyJobs(db, library.root, { get: (keyId: string) => this.keyById(keyId) })).catch(() => undefined);
+    if (db) await this.write(() => upgradeLegacyJobs(db, library.root, { get: (keyId: string) => this.keyById(keyId) }, hold)).catch(() => undefined);
     const out: Array<{ id: string; projectId: string; result?: JobResult; error?: unknown }> = [];
     const todo: JobRecord[] = [];
     const opened: Array<{ folder: string; id: string; key: ProjectKey }> = [];
@@ -566,7 +567,7 @@ export class WorkerClient {
         continue;
       }
       try {
-        await this.write(() => compactJobJournal(library.root, p.folder, p.id, key));
+        await this.write(() => compactJobJournal(library.root, p.folder, p.id, key, undefined, undefined, hold));
         opened.push({ folder: p.folder, id: p.id, key });
         const journal = await this.write(() => refreshJobRows(() => this.db(), library.root, p.folder, p.id, key));
         for (const r of journal.records.values()) if (isPending(r)) todo.push(r);
@@ -661,7 +662,7 @@ export class WorkerClient {
     // (an old line now superseded) is compacted, so that none is left after the first resume.
     for (const j of opened) {
       if (this.closed) break;
-      const rewritten = await this.write(() => compactJobJournal(library.root, j.folder, j.id, j.key)).catch(() => false);
+      const rewritten = await this.write(() => compactJobJournal(library.root, j.folder, j.id, j.key, undefined, undefined, hold)).catch(() => false);
       if (rewritten) await this.write(() => refreshJobRows(() => this.db(), library.root, j.folder, j.id, j.key)).catch(() => undefined);
     }
     return out;
@@ -1026,6 +1027,13 @@ export class WorkerClient {
             }
             throw err;
           }
+        }
+        // FR-1188: its outcome is stored: no answer about the lock for a moment must not record the job as failed.
+        // A lock, a destruction or a close waits for that answer within the bound only: then the job is left as a crash
+        // leaves it (pending), and its key goes.
+        if (!(await settledWithin(holdsLibraryOnceAnswered(repoLibrary(this.repo)), AbortSignal.any([stop, this.ending.signal]), LOCK_CANCEL_BOUND_MS))) {
+          this.records.delete(id);
+          throw new WorkerUnavailableError("the library's drive did not answer in time");
         }
         await this.transition(id, "done", undefined, false, false);
         return result;
@@ -1604,7 +1612,7 @@ export class WorkerClient {
     if (library.mode !== "read-write") return false;
     const k = key !== undefined ? key : projectDataKey(this.repo, expected.projectId);
     return this.write(async () => {
-      if (!(await claimJobRecord(library.root, this.repo.getProject(expected.projectId).folder, k, expected, next))) return false;
+      if (!(await claimJobRecord(library.root, this.repo.getProject(expected.projectId).folder, k, expected, next, () => holdLibrary(library)))) return false;
       const db = this.db();
       if (db) upsertJobRow(db, next);
       return true;
@@ -1616,7 +1624,7 @@ export class WorkerClient {
     const library = repoLibrary(this.repo);
     if (library.mode !== "read-write") return true; // a read-only library records nothing
     return this.write(async () => {
-      if (!(await appendNewJobRecord(library.root, this.repo.getProject(rec.projectId).folder, key, rec))) return false;
+      if (!(await appendNewJobRecord(library.root, this.repo.getProject(rec.projectId).folder, key, rec, () => holdLibrary(library)))) return false;
       const db = this.db();
       if (db) upsertJobRow(db, rec);
       return true;
@@ -1638,7 +1646,7 @@ export class WorkerClient {
     // The job's captured key (R142), else the project's (ProjectLockedError while locked).
     const key = this.keys.get(id) ?? projectDataKey(this.repo, prev.projectId);
     const append = async () => {
-      await appendJobRecords(library.root, this.repo.getProject(prev.projectId).folder, key, [rec]);
+      await appendJobRecords(library.root, this.repo.getProject(prev.projectId).folder, key, [rec], () => holdLibrary(library));
       this.records.set(id, rec);
       const db = this.db();
       if (db) upsertJobRow(db, rec);
@@ -1663,6 +1671,23 @@ export class WorkerClient {
   }
 }
 
+/** Waits for `p`; once `stop` is aborted, for `ms` more at most. False when it was not settled by then. */
+async function settledWithin(p: Promise<unknown>, stop: AbortSignal, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let begin = () => {};
+  const late = new Promise<false>((resolve) => {
+    begin = () => void (timer ??= setTimeout(() => resolve(false), ms));
+  });
+  if (stop.aborted) begin();
+  else stop.addEventListener("abort", begin, { once: true });
+  try {
+    return await Promise.race([p.then(() => true), late]);
+  } finally {
+    stop.removeEventListener("abort", begin);
+    clearTimeout(timer);
+  }
+}
+
 /**
  * WorkerClient.cancelPending without a client (the media worker need not be running): records a
  * pending job of the project as cancelled (`CANCELLED`, its job dropped), claimed in the journal's
@@ -1678,7 +1703,7 @@ export async function cancelPendingJob(repo: Repo, projectId: string, id: string
   if (!rec || !isPending(rec)) return false;
   const { job: _job, error: _error, ...base } = rec;
   const next: JobRecord = { ...base, status: "cancelled", updatedAt: new Date().toISOString(), error: "CANCELLED", attempt: randomUUID() };
-  if (!(await claimJobRecord(library.root, folder, key, rec, next))) return false;
+  if (!(await claimJobRecord(library.root, folder, key, rec, next, () => holdLibrary(library)))) return false;
   const db = index?.db;
   if (db?.open) upsertJobRow(db, next);
   return true;

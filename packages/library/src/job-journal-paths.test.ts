@@ -370,7 +370,7 @@ describe("R379: lines written before (absolute paths) still resume", () => {
     const at = new Date().toISOString();
     insert.run(inside, p.id, "image.proxy", "queued", JSON.stringify({ type: "image.proxy", input: join(lib.root, ...sf.assets[0]!.path.split("/")), output: join(lib.root, ".tmp", "w", "p.jpg"), params: {} }), at);
     insert.run(outside, p.id, "image.proxy", "queued", JSON.stringify({ type: "image.proxy", input: "/Users/someone/Old/x.png", output: "/Users/someone/Old/.tmp/w/p.jpg", params: {} }), at);
-    const r = await upgradeLegacyJobs(db, lib.root, ring);
+    const r = await upgradeLegacyJobs(db, lib.root, ring, async () => {});
     expect(r.migrated).toBe(2);
     const { text, records } = await journalOf(p);
     expect(text).not.toContain(lib.root);
