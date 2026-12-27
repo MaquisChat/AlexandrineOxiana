@@ -499,6 +499,8 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
   const looked = useRef(new Map<string, number>());
   const [ack, setAck] = useState<{ from: "checkbox" | "service" } | null>(null);
   const [ackBusy, setAckBusy] = useState(false);
+  /** The acknowledgement's request in hand, or null: `ackBusy` is its mark, and only its own end takes that away (FR-927). */
+  const ackRunning = useRef<object | null>(null);
   const [ackError, setAckError] = useState<string | null>(null);
   const [lost, setLost] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -747,6 +749,9 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
     setSwitchNote(undefined);
     // An acknowledgement asked for or given in the earlier library is not given to the later one; its project read sets it.
     setAck(null); setAckError(null); setAcknowledged(false);
+    // FR-927: nor does its request, which may never be answered, keep the later library's dialog waiting.
+    ackRunning.current = null;
+    setAckBusy(false);
     // The earlier library's outcomes are not shown under the later one's name (as at a lock).
     setNotice(null); setFormError(null); setFormErrorFrom(undefined);
   }, []);
@@ -1190,10 +1195,10 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
     setAckError(null);
     setAck({ from: "checkbox" });
   };
-  const ackRunning = useRef(false);
   const confirmAck = async () => {
     if (ackRunning.current) return;
-    ackRunning.current = true;
+    const request = {};
+    ackRunning.current = request;
     setAckBusy(true);
     setAckError(null);
     // FR-903: an answer that comes after another library (or a lock) is dropped: it ticks nothing for the later one.
@@ -1218,8 +1223,10 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
       if (current()) setAckError(plainError(err, "The acknowledgement could not be recorded."));
       else dropped();
     } finally {
-      ackRunning.current = false;
-      if (live.current) setAckBusy(false);
+      if (ackRunning.current === request) {
+        ackRunning.current = null;
+        if (live.current) setAckBusy(false);
+      }
     }
   };
 

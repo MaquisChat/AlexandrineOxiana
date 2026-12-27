@@ -928,6 +928,68 @@ describe("Capture screen — a Confirm answered after the same project is locked
   });
 });
 
+describe("Capture screen — a Confirm still unanswered when another library takes its place (FR-927)", () => {
+  const DIALOG = { name: "Use your browser session?" };
+  const CONFIRM = "I understand, use my browser session";
+  const confirm = () => screen.getByRole<HTMLButtonElement>("button", { name: CONFIRM });
+  const cancel = () => within(screen.getByRole("dialog", DIALOG)).getByRole<HTMLButtonElement>("button", { name: "Cancel" });
+
+  /** The earlier library's Confirm is out, another library has taken its place and its dialog is open. Each Confirm waits at a gate of its own. */
+  async function laterDialog() {
+    const gates = [gate(), gate()];
+    let asked = 0;
+    const ack = http.post(`${BASE}/projects/:id/acknowledge`, async () => {
+      await gates[asked++]!.held;
+      return HttpResponse.json({ acknowledgements: ["cookies"] });
+    });
+    const { m, user, later } = await setupWith(ANON_RULES, ANON_RULES, { extra: [ack] });
+    await user.click(sessionBox());
+    await screen.findByRole("dialog", DIALOG);
+    await user.click(confirm());
+    await waitFor(() => expect(asked).toBe(1));
+    expect(confirm().disabled).toBe(true);
+    later();
+    await act(async () => m.emit("library.state", { open: true, libraryId: "lib-2" }));
+    await readyInLaterLibrary();
+    await user.click(sessionBox());
+    await screen.findByRole("dialog", DIALOG);
+    return { m, user, gates, asked: () => asked };
+  }
+
+  it("the later library's dialog can be used: both buttons are on, and Escape and Cancel close it", async () => {
+    const { user, asked } = await laterDialog();
+    expect(confirm().disabled).toBe(false);
+    expect(cancel().disabled).toBe(false);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await user.click(sessionBox());
+    await user.click(cancel());
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(sessionBox().checked).toBe(false);
+    expect(asked()).toBe(1);
+  });
+
+  it("its Confirm sends a request of its own; the older one, answered meanwhile, ticks nothing and leaves the dialog waiting for its own answer", async () => {
+    const { m, user, gates, asked } = await laterDialog();
+    await user.click(confirm());
+    await waitFor(() => expect(asked()).toBe(2));
+    expect(confirm().disabled).toBe(true);
+    gates[0]!.release();
+    await waitFor(() => expect(m.settled(ACKNOWLEDGE)).toBe(1));
+    await act(async () => {});
+    expect(screen.getByRole("dialog", DIALOG)).toBeTruthy();
+    expect(confirm().disabled).toBe(true);
+    expect(cancel().disabled).toBe(true);
+    expect(sessionBox().checked).toBe(false);
+    // One request per press: the button pressed again sends nothing.
+    fireEvent.click(confirm());
+    expect(asked()).toBe(2);
+    gates[1]!.release();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(sessionBox().checked).toBe(true);
+  });
+});
+
 describe("Capture screen — nothing is sent while the library is closed (FR-917)", () => {
   /** Long enough for a press to reach the mock service, had it been sent. */
   const settle = () => act(async () => { await new Promise((r) => setTimeout(r, 50)); });
