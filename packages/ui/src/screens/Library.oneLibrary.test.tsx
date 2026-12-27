@@ -8,7 +8,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse, type RequestHandler } from "msw";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { LIBRARY_CLOSED_TEXT, LIBRARY_HEADER } from "@ao/shared";
 import { LibraryRoutes } from "../routes/library";
 import { BASE, LIBRARIES, libraryHandlers, server, serviceError, SOURCE_FILE, testApi, testClient, url, useMockService } from "../test/service";
@@ -52,7 +52,7 @@ function service(o: { firstSealed?: boolean; extra?: RequestHandler[] } = {}) {
   const reached: string[] = [];
   const enc = new TextEncoder();
   const streams = new Set<ReadableStreamDefaultController<Uint8Array>>();
-  const ctl = { projectsFail: false, afterProjects: undefined as undefined | (() => void) };
+  const ctl = { projectsFail: false, afterProjects: undefined as undefined | (() => void), holdRefusals: undefined as undefined | Promise<void> };
   const lib = () => (open === B.libraryId ? B : A);
   const holds = () => (lib() === B ? IN_B : IN_A);
   const stateOf = (l: typeof A) => ({ open: true, ...l, integrityWarnings: [], projectWarnings: {} });
@@ -70,11 +70,12 @@ function service(o: { firstSealed?: boolean; extra?: RequestHandler[] } = {}) {
     reached.push(what);
     return HttpResponse.json({});
   };
-  const door = http.all(`${BASE}/*`, ({ request }) => {
+  const door = http.all(`${BASE}/*`, async ({ request }) => {
     const named = request.headers.get(LIBRARY_HEADER);
     const refused = named !== null && named !== open;
     sent.push({ method: request.method, path: new URL(request.url).pathname, named, refused });
     if (!refused) return undefined;
+    await ctl.holdRefusals;
     return HttpResponse.json({ error: { code: "LIBRARY_CLOSED", message: LIBRARY_CLOSED_TEXT, reason: "other-library" } }, { status: 409 });
   });
   const projects = () => {
@@ -366,6 +367,27 @@ describe("Library page — a request names the library on screen (FR-1198)", () 
     expect(svc.looks()).toBe(looks + 1);
     // One recovery code was asked for, of library A; none of library B.
     expect(svc.reached).toEqual(["a new recovery code"]);
+  });
+
+  it("a refusal that arrives after its page was left by “Switch library” changes nothing: the chooser stays and the libraries are not asked again", async () => {
+    const { svc, user } = await shown();
+    await user.click(await screen.findByRole("treeitem", { name: IN_A.collection }));
+    await user.click(screen.getByRole("button", { name: `Delete collection ${IN_A.collection}` }));
+    let release!: () => void;
+    svc.ctl.holdRefusals = new Promise<void>((r) => (release = r));
+    onTestFinished(() => release());
+    svc.serve(B);
+    await user.click(within(screen.getByRole("group", { name: `Delete collection ${IN_A.collection}?` })).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(svc.of("DELETE", "/projects/p1/collections/c1")).toHaveLength(1));
+    await user.click(screen.getByRole("button", { name: "Switch library" }));
+    const chooser = await screen.findByRole("heading", { name: "Choose a library" });
+    await screen.findByRole("button", { name: `Open ${B.name}` });
+    const looks = svc.looks();
+    release();
+    await new Promise((r) => setTimeout(r, 300));
+    expect(svc.looks()).toBe(looks);
+    expect(screen.getByRole("heading", { name: "Choose a library" })).toBe(chooser);
+    expect(svc.reached).toEqual([]);
   });
 
   it("a page that stays (nothing takes it away) is asked to leave once for each time its library went: again after its own library was stated again", async () => {
