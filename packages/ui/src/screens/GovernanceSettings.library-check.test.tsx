@@ -1,14 +1,17 @@
 /**
  * The rules screen names the library of each rules request and never carries a draft or a decision from one library's
  * rules to another's (the library-switch review, cases 1 to 7), and a destruction names the library of the list it was made
- * on (FR-839). The real client runs against MSW, as the service answers.
+ * on (FR-839). The page's other requests name the library its rules were read from (FR-1013). The real client runs against
+ * MSW, as the service answers.
  */
 import { createHash, webcrypto } from "node:crypto";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { makeApi, server, url, useMsw } from "../test/msw-governance";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { backgroundApi } from "../api/background";
+import { createClient } from "../api/client";
+import { BASE, TOKEN, makeApi, server, url, useMsw } from "../test/msw-governance";
 import { hang } from "../test/service";
 import { GovernanceSettings } from "./GovernanceSettings";
 
@@ -1039,6 +1042,338 @@ describe("FR-839: the library whose raw files a press destroys", () => {
     await settle();
     expect(d.destroyed).toEqual([]);
     expect(d.lists).toBe(1);
+    expect(route.refused).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * FR-1013, as R1088 for the rules: the page's other requests (the time zone, the approval documents, "Back up now", the
+ * certificates, the automatic transcription switch) name the library the shown rules were read from, and the service
+ * refuses them for any other. Nothing typed, listed or reported for one library stays when another's rules are taken up.
+ */
+describe("FR-1013: the library of the page's other requests", () => {
+  type Write = { what: "zone" | "documents" | "backup" | "switch"; body: Record<string, unknown> | undefined };
+  type Read = { what: "documents" | "certificates" | "switch"; named: string | null };
+  interface Parts {
+    writes: Write[];
+    reads: Read[];
+    /** What was changed, and in which library. */
+    changed: string[];
+    /** Each list of what is due waits for the first of these before it is answered. */
+    lists: Array<Promise<void>>;
+    listsRead: number;
+    /** Holds a write, once received, until it settles; then the model answers. */
+    hold: Promise<void> | undefined;
+    /** Holds each read of the documents, the certificates and the switch, once received, until it settles. */
+    holdReads: Promise<void> | undefined;
+    /** Answers given once each, ahead of the model's own. */
+    nextWrites: Response[];
+  }
+  const MADE = "A backup of this project was made.";
+  const LISTED = "The approval documents could not be listed.";
+  const CERTIFICATES = "The destruction certificates could not be read.";
+  const SWITCH = "This setting could not be read.";
+
+  function parts(svc: Service): Parts {
+    const m: Parts = { writes: [], reads: [], changed: [], lists: [], listsRead: 0, hold: undefined, holdReads: undefined, nextWrites: [] };
+    const elsewhere = (named: unknown) => !svc.older && typeof named === "string" && named !== svc.open;
+    const read = (what: Read["what"], answer: () => Record<string, unknown>) => async ({ request }: { request: Request }) => {
+      const named = new URL(request.url).searchParams.get("libraryId");
+      m.reads.push({ what, named });
+      if (m.holdReads) await m.holdReads;
+      return elsewhere(named) ? closed() : HttpResponse.json(answer());
+    };
+    const write = (what: Write["what"], answer: (body: Record<string, unknown>) => Record<string, unknown>) => async ({ request }: { request: Request }) => {
+      const text = await request.text();
+      const body = text ? (JSON.parse(text) as Record<string, unknown>) : undefined;
+      m.writes.push({ what, body });
+      if (m.hold) await m.hold;
+      const next = m.nextWrites.shift();
+      if (next) return next;
+      if (elsewhere(body?.libraryId)) return closed();
+      m.changed.push(`${what} in ${svc.open}`);
+      return HttpResponse.json(answer(body ?? {}));
+    };
+    server.use(
+      http.get(url("/projects/p/retention"), async () => {
+        m.listsRead++;
+        await m.lists.shift();
+        return HttpResponse.json({ destroyAfter: null, timeZone: null, due: [], ...(svc.older ? {} : { libraryId: svc.open }) });
+      }),
+      http.put(url("/projects/p/time-zone"), write("zone", (b) => ({ timeZone: b.timeZone }))),
+      http.get(url("/projects/p/protocol/documents"), read("documents", () => ({ documents: [{ name: `approval of ${svc.open}.txt`, bytes: 10, encrypted: false }] }))),
+      http.post(url("/projects/p/protocol/documents"), write("documents", () => ({ results: [{ file: "synthetic.txt", outcome: "added" }], documents: [{ name: "synthetic.txt", bytes: 10, encrypted: false }] }))),
+      http.post(url("/projects/p/backups"), write("backup", () => ({ backup: { file: "Field.zip", sha256: "b".repeat(64), bytes: 10, pruned: [], warnings: [] } }))),
+      http.get(url("/projects/p/retention/certificates"), read("certificates", () => ({ certificates: [] }))),
+      http.get(url("/projects/p/automation"), read("switch", () => ({ transcribeNewMedia: false }))),
+      http.put(url("/projects/p/automation"), write("switch", (b) => ({ transcribeNewMedia: b.transcribeNewMedia }))),
+    );
+    return m;
+  }
+
+  const background = backgroundApi(createClient(BASE, TOKEN));
+  const page = (o: { pending?: boolean } = {}) => (
+    <GovernanceSettings
+      api={api}
+      projectId="p"
+      encrypted={false}
+      currentLibraryId={() => route.library}
+      libraryRefused={route.refused}
+      libraryIdentityPending={o.pending ?? false}
+      requireIdentifiedProjects={route.requireIdentified}
+      background={background}
+    />
+  );
+  const zone = () => screen.getByLabelText<HTMLInputElement>("The project's time zone (protocol and retention dates)");
+  const box = () => screen.getByLabelText<HTMLInputElement>("Transcribe captured audio and video automatically");
+  const alerts = () => screen.queryAllByRole("alert").map((a) => a.textContent);
+  /** The page with every one of its first reads answered. */
+  async function shown(m: Parts, o: { pending?: boolean } = {}) {
+    const view = render(page(o));
+    await screen.findByLabelText("The project's time zone (protocol and retention dates)");
+    await waitFor(() => expect(m.reads).toHaveLength(3));
+    await waitFor(() => expect(box().disabled).toBe(false));
+    await settle();
+    return view;
+  }
+
+  const saveZone = () => {
+    fireEvent.change(zone(), { target: { value: "Europe/Berlin" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save time zone" }));
+  };
+  const addDocument = () => {
+    fireEvent.change(screen.getByLabelText("Or add a document by its full path"), { target: { value: "/synthetic/synthetic.txt" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  };
+  const backUp = () => void fireEvent.click(screen.getByRole("button", { name: "Back up now" }));
+  const turnOn = () => void fireEvent.click(box());
+
+  const writes = [
+    ["the time zone", saveZone, { what: "zone", body: { timeZone: "Europe/Berlin" } }],
+    ["approval documents", addDocument, { what: "documents", body: { paths: ["/synthetic/synthetic.txt"] } }],
+    ["“Back up now”", backUp, { what: "backup", body: undefined }],
+    ["the automatic transcription switch", turnOn, { what: "switch", body: { transcribeNewMedia: true } }],
+  ] as const satisfies ReadonlyArray<readonly [string, () => void, Write]>;
+
+  it("the reads name the library the rules were read from, not the route's", async () => {
+    const svc = serve();
+    const m = parts(svc);
+    // The route learns of another library while the rules, lib-a's, are on their way.
+    const rules = gate();
+    svc.nextGets.push(rules.promise);
+    const opened = shown(m);
+    await waitFor(() => expect(svc.reads).toEqual([null]));
+    route.library = "lib-b";
+    rules.release();
+    await opened;
+    expect(m.reads.map((r) => r.what).sort()).toEqual(["certificates", "documents", "switch"]);
+    expect(m.reads.map((r) => r.named)).toEqual(["lib-a", "lib-a", "lib-a"]);
+    expect(route.refused).not.toHaveBeenCalled();
+  });
+
+  it.each(writes)("%s: the request names the library the rules were read from, not the route's", async (_what, press, sent) => {
+    const svc = serve();
+    const m = parts(svc);
+    route.library = "lib-a";
+    await shown(m);
+    route.library = "lib-b";
+    press();
+    await waitFor(() => expect(m.changed).toEqual([`${sent.what} in lib-a`]));
+    await settle();
+    expect(m.writes).toEqual([{ what: sent.what, body: { ...sent.body, libraryId: "lib-a" } }]);
+    expect(alerts()).toEqual([]);
+    expect(route.refused).not.toHaveBeenCalled();
+    // One read of each at the opening, and none more for naming a library.
+    expect(m.reads).toHaveLength(3);
+  });
+
+  it.each(writes)("%s: another library is open: nothing is changed, the answer's sentence stands, the route is told once and nothing is sent again", async (_what, press, sent) => {
+    const svc = serve();
+    const m = parts(svc);
+    route.library = "lib-a";
+    await shown(m);
+    svc.open = "lib-b";
+    const lists = m.listsRead;
+    press();
+    await waitFor(() => expect(m.writes).toHaveLength(1));
+    await settle();
+    expect(m.changed).toEqual([]);
+    expect(m.writes).toEqual([{ what: sent.what, body: { ...sent.body, libraryId: "lib-a" } }]);
+    expect(alerts()).toEqual([closedText]);
+    expect(route.refused).toHaveBeenCalledOnce();
+    expect(m.reads).toHaveLength(3);
+    expect(m.listsRead).toBe(lists);
+    // What was typed stays until the route changes the form; the switch is back at the saved value.
+    if (sent.what === "zone") expect(zone().value).toBe("Europe/Berlin");
+    if (sent.what === "switch") expect(box().checked).toBe(false);
+  });
+
+  it("refused reads say their own sentences, never that nothing was changed, and tell the route", async () => {
+    const svc = serve();
+    const m = parts(svc);
+    route.library = "lib-a";
+    const held = gate();
+    m.holdReads = held.promise;
+    render(page());
+    await waitFor(() => expect(m.reads).toHaveLength(3));
+    svc.open = "lib-b";
+    held.release();
+    expect(await screen.findByText(LISTED)).toBeTruthy();
+    expect(await screen.findByText(CERTIFICATES)).toBeTruthy();
+    expect(await screen.findByText(SWITCH)).toBeTruthy();
+    await settle();
+    expect(screen.queryByText(closedText)).toBeNull();
+    expect(route.refused).toHaveBeenCalledTimes(3);
+    // Nothing is asked again by itself; "Try again" asks for the same library.
+    expect(m.reads).toHaveLength(3);
+    const again = screen.getAllByRole("button", { name: "Try again" });
+    expect(again).toHaveLength(2);
+    svc.open = "lib-a";
+    for (const b of again) fireEvent.click(b);
+    await waitFor(() => expect(m.reads).toHaveLength(5));
+    expect(m.reads.map((r) => r.named)).toEqual(Array(5).fill("lib-a"));
+    await waitFor(() => expect(screen.queryByText(SWITCH)).toBeNull());
+    await waitFor(() => expect(screen.queryByText(CERTIFICATES)).toBeNull());
+  });
+
+  it("a zone typed for one library, the list of what is due then answered by another: the zone still names the library of the rules", async () => {
+    const svc = serve();
+    const m = parts(svc);
+    route.library = "lib-a";
+    await shown(m);
+    fireEvent.change(zone(), { target: { value: "Europe/Berlin" } });
+    fireEvent.click(screen.getByText("View governance.yaml"));
+    fireEvent.change(screen.getByLabelText("governance.yaml"), { target: { value: base + "# synthetic edit\n" } });
+    // The save of the rules reads the list again; another window opens the other library before that is answered.
+    const list = gate();
+    m.lists.push(list.promise);
+    const before = m.listsRead;
+    fireEvent.click(screen.getByText("Save changes"));
+    await waitFor(() => expect(m.listsRead).toBe(before + 1));
+    svc.open = "lib-b";
+    list.release();
+    await settle();
+    expect(zone().value).toBe("Europe/Berlin");
+    fireEvent.click(screen.getByRole("button", { name: "Save time zone" }));
+    await waitFor(() => expect(m.writes).toHaveLength(1));
+    await settle();
+    expect(m.writes).toEqual([{ what: "zone", body: { timeZone: "Europe/Berlin", libraryId: "lib-a" } }]);
+    expect(m.changed).toEqual([]);
+    expect(alerts()).toEqual([closedText]);
+  });
+
+  it("another library's rules taken up: nothing typed, listed or reported for the one before stays, and the lists are read again naming the new one", async () => {
+    const svc = serve();
+    const m = parts(svc);
+    const errors = vi.spyOn(console, "error");
+    onTestFinished(() => errors.mockRestore());
+    const { rerender } = await shown(m, { pending: true });
+    addDocument();
+    await screen.findByRole("list", { name: "Results of the last drop" });
+    backUp();
+    await screen.findByText(MADE);
+    turnOn();
+    await waitFor(() => expect(m.changed).toEqual(["documents in lib-a", "backup in lib-a", "switch in lib-a"]));
+    await waitFor(() => expect(box().disabled).toBe(false));
+    fireEvent.change(zone(), { target: { value: "Europe/Berlin" } });
+    expect(box().checked).toBe(true);
+    // The page is never left: the confirming read puts lib-b's rules in the place of lib-a's.
+    svc.open = "lib-b";
+    route.library = "lib-b";
+    rerender(page());
+    await waitFor(() => expect(svc.reads).toEqual([null, "lib-b"]));
+    await waitFor(() => expect(m.reads).toHaveLength(6));
+    await settle();
+    expect(m.reads.slice(3).map((r) => r.what).sort()).toEqual(["certificates", "documents", "switch"]);
+    expect(m.reads.slice(3).map((r) => r.named)).toEqual(["lib-b", "lib-b", "lib-b"]);
+    expect(zone().value).toBe("");
+    expect(screen.queryByRole("list", { name: "Results of the last drop" })).toBeNull();
+    expect(screen.queryByText(MADE)).toBeNull();
+    expect(screen.queryByText("synthetic.txt")).toBeNull();
+    expect(screen.getByText("approval of lib-b.txt")).toBeTruthy();
+    expect(box().checked).toBe(false);
+    expect(alerts()).toEqual([]);
+    expect(m.writes).toHaveLength(3);
+    // Each part is made anew under a key of its own (React says so when two neighbours share one).
+    expect(errors).not.toHaveBeenCalled();
+  });
+
+  it.each(writes)("%s: an answer still on its way when another library's rules are taken up reports nothing on them", async (_what, press, sent) => {
+    const svc = serve();
+    const m = parts(svc);
+    const { rerender } = await shown(m, { pending: true });
+    const held = gate();
+    m.hold = held.promise;
+    press();
+    await waitFor(() => expect(m.writes).toHaveLength(1));
+    svc.open = "lib-b";
+    route.library = "lib-b";
+    rerender(page());
+    await waitFor(() => expect(m.reads).toHaveLength(6));
+    await settle();
+    // Made in lib-a just before it closed: its answer comes after lib-b's rules are shown.
+    m.nextWrites.push(HttpResponse.json({ timeZone: "Europe/Berlin", transcribeNewMedia: true, results: [{ file: "synthetic.txt", outcome: "added" }], documents: [{ name: "synthetic.txt", bytes: 10, encrypted: false }], backup: { file: "Field.zip", sha256: "b".repeat(64), bytes: 10, pruned: [], warnings: [] } }));
+    held.release();
+    await settle();
+    expect(m.writes.map((w) => w.what)).toEqual([sent.what]);
+    expect(zone().value).toBe("");
+    expect(screen.queryByText("synthetic.txt")).toBeNull();
+    expect(screen.queryByText(MADE)).toBeNull();
+    expect(box().checked).toBe(false);
+    expect(alerts()).toEqual([]);
+  });
+
+  it.each(writes)("%s: the page left while the request is out: refused as another library's, the route is told nothing", async (_what, press) => {
+    const svc = serve();
+    const m = parts(svc);
+    route.library = "lib-a";
+    const { unmount } = await shown(m);
+    const held = gate();
+    m.hold = held.promise;
+    press();
+    await waitFor(() => expect(m.writes).toHaveLength(1));
+    svc.open = "lib-b";
+    unmount();
+    held.release();
+    await settle();
+    expect(m.changed).toEqual([]);
+    expect(route.refused).not.toHaveBeenCalled();
+  });
+
+  it("the page left while its reads are out: refused as another library's, the route is told nothing", async () => {
+    const svc = serve();
+    const m = parts(svc);
+    route.library = "lib-a";
+    const held = gate();
+    m.holdReads = held.promise;
+    const { unmount } = render(page());
+    await waitFor(() => expect(m.reads).toHaveLength(3));
+    svc.open = "lib-b";
+    unmount();
+    held.release();
+    await settle();
+    expect(route.refused).not.toHaveBeenCalled();
+  });
+
+  it.each(writes)("%s: an older service's rules name no library, so the request names none, as before", async (_what, press, sent) => {
+    const m = parts(serve({ older: true }));
+    route.library = "lib-a";
+    await shown(m);
+    press();
+    await waitFor(() => expect(m.changed).toEqual([`${sent.what} in lib-a`]));
+    expect(m.writes).toEqual([sent]);
+    expect(m.reads.map((r) => r.named)).toEqual([null, null, null]);
+  });
+
+  it.each(writes)("%s: refused by a closed library that names no other: its sentence, and the route is told nothing", async (_what, press) => {
+    const m = parts(serve());
+    route.library = "lib-a";
+    await shown(m);
+    m.nextWrites.push(HttpResponse.json({ error: { code: "LIBRARY_CLOSED", message: closedText } }, { status: 409 }));
+    press();
+    await waitFor(() => expect(m.writes).toHaveLength(1));
+    await settle();
+    expect(alerts()).toEqual([closedText]);
     expect(route.refused).not.toHaveBeenCalled();
   });
 });

@@ -15,12 +15,16 @@
  * certificate is always shown as written at the destruction together with its amendments and the
  * resulting status of its backups step (R147): in the answer to a destruction, and in the list of
  * the project's certificates.
+ *
+ * The time zone, the approval documents and the certificates may name the library they are asked of (FR-1013), as the
+ * rules (R1088) and a destruction do: with another one open they are refused before anything of it is read or written
+ * (409 LIBRARY_CLOSED, reason `other-library`). A request that names none is served as before (an older screen).
  */
 import { userInfo } from "node:os";
 import type { FastifyInstance } from "fastify";
 import { isAlias, isNode, parseDocument, visit } from "yaml";
 import { GovernanceParseError, effectivePolicy, parseGovernance, parseGovernanceWithWarnings } from "@ao/core";
-import { GOVERNANCE_NOTES_SHOWN, LIBRARY_CLOSED_TEXT, andMoreText, type GovernanceReadability, type GovernanceUnmet } from "@ao/shared";
+import { GOVERNANCE_NOTES_SHOWN, andMoreText, type GovernanceReadability, type GovernanceUnmet } from "@ao/shared";
 import {
   GOVERNANCE_MAX_BYTES,
   GovernanceConflictError,
@@ -40,7 +44,7 @@ import {
 } from "@ao/library";
 import { ApiError, badRequest } from "../errors.js";
 import type { Session } from "../state.js";
-import { bodyOf, optBool, optStr, projectParam, str, strArray, type Ctx, type Obj } from "./util.js";
+import { bodyOf, optBool, optStr, projectParam, refuseOtherLibrary, str, strArray, type Ctx, type Obj } from "./util.js";
 import { isLocalAbsolutePath } from "./local-path.js";
 
 
@@ -167,17 +171,6 @@ function pictureCommentIntent(body: Obj) {
   throw new GovernanceLooseningError([], []);
 }
 
-/**
- * The library a request of the rules (R1088) or a destruction (FR-839) was made for: the open one may since have become
- * another library holding a copy of the same project. Absent only when the key is not there at all; given, it must be one
- * non-empty text, so that a `null`, an empty or a repeated query value never passes as "no library named". Compared with
- * the session the handler goes on to use, taken in the same step, before anything of that library is read.
- */
-function refuseOtherLibrary(s: Session, o: Obj): void {
-  if (!Object.hasOwn(o, "libraryId")) return;
-  if (str(o, "libraryId", 64) !== s.lib.id) throw new ApiError(409, "LIBRARY_CLOSED", LIBRARY_CLOSED_TEXT, "other-library");
-}
-
 export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
   const { state } = ctx;
 
@@ -275,13 +268,19 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
 
   app.get("/projects/:id/protocol/documents", async (req) => {
     const s = state.requireSession();
+    refuseOtherLibrary(s, (req.query ?? {}) as Obj);
     const projectId = projectParam(ctx, req);
     return { documents: await listProtocolDocuments(s.repo, projectId) };
   });
 
   // Approval documents dropped onto the protocol record (absolute paths the researcher chose).
   app.post("/projects/:id/protocol/documents", async (req) => {
-    const s = state.requireWritable();
+    // FR-1013: in the order of a save of the rules (above).
+    state.assertNotMoving();
+    const s = state.requireSession();
+    const raw: unknown = req.body;
+    if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) refuseOtherLibrary(s, raw as Obj);
+    state.requireWritable();
     const projectId = projectParam(ctx, req);
     const paths = strArray(bodyOf(req), "paths", { max: 50 });
     if (paths.some((p) => !isLocalAbsolutePath(p))) throw badRequest('"paths" must be absolute paths.');
@@ -317,7 +316,12 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
 
   // The project's time zone (R93): a real IANA zone name, or null to read its dates in UTC again.
   app.put("/projects/:id/time-zone", async (req) => {
-    const s = state.requireWritable();
+    // FR-1013: in the order of a save of the rules (above); it moves the moment at which files become due for destruction.
+    state.assertNotMoving();
+    const s = state.requireSession();
+    const raw: unknown = req.body;
+    if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) refuseOtherLibrary(s, raw as Obj);
+    state.requireWritable();
     const projectId = projectParam(ctx, req);
     const b = bodyOf(req);
     if (!("timeZone" in b)) throw badRequest('"timeZone" is required (a time zone name such as Europe/Berlin, or null for UTC).');
@@ -374,6 +378,7 @@ export function registerGovernance(app: FastifyInstance, ctx: Ctx): void {
   // itself when its files and the audit log disagree (R147). Library-relative paths only.
   app.get("/projects/:id/retention/certificates", async (req) => {
     const s = state.requireSession();
+    refuseOtherLibrary(s, (req.query ?? {}) as Obj);
     const projectId = projectParam(ctx, req);
     const certificates = (await listDestructions(s.repo, projectId)).map((d) => (d.problem ? { ...d, problem: scrubPaths(d.problem, state.roots) } : d));
     return { certificates };

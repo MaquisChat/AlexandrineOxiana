@@ -1678,3 +1678,57 @@ describe("FR-839: a destruction refused because another library is open", () => 
     }
   });
 });
+
+/**
+ * FR-1013: the page's other requests name the library its rules were read from. Several refused together because another
+ * library is open are answered by one read of the libraries, and the page then follows the library that is open.
+ */
+describe("FR-1013: other requests of the page refused because another library is open", () => {
+  it("“Back up now” and “Save time zone” refused together make one read of the libraries; then the page follows the open library", async () => {
+    const second = gate();
+    const { svc } = openPage({ libraries: { 2: { wait: second.promise } } });
+    const sent: Array<Record<string, unknown> | null> = [];
+    const changed: string[] = [];
+    const change = (what: string, answer: Record<string, unknown>) => async ({ request }: { request: Request }) => {
+      const text = await request.text();
+      const body = text ? (JSON.parse(text) as Record<string, unknown>) : null;
+      sent.push(body);
+      if (typeof body?.libraryId === "string" && body.libraryId !== svc.open) return closed();
+      changed.push(`${what} in ${svc.open}`);
+      return HttpResponse.json(answer);
+    };
+    server.use(
+      http.put(url("/projects/p1/time-zone"), change("zone", { timeZone: "Europe/Berlin" })),
+      http.post(url("/projects/p1/backups"), change("backup", { backup: { file: "First.zip", sha256: "b".repeat(64), bytes: 10, pruned: [], warnings: [] } })),
+    );
+    try {
+      await waitFor(() => expect(box().disabled).toBe(false));
+      const zone = () => screen.getByLabelText("The project's time zone (protocol and retention dates)") as HTMLInputElement;
+      await waitFor(() => expect(zone()).toBeTruthy());
+      const projectReads = svc.projectReads;
+      svc.open = "lib-b";
+      fireEvent.change(zone(), { target: { value: "Europe/Berlin" } });
+      fireEvent.click(screen.getByRole("button", { name: "Back up now" }));
+      fireEvent.click(screen.getByRole("button", { name: "Save time zone" }));
+      await waitFor(() => expect(sent).toHaveLength(2));
+      await waitFor(() => expect(screen.getAllByRole("alert").map((a) => a.textContent)).toEqual([closedText, closedText]));
+      await settle();
+      expect(changed).toEqual([]);
+      expect(sent).toEqual(expect.arrayContaining([{ libraryId: "lib-a" }, { timeZone: "Europe/Berlin", libraryId: "lib-a" }]));
+      expect(svc.libraryReads).toBe(2);
+      expect(zone().value).toBe("Europe/Berlin");
+      second.release();
+      await waitFor(() => expect(svc.gets.at(-1)).toBe("lib-b"));
+      await screen.findByRole("button", { name: "Save changes" });
+      await waitFor(() => expect(zone().value).toBe(""));
+      await settle();
+      expect(screen.queryByText(closedText)).toBeNull();
+      expect(svc.libraryReads).toBe(2);
+      expect(svc.projectReads).toBe(projectReads + 1);
+      expect(sent).toHaveLength(2);
+      expect(changed).toEqual([]);
+    } finally {
+      second.release();
+    }
+  });
+});

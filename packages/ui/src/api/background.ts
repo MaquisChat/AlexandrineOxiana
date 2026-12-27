@@ -36,6 +36,7 @@ import {
   type UntranscribedResponse,
 } from "@ao/shared";
 import type { ApiClient, ServiceEvent } from "./client";
+import { forLibrary, inLibrary } from "./governance";
 
 const seg = (s: string) => encodeURIComponent(s);
 const proj = (id: string) => `/projects/${seg(id)}`;
@@ -57,10 +58,11 @@ export function backgroundApi(client: ApiClient) {
       (await r<TranscriptionListResponse>("GET", `${proj(projectId)}/transcription-list`, withSignal(opts))).list,
     listAction: async (projectId: string, what: "pause" | "continue" | "stop"): Promise<TranscriptionListSummary> =>
       (await r<TranscriptionListResponse>("POST", `${proj(projectId)}/transcription-list/${what}`)).list,
-    automation: (projectId: string, opts: { signal?: AbortSignal } = {}): Promise<ProjectAutomation> =>
-      r<ProjectAutomation>("GET", `${proj(projectId)}/automation`, withSignal(opts)),
-    setAutomation: (projectId: string, a: ProjectAutomation): Promise<ProjectAutomation> =>
-      r<ProjectAutomation>("PUT", `${proj(projectId)}/automation`, { body: { transcribeNewMedia: a.transcribeNewMedia } }),
+    /** `libraryId` (FR-1013): the library whose rules the page shows; sent only when it is a non-empty text, and refused when another is open. */
+    automation: (projectId: string, opts: { signal?: AbortSignal; libraryId?: string | undefined } = {}): Promise<ProjectAutomation> =>
+      r<ProjectAutomation>("GET", `${proj(projectId)}/automation`, forLibrary(opts)),
+    setAutomation: (projectId: string, a: ProjectAutomation, libraryId?: string): Promise<ProjectAutomation> =>
+      r<ProjectAutomation>("PUT", `${proj(projectId)}/automation`, { body: { transcribeNewMedia: a.transcribeNewMedia, ...inLibrary(libraryId) } }),
     untranscribed: (projectId: string, opts: { signal?: AbortSignal } = {}): Promise<UntranscribedResponse> =>
       r<UntranscribedResponse>("GET", `${proj(projectId)}/untranscribed`, withSignal(opts)),
     transcribeAll: (projectId: string, model?: SpeechModel): Promise<TranscribeAllResponse> =>

@@ -290,6 +290,18 @@ function withPictureCommentsStatus<T extends GovernanceFile | GovernanceSaved>(r
 /** A library ID worth sending: a non-empty text. Anything else means none, and the key is left out. */
 const libraryOf = (id: unknown): string | undefined => (typeof id === "string" && id !== "" ? id : undefined);
 
+/** The library of a request, as its body's or query's key; nothing when there is none to name. */
+export const inLibrary = (id: unknown): { libraryId?: string } => {
+  const libraryId = libraryOf(id);
+  return libraryId ? { libraryId } : {};
+};
+
+/** A read's options with its library as the query, which is left out when there is none to name. */
+export function forLibrary(o: { signal?: AbortSignal; libraryId?: string | undefined }): { signal?: AbortSignal; query?: { libraryId: string } } {
+  const libraryId = libraryOf(o.libraryId);
+  return { ...(o.signal ? { signal: o.signal } : {}), ...(libraryId ? { query: { libraryId } } : {}) };
+}
+
 /**
  * An answer that reports approval (true or false) must name its library, and no answer may name another library than the
  * one the request named: the service holds one library open at a time, and two libraries can hold the same project with
@@ -381,19 +393,25 @@ export function governanceApi(client: ApiClient) {
       return saved;
     },
 
-    protocolDocuments: (projectId: string) => r<{ documents: ProtocolDocument[] }>("GET", `${p(projectId)}/protocol/documents`),
+    // FR-1013: `libraryId` below is the library whose rules the page shows; sent only when it is a non-empty text, and the
+    // service then refuses the request if another library is open. Without it each request is as it was before.
+    protocolDocuments: (projectId: string, o: { signal?: AbortSignal; libraryId?: string | undefined } = {}) =>
+      r<{ documents: ProtocolDocument[] }>("GET", `${p(projectId)}/protocol/documents`, forLibrary(o)),
     /** One result per file (R117 I6) and the documents now held. */
-    addProtocolDocuments: (projectId: string, paths: string[]) =>
-      r<{ results: ProtocolDocumentResult[]; documents: ProtocolDocument[] }>("POST", `${p(projectId)}/protocol/documents`, { body: { paths } }),
+    addProtocolDocuments: (projectId: string, paths: string[], libraryId?: string) =>
+      r<{ results: ProtocolDocumentResult[]; documents: ProtocolDocument[] }>("POST", `${p(projectId)}/protocol/documents`, { body: { paths, ...inLibrary(libraryId) } }),
 
     /** FR-754 (R641 C3): a backup of the project now (governed and audited by the service; R125, R551). `warnings`: the backup's own sentences (review I1). */
-    backUpNow: (projectId: string) => r<{ backup: { file: string; sha256: string; bytes: number; warnings?: string[] } }>("POST", `${p(projectId)}/backups`),
+    backUpNow: (projectId: string, libraryId?: string) =>
+      r<{ backup: { file: string; sha256: string; bytes: number; warnings?: string[] } }>("POST", `${p(projectId)}/backups`, libraryOf(libraryId) ? { body: inLibrary(libraryId) } : {}),
 
     retention: (projectId: string) => r<RetentionDue>("GET", `${p(projectId)}/retention`),
     /** Sets (an IANA zone name) or clears (null: UTC) the time zone the project's dates are read in (R93). */
-    setTimeZone: (projectId: string, timeZone: string | null) => r<{ timeZone: string | null }>("PUT", `${p(projectId)}/time-zone`, { body: { timeZone } }),
+    setTimeZone: (projectId: string, timeZone: string | null, libraryId?: string) =>
+      r<{ timeZone: string | null }>("PUT", `${p(projectId)}/time-zone`, { body: { timeZone, ...inLibrary(libraryId) } }),
     /** FR-770 (R705): the project's destruction certificates, oldest first, each with its amendments and the files' agreement with the audit log. */
-    certificates: (projectId: string, o: { signal?: AbortSignal } = {}) => r<{ certificates: DestructionRecordView[] }>("GET", `${p(projectId)}/retention/certificates`, o),
+    certificates: (projectId: string, o: { signal?: AbortSignal; libraryId?: string | undefined } = {}) =>
+      r<{ certificates: DestructionRecordView[] }>("GET", `${p(projectId)}/retention/certificates`, forLibrary(o)),
     /** `libraryId`: the library whose list the files come from (FR-839); sent only when it is a non-empty text. */
     destroyRaw: (projectId: string, assetIds: string[], libraryId?: string) => {
       const named = libraryOf(libraryId);
