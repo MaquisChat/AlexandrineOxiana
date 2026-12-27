@@ -397,6 +397,30 @@ for (const [name, path, side, script] of [
     await page.close();
   });
 
+for (const [name, path, rows] of [["a long text", "/head-long", 97], ["a short one", "/head-short", 28]] as const)
+  test(`a heading fixed to the window over the text does not count as the text: ${name} (FR-1079)`, async () => {
+    serve(path, `<!doctype html><title>Head</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}#c{height:100vh;box-sizing:border-box;overflow-y:auto;padding-top:50px}p{margin:0;height:50px}header{position:fixed;top:0;left:0;right:0;height:50px;background:#ddd}h1{margin:0;font-size:20px}</style><header><h1>Course: the tides</h1><div>Week four of twelve</div></header><div id="c">${TEXT_ROWS(rows)}</div>`);
+    const page = await open(`${SITE}${path}`);
+    const { height, columns } = await read(await capture(`${SITE}${path}`), 1000);
+    expect(height).toBe(50 * rows + 50);
+    expect(Array.from({ length: rows }, (_, i) => at(columns[0]!, `${i},66,66`))).toEqual(Array.from({ length: rows }, (_, i) => [[50 * i + 50, 50 * i + 100]]));
+    await page.close();
+  });
+
+for (const [name, path, part, more] of [
+  ["a headline that slides", "/slides", `<div id="h" style="height:50px;width:100%">The headline of the day</div>`, `let up=0;setInterval(()=>{up=up?0:30;document.querySelector("#h").style.transform="translateY("+up+"px)"},170)`],
+  ["a log that goes on in a small box", "/log", `<div id="l" style="height:50px;overflow-y:auto">${"<div>A line of the log</div>".repeat(60)}</div>`, `const l=document.querySelector("#l");l.scrollTop=9999;setInterval(()=>{l.insertAdjacentHTML("beforeend","<div>Another line</div>");l.scrollTop=9999},150)`],
+] as const)
+  test(`${name} in the text moves nothing in the picture (FR-1079)`, async () => {
+    // It stands at the top of the second frame.
+    serve(path, `<!doctype html><title>Moves</title><style>html,body{margin:0;height:100%;overflow:hidden;background:#fff}#c{height:100vh;overflow-y:auto}p{margin:0;height:50px}</style><div id="c">${TEXT_ROWS(15)}${part}${TEXT_ROWS(75).replaceAll(",66,66", ",99,99")}</div><script>${more}</script>`);
+    const page = await open(`${SITE}${path}`);
+    const { height, columns } = await read(await capture(`${SITE}${path}`), 1000);
+    expect(height).toBe(91 * 50);
+    expect(Array.from({ length: 74 }, (_, i) => at(columns[0]!, `${i + 1},99,99`))).toEqual(Array.from({ length: 74 }, (_, i) => [[850 + 50 * i, 900 + 50 * i]]));
+    await page.close();
+  });
+
 test("pictures in the text that arrive when they have been passed already: no row is missing or stands twice (FR-1079)", async () => {
   for (let i = 0; i < 9; i++) serve(`/late-text-${i}.svg`, { type: "image/svg+xml", body: Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"/>`), after: 3000 });
   serve(
