@@ -283,6 +283,76 @@ describe("risAdapter", () => {
     expect(title(i)).toBe("A title that goes on");
     expect(i!.files.map((f) => f.path)).toEqual([abs]);
   });
+
+  /**
+   * zotero.ris is what Zotero's own export program for RIS (RIS.js of 2026-12-07) writes for invented works. The tags of the
+   * other two are those of the samples that program is tested with: Springer (the series in T2, the volume beside it) and
+   * Taylor & Francis (the date in Y1, PY and DA).
+   */
+  describe("FR-1046: dates, series and number of pages", () => {
+    const read = async (text: string) => (await collect(risAdapter(await writeExport("one.ris", text))))[0]!.referenceMetadata!;
+    const dated = async (ty: string, ...lines: string[]) => (await read([`TY  - ${ty}`, "TI  - A Title", ...lines, "ER  - ", ""].join("\n"))).issued;
+
+    it("a file by Zotero: month and day from DA beside the year in PY; a book's series and number of pages; the rest as before", async () => {
+      const items = await collect(risAdapter(join(exp, "zotero.ris")));
+      const of = (t: string) => byTitle(items, t)!.referenceMetadata!;
+      const article = of("Night Markets of the Lagoon");
+      expect(article).toMatchObject({ issued: "2024-03-05", volume: "12", issue: "3", page: "45-67", collectionTitle: "New Series" });
+      expect(primary(article.container!)).toBe("Journal of Invented Cities");
+      expect(of("Prices Rise at the Harbour").issued).toBe("2024-05-01");
+      const book = of("Boats and Memory");
+      expect(book).toMatchObject({ issued: "2019", volume: "2", edition: "2nd", collectionTitle: "Harbour Studies", numberOfPages: "310", publisherPlace: "Ibadan" });
+      expect(book).not.toHaveProperty("container");
+      expect(book).not.toHaveProperty("page");
+      const chapter = of("A Chapter on Nets");
+      expect(chapter).toMatchObject({ page: "1-20", collectionTitle: "Quay Readers" });
+      expect(primary(chapter.container!)).toBe("Collected Harbour Essays");
+    });
+
+    it("the files of two publishers", async () => {
+      const springer = await read("TY  - BOOK\nSN  - 9783642002304\nT1  - Law of the Quay\nT2  - Library of Harbours\nPY  - 2009\nVL  - 7\nER  - \n");
+      expect(springer).toMatchObject({ issued: "2009", collectionTitle: "Library of Harbours", volume: "7" });
+      expect(springer).not.toHaveProperty("container");
+      const taylor = await read("TY  - JOUR\nT1  - Talking Boats\nY1  - 2014/06/01\nPY  - 2014\nDA  - 2014/06/01\nT2  - Harbour and Speech\nJO  - Harb Speech\nSP  - 99\nEP  - 105\nER  - \n");
+      expect(taylor).toMatchObject({ issued: "2014-06-01", page: "99-105" });
+      expect(primary(taylor.container!)).toBe("Harbour and Speech");
+    });
+
+    it("the most exact date counts only when its year is the one read before", async () => {
+      expect(await dated("JOUR", "PY  - 2024", "DA  - 2023/12/30/")).toBe("2024"); // another year: online first, or looked at
+      expect(await dated("JOUR", "PY  - 2024", "Y1  - 2024/03//", "DA  - 2023/12/30/")).toBe("2024-03");
+      expect(await dated("JOUR", "DA  - 2024/03/05/", "Y1  - 2024/03", "PY  - 2024")).toBe("2024-03-05");
+      expect(await dated("JOUR", "PY  - 2024/02/01/", "DA  - 2024/03/05/")).toBe("2024-02-01"); // as exact: the first one, as before
+      expect(await dated("JOUR", "PY  - 2024", "DA  - Mar 5")).toBe("2024"); // no year of its own
+      expect(await dated("JOUR", "PY  - in press", "DA  - 2024/03/05/")).toBeUndefined();
+      expect(await dated("JOUR", "DA  - 2024/03/05/")).toBe("2024-03-05");
+    });
+
+    it("the fourth part of a date is a word about it; a day without its month is left out", async () => {
+      expect(await dated("JOUR", "PY  - 2019/03/05/Spring")).toBe("2019-03-05");
+      expect(await dated("JOUR", "PY  - 2019///Spring")).toBe("2019");
+      expect(await dated("JOUR", "PY  - 2019//05/")).toBe("2019");
+    });
+
+    // In the field table of EndNote, kept with the program's samples, DA of these is the day it was looked at or collected.
+    it("a day on which it was looked at is not its date", async () => {
+      for (const ty of ["EJOUR", "EBOOK", "CASE", "DATA"]) expect(await dated(ty, "PY  - 2024", "DA  - 2024/11/30/"), ty).toBe("2024");
+    });
+
+    it("a book with T2 and T3 keeps both as before; pages of a book from one to another stay pages; an article's SP alone is its page", async () => {
+      const both = await read("TY  - EBOOK\nTI  - A Book\nT2  - Second Title\nT3  - A Series\nSP  - 12-30\nER  - \n");
+      expect(both).toMatchObject({ collectionTitle: "A Series", page: "12-30" });
+      expect(primary(both.container!)).toBe("Second Title");
+      expect(both).not.toHaveProperty("numberOfPages");
+      const range = await read("TY  - BOOK\nTI  - A Book\nSP  - 12\nEP  - 30\nER  - \n");
+      expect(range.page).toBe("12-30");
+      expect(range).not.toHaveProperty("numberOfPages");
+      expect(await read("TY  - BOOK\nTI  - A Book\nSP  - xii, 310 p.\nER  - \n")).toMatchObject({ numberOfPages: "xii, 310 p." });
+      const article = await read("TY  - JOUR\nTI  - An Article\nSP  - 12\nER  - \n");
+      expect(article.page).toBe("12");
+      expect(article).not.toHaveProperty("numberOfPages");
+    });
+  });
 });
 
 describe("cslJsonAdapter", () => {
