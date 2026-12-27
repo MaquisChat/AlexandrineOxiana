@@ -543,3 +543,64 @@ it("a lock during the shared walk gives neither number", async () => {
   }
   expect(reads).toBe(1);
 });
+
+it("a count asked for while the job runs, or at its end, never takes records a walk read before the job changed them", async () => {
+  const actual = await real();
+  await project();
+  const s = svc.state.requireSession();
+  await reel();
+  await reel();
+  const walk = hold(), second = hold();
+  // A saved pages' count whose walk has read every record and stays under way.
+  engine.pagesWithoutText.mockImplementationOnce(async (...args) => {
+    const ids = await actual.pagesWithoutText(...args);
+    await walk.waiting;
+    return ids;
+  });
+  const read = vi.spyOn(s.repo, "getSourceRecordWithAssets");
+  const slow = call("GET", pagePath);
+  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+  engine.makeCommentsSearchable.mockImplementationOnce(actual.makeCommentsSearchable).mockImplementationOnce(async (...args) => {
+    await second.waiting;
+    return actual.makeCommentsSearchable(...args);
+  });
+  const { jobId } = (await call("POST")).json();
+  await vi.waitFor(() => expect(progress).toHaveLength(1));
+  // After the first video: one is left, by the records as they are now.
+  expect((await call("GET")).json()).toEqual({ missing: 1, beyondHelp: 0, running: { jobId, total: 2, done: 1 } });
+  second.release();
+  await finished();
+  expect((await call("GET")).json()).toEqual({ missing: 0, beyondHelp: 0, running: null });
+  walk.release();
+  expect((await slow).json()).toEqual({ missing: 0, running: null });
+});
+
+it("a saved pages' count after the pages job never takes records the comments' walk read before it", async () => {
+  const actual = await real();
+  engine.addPageText.mockImplementation(actual.addPageText);
+  await project();
+  const s = svc.state.requireSession();
+  const html = join(tmp, "older.html");
+  await writeFile(html, "<html><body><p>Pagewordqz</p></body></html>");
+  await s.repo.createSource(pid, {
+    projectIds: [pid], type: "webpage", title: { variants: [{ lang: "und", kind: "original", value: "Pagetitleqz" }] },
+    creators: [], identifiers: { url: "https://example.invalid/older" }, caseAttributes: {},
+    availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [],
+  }, [{ path: html, role: "original", handling: "copy", kind: "html-snapshot", ext: "html", mime: "text/html" }], {
+    provenance: { captureMethod: "browser_capture", capturedAt: at, tool: { name: "test", version: "1" }, fileHashes: {}, legal: { status: "public" }, identifiable: true },
+  });
+  const walk = hold();
+  engine.earlierComments.mockImplementationOnce(async (...args) => {
+    const found = await actual.earlierComments(...args);
+    await walk.waiting;
+    return found;
+  });
+  const read = vi.spyOn(s.repo, "getSourceRecordWithAssets");
+  const slow = call("GET");
+  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+  expect((await call("POST", pagePath)).json().total).toBe(1);
+  await vi.waitFor(() => expect(pageProgress.at(-1)).toMatchObject({ finished: true, added: 1, failed: 0 }));
+  expect((await call("GET", pagePath)).json()).toEqual({ missing: 0, running: null });
+  walk.release();
+  expect((await slow).json()).toEqual({ missing: 0, beyondHelp: 0, running: null });
+});

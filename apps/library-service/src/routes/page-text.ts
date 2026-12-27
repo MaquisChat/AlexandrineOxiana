@@ -107,7 +107,6 @@ export function registerPageText(app: FastifyInstance, ctx: Ctx): void {
           }
         } finally {
           reads.changed(currentLock);
-          recordsChanged(currentLock);
           active.delete(projectId);
         }
       });
