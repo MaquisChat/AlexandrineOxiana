@@ -1452,6 +1452,9 @@ const batchState = async (pid: string, batchId: string) => ((await call({ url: `
 /** What a move answers when an import could not be paused for it (state.ts, `quiesce`). */
 const IMPORT_NOT_PAUSED = "An import could not be paused in time, so the library was not moved; try again in a moment.";
 
+/** What a move answers when background work could not be stopped for it (state.ts, `quiesce`). */
+const WORK_NOT_PAUSED = "Some background work could not be paused in time, so the library was not moved; try again in a moment.";
+
 /**
  * Waits until each held batch is at rest (FR-982). `holdBatch` resolves when the pause was ASKED: the run still
  * takes one more item, stores what it has and saves its record as `paused`, and only then waits. Each of those
@@ -2905,16 +2908,53 @@ function slowProvider(ms: number, gate?: () => Promise<void>): WorkerProvider {
 
 const auditOps = async (pid: string) => ((await call({ url: `/projects/${pid}/audit?limit=1000` })).json.events as Array<{ details?: { op?: string } }>).map((e) => e.details?.op);
 
+/**
+ * A gate for `slowProvider` that holds the fourth download until `release()`: a queue asked to stop meanwhile stops
+ * after that link, however fast or slow the machine. `reached` ends when the fourth download has begun.
+ */
+function fourthDownloadHeld(): { gate: () => Promise<void>; reached: Promise<void>; release: () => void } {
+  let reach!: () => void;
+  let release!: () => void;
+  const reached = new Promise<void>((r) => (reach = r));
+  const released = new Promise<void>((r) => (release = r));
+  let downloads = 0;
+  const gate = async () => {
+    if (++downloads !== 4) return;
+    reach();
+    await released;
+  };
+  return { gate, reached, release };
+}
+
 describe("review round 3: move and background work (R106)", () => {
   it("a 15-link capture queue + move: stops between links, audit verifies, every capture audited, the rest resumes", async () => {
-    await start({ worker: slowProvider(40), autoStartWorker: true });
+    // The fourth link's download is held until the move has asked the queue to stop: the queue stops after that link,
+    // with eleven links left for the moved library, however fast or slow the machine.
+    const { gate, reached, release } = fourthDownloadHeld();
+    await start({ worker: slowProvider(40, gate), autoStartWorker: true });
     await openNewLibrary();
     const pid = await newProject(`${OPEN_GOV}captureMethods: [manual_upload, downloader]\n`);
     const urls = Array.from({ length: 15 }, (_, i) => `https://www.youtube.com/watch?v=aoTest${String(i).padStart(5, "0")}`);
     const third = nextEvent((e) => e.type === "capture.progress" && e.data.done === 3);
     const { queueId } = (await call({ method: "POST", url: `/projects/${pid}/capture`, body: { urls } })).json;
     await third;
+    await reached;
+    const drain = svc.state.drainWork.bind(svc.state);
+    vi.spyOn(svc.state, "drainWork").mockImplementationOnce((ms, which) => {
+      const drained = drain(ms, which); // the queue is asked to stop
+      release();
+      return drained;
+    });
+    // Read once the move's wait for the queue is over, before anything is copied.
+    let afterTheWait: unknown[] = [];
+    const suspend = svc.state.suspendBatches.bind(svc.state);
+    vi.spyOn(svc.state, "suspendBatches").mockImplementationOnce((s) => {
+      afterTheWait = [svc.state.stoppedWorkCount(), svc.state.captureQueue(queueId)?.done];
+      return suspend(s);
+    });
     const moved = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+    release(); // also when the move never came to its drain: nothing waits for ever
+    expect(afterTheWait).toEqual([1, 4]); // stopped between links, not waited for to its end
     expect(moved.body).toContain('"done":true');
     expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
     const finished = (await svc.state.idle(), true);
@@ -2964,6 +3004,72 @@ describe("review round 3: move and background work (R106)", () => {
     expect(svc.state.stoppedWorkCount()).toBe(0);
     expect(svc.state.captureQueue(queueId)).toMatchObject({ done: 6, total: 6, finished: true });
     expect((await auditOps(pid)).filter((o) => o === "capture.link")).toHaveLength(6); // each link once
+  });
+
+  it("a move refused at its last wait for background work starts again the work it had stopped: a capture queue goes on from where it stopped", async () => {
+    const { gate, reached, release } = fourthDownloadHeld();
+    await start({ worker: slowProvider(0, gate), autoStartWorker: true });
+    const root = await openNewLibrary();
+    const pid = await newProject(`${OPEN_GOV}captureMethods: [manual_upload, downloader]\n`);
+    const urls = Array.from({ length: 6 }, (_, i) => `https://www.youtube.com/watch?v=aoLast${String(i).padStart(5, "0")}`);
+    const { queueId } = (await call({ method: "POST", url: `/projects/${pid}/capture`, body: { urls } })).json;
+    await reached;
+    const drain = svc.state.drainWork.bind(svc.state);
+    let atTheLastWait: unknown[] = [];
+    const drains = vi
+      .spyOn(svc.state, "drainWork")
+      .mockImplementationOnce((ms, which) => {
+        const drained = drain(ms, which); // the queue is asked to stop
+        release();
+        return drained;
+      })
+      // The move's last wait runs out of time (nothing is asked to stop by it: nothing runs any more).
+      .mockImplementationOnce(async () => {
+        atTheLastWait = [svc.state.stoppedWorkCount(), svc.state.captureQueue(queueId)?.done];
+        return false;
+      });
+    const refused = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+    release(); // also when the move never came to its drain: nothing waits for ever
+    drains.mockRestore();
+    expect([refused.status, refused.json?.error?.message]).toEqual([409, WORK_NOT_PAUSED]);
+    expect(atTheLastWait).toEqual([1, 4]); // the queue had stopped part-way, after its fourth link
+    await svc.state.idle();
+    expect(svc.state.stoppedWorkCount()).toBe(0);
+    expect(svc.state.captureQueue(queueId)).toMatchObject({ done: 6, total: 6, finished: true });
+    expect((await auditOps(pid)).filter((o) => o === "capture.link")).toHaveLength(6); // each link once
+    expect(svc.state.session!.lib.root).toBe(root);
+  });
+
+  it("a move refused because a step that stops the library's own work failed starts again the work it had stopped: a capture queue goes on from where it stopped", async () => {
+    const { gate, reached, release } = fourthDownloadHeld();
+    await start({ worker: slowProvider(0, gate), autoStartWorker: true });
+    const root = await openNewLibrary();
+    const pid = await newProject(`${OPEN_GOV}captureMethods: [manual_upload, downloader]\n`);
+    const urls = Array.from({ length: 6 }, (_, i) => `https://www.youtube.com/watch?v=aoStep${String(i).padStart(5, "0")}`);
+    const { queueId } = (await call({ method: "POST", url: `/projects/${pid}/capture`, body: { urls } })).json;
+    await reached;
+    const drain = svc.state.drainWork.bind(svc.state);
+    vi.spyOn(svc.state, "drainWork").mockImplementationOnce((ms, which) => {
+      const drained = drain(ms, which); // the queue is asked to stop
+      release();
+      return drained;
+    });
+    // The watched folders cannot be stopped: one of the steps after the move's last wait.
+    let atTheStep: unknown[] = [];
+    const watches = vi.spyOn(svc.state, "stopWatches").mockImplementationOnce(async () => {
+      atTheStep = [svc.state.stoppedWorkCount(), svc.state.captureQueue(queueId)?.done];
+      throw new ApiError(409, "CONFLICT", WORK_NOT_PAUSED);
+    });
+    const refused = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
+    release(); // also when the move never came to its drain: nothing waits for ever
+    watches.mockRestore(); // the service's close stops the watches too: never refused there by this test
+    expect([refused.status, refused.json?.error?.message]).toEqual([409, WORK_NOT_PAUSED]);
+    expect(atTheStep).toEqual([1, 4]); // the queue had stopped part-way, after its fourth link
+    await svc.state.idle();
+    expect(svc.state.stoppedWorkCount()).toBe(0);
+    expect(svc.state.captureQueue(queueId)).toMatchObject({ done: 6, total: 6, finished: true });
+    expect((await auditOps(pid)).filter((o) => o === "capture.link")).toHaveLength(6); // each link once
+    expect(svc.state.session!.lib.root).toBe(root);
   });
 
   it("an attach in flight when a move starts: the move waits for it, then succeeds", async () => {
