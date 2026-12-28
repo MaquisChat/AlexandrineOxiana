@@ -36,7 +36,7 @@ import {
 import type { LibraryFolderRoomRequest, LibraryFolderRoomResponse, LibrarySuggestedFolderResponse } from "@ao/shared";
 import { MOVE_NOT_FINISHED_REASON, MOVE_NOT_FINISHED_SPLIT_REASON, moveNotFinishedSplitText, moveNotFinishedText, moveStoppedBeforeSwitchReason, moveStoppedBeforeSwitchText, type OldFolderNotWritable } from "@ao/shared";
 import { ApiError, badRequest, errorBody, errorLogFields, toApiError } from "../errors.js";
-import { isDesktopShell } from "../auth.js";
+import { isDesktopShell, sameSecret } from "../auth.js";
 import { sseFrame } from "../events.js";
 import { actor, bibliographiesFor } from "../state.js";
 import { cheapLocationEnv } from "./watched-folders.js";
@@ -524,7 +524,7 @@ export function registerLibraries(app: FastifyInstance, ctx: Ctx): void {
   app.post("/libraries/move/delete-old", async (req) => {
     const token = str(bodyOf(req), "token", 256);
     const m = state.pendingMove();
-    if (!m || m.confirmToken !== token) throw new ApiError(400, "VALIDATION", "That confirmation is not valid (it is single use and expires after 15 minutes).");
+    if (!m || !sameSecret(m.confirmToken, token)) throw new ApiError(400, "VALIDATION", "That confirmation is not valid (it is single use and expires after 15 minutes).");
     let r: Awaited<ReturnType<typeof deleteOldCopy>>;
     try {
       // The open library is passed as both: the move's own library is told the old copy went (destRepo); the library that
