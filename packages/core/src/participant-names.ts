@@ -428,6 +428,52 @@ interface Pattern {
   single: boolean;
   /** A Hangul name of two or more syllables: its last word may begin a longer run of Hangul (R380). */
   prefix: boolean;
+  /** Its place in its first unit's list (`byFirst`): the order in which the patterns of one first unit are tried. */
+  ord: number;
+}
+
+/**
+ * FR-678: the patterns of ONE first unit as a tree over their further units, so that a place in the text tries only
+ * the patterns whose units before the last are read there, not every name that shares the first unit. The tree only
+ * chooses which patterns are tried: `matchEnd` still judges each, in the list's order (`ord`).
+ */
+interface UnitNode {
+  /** The pattern whose units end here (at most one: patterns are distinct by their units). */
+  pat?: Pattern;
+  /** The nodes one unit further, by that unit; made with the first child. */
+  kids?: Map<string, UnitNode>;
+  /** The longest unit in `kids` (bounds the tokens joined across soft boundaries to look one up). */
+  maxKid: number;
+  /** The patterns that end one unit further and whose last word may begin a longer run of Hangul (R380), by that unit. */
+  prefixKids?: Map<string, Pattern>;
+  /** The longest unit in `prefixKids`. */
+  maxPrefixKid: number;
+}
+
+/** The tree of one first unit's list. No recursion: a name of a script written without spaces is one level per character. */
+function unitTree(list: readonly Pattern[]): UnitNode {
+  const root: UnitNode = { maxKid: 0, maxPrefixKid: 0 };
+  for (const p of list) {
+    let node = root;
+    const last = p.units.length - 1;
+    for (let k = 1; k <= last; k++) {
+      const u = p.units[k]!;
+      if (k === last && p.prefix) {
+        (node.prefixKids ??= new Map()).set(u, p);
+        node.maxPrefixKid = Math.max(node.maxPrefixKid, u.length);
+      }
+      const kids = (node.kids ??= new Map());
+      let kid = kids.get(u);
+      if (!kid) {
+        kid = { maxKid: 0, maxPrefixKid: 0 };
+        kids.set(u, kid);
+        node.maxKid = Math.max(node.maxKid, u.length);
+      }
+      node = kid;
+    }
+    node.pat = p;
+  }
+  return root;
 }
 
 /** A Hangul leading consonant (choseong) as NFKD gives it: where a folded syllable begins. */
@@ -438,6 +484,12 @@ const syllables = (s: string): number => (s.match(/[\u1100-\u115F\uA960-\uA97F]/
 interface Index {
   /** Patterns by first unit, longest first. */
   byFirst: Map<string, Pattern[]>;
+  /**
+   * FR-678: the tree of a first unit's list, made when a text first shows that unit (an index of a caller's forms is
+   * built anew for every text, and most first units of a large map never occur in one). `byFirst` stays: it is what
+   * the trees are made from, and the way every name of a first unit is tried, kept for the comparison test.
+   */
+  tree: Map<string, UnitNode>;
   /** One-unit Hangul patterns that may begin a longer run, by that unit. */
   prefixes: Map<string, Pattern[]>;
   /** The longest unit in `prefixes` (bounds the prefixes tried per token). */
@@ -522,7 +574,7 @@ function patterns(forms: readonly NameForm[], opts: ScrubOptions): Index {
     // A Hangul name of one syllable stays whole-run only, like a one-character no-space name.
     const last = us[us.length - 1]!;
     const prefix = ALL_HANGUL.test(last) && syllables(us.join("")) >= 2;
-    const pat: Pattern = { units: us, code, cands: [cand], mixed: false, part: f.part === true, single, prefix };
+    const pat: Pattern = { units: us, code, cands: [cand], mixed: false, part: f.part === true, single, prefix, ord: 0 };
     seen.set(key, pat);
     const list = index.get(us[0]!) ?? [];
     list.push(pat);
@@ -547,8 +599,11 @@ function patterns(forms: readonly NameForm[], opts: ScrubOptions): Index {
       add(ws, f);
     }
   }
-  for (const list of index.values()) list.sort((a, b) => b.units.length - a.units.length);
-  return { byFirst: index, prefixes, maxPrefix, maxFirst, words: wordsOf };
+  for (const list of index.values()) {
+    list.sort((a, b) => b.units.length - a.units.length);
+    list.forEach((p, k) => (p.ord = k));
+  }
+  return { byFirst: index, tree: new Map(), prefixes, maxPrefix, maxFirst, words: wordsOf };
 }
 
 /**
@@ -826,16 +881,25 @@ function indexesOf(names: Names, opts: ScrubOptions): Index[] {
 }
 
 /** The non-overlapping matches, left to right, longest first at each position. Linear in the text. */
-function findAll(text: string, names: Names, opts: ScrubOptions, firstOnly: boolean): Hit[] {
+function findAll(text: string, names: Names, opts: ScrubOptions, firstOnly: boolean, scan = false): Hit[] {
   const indexes = indexesOf(names, opts);
   if (indexes.length === 0) return [];
-  const hits = findPlain(text, indexes, opts, firstOnly);
+  const hits = findPlain(text, indexes, opts, firstOnly, scan);
   if ((firstOnly && hits.length) || !/[\u202D\u202E]/u.test(text)) return hits;
   const { runSpan: _ignored, ...plainOpts } = opts;
-  return mergeHits(hits, overrideHits(text, (t) => findPlain(t, indexes, plainOpts, firstOnly)));
+  return mergeHits(hits, overrideHits(text, (t) => findPlain(t, indexes, plainOpts, firstOnly, scan)));
 }
 
-function findPlain(text: string, indexes: readonly Index[], opts: ScrubOptions, firstOnly: boolean): Hit[] {
+/**
+ * FR-678: every match in `text`, the patterns to try at a place chosen by the tree (`"tree"`, as `scrubNames` does)
+ * or every pattern of the first unit tried (`"scan"`, the way before the tree). Exported for its comparison test.
+ */
+export function hitsBy(text: string, names: Names, opts: ScrubOptions, how: "tree" | "scan"): Hit[] {
+  return findAll(text, names, opts, false, how === "scan");
+}
+
+/** `scan` (FR-678, the comparison test only): every pattern of a first unit is tried, not those its tree chooses. */
+function findPlain(text: string, indexes: readonly Index[], opts: ScrubOptions, firstOnly: boolean, scan: boolean): Hit[] {
   const tokens = tokenize(text, opts.splitDigits ?? false);
   const n = tokens.length;
   // The word each token is in (R403 a): tokens joined by soft boundaries. `wordEnd[i]`: its last
@@ -906,6 +970,61 @@ function findPlain(text: string, indexes: readonly Index[], opts: ScrubOptions, 
   /** The longer match wins: the later end, then more words; on a tie the one found first. */
   const better = (end: number, p: Pattern, best: Best): boolean =>
     !best || end > best.end || (end === best.end && p.units.length > best.p.units.length);
+  /**
+   * FR-678: the patterns under `root` (the tree of a first unit that ended at token `from - 1`) that can still match:
+   * at every node reached, its own pattern, the children whose unit is read from the next token on (as `unitEnd`
+   * reads one, across soft boundaries), and the patterns whose last word begins the word there and ends before a
+   * syllable (every shape `hangulPrefixEnd` accepts). It never leaves out a pattern `matchEnd` would accept; which
+   * of them match is `matchEnd`'s to say. In the order of the first unit's list, each once. No recursion.
+   */
+  const candidates = (root: UnitNode, from: number): readonly Pattern[] => {
+    if (!root.kids) return root.pat ? [root.pat] : [];
+    const out: Pattern[] = [];
+    const nodes: UnitNode[] = [root];
+    const starts: number[] = [from];
+    while (nodes.length) {
+      const node = nodes.pop()!;
+      const j = starts.pop()!;
+      if (node.pat) out.push(node.pat);
+      if (j >= n) continue;
+      if (node.kids) {
+        let key = "";
+        for (let q = j; q <= wordEnd[j]!; q++) {
+          key += tokens[q]!.w;
+          if (key.length > node.maxKid) break;
+          const kid = node.kids.get(key);
+          if (kid) {
+            nodes.push(kid);
+            starts.push(q + 1);
+          }
+        }
+      }
+      if (node.prefixKids) {
+        let s = "";
+        for (let q = j; q <= wordEnd[j]! && s.length <= node.maxPrefixKid; q++) s += tokens[q]!.w;
+        for (let m = Math.min(s.length - 1, node.maxPrefixKid); m > 0; m--) {
+          if (!CHOSEONG.test(s[m]!)) continue;
+          const p = node.prefixKids.get(s.slice(0, m));
+          if (p) out.push(p);
+        }
+      }
+    }
+    if (out.length < 2) return out;
+    // The list's order decides between two matches of the same end and number of units (a tie gives the code).
+    out.sort((a, b) => a.ord - b.ord);
+    return out.filter((p, k) => k === 0 || p !== out[k - 1]);
+  };
+  /** The patterns of first unit `key` to try where that unit ended at token `j`: the tree's choice, or (`scan`) all. */
+  const tried = (ix: Index, key: string, j: number): readonly Pattern[] => {
+    if (scan) return ix.byFirst.get(key) ?? [];
+    let root = ix.tree.get(key);
+    if (!root) {
+      const list = ix.byFirst.get(key);
+      if (!list) return [];
+      ix.tree.set(key, (root = unitTree(list)));
+    }
+    return candidates(root, j + 1);
+  };
   /** The longest pattern of `ix` found at token `i`, with its end. */
   const at = (ix: Index, i: number): Best => {
     let best: Best;
@@ -914,7 +1033,7 @@ function findPlain(text: string, indexes: readonly Index[], opts: ScrubOptions, 
     for (let j = i; j <= wordEnd[i]!; j++) {
       key += tokens[j]!.w;
       if (key.length > ix.maxFirst) break;
-      for (const p of ix.byFirst.get(key) ?? []) {
+      for (const p of tried(ix, key, j)) {
         const end = matchEnd(p, i);
         if (end >= 0 && allowed(p, i, end) && better(end, p, best)) best = { p, end };
       }
