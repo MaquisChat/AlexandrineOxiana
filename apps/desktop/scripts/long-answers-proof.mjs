@@ -5,12 +5,17 @@
 //
 //   node long-answers-proof.mjs [--dir <folder>] [--out <file>]
 //
-// It starts seven stand-in services on 127.0.0.1 (one port a case: a web view opens only a few
+// It starts one stand-in service a case on 127.0.0.1 (eleven; one port a case: a web view opens only a few
 // connections to one address, and a queued case would be measured wrongly), compiles
 // ../macos/long-answers-proof.swift into a small .app folder of its own under --dir, signs it ad hoc
 // and runs it. That window loads a page at the app's own origin, tauri://localhost, under the app's
-// content-security policy; the page asks all seven cases at the same time, as the app asks (a POST
+// content-security policy; the page asks all cases at the same time, as the app asks (a POST
 // with an Authorization header and a JSON body, so with a preflight), and reports what came of each.
+//
+// The first run (macOS 15.8.3) cut the silent fetch (a) at 61 s and answered the silent
+// XMLHttpRequest (e) at 90 s; macOS 26 cut nothing. The cases e2, e3, e4 and a2 ask whether that
+// holds: XMLHttpRequest over 150 and 280 silent seconds, XMLHttpRequest read as JSON and with no
+// limit of its own, and a fetch that carries a signal nobody fires.
 //
 // The lines it prints start `late-answers:`. It exits 0 when every case was measured, also when the
 // fault is not there; 1 only when nothing usable was measured (no program, no message, a missing
@@ -42,7 +47,11 @@ const PLAIN_ANSWER = JSON.stringify({ ok: true });
  * The cases. Times are in the stand-in's seconds. `form`: plain (silence, then a whole answer), late
  * (the head and the first beat together, then the answer in part 2's late form) or lines (the head at
  * once, as part 2's stream repair sends it, then empty lines and one JSON line). `beats`: when a sign
- * of life is sent; `beat`: its bytes. `ask`: how the page asks.
+ * of life is sent; `beat`: its bytes. `ask`: how the page asks: fetch, late and lines by fetch, read in
+ * that form; fetch-signal by fetch with keepalive false and a signal that is never fired; xhr by
+ * XMLHttpRequest, read as text, with a limit of an hour; xhr-json by XMLHttpRequest with responseType
+ * json and timeout 0 (no limit), as a JSON answer would be read. Every way is a POST with an
+ * Authorization header and a JSON body, so every case has a preflight.
  */
 const every20 = [20, 40, 60, 80, 100, 120, 140];
 export const CASES = [
@@ -53,7 +62,14 @@ export const CASES = [
   { name: "c2", form: "late", beats: every20, beat: " ".repeat(1024), answerAt: 150, ask: "late" },
   { name: "d", form: "lines", beats: every20, beat: "\n", answerAt: 150, ask: "lines" },
   { name: "e", form: "plain", beats: [], answerAt: 90, ask: "xhr" },
+  { name: "e2", form: "plain", beats: [], answerAt: 150, ask: "xhr" },
+  { name: "e3", form: "plain", beats: [], answerAt: 280, ask: "xhr" },
+  { name: "e4", form: "plain", beats: [], answerAt: 150, ask: "xhr-json" },
+  { name: "a2", form: "plain", beats: [], answerAt: 150, ask: "fetch-signal" },
 ];
+
+/** The latest answer of all cases, in the stand-in's seconds: the window's limits follow it. */
+export const LONGEST_S = Math.max(...CASES.map((c) => c.answerAt));
 
 function listen(server) {
   return new Promise((resolve, reject) => {
@@ -200,10 +216,20 @@ const READ = {
     return lines.length === 1 && JSON.parse(lines[0]).ok === true;
   },
 };
+READ["fetch-signal"] = READ.fetch;
+// The signals' owners, held to the end: nobody fires one.
+const NEVER = [];
 function viaFetch(name) {
   const headers = { Authorization: "Bearer proof-dummy", "Content-Type": "application/json" };
   if (ASK[name] === "late") headers.Accept = "application/json, application/x-ao-late+json";
-  fetch(address(name), { method: "POST", headers: headers, body: body })
+  const init = { method: "POST", headers: headers, body: body };
+  if (ASK[name] === "fetch-signal") {
+    const never = new AbortController();
+    NEVER.push(never);
+    init.keepalive = false;
+    init.signal = never.signal;
+  }
+  fetch(address(name), init)
     .then((res) =>
       res.text().then((text) => {
         if (!READ[ASK[name]](text)) throw new Error("another answer than the stand-in sends");
@@ -218,13 +244,19 @@ function viaFetch(name) {
 function viaXhr(name) {
   const xhr = new XMLHttpRequest();
   xhr.open("POST", address(name));
-  xhr.timeout = 3600000;
+  const json = ASK[name] === "xhr-json";
+  if (json) {
+    xhr.responseType = "json";
+    xhr.timeout = 0;
+  } else {
+    xhr.timeout = 3600000;
+  }
   xhr.setRequestHeader("Authorization", "Bearer proof-dummy");
   xhr.setRequestHeader("Content-Type", "application/json");
   xhr.onload = () => {
     let ok = false;
     try {
-      ok = xhr.status === 200 && READ.fetch(xhr.responseText);
+      ok = xhr.status === 200 && (json ? xhr.response !== null && xhr.response.ok === true : READ.fetch(xhr.responseText));
     } catch (e) {}
     settle(name, ok ? "answered" : "cut", ok ? xhr.status : "another answer than the stand-in sends");
   };
@@ -235,7 +267,7 @@ function viaXhr(name) {
 }
 for (const name of NAMES) {
   try {
-    if (ASK[name] === "xhr") viaXhr(name);
+    if (ASK[name] === "xhr" || ASK[name] === "xhr-json") viaXhr(name);
     else viaFetch(name);
   } catch (e) {
     settle(name, "cut", why(e));
@@ -342,12 +374,14 @@ export function parseArgs(argv) {
 }
 
 /**
- * The time limits. The workflow gives the step 8 minutes: two slow tools (swiftc, codesign) and the
- * window's whole time must fit into it, or the step is killed before a line is written. The window
- * gives up by itself after 200 seconds; the limit here is for a window that hangs.
+ * The time limits. The workflow gives the step 10 minutes: two slow tools (swiftc, codesign) and the
+ * window's whole time must fit into it, or the step is killed before a line is written. The longest
+ * case answers at 280 seconds; the window gives up by itself after 330 seconds (WINDOW_GIVES_UP_S,
+ * the same number as in the Swift program); the limit here is for a window that hangs.
  */
 export const TOOL_LIMIT_MS = 100000;
-export const WINDOW_LIMIT_MS = 230000;
+export const WINDOW_GIVES_UP_S = 330;
+export const WINDOW_LIMIT_MS = 360000;
 
 function tool(name, args) {
   const r = spawnSync(name, args, { encoding: "utf8", timeout: TOOL_LIMIT_MS });
@@ -364,7 +398,7 @@ const quiet = (fn) => {
   }
 };
 
-/** Runs the window until it ends by itself (it gives up after 200 seconds) or until `limitMs`; returns what it printed. */
+/** Runs the window until it ends by itself (it gives up after 330 seconds) or until `limitMs`; returns what it printed. */
 function runWindow(program, env, limitMs, hold) {
   return new Promise((resolve) => {
     const child = spawn(program, [], { env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });

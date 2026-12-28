@@ -5,7 +5,7 @@
 // (index.html and proof.js) at the app's own origin, the scheme tauri on the host localhost, with the
 // content-security policy in AO_PROOF_CSP. Every message of the page goes to standard output as one
 // line `late-answers-page: <JSON>`; after the message that says done it quits. It prints the version
-// of the WebKit framework first, and gives up by itself after 200 seconds. It makes no request.
+// of the WebKit framework first, and gives up by itself after 330 seconds (the longest case answers at 280). It makes no request.
 import Cocoa
 import WebKit
 
@@ -45,8 +45,8 @@ final class Proof: NSObject, NSApplicationDelegate, WKURLSchemeHandler, WKScript
         NSApp.activate(ignoringOtherApps: true)
         window = made
         webView = view
-        DispatchQueue.main.asyncAfter(deadline: .now() + 200) {
-            say("late-answers-window: gave up after 200 s")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 330) {
+            say("late-answers-window: gave up after 330 s")
             exit(3)
         }
         guard let start = URL(string: "tauri://localhost/") else { exit(2) }

@@ -10,8 +10,13 @@ name: Mac long answers (FR-1071 proof)
 #
 # It starts ONLY on a push to the branch named below, and on nothing else: on every other branch,
 # also after that branch is joined into another, it sleeps. It builds nothing of the app, needs no
-# Rust and no packages, holds no secret and no cache, and reads the repository only. About 4 to 6
-# minutes a system (estimated: a compile of under a minute and one measurement of about 150 seconds).
+# Rust and no packages, holds no secret and no cache, and reads the repository only. About 6 to 8
+# minutes a system (estimated: a compile of under a minute and one measurement of about 280 seconds,
+# the longest case; when a case never ends, the window gives up at 330 seconds).
+#
+# The first run (macOS 15.8.3) cut a silent fetch at 61 seconds and answered a silent XMLHttpRequest
+# at 90; the cases e2, e3, e4 and a2 ask whether XMLHttpRequest holds over 150 and 280 silent seconds
+# and read as JSON, and whether a fetch with a signal is cut all the same.
 #
 # The checkout is pinned by the same full commit id as in desktop-macos.yml.
 
@@ -31,7 +36,7 @@ jobs:
   measure:
     name: Long answers (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
+    timeout-minutes: 16
     strategy:
       fail-fast: false
       matrix:
@@ -53,7 +58,7 @@ jobs:
       # Green when every case was measured, also when the fault is not there; red only when nothing
       # usable was measured (no program, no message from the page, a missing case, a failed control).
       - name: Measure long answers in the system's web view
-        timeout-minutes: 8
+        timeout-minutes: 10
         run: node apps/desktop/scripts/long-answers-proof.mjs --dir "$RUNNER_TEMP" --out "$RUNNER_TEMP/late-answers.txt"
 
       - name: The lines, in the run's summary

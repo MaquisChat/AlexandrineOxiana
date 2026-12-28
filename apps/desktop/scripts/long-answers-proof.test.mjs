@@ -9,7 +9,7 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CASES, formatLines, infoPlist, pageScript, run, startStandIns, TOOL_LIMIT_MS, WINDOW_LIMIT_MS } from "./long-answers-proof.mjs";
+import { CASES, formatLines, infoPlist, LONGEST_S, pageScript, run, startStandIns, TOOL_LIMIT_MS, WINDOW_GIVES_UP_S, WINDOW_LIMIT_MS } from "./long-answers-proof.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = join(HERE, "..", "..", "..");
@@ -89,11 +89,21 @@ describe("the stand-in service, read with the Mac's rule (no byte for 60: give u
     await standIns?.close();
   });
 
-  it("names the seven cases, each on a port of its own", async () => {
+  it("names the eleven cases, each on a port of its own, and the first seven as they were", async () => {
     await all();
-    assert.deepEqual(CASES.map((c) => c.name), ["control", "a", "b", "c", "c2", "d", "e"]);
+    assert.deepEqual(CASES.map((c) => c.name), ["control", "a", "b", "c", "c2", "d", "e", "e2", "e3", "e4", "a2"]);
+    const every20 = [20, 40, 60, 80, 100, 120, 140];
+    assert.deepEqual(CASES.slice(0, 7), [
+      { name: "control", form: "plain", beats: [], answerAt: 45, ask: "fetch" },
+      { name: "a", form: "plain", beats: [], answerAt: 90, ask: "fetch" },
+      { name: "b", form: "late", beats: [20], beat: " ", answerAt: 150, ask: "late" },
+      { name: "c", form: "late", beats: every20, beat: " ", answerAt: 150, ask: "late" },
+      { name: "c2", form: "late", beats: every20, beat: " ".repeat(1024), answerAt: 150, ask: "late" },
+      { name: "d", form: "lines", beats: every20, beat: "\n", answerAt: 150, ask: "lines" },
+      { name: "e", form: "plain", beats: [], answerAt: 90, ask: "xhr" },
+    ]);
     const ports = CASES.map((c) => standIns.ports[c.name]);
-    assert.equal(new Set(ports).size, 7, `seven different ports: ${ports}`);
+    assert.equal(new Set(ports).size, 11, `eleven different ports: ${ports}`);
     for (const p of ports) assert.ok(Number.isInteger(p) && p > 0);
   });
 
@@ -171,13 +181,44 @@ describe("the stand-in service, read with the Mac's rule (no byte for 60: give u
     assert.deepEqual([askA, askE], ["fetch", "xhr"]);
   });
 
-  it("the stand-in saw the reader leave a and b before their answers, and not the others", async () => {
+  it("e2, e3, e4 and a2: silence and a whole plain answer, at 150, 280, 150 and 150; only the page's way of asking differs", async () => {
+    const r = await all();
+    const of = (n) => CASES.find((c) => c.name === n);
+    assert.deepEqual(of("e2"), { name: "e2", form: "plain", beats: [], answerAt: 150, ask: "xhr" });
+    assert.deepEqual(of("e3"), { name: "e3", form: "plain", beats: [], answerAt: 280, ask: "xhr" });
+    assert.deepEqual(of("e4"), { name: "e4", form: "plain", beats: [], answerAt: 150, ask: "xhr-json" });
+    assert.deepEqual(of("a2"), { name: "a2", form: "plain", beats: [], answerAt: 150, ask: "fetch-signal" });
+    assert.equal(LONGEST_S, 280);
+    for (const n of ["e2", "e3", "e4", "a2"]) {
+      assert.equal(r[n].outcome, "cut", n);
+      assert.ok(r[n].units >= 60 && r[n].units < 150, `${n} at ${r[n].units}`);
+      assert.equal(r[n].head, "", `${n}: not one byte before the answer`);
+    }
+  });
+
+  it("a patient reader gets e3's whole answer at 280, and not before", async () => {
+    const s = await startStandIns({ unit: UNIT });
+    try {
+      const r = await ask(s.ports.e3, "e3", { headers: POST_HEADERS, idle: 100000 });
+      assert.equal(r.outcome, "answered");
+      assert.ok(r.units >= 280 && r.units < 400, `at ${r.units}`);
+      assert.ok(r.firstAt >= 280, `first byte at ${r.firstAt}`);
+      assert.match(r.head, /content-type: application\/json/i);
+      assert.match(r.body, /\{"ok":true\}/);
+      assert.equal(s.seen().e3[0].leftAt, null);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("the stand-in saw the reader leave the silent cases and b before their answers, and not the others", async () => {
     await all();
     const seen = standIns.seen();
     assert.equal(seen.a.length, 1);
     assert.ok(seen.a[0].leftAt >= 55 && seen.a[0].leftAt < 90, JSON.stringify(seen.a));
     assert.ok(seen.e[0].leftAt >= 55 && seen.e[0].leftAt < 90, JSON.stringify(seen.e));
     assert.ok(seen.b[0].leftAt >= 75 && seen.b[0].leftAt < 150, JSON.stringify(seen.b));
+    for (const n of ["e2", "e3", "e4", "a2"]) assert.ok(seen[n][0].leftAt >= 55 && seen[n][0].leftAt < 150, `${n} ${JSON.stringify(seen[n])}`);
     for (const n of ["control", "c", "c2", "d"]) assert.equal(seen[n][0].leftAt, null, n);
   });
 });
@@ -243,9 +284,13 @@ const PAGE = {
     c2: { outcome: "answered", seconds: 150.2, note: "200" },
     d: { outcome: "answered", seconds: 150.3, note: "200" },
     e: { outcome: "answered", seconds: 90.1, note: "200" },
+    e2: { outcome: "answered", seconds: 150.4, note: "200" },
+    e3: { outcome: "answered", seconds: 280.1, note: "200" },
+    e4: { outcome: "answered", seconds: 150.5, note: "200" },
+    a2: { outcome: "cut", seconds: 60.3, note: "TypeError: Load failed" },
   },
 };
-const COUNTS = { control: 1, a: 1, b: 1, c: 1, c2: 1, d: 1, e: 1 };
+const COUNTS = { control: 1, a: 1, b: 1, c: 1, c2: 1, d: 1, e: 1, e2: 1, e3: 1, e4: 1, a2: 1 };
 const MACHINE = { macos: "15.7.2 (24G325)", webkit: "20621.3.11.10.2", image: "macos-15-arm64 20261215.0042" };
 const without = (o, k) => Object.fromEntries(Object.entries(o).filter(([key]) => key !== k));
 
@@ -253,7 +298,7 @@ describe("formatLines", () => {
   it("writes the heading and one line a case, in the agreed form", () => {
     const { lines, errors } = formatLines({ ...MACHINE, page: PAGE, counts: { ...COUNTS, a: 2 } });
     assert.deepEqual(errors, []);
-    assert.deepEqual(lines.slice(0, 8), [
+    assert.deepEqual(lines.slice(0, 12), [
       "late-answers: macOS 15.7.2 (24G325), WebKit 20621.3.11.10.2, image macos-15-arm64 20261215.0042",
       "late-answers: control answered after 45.1 s, asked 1 time(s)",
       "late-answers: a cut after 60.2 s, asked 2 time(s)",
@@ -262,6 +307,10 @@ describe("formatLines", () => {
       "late-answers: c2 answered after 150.2 s, asked 1 time(s)",
       "late-answers: d answered after 150.3 s, asked 1 time(s)",
       "late-answers: e answered after 90.1 s, asked 1 time(s)",
+      "late-answers: e2 answered after 150.4 s, asked 1 time(s)",
+      "late-answers: e3 answered after 280.1 s, asked 1 time(s)",
+      "late-answers: e4 answered after 150.5 s, asked 1 time(s)",
+      "late-answers: a2 cut after 60.3 s, asked 1 time(s)",
     ]);
     for (const l of lines) assert.match(l, /^late-answers: /);
   });
@@ -286,6 +335,14 @@ describe("formatLines", () => {
     assert.equal(lines[5], "late-answers: c2 answered after 150.2 s, asked 1 time(s)", "the others are still written");
   });
 
+  it("each new case missing is an error too: a window that gave up before the longest one is not usable", () => {
+    for (const n of ["e2", "e3", "e4", "a2"]) {
+      const { lines, errors } = formatLines({ ...MACHINE, page: { done: false, results: without(PAGE.results, n) }, counts: COUNTS });
+      assert.deepEqual(errors, [`case ${n} was not measured`]);
+      assert.ok(lines.includes(`late-answers: ${n} not measured, asked 1 time(s)`), n);
+    }
+  });
+
   it("a case with a word of its own or without a time is not measured", () => {
     for (const bad of [{ outcome: "maybe", seconds: 3, note: "" }, { outcome: "cut", seconds: "soon", note: "" }, { outcome: "cut", note: "" }, null, "cut"]) {
       const { lines, errors } = formatLines({ ...MACHINE, page: { done: true, results: { ...PAGE.results, d: bad } }, counts: COUNTS });
@@ -307,7 +364,7 @@ describe("formatLines", () => {
       const { lines, errors } = formatLines({ ...MACHINE, page, counts: {} });
       assert.ok(errors.length >= 1, JSON.stringify(page));
       assert.match(errors[0], /no message/);
-      assert.equal(lines.length, 8);
+      assert.equal(lines.length, 12);
       assert.equal(lines[1], "late-answers: control not measured, asked 0 time(s)");
     }
   });
@@ -332,6 +389,12 @@ describe("what the program hands to the window", () => {
     assert.match(js, /application\/json, application\/x-ao-late\+json/);
     assert.match(js, /new XMLHttpRequest\(\)/);
     assert.match(js, /\.timeout = 3600000\b/);
+    assert.match(js, /\.timeout = 0;/);
+    assert.match(js, /\.responseType = "json";/);
+    assert.match(js, /"e4":"xhr-json"/);
+    assert.match(js, /"a2":"fetch-signal"/);
+    assert.match(js, /\.keepalive = false;/);
+    assert.doesNotMatch(js, /\.abort\(/, "nobody fires the signal");
     assert.match(js, /webkit\.messageHandlers\.proof\.postMessage/);
     // It is served under the app's script-src 'self': it must be a script that parses, and it may ask nothing but 127.0.0.1.
     assert.doesNotThrow(() => new Function(js));
@@ -340,14 +403,14 @@ describe("what the program hands to the window", () => {
     for (const u of urls) assert.match(u, /^http:\/\/127\.0\.0\.1:/);
   });
 
-  it("the page's script measures every case and reports done only when all seven have ended", async () => {
+  it("the page's script measures every case and reports done only when all eleven have ended", async () => {
     const ports = Object.fromEntries(CASES.map((c, i) => [c.name, 40000 + i]));
     const posted = [];
     const asked = [];
     const fakeFetch = (url, init) => {
       asked.push({ url, init });
       const name = url.split("/").pop();
-      if (name === "a" || name === "b") return Promise.reject(new TypeError("Load failed"));
+      if (name === "a" || name === "b" || name === "a2") return Promise.reject(new TypeError("Load failed"));
       const text = name === "d" ? '\n\n{"ok":true}\n' : name === "control" ? '{"ok":true}' : '   {"status":200,"body":{"ok":true}}';
       return Promise.resolve({ status: 200, text: () => Promise.resolve(text) });
     };
@@ -359,7 +422,17 @@ describe("what the program hands to the window", () => {
       send() {
         queueMicrotask(() => {
           this.status = 200;
-          this.responseText = '{"ok":true}';
+          // As the browser: with responseType json there is no text to read, only the parsed answer.
+          if (this.responseType === "json") {
+            this.response = { ok: true };
+            Object.defineProperty(this, "responseText", {
+              get() {
+                throw new Error("InvalidStateError");
+              },
+            });
+          } else {
+            this.responseText = '{"ok":true}';
+          }
           this.onload();
         });
       }
@@ -367,12 +440,12 @@ describe("what the program hands to the window", () => {
     const window = { webkit: { messageHandlers: { proof: { postMessage: (m) => posted.push(JSON.parse(m)) } } } };
     new Function("window", "fetch", "XMLHttpRequest", "performance", "document", pageScript(ports))(window, fakeFetch, FakeXhr, performance, { getElementById: () => null });
     await new Promise((r) => setTimeout(r, 20));
-    assert.equal(asked.length, 7);
-    assert.equal(posted.length, 7, "one message as each case ends");
-    assert.deepEqual(posted.map((p) => p.done), [false, false, false, false, false, false, true]);
+    assert.equal(asked.length, 11);
+    assert.equal(posted.length, 11, "one message as each case ends");
+    assert.deepEqual(posted.map((p) => p.done), [...Array(10).fill(false), true]);
     const last = posted.at(-1).results;
     assert.deepEqual(Object.keys(last).sort(), CASES.map((c) => c.name).sort());
-    assert.deepEqual(Object.fromEntries(Object.entries(last).map(([k, v]) => [k, v.outcome])), { control: "answered", a: "cut", b: "cut", c: "answered", c2: "answered", d: "answered", e: "answered" });
+    assert.deepEqual(Object.fromEntries(Object.entries(last).map(([k, v]) => [k, v.outcome])), { control: "answered", a: "cut", b: "cut", c: "answered", c2: "answered", d: "answered", e: "answered", e2: "answered", e3: "answered", e4: "answered", a2: "cut" });
     assert.equal(last.a.note, "TypeError: Load failed");
     assert.equal(typeof last.c.seconds, "number");
     const c = asked.find((q) => q.url.endsWith("/c"));
@@ -381,7 +454,23 @@ describe("what the program hands to the window", () => {
     assert.equal(c.init.headers.Accept, "application/json, application/x-ao-late+json");
     assert.equal(c.init.headers["Content-Type"], "application/json");
     assert.match(c.init.headers.Authorization, /^Bearer /);
-    assert.equal(asked.find((q) => q.url.endsWith("/e")).init.xhr.timeout, 3600000);
+    const xhrOf = (n) => asked.find((q) => q.url.endsWith(`/${n}`)).init.xhr;
+    for (const n of ["e", "e2", "e3"]) {
+      assert.equal(xhrOf(n).timeout, 3600000, n);
+      assert.equal(xhrOf(n).responseType, undefined, `${n} is read as text`);
+    }
+    assert.equal(xhrOf("e4").timeout, 0, "e4 sets no limit, and says so");
+    assert.equal(xhrOf("e4").responseType, "json");
+    assert.equal(asked.find((q) => q.url.endsWith("/e3")).url, "http://127.0.0.1:40008/v1/proof/e3");
+    const a2 = asked.find((q) => q.url.endsWith("/a2")).init;
+    assert.equal(a2.method, "POST");
+    assert.equal(a2.keepalive, false);
+    assert.ok(a2.signal instanceof AbortSignal && a2.signal.aborted === false, "a signal that nobody fired");
+    assert.match(a2.headers.Authorization, /^Bearer /);
+    assert.equal(a2.headers["Content-Type"], "application/json");
+    assert.equal(a2.body, JSON.stringify({ probe: true }));
+    const a = asked.find((q) => q.url.endsWith("/a")).init;
+    assert.ok(!("signal" in a) && !("keepalive" in a), "a asks as before");
     assert.deepEqual(formatLines({ ...MACHINE, page: posted.at(-1), counts: COUNTS }).errors, []);
   });
 
@@ -400,7 +489,7 @@ describe("what the program hands to the window", () => {
 
 describe("the window's program (macos/long-answers-proof.swift), as far as its text can be checked off a Mac", () => {
   const swift = () => readFileSync(join(HERE, "..", "macos", "long-answers-proof.swift"), "utf8");
-  it("uses system frameworks only, serves the app's origin, and gives up by itself after 200 seconds", () => {
+  it("uses system frameworks only, serves the app's origin, and gives up by itself after 330 seconds", () => {
     const text = swift();
     const imports = [...text.matchAll(/^import (\w+)/gm)].map((m) => m[1]).sort();
     assert.deepEqual(imports, ["Cocoa", "WebKit"]);
@@ -408,7 +497,8 @@ describe("the window's program (macos/long-answers-proof.swift), as far as its t
     assert.match(text, /"tauri:\/\/localhost\/"/);
     assert.match(text, /Content-Security-Policy/);
     assert.match(text, /Bundle\(for: WKWebView\.self\)/);
-    assert.match(text, /\.now\(\) \+ 200\b/);
+    assert.deepEqual([...text.matchAll(/\.now\(\) \+ (\d+)\b/g)].map((m) => Number(m[1])), [WINDOW_GIVES_UP_S], "one limit, the program's number");
+    assert.ok(text.includes(`gave up after ${WINDOW_GIVES_UP_S} s`));
     assert.doesNotMatch(text, /https?:\/\//, "it names no address of its own");
   });
   it("prints the lines the Node program reads", () => {
@@ -446,7 +536,8 @@ describe("the Mac path of the program, as far as it can be checked off a Mac", (
     assert.ok(step, "the step has a limit of its own");
     assert.ok(2 * TOOL_LIMIT_MS + WINDOW_LIMIT_MS <= Number(step) * 60000 - 30000, `${2 * TOOL_LIMIT_MS + WINDOW_LIMIT_MS} ms against ${step} min`);
     assert.ok(TOOL_LIMIT_MS >= 90000, "a compile takes under a minute; leave it room");
-    assert.ok(WINDOW_LIMIT_MS > 200000, "the window gives up by itself after 200 s");
+    assert.ok(WINDOW_GIVES_UP_S >= LONGEST_S + 30, `the longest case (${LONGEST_S} s) ends well before the window gives up`);
+    assert.ok(WINDOW_LIMIT_MS >= WINDOW_GIVES_UP_S * 1000 + 20000, "the window gives up by itself before it is killed");
     assert.ok(code().includes("spawnSync(name, args, { encoding: \"utf8\", timeout: TOOL_LIMIT_MS })"));
   });
 
@@ -568,7 +659,11 @@ describe("the workflow (.github/workflows/mac-long-answers.yml)", () => {
     assert.match(jobs, /^ {8}runner: \[macos-15, macos-26\]$/m);
     assert.match(jobs, /^ {4}runs-on: \$\{\{ matrix\.runner \}\}$/m);
     assert.match(jobs, /^ {6}fail-fast: false$/m);
-    assert.match(jobs, /^ {4}timeout-minutes: 10$/m);
+    const job = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(jobs)?.[1]);
+    const steps = [...jobs.matchAll(/^ {8}timeout-minutes: (\d+)$/gm)].map((m) => Number(m[1]));
+    assert.deepEqual(steps, [3, 1, 10, 1], "every step has a limit");
+    assert.ok(job > steps.reduce((x, y) => x + y, 0), `the job's ${job} minutes hold all steps' limits`);
+    assert.equal(job, 16);
     assert.equal((jobs.match(/^ {2}[\w-]+:$/gm) ?? []).length, 1, "one job");
     assert.doesNotMatch(jobs, /ubuntu|windows|self-hosted/);
   });
