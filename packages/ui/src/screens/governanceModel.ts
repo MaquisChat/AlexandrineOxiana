@@ -454,17 +454,19 @@ const WHOLE = /^(?:[-+]?[0-9]+|0x[0-9a-fA-F]+|0o[0-7]+)$/;
  */
 export function written(doc: Document): string {
   const exact: Array<[Scalar, unknown]> = [];
+  // A file that says it is YAML 1.1 reads a leading nought as octal, which the exact reading below does not.
+  const octal = doc.schema.name === "yaml-1.1" ? /^[-+]?0[0-7]+$/ : null;
   visit(doc, {
     Scalar(_, part) {
       const { value, source } = part;
-      if (typeof value !== "number" || Number.isSafeInteger(value) || typeof source !== "string" || !WHOLE.test(source)) return;
+      if (typeof value !== "number" || Number.isSafeInteger(value) || typeof source !== "string" || !WHOLE.test(source) || octal?.test(source)) return;
       let whole: bigint;
       try {
         whole = BigInt(source);
       } catch {
         return;
       }
-      if (Number(whole) !== value) return; // changed since it was read, or read another way (YAML 1.1 octal): written as it is
+      if (Number(whole) !== value) return; // changed since it was read: the new value is written
       exact.push([part, value]);
       part.value = whole;
     },
