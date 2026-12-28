@@ -250,8 +250,14 @@ describe("FR-990: why a reference export's finished entry could not be written",
   ])("a listener that $how changes nothing: the same successful export, the same notes, the started entry alone", async ({ listen }) => {
     const { p, ids } = await projectWith();
     const out = join(dirOf("a chosen folder"), FILE);
-    const called = vi.fn(listen);
-    await kit.reopen({ onExportUnrecorded: called });
+    // Counted by hand: a spy would take the rejection of what the listener returns for itself.
+    let calls = 0;
+    await kit.reopen({
+      onExportUnrecorded: () => {
+        calls++;
+        return listen();
+      },
+    });
     const unhandled = vi.fn();
     process.on("unhandledRejection", unhandled);
     try {
@@ -259,7 +265,7 @@ describe("FR-990: why a reference export's finished entry could not be written",
       const r = await save(p, ids, out);
       spy.mockRestore();
       await new Promise((resolve) => setImmediate(resolve));
-      expect(called).toHaveBeenCalledOnce();
+      expect(calls).toBe(1);
       expect(r.notes).toEqual([REFMAN_UNFINISHED_NOTE]);
       expect(r.exported).toBe(1);
       expect(await readFile(out, "utf8")).toBe(r.text);
