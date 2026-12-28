@@ -384,7 +384,8 @@ describe("FR-1071: a plain request asked by XMLHttpRequest", () => {
       expect((c.signal.reason as Error).name).toBe("AbortError");
       expect(x.aborts).toBe(1);
       const listener = add.mock.calls.find(([t]) => t === "abort")![1];
-      expect(remove.mock.calls.some(([t, fn]) => t === "abort" && fn === listener)).toBe(true);
+      // Once: the request's own report of its end, which follows, is not taken for a second end.
+      expect(remove.mock.calls.filter(([t, fn]) => t === "abort" && fn === listener)).toHaveLength(1);
     });
 
     it("with a reason of the caller's own: that very object", async () => {
@@ -432,7 +433,9 @@ describe("FR-1071: a plain request asked by XMLHttpRequest", () => {
   });
 
   it("settles once: whatever comes after the first end is ignored", async () => {
-    const p = byXhr().request<{ n: number }>("GET", "/x");
+    const c = new AbortController();
+    const remove = vi.spyOn(c.signal, "removeEventListener");
+    const p = byXhr().request<{ n: number }>("GET", "/x", { signal: c.signal });
     const x = theOne();
     const seen: unknown[] = [];
     void p.then(
@@ -445,6 +448,7 @@ describe("FR-1071: a plain request asked by XMLHttpRequest", () => {
     x.loads(500, "no");
     await settle();
     expect(seen).toEqual([{ n: 1 }]);
+    expect(remove).toHaveBeenCalledTimes(1);
 
     const q = told(byXhr().request("GET", "/y"));
     const y = FakeXhr.made[1]!;
