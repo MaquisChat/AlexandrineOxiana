@@ -11,8 +11,10 @@
  * FR-924: a restored copy gets its stamp once the last of its sources is in the index, never while only some of them are.
  * A locked copy too: its rows first, then its stamp, and the index holds it as locked (L1, L2); an error is noted
  * whatever its code, ENOENT (L2, E1) or none (L3).
+ * FR-1239: what the index holds of a project that is locked afterwards (L1b), and a locked write that meets an unlock's load (L4).
  * Helpers as in `fr897-outside-change.test.ts`.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, truncate, utimes, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
@@ -29,6 +31,7 @@ import type { IndexSink, Repo } from "../repo/index.js";
 import { openTestRepo } from "../repo/testing.js";
 import { changeLogLines, changeLogReads, newestProjectChangeId } from "./changes.js";
 import { INDEX_FILE, IndexHandle, createIndexSink, getMeta, isIndexStale, openIndexChecked, rebuildIndexIfNeeded, search } from "./index.js";
+import { indexUnlockedProject } from "./sink.js";
 
 const NOW = "2026-11-12T10:00:00.000Z";
 const OPEN_GOV = `identifiability:
@@ -497,20 +500,17 @@ describe("FR-924: a restore whose index was written only in part does not count 
     const sink = app.sink as IndexSink & Required<Pick<IndexSink, "indexLockedProject">>;
     const write = sink.indexLockedProject;
     const live = app.h.withLiveDb.bind(app.h);
-    let inside: string | undefined;
+    // FR-1239 (1): which project's locked write a step on the live index belongs to. Carried by the call itself, so a
+    // use of the live index from elsewhere while the locked write runs is not taken for one of its steps.
+    const scope = new AsyncLocalStorage<string>();
     let n = 0;
     const asked: string[] = [];
     const onSink = vi.spyOn(sink, "indexLockedProject").mockImplementation(async (p, sources) => {
       asked.push(p.id);
-      inside = p.id;
-      try {
-        await write.call(sink, p, sources);
-      } finally {
-        inside = undefined;
-      }
+      await scope.run(p.id, () => write.call(sink, p, sources));
     });
     const onHandle = vi.spyOn(app.h, "withLiveDb").mockImplementation((async (s: Parameters<IndexHandle["withLiveDb"]>[0]) => {
-      const copy = inside;
+      const copy = scope.getStore();
       return copy === undefined ? live(s) : step(++n, copy, () => live(s));
     }) as IndexHandle["withLiveDb"]);
     try {
@@ -538,12 +538,63 @@ describe("FR-924: a restore whose index was written only in part does not count 
     expect(before).toEqual({ rows: 0, stamped: false });
     expect(readings.length).toBeGreaterThan(1); // the row write and the stamp's steps
     expect(readings.filter((r) => r.stamped && r.rows < 3)).toEqual([]);
-    expect(readings[0]).toEqual({ rows: 3, stamped: false }); // the rows first, in one step
+    // The rows are seen before the stamp, as a step of their own: the first reading with all three is unstamped. (FR-1239
+    // (1): not "in the first step"; the rule is only that no stamp comes before the last row.)
+    expect(readings.find((r) => r.rows === 3)).toEqual({ rows: 3, stamped: false });
     expect(held(app.h, copy)).toEqual({ rows: 3, stamped: true });
     // The index holds the copy as a locked project.
     expect(app.h.db.prepare("SELECT encrypted, locked FROM main.projects WHERE id = ?").get(copy)).toEqual({ encrypted: 1, locked: 1 });
     expect(app.repo.indexErrors).toEqual([]);
     expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+  });
+
+  it("L1b (FR-1239 (2)): the project's own row in the index keeps `locked = 0` when the project is locked, and nothing reads it: every answer about the locked project is the same with the column at 1", async () => {
+    const app = await openAsTheApp();
+    const s = (await app.repo.createProject({ name: "S", governanceYaml: OPEN_GOV, encryption: { enabled: true, passphrase: "pw" } })).project.id;
+    for (const t of ["Sealed notes", "Sealed letters", "Sealed maps"]) await app.repo.createSource(s, draft(t), files(), { provenance: prov() });
+    const projectRow = () => app.h.db.prepare("SELECT encrypted, locked FROM main.projects WHERE id = ?").get(s);
+    expect(projectRow()).toEqual({ encrypted: 1, locked: 0 });
+    await app.repo.lockProject(s);
+    expect(app.repo.isUnlocked(s)).toBe(false);
+    // The state found, not a rule: a lock drops the project's in-memory rows and writes nothing to the index on disk, so
+    // the column stays as the create left it. A change that keeps the column turns this line, and nothing else here.
+    expect(projectRow()).toEqual({ encrypted: 1, locked: 0 });
+    /** Every answer the index gives about the project: what a list, a search and the staleness check take from it. */
+    const answers = async () => ({
+      view: app.h.db.prepare("SELECT id, title, locked FROM v_sources WHERE project_id = ? ORDER BY id").all(s),
+      inMemory: (app.h.db.prepare("SELECT COUNT(*) AS n FROM temp.t_sources WHERE project_id = ?").get(s) as { n: number }).n,
+      onDisk: app.h.db.prepare("SELECT id, title, locked FROM main.sources WHERE project_id = ? ORDER BY id").all(s),
+      listed: search(app.h.db, { projectId: s }),
+      byText: search(app.h.db, { text: "sealed" }).total,
+      stale: await isIndexStale(lib.root, app.h.db, ring),
+    });
+    const asLeft = await answers();
+    expect(asLeft.view).toHaveLength(3);
+    for (const r of asLeft.view) expect(r).toMatchObject({ title: "", locked: 1 });
+    expect(asLeft.onDisk).toEqual(asLeft.view); // no title of an encrypted project is on disk, locked or not
+    expect(asLeft.inMemory).toBe(0);
+    expect(asLeft.listed.total).toBe(3);
+    expect(asLeft.listed.items.map((i) => ({ title: i.title, locked: i.locked }))).toEqual(Array(3).fill({ title: "", locked: true }));
+    expect({ byText: asLeft.byText, stale: asLeft.stale }).toEqual({ byText: 0, stale: false });
+    // The column set by hand to what a locked project's row would say, and back: no answer moves, and nothing is rebuilt.
+    const set = app.h.db.prepare("UPDATE main.projects SET locked = ? WHERE id = ?");
+    expect(set.run(1, s).changes).toBe(1);
+    expect(projectRow()).toEqual({ encrypted: 1, locked: 1 });
+    expect(await answers()).toEqual(asLeft);
+    expect(await rebuildIndexIfNeeded(app.h, ring, lib)).toBeUndefined();
+    set.run(0, s);
+    expect(await answers()).toEqual(asLeft);
+    expect(await rebuildIndexIfNeeded(app.h, ring, lib)).toBeUndefined();
+    // The column's other writers: a rebuild that finds the key absent writes 1, an unlock writes 0.
+    await rebuildIndexIfNeeded(app.h, ring, lib, { force: true });
+    expect(projectRow()).toEqual({ encrypted: 1, locked: 1 });
+    expect(await answers()).toEqual(asLeft);
+    await app.repo.unlockProject(s, "pw");
+    expect(projectRow()).toEqual({ encrypted: 1, locked: 0 });
+    expect((app.h.db.prepare("SELECT title, locked FROM v_sources WHERE project_id = ? ORDER BY title").all(s))).toEqual(
+      ["Sealed letters", "Sealed maps", "Sealed notes"].map((title) => ({ title, locked: 0 })),
+    );
+    expect(app.repo.indexErrors).toEqual([]);
   });
 
   it("L2: a locked copy's rows cannot be written (an error with the code ENOENT): the error is noted, the copy has no stamp, the index counts as behind, and the app's next open lists all three", async () => {
@@ -576,6 +627,33 @@ describe("FR-924: a restore whose index was written only in part does not count 
     expect(app.repo.listSourceIds(copy)).toHaveLength(3);
     expect(held(app.h, copy)).toEqual({ rows: 0, stamped: false });
     expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true);
+  });
+
+  it("L4 (FR-1239 (1)): a locked write for a project that arrives while an unlock's load is reading one of its sources: the load does not write that source over the locked row", async () => {
+    const app = await openAsTheApp();
+    const s = (await app.repo.createProject({ name: "S", governanceYaml: OPEN_GOV, encryption: { enabled: true, passphrase: "pw" } })).project.id;
+    for (const t of ["Sealed notes", "Sealed letters", "Sealed maps"]) await app.repo.createSource(s, draft(t), files(), { provenance: prov() });
+    const sink = app.sink as IndexSink & Required<Pick<IndexSink, "indexLockedProject">>;
+    // What a manifest says of the three (id, type, folder), in the order the load reads their folders.
+    const entries = (app.h.db.prepare("SELECT id, type, folder FROM main.sources WHERE project_id = ? ORDER BY folder").all(s) as { id: string; type: string; folder: string }[]).map((e) => ({ ...e, files: [] }));
+    expect(entries).toHaveLength(3);
+    const rowOf = (id: string) => app.h.db.prepare("SELECT title, locked FROM v_sources WHERE id = ?").get(id);
+    for (const e of entries) expect(rowOf(e.id)).toMatchObject({ locked: 0 });
+    let reads = 0;
+    const out = await indexUnlockedProject(app.h.db, lib.root, ring, s, async () => {}, {
+      afterRead: async () => {
+        // The second source is read and not yet written: the locked write comes now (the key stays in the ring).
+        if (++reads === 2) await sink.indexLockedProject(app.repo.getProject(s), entries);
+      },
+    });
+    expect(reads).toBe(3);
+    // The source being read then is not written by the load: its row is the locked write's.
+    expect(out).toEqual({ indexed: 2, errors: [] });
+    expect(rowOf(entries[1]!.id)).toEqual({ title: "", locked: 1 });
+    // The state found, not a rule (FR-1239, for the record): the source loaded before the locked write is left as a locked
+    // row too, and the one loaded after it is shown, in a project whose key is in the ring.
+    expect(rowOf(entries[0]!.id)).toEqual({ title: "", locked: 1 });
+    expect(rowOf(entries[2]!.id)).toMatchObject({ locked: 0 });
   });
 
   it("E1: the second source's index write fails with the code ENOENT: the error is noted like any other, the index counts as behind, a later edit in the copy does not vouch for it, and the app's next open lists all three", async () => {
