@@ -22,6 +22,12 @@ const test = base.extend<{ site: Awaited<ReturnType<typeof startPastedSite>> }>(
     }
   },
   pastedPagePort: async ({ site }, use) => use(site.port),
+  // FR-991: the /tools handler of openCapture may still be reading an answer when a test ends; its routes are
+  // taken off the page before the context closes, and what a handler still running throws after that is dropped.
+  page: async ({ page }, use) => {
+    await use(page);
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  },
 });
 
 test.skip(({ browserName }) => browserName !== "chromium", "The pasted-page rehearsal runs in Chromium.");
