@@ -51,7 +51,7 @@ import { addKnownPath, registerLibrary } from "./registry.js";
 import { PathEscapeError } from "./repo/errors.js";
 import { assertContained } from "./repo/io.js";
 import { AnchorStore } from "./repo/audit-store.js";
-import { carryOutbox, holdsLock, newAttentionId, outboxTakes, projectFolderOf, projectFolders, reasonOf, writeAttention, writeOutbox, type UnrecordedAudit } from "./repo/attention.js";
+import { carryOutbox, holdEntry, holdOutbox, holdsLock, newAttentionId, outboxTakes, projectFolderOf, projectFolders, reasonOf, writeAttention, writeOutbox, type AttentionRecord, type HeldFor, type UnrecordedAudit } from "./repo/attention.js";
 import { KEPT_WARNINGS_FILE, readKeptWarnings } from "./repo/kept-warnings.js";
 import { openRepo, openRepoForMove, recordOrMark, recoveryPendingProjects, repoLibrary, type Repo } from "./repo/repo.js";
 import { SimulatedCrash } from "./repo/seams.js";
@@ -1789,16 +1789,22 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
     // that one file (it fails closed).
     if (ctx.source && resolve(ctx.source.root) === oldRoot) await ctx.source.close({ beforeRelease: () => ctx.index?.close(), limitRelease: true });
   });
-  const stayed = rec.split ? await whereStayed(oldRoot, j) : [];
+  const { groups: stayed, heldFor } = rec.split ? await whereStayed(oldRoot, j) : { groups: [], heldFor: undefined };
   await step("audit-split", async () => {
     const details = { moveId: sw.moveId, fromHint: sw.details.fromHint, toHint: sw.details.toHint, projectsMoved: sw.movedProjectIds, projectsRemaining: sw.excludedProjectIds };
-    for (const at of stayed) await auditIn(oldRoot, deps, ctx, at.projectIds, "library.split", details, warnings, { expectId: at.libraryId });
+    // FR-1200: an entry that cannot be written while the old place says nothing of its number is held, not addressed.
+    const keep = heldFor ? (projectId: string, entry: AttentionRecord) => holdEntry(deps.appConfigDir, heldFor, projectId, entry) : undefined;
+    for (const at of stayed) await auditIn(oldRoot, deps, ctx, at.projectIds, "library.split", details, warnings, { expectId: at.libraryId, ...(keep ? { keep } : {}) });
   });
   // FR-1105 (4): what waits on this computer for the projects that stayed goes to the number of the library they are in now.
   // After the step above, whose opening of the old library would record it and tell nobody; and while the journal is here:
   // until it is gone no opening of the new place writes such an entry off as a missing project's. No step of its own: it
   // runs again whenever the switch does, and finds nothing more to do.
-  for (const at of stayed) await carryOutbox(deps.appConfigDir, j.libraryId, at.libraryId, at.projectIds);
+  // FR-1200: the old place's library.json could not be read, so the number it has now is not known (it may have been split
+  // again, and the number this split gave gone on with the projects that split took). The entries are then held on this
+  // computer, where no opening writes them off, for the library that proves it comes from this split and has the project.
+  if (heldFor) await holdOutbox(deps.appConfigDir, heldFor, sw.excludedProjectIds);
+  else for (const at of stayed) await carryOutbox(deps.appConfigDir, j.libraryId, at.libraryId, at.projectIds);
   // FR-1134: this computer's watched folders and their choices are kept by the library's number too: those of the projects
   // that stayed go where the projects are now. Like the line above, no step of its own. Unlike it, a convenience: a file
   // that cannot be read or written ends that carry (the folder then shows as not set up, never as watched without its
@@ -1842,12 +1848,19 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
  *
  * What the old folder says (it may be shared) only chooses the address an entry waits under. A library there that does
  * not come from this split counts for nothing: all go by the number this split gave.
+ *
+ * FR-1200: `heldFor` is set when the old folder's library.json could not be read (the folder away, the drive gone, no
+ * permission, a file half written: one rule for all). The groups are then the one group under the number this split
+ * gave, as before, for what is carried by convenience (watched folders, Zotero sync); the waiting entries are not
+ * addressed by it but held for the split `heldFor` names.
  */
-async function whereStayed(oldRoot: string, j: Journal): Promise<Array<{ libraryId: string; projectIds: string[] }>> {
+async function whereStayed(oldRoot: string, j: Journal): Promise<{ groups: Array<{ libraryId: string; projectIds: string[] }>; heldFor?: HeldFor }> {
   const sw = j.switch!;
   const given = sw.remainingLibraryId!;
   const ours = [...sw.movedFolders.map((f) => ({ folder: f.slice("Projects/".length) })), ...sw.movedProjectIds.map((project) => ({ project }))];
-  return whereNow(oldRoot, j, given, sw.excludedProjectIds, ours);
+  const said = { unread: false };
+  const groups = await whereNow(oldRoot, j, given, sw.excludedProjectIds, ours, said);
+  return said.unread ? { groups, heldFor: { given, from: j.libraryId, proofs: ours.map((by) => movedAwayKey(j.libraryId, by)) } } : { groups };
 }
 
 /**
@@ -1855,6 +1868,7 @@ async function whereStayed(oldRoot: string, j: Journal): Promise<Array<{ library
  * says: `given` is the number the projects `ids` were left under there, `j.libraryId` the number of the library they
  * were of before, whose marks say nothing new of a project, and `ours` what that library's `movedAway` keys must name
  * (or `splitFrom` name `given`) for a library with another number there to count as coming from it.
+ * `said.unread` is set when the folder's library.json could not be read at all (FR-1200); what is returned is the same.
  */
 async function whereNow(
   oldRoot: string,
@@ -1862,12 +1876,14 @@ async function whereNow(
   given: string,
   ids: string[],
   ours: Array<{ folder: string } | { project: string }>,
+  said?: { unread: boolean },
 ): Promise<Array<{ libraryId: string; projectIds: string[] }>> {
   const all = [{ libraryId: given, projectIds: ids }];
   let meta: Partial<LibraryJson> | null;
   try {
     meta = JSON.parse(await fsp.readFile(join(oldRoot, "library.json"), "utf8")) as Partial<LibraryJson> | null;
   } catch {
+    if (said) said.unread = true;
     return all;
   }
   const present = meta?.libraryId;
@@ -1949,8 +1965,11 @@ async function auditOrMark(
   action: string,
   details: Record<string, unknown>,
   who: { actor?: string; deps: Deps },
-  /** `held`: the library there, whose lock this device was found to hold; asked again as the mark is written (FR-1188). */
-  where: { libraryId: string; held: Library | undefined },
+  /**
+   * `held`: the library there, whose lock this device was found to hold; asked again as the mark is written (FR-1188).
+   * `keep` (FR-1200): where the mark waits on this computer in place of the outbox under `libraryId`.
+   */
+  where: { libraryId: string; held: Library | undefined; keep?: (projectId: string, entry: AttentionRecord) => Promise<void> },
   refusal?: { reason: string },
   cause?: unknown,
 ): Promise<string | undefined> {
@@ -1987,7 +2006,8 @@ async function auditOrMark(
     }
   }
   try {
-    await writeOutbox(who.deps.appConfigDir, where.libraryId, projectId, rec);
+    if (where.keep) await where.keep(projectId, rec);
+    else await writeOutbox(who.deps.appConfigDir, where.libraryId, projectId, rec);
   } catch (e) {
     return `${what}; it could not be kept for later either (${msg(e)})`;
   }
@@ -2014,8 +2034,11 @@ async function auditIn(
   action: string,
   details: Record<string, unknown>,
   warnings: string[],
-  /** `saidAs`: what the warning and the waiting entry name as the cause in place of `err`; `refused`: by this function's own look, not by a failed opening. */
-  check: { expectId: string; ignoreMoveJournal?: boolean; saidAs?: (err: unknown, refused: boolean) => unknown },
+  /**
+   * `saidAs`: what the warning and the waiting entry name as the cause in place of `err`; `refused`: by this function's own look, not by a failed opening.
+   * `keep`: see auditOrMark.
+   */
+  check: { expectId: string; ignoreMoveJournal?: boolean; saidAs?: (err: unknown, refused: boolean) => unknown; keep?: (projectId: string, entry: AttentionRecord) => Promise<void> },
 ): Promise<void> {
   if (projectIds.length === 0) return;
   let lib: Library | undefined;
@@ -2047,7 +2070,7 @@ async function auditIn(
     // This device may write into the folder only while it holds that library's lock (R154 e).
     const held = lib !== undefined && lib.id === check.expectId && (await holdsLock(lib)) ? lib : undefined;
     for (const id of projectIds) {
-      const w = await auditOrMark(root, id, null, repo, undefined, action, details, { actor: ctx.actor, deps }, { libraryId: check.expectId, held }, undefined, cause);
+      const w = await auditOrMark(root, id, null, repo, undefined, action, details, { actor: ctx.actor, deps }, { libraryId: check.expectId, held, ...(check.keep ? { keep: check.keep } : {}) }, undefined, cause);
       if (w) warnings.push(w);
     }
   } finally {

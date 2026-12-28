@@ -144,6 +144,7 @@ import {
   removeAttention,
   settleAttention,
   settleOrphanOutbox,
+  takeHeld,
   writeAttention,
   writeOutbox,
   type AttentionMark,
@@ -893,6 +894,11 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
   // Every log is read as if its cut-off line were not there (AuditStore.read); nothing is cut before all projects are read.
   const loaded = await loadProjects(core);
   for (const { events } of loaded) noteDevices(core, events);
+  // FR-1200: what this computer holds for a split whose old place gave no answer goes into the outbox of the library
+  // that comes from that split and has the project (these ones: no folder a split left behind, none left out). Before the
+  // loop that delivers the outbox; also read-only (nothing is written into the library, and the project then shows what
+  // waits for it); never in a move's opening of its own new place (FR-977). It fails no opening.
+  if (!opts.leaveAsCopied) await takeHeld(library.appConfigDir, core.root, library.id, loaded.map(({ st }) => st.project.id));
 
   for (const { st, events, verify } of loaded) {
     core.projects.set(st.project.id, st);

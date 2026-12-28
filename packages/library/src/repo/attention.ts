@@ -36,6 +36,13 @@
  * delivered on this device's next writable open of that library: settled directly when the project
  * can be settled, else moved into the project's folder; the outbox file goes only after that. A split
  * carries the entries of the projects that stay to their library's new number (`carryOutbox`, FR-1105).
+ *
+ * Held entries (FR-1200): a split finished while its old folder gives no answer cannot know that number (the folder
+ * may have been split again since). The entries of the projects that stayed, and the split's own, then wait in
+ * `<appConfigDir>/attention-held/<the number the split gave>/<id>.json` (`holdOutbox`, `holdEntry`), each with
+ * digests that prove a library's descent from that split. No opening writes a held entry off. The opening (also a
+ * read-only one, never a move's own) of a library that proves the descent and has the project puts the entry into the
+ * outbox under its own number (`takeHeld`); from there it is an ordinary outbox entry.
  */
 import { createHash, randomBytes } from "node:crypto";
 import * as fsp from "node:fs/promises";
@@ -43,7 +50,7 @@ import { dirname, join } from "node:path";
 import type { AuditEvent } from "@ao/core";
 import { beforePlace, writeFileAtomic } from "../fs/atomic.js";
 import { absPath, assertContained, makeInside, readMaybe } from "./io.js";
-import { isClosed, projectMovedAway, type Library } from "../library.js";
+import { isClosed, projectMovedAway, type Library, type LibraryJson } from "../library.js";
 import { readLock } from "../lock.js";
 import { appendLibraryAudit, readLibraryAudit } from "./library-audit.js";
 import { SimulatedCrash } from "./seams.js";
@@ -328,6 +335,143 @@ export async function carryOutbox(appConfigDir: string, from: string, to: string
     await writeOutbox(appConfigDir, to, e.projectId, e.record);
     crashPoint("outbox-moved");
     await removeOutbox(appConfigDir, from, e.record.id);
+  }
+}
+
+// ---- held until a library proves it has the project (FR-1200) --------------------------------------
+
+const HELD = "attention-held";
+const PROOF = /^[0-9a-f]{64}$/;
+/** A held file: one record (at most MAX_MARK_BYTES) and its proofs. */
+const MAX_PROOFS = 4096;
+const MAX_HELD_BYTES = 1024 * 1024;
+
+/**
+ * The split an entry is held for: `given`, the number that split gave its old folder; `from`, the number of the
+ * library that was split; `proofs`, what a library's `movedAway` lists when it comes from that split (movedAwayKey of
+ * what the split moved: digests, no name and no path).
+ */
+export interface HeldFor {
+  given: string;
+  from: string;
+  proofs: string[];
+}
+export interface HeldEntry extends HeldFor {
+  projectId: string;
+  record: AttentionRecord;
+}
+
+const heldDir = (appConfigDir: string, given: string) => join(appConfigDir, HELD, given);
+
+/** Package-internal: keeps one mark on this device for whichever library proves that it holds the project (`takeHeld`). */
+export async function holdEntry(appConfigDir: string, split: HeldFor, projectId: string, record: AttentionRecord): Promise<void> {
+  if (!ID.test(split.given) || !ID.test(split.from)) throw new Error("not a library id");
+  const dir = heldDir(appConfigDir, split.given);
+  await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+  const proofs = split.proofs.filter((p) => PROOF.test(p)).slice(0, MAX_PROOFS);
+  const body: HeldEntry = { given: split.given, from: split.from, proofs, projectId, record };
+  await writeFileAtomic(join(dir, `${record.id}.json`), JSON.stringify(body, null, 2), { mode: MODE });
+}
+
+/** This device's held marks, of every split (unreadable entries are kept and skipped; nothing here is followed if it is a link). */
+export async function readHeld(appConfigDir: string): Promise<HeldEntry[]> {
+  const out: HeldEntry[] = [];
+  let givens: string[];
+  try {
+    if (!(await fsp.lstat(join(appConfigDir, HELD))).isDirectory()) return out;
+    givens = await fsp.readdir(join(appConfigDir, HELD));
+  } catch {
+    return out;
+  }
+  for (const given of givens.sort()) {
+    if (!ID.test(given)) continue;
+    const dir = heldDir(appConfigDir, given);
+    let names: string[];
+    try {
+      if (!(await fsp.lstat(dir)).isDirectory()) continue;
+      names = await fsp.readdir(dir);
+    } catch {
+      continue;
+    }
+    for (const n of names.sort()) {
+      if (!NAME.test(n)) continue;
+      try {
+        const st = await fsp.lstat(join(dir, n));
+        if (!st.isFile() || st.size > MAX_HELD_BYTES) continue;
+        const raw = await readMaybe(join(dir, n));
+        const e = raw && raw.length <= MAX_HELD_BYTES ? (JSON.parse(raw.toString("utf8")) as Partial<HeldEntry> | null) : null;
+        if (!e || e.given !== given || typeof e.from !== "string" || !ID.test(e.from) || typeof e.projectId !== "string" || !Array.isArray(e.proofs)) continue;
+        const rec = parseRecord(e.record, n.slice(0, -5));
+        const proofs = e.proofs.filter((p): p is string => typeof p === "string" && PROOF.test(p));
+        if (rec) out.push({ given, from: e.from, proofs, projectId: e.projectId, record: rec });
+      } catch {
+        // unreadable: left in place
+      }
+    }
+  }
+  return out;
+}
+
+async function removeHeld(appConfigDir: string, given: string, id: string): Promise<void> {
+  await fsp.unlink(join(heldDir(appConfigDir, given), `${id}.json`)).catch((err: NodeJS.ErrnoException) => {
+    if (err.code !== "ENOENT") throw err;
+  });
+}
+
+/**
+ * Package-internal (library move, FR-1200): like `carryOutbox`, for a split whose old folder gave no answer: this
+ * device's waiting marks for the projects `projectIds` go from the library `split.from` into the holding place. The
+ * record stays as it is, its id too. Each is held before it goes from the outbox; a write that fails throws and
+ * removes nothing. An unreadable entry stays where it is.
+ */
+export async function holdOutbox(appConfigDir: string, split: HeldFor, projectIds: string[]): Promise<void> {
+  if (projectIds.length === 0) return;
+  for (const e of await readOutbox(appConfigDir, split.from)) {
+    if (!projectIds.includes(e.projectId)) continue;
+    await holdEntry(appConfigDir, split, e.projectId, e.record);
+    crashPoint("outbox-moved");
+    await removeOutbox(appConfigDir, split.from, e.record.id);
+  }
+}
+
+/**
+ * At an opening of the library `libraryId` in the folder `root` (FR-1200): each held mark of a project among
+ * `projectIds` (the projects this opening loaded: no folder a split left behind, none left out) goes into the outbox
+ * under this library's number when the library comes from the mark's split: it has the number that split gave, or its
+ * library.json names that number as `splitFrom`, or lists one of the proofs in `movedAway`. A library that proves the
+ * descent without having the project takes nothing (a later split of the new place can list the same keys). Written
+ * to the outbox before it goes from the holding place. Nothing is written into the library. A failure leaves the mark
+ * held and is not told: the next opening tries again.
+ */
+export async function takeHeld(appConfigDir: string, root: string, libraryId: string, projectIds: string[]): Promise<void> {
+  if (!ID.test(libraryId)) return;
+  const entries = (await readHeld(appConfigDir)).filter((e) => projectIds.includes(e.projectId));
+  if (entries.length === 0) return;
+  let meta: Partial<LibraryJson> | null | undefined;
+  const comesFrom = async (e: HeldEntry): Promise<boolean> => {
+    if (e.given === libraryId) return true;
+    if (meta === undefined) {
+      meta = await fsp
+        .readFile(join(root, "library.json"), "utf8")
+        .then((t) => JSON.parse(t) as Partial<LibraryJson> | null)
+        .catch(() => null);
+    }
+    // Not the library that was opened any more (split by another computer meanwhile): it proves nothing.
+    if (!meta || meta.libraryId !== libraryId) return false;
+    if (meta.splitFrom === e.given) return true;
+    const listed = Array.isArray(meta.movedAway) ? meta.movedAway : [];
+    return e.proofs.some((p) => listed.includes(p));
+  };
+  for (const e of entries) {
+    try {
+      if (!(await comesFrom(e))) continue;
+      await writeOutbox(appConfigDir, libraryId, e.projectId, e.record);
+      crashPoint("outbox-moved");
+      await removeHeld(appConfigDir, e.given, e.record.id);
+    } catch (err) {
+      if (err instanceof SimulatedCrash) throw err;
+      // stays held
+    }
   }
 }
 

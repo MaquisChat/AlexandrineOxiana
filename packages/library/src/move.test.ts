@@ -39,9 +39,10 @@ import { writeRefmanExport } from "./export/refman-export.js";
 import { OldCopiesUnreadableError, addPendingOldCopy, logsMovedFrom, markPendingComplete } from "./old-copies.js";
 import { reconnect } from "./reconnect.js";
 import { forgetLibrary, listLibraries } from "./registry.js";
-import { attentionSeams, newAttentionId, readOutbox, writeAttention, writeOutbox, type UnrecordedAudit } from "./repo/attention.js";
+import { attentionSeams, newAttentionId, readHeld, readOutbox, writeAttention, writeOutbox, type UnrecordedAudit } from "./repo/attention.js";
 import { unlessAsMoved } from "./repo/audit-store.js";
 import { AUDIT_SEGMENT_SIZE, projectWarnings, writeQueueTurn, type Repo } from "./repo/index.js";
+import { openRepoForMove } from "./repo/repo.js";
 import { SimulatedCrash, openTestRepo, seams } from "./repo/testing.js";
 
 const FAST = 2 ** 10;
@@ -5302,6 +5303,8 @@ describe("FR-1105 (4), FR-1150: after a split, what waits on this computer reach
   const moveIdOf = async (folder: string) => (JSON.parse(await readFile(join(src(), folder, "MOVED.json"), "utf8")) as { moveId: string }).moveId;
   /** The projects (sorted) this computer keeps an entry for under a library's number, each with the entry's id. */
   const kept = async (libraryId: string) => (await readOutbox(config(), libraryId)).map((e) => [e.projectId, e.record.id]).sort();
+  /** FR-1200: the projects (sorted) this computer holds an entry for until a library proves that it has them, each with the number the split gave. */
+  const held = async () => (await readHeld(config())).map((e) => [e.given, e.projectId]).sort();
   const lateOf = async (root: string, folder: string, id: string) => (await auditOf(root, folder)).filter((e) => e.details?.attentionId === id);
   const splitsOf = async (root: string, folder: string) => (await auditOf(root, folder)).filter((e) => e.action === "library.split").map((e) => e.details?.moveId);
   /** What the library's own log at `root` says of projects it does not have. */
@@ -5404,10 +5407,11 @@ describe("FR-1105 (4), FR-1150: after a split, what waits on this computer reach
     const rest = await numberOf(src());
     await rename(src(), at("Away"));
     expect((await finishMoveAt(at("N1"), mkDeps()))?.verified).toBe(true);
-    // The split's own entry waits with it.
-    expect([await kept(f.id1), (await kept(rest)).map(([id]) => id)]).toEqual([[], [f.c.id, f.c.id]]);
+    // The split's own entry waits with it. FR-1200: both are held, under no library's number, until the place answers.
+    expect([await kept(f.id1), await kept(rest), await held()]).toEqual([[], [], [[rest, f.c.id], [rest, f.c.id]]]);
     await rename(at("Away"), src());
     await assertOnce(f);
+    expect(await held()).toEqual([]);
   });
 
   it("an entry of a project that goes, and one of a project in neither library, stay under the library's number: the first is recorded in its project at the new place, the second as missing (green before)", async () => {
@@ -5504,6 +5508,185 @@ describe("FR-1105 (4), FR-1150: after a split, what waits on this computer reach
       expect(own.map((e) => [...(e.details!.projectsRemaining as string[])].sort()), n).toEqual([three]);
     }
     expect([await missingAt(at("N1")), await kept(f.id1)]).toEqual([[], []]);
+  });
+
+  describe("FR-1200: the old place gives no answer while the split is finished", () => {
+    const said = (id: string) =>
+      `The library.split audit event could not be recorded for project ${id} (Not a library (no library.json): ${src()}); it is kept on this computer and recorded when the library is next opened here with write access`;
+    /** Both splits made, the first one finished while the old folder is away. */
+    async function finishedAway() {
+      const f = await firstCut(["C", "D"]);
+      await takeNext("N2", ["C"]);
+      const second = await moveIdOf(f.stay.C!.folder);
+      await rename(src(), at("Away"));
+      const done = await finishMoveAt(at("N1"), mkDeps());
+      expect(done?.verified).toBe(true);
+      // The words are the ones said before entries were held.
+      expect(done!.warnings).toEqual([said(f.stay.C!.id), said(f.stay.D!.id)]);
+      expect([await kept(f.id1), await kept(f.id2)]).toEqual([[], []]);
+      const [c, d] = [f.stay.C!.id, f.stay.D!.id];
+      expect(await held()).toEqual([[f.id2, c], [f.id2, c], [f.id2, d], [f.id2, d]].sort());
+      return { f, second };
+    }
+    /** No opening changes any of these logs any more. */
+    async function settled(f: Cut) {
+      const logs = async () => [await auditOf(src(), f.stay.D!.folder), await auditOf(at("N2"), f.stay.C!.folder), ...(await Promise.all([src(), at("N2"), at("N1")].map((root) => auditOf(root, ".").catch(() => []))))];
+      const before = await logs();
+      for (const root of [at("N1"), at("N2"), src()]) expect(saidLate(await visit(root)), root).toEqual([]);
+      expect(await logs()).toEqual(before);
+      expect([await held(), await missingAt(at("N1")), await missingAt(at("N2")), await missingAt(src())]).toEqual([[], [], [], []]);
+    }
+
+    it("split twice, the first split finished last: the entries of the project that stayed through both are not written off by the second split's library, and reach the project once the old place is back, once", async () => {
+      const { f, second } = await finishedAway();
+      const d = f.stay.D!.id;
+      for (let i = 0; i < 2; i++) {
+        await visit(at("N1"));
+        await assertReached(f, at("N2"), "C", [f.first]);
+        expect(await missingAt(at("N2"))).toEqual([]);
+        expect(await held()).toEqual([[f.id2, d], [f.id2, d]]);
+      }
+      await rename(at("Away"), src());
+      const old = await opened(src());
+      expect(saidLate(old.repo)).toEqual([d]);
+      await old.lib.close();
+      await assertReached(f, src(), "D", [f.first, second]);
+      await settled(f);
+    });
+
+    it("the same, the old place opened before the second split's library: it takes what is its own and leaves the folder that split left behind as it is", async () => {
+      const { f, second } = await finishedAway();
+      const c = f.stay.C!.id;
+      await rename(at("Away"), src());
+      const left = await hashes(join(src(), f.stay.C!.folder));
+      const old = await opened(src());
+      expect(saidLate(old.repo)).toEqual([f.stay.D!.id]);
+      await old.lib.close();
+      await assertReached(f, src(), "D", [f.first, second]);
+      expect(await held()).toEqual([[f.id2, c], [f.id2, c]]);
+      expect(await hashes(join(src(), f.stay.C!.folder))).toEqual(left);
+      const n2 = await opened(at("N2"));
+      expect(saidLate(n2.repo)).toEqual([c]);
+      await n2.lib.close();
+      await assertReached(f, at("N2"), "C", [f.first]);
+      await settled(f);
+    });
+
+    /** One split, cut before its entries, the old folder away. */
+    async function oneCutAway(cut: "close-source" | "audit-split" = "close-source") {
+      const f = await withEntry();
+      moveSeams.crashAfter = cut;
+      await expect(take(f, "N1", ["A", "B"])).rejects.toBeInstanceOf(SimulatedMoveCrash);
+      await f.lib.close();
+      const rest = await numberOf(src());
+      await rename(src(), at("Away"));
+      return { f, rest };
+    }
+
+    it("stopped between holding the entry and taking it from the old number: in both, and after the finish and the place's return it is recorded once", async () => {
+      const { f, rest } = await oneCutAway();
+      attentionSeams.crashAt = "outbox-moved";
+      await expect(finishMoveAt(at("N1"), mkDeps())).rejects.toBeInstanceOf(SimulatedCrash);
+      expect(await kept(f.id1)).toEqual([[f.c.id, f.rec.id]]);
+      expect((await readHeld(config())).map((e) => e.record.id)).toContain(f.rec.id);
+      expect((await finishMoveAt(at("N1"), mkDeps()))?.verified).toBe(true);
+      expect([await kept(f.id1), await kept(rest), await held()]).toEqual([[], [], [[rest, f.c.id], [rest, f.c.id]]]);
+      await rename(at("Away"), src());
+      await assertOnce(f);
+      expect(await held()).toEqual([]);
+    });
+
+    it("the opening stopped between taking a held entry and removing it from the holding place: in both, and the next opening records it once", async () => {
+      const { f, rest } = await oneCutAway();
+      expect((await finishMoveAt(at("N1"), mkDeps()))?.verified).toBe(true);
+      await rename(at("Away"), src());
+      attentionSeams.crashAt = "outbox-moved";
+      const lib = await openLibrary(src(), mkDeps());
+      open.push(lib);
+      await expect(openTestRepo(lib, new KeyRing(), { clock: () => now, tz: "UTC", scryptN: FAST })).rejects.toBeInstanceOf(SimulatedCrash);
+      await lib.close();
+      expect([await kept(rest), await held()]).toEqual([[[f.c.id, expect.any(String)]], [[rest, f.c.id], [rest, f.c.id]]]);
+      await assertOnce(f);
+      expect(await held()).toEqual([]);
+    });
+
+    it("the old place back and opened here while another computer has it: the project's entries show as waiting, as they did before entries were held (green before)", async () => {
+      const { f } = await oneCutAway();
+      expect((await finishMoveAt(at("N1"), mkDeps()))?.verified).toBe(true);
+      await rename(at("Away"), src());
+      const other = await openLibrary(src(), { ...mkDeps(), deviceId: "dev-B", hostname: "host-B", pid: 99, appConfigDir: at("configB") });
+      open.push(other);
+      expect(other.mode).toBe("read-write");
+      const here = await openAgain(src());
+      expect(here.lib.mode).toBe("read-only");
+      expect(await projectWarnings(here.repo, f.c.id)).toEqual(["audit-waiting"]);
+      const marks = await here.repo.attentionMarks(f.c.id);
+      expect(marks.map((m) => [m.kind, m.action, m.canSetAside]).sort()).toEqual([["waiting", "library.relink", false], ["waiting", "library.split", false]]);
+      expect(marks.map((m) => m.id)).toContain(f.rec.id);
+      expect(await lateOf(src(), f.c.folder, f.rec.id)).toEqual([]);
+      await here.lib.close();
+      await other.close();
+      await assertOnce(f);
+    });
+
+    it("the entry cannot be held: the move is not finished and the entry stays where it was; with the obstacle gone it is finished, and nothing is recorded twice", async () => {
+      // Cut after the split's own entry was written (the old place still there), as the test of the carried entry above.
+      const { f, rest } = await oneCutAway("audit-split");
+      await mkdir(join(config(), "attention-held"), { recursive: true });
+      const obstacle = join(config(), "attention-held", rest);
+      await writeFile(obstacle, "in the way");
+      await expect(finishMoveAt(at("N1"), mkDeps())).rejects.toMatchObject({ code: expect.stringMatching(/^(EEXIST|ENOTDIR)$/) });
+      expect(await readdir(at("N1"))).toContain(".move-journal.json");
+      expect([await kept(f.id1), await kept(rest)]).toEqual([[[f.c.id, f.rec.id]], []]);
+      await rm(obstacle);
+      expect((await finishMoveAt(at("N1"), mkDeps()))?.verified).toBe(true);
+      expect([await kept(f.id1), await held()]).toEqual([[], [[rest, f.c.id]]]);
+      await rename(at("Away"), src());
+      await assertOnce(f);
+    });
+
+    it("the split's own entry cannot be held: the finish says, in the words it had, that it could not be kept, and goes on (as before, when it could not be kept under a number)", async () => {
+      const { f, rest } = await oneCutAway();
+      // Only the split's own entry meets the obstacle: nothing waits in the outbox.
+      await rm(join(config(), "attention-outbox"), { recursive: true });
+      await mkdir(join(config(), "attention-held"), { recursive: true });
+      await writeFile(join(config(), "attention-held", rest), "in the way");
+      const done = await finishMoveAt(at("N1"), mkDeps());
+      expect(done?.verified).toBe(true);
+      expect(done!.warnings).toHaveLength(1);
+      expect(done!.warnings[0]).toMatch(new RegExp(`^The library\\.split audit event could not be recorded for project ${f.c.id} \\(.*\\); it could not be kept for later either \\(.*\\)$`));
+      expect([await kept(rest), await held()]).toEqual([[], []]);
+    });
+
+    it("the opening a move makes of its own new place takes no held entry; the first ordinary opening does", async () => {
+      const { f, rest } = await oneCutAway();
+      expect((await finishMoveAt(at("N1"), mkDeps()))?.verified).toBe(true);
+      await rename(at("Away"), src());
+      const lib = await openLibrary(src(), mkDeps());
+      open.push(lib);
+      expect(lib.mode).toBe("read-write");
+      const log = await auditOf(src(), f.c.folder);
+      const own = await openRepoForMove(lib, new KeyRing(), { clock: () => now, tz: "UTC" });
+      expect(warningsOf(own)).toEqual([]);
+      await lib.close();
+      expect([await kept(rest), await held(), await auditOf(src(), f.c.folder)]).toEqual([[], [[rest, f.c.id], [rest, f.c.id]], log]);
+      await assertOnce(f);
+      expect(await held()).toEqual([]);
+    });
+
+    it("a library in the old folder that does not come from the split, and the split's own new place, take nothing; the entries stay held and no library writes them off", async () => {
+      const { f, rest } = await oneCutAway();
+      expect((await finishMoveAt(at("N1"), mkDeps()))?.verified).toBe(true);
+      await rename(at("Away"), src());
+      const { splitFrom: _s, movedAway: _m, ...meta } = JSON.parse(await readFile(join(src(), "library.json"), "utf8")) as Record<string, unknown>;
+      const other = newId();
+      await writeFile(join(src(), "library.json"), JSON.stringify({ ...meta, libraryId: other }));
+      for (const root of [src(), at("N1"), src()]) await (await openAgain(root)).lib.close();
+      expect([await held(), await kept(other), await kept(rest), await kept(f.id1)]).toEqual([[[rest, f.c.id], [rest, f.c.id]], [], [], []]);
+      // The project's log has neither the waiting entry nor the split's (what the opening says of the changed number is its own matter).
+      expect((await auditOf(src(), f.c.folder)).filter((e) => e.details?.attentionId !== undefined || e.action === "library.split")).toEqual([]);
+      expect([await missingAt(src()), await missingAt(at("N1"))]).toEqual([[], []]);
+    });
   });
 
   it("the old place open on another computer while the first split is finished: the entries wait under its present number and are recorded at the next opening here, once", async () => {

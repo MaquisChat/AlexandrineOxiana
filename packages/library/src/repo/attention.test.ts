@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { createLibrary, openLibrary, type Library } from "../library.js";
-import { attentionSeams, carryOutbox, newAttentionId, readOutbox, reasonOf, writeAttention, writeOutbox, type UnrecordedAudit } from "./attention.js";
+import { attentionSeams, carryOutbox, holdEntry, holdOutbox, newAttentionId, readHeld, readOutbox, reasonOf, takeHeld, writeAttention, writeOutbox, type HeldFor, type UnrecordedAudit } from "./attention.js";
 import { NotFoundError, PolicyDeniedError } from "./errors.js";
 import { openRepo, projectWarnings, recordOrMark, type Repo } from "./repo.js";
 import { SimulatedCrash, openTestRepo, seams } from "./testing.js";
@@ -429,6 +429,190 @@ describe("FR-1105 (4): entries carried to another library's number", () => {
     await writeFile(join(config(), "attention-outbox", "R"), "in the way");
     await expect(carryOutbox(config(), "L", "R", ["p1"])).rejects.toThrow();
     expect(await kept("L")).toEqual([["p1", rec]]);
+  });
+});
+
+describe("FR-1200: entries held until a library proves that it comes from the split and has the project", () => {
+  const config = () => join(tmp, "config");
+  const proof = (n: number) => String(n).repeat(64);
+  const split: HeldFor = { given: "G", from: "L", proofs: [proof(1), proof(2)] };
+  const kept = async (id: string) => (await readOutbox(config(), id)).map((e) => [e.projectId, e.record]);
+  const held = async () => (await readHeld(config())).map((e) => [e.given, e.projectId, e.record.id]);
+  const heldFiles = (given = "G") => readdir(join(config(), "attention-held", given)).then((n) => n.sort());
+  /** A folder that says it holds the library `libraryId`. */
+  async function place(name: string, meta: Record<string, unknown>): Promise<string> {
+    await mkdir(join(tmp, name), { recursive: true });
+    await writeFile(join(tmp, name, "library.json"), JSON.stringify(meta));
+    return join(tmp, name);
+  }
+
+  it("holds the named projects' entries only, unchanged and owner-only, with digests and no path; a file it cannot read stays in the outbox", async () => {
+    const [one, two, other] = [unrecorded(), unrecorded({ state: "intent" }), unrecorded()];
+    await writeOutbox(config(), "L", "p1", one);
+    await writeOutbox(config(), "L", "p2", two);
+    await writeOutbox(config(), "L", "p3", other);
+    const torn = `${newAttentionId()}.json`;
+    await writeFile(join(config(), "attention-outbox", "L", torn), "{ torn");
+    await holdOutbox(config(), split, ["p1", "p2"]);
+    expect(await kept("L")).toEqual([["p3", other]]);
+    expect(await readdir(join(config(), "attention-outbox", "L"))).toContain(torn);
+    const all = await readHeld(config());
+    expect(all.map((e) => [e.projectId, e.record]).sort()).toEqual([["p1", one], ["p2", two]].sort());
+    for (const e of all) expect([e.given, e.from, e.proofs]).toEqual(["G", "L", split.proofs]);
+    for (const n of await heldFiles()) {
+      const file = join(config(), "attention-held", "G", n);
+      if (process.platform !== "win32") expect((await stat(file)).mode & 0o777).toBe(0o600);
+      expect(Object.keys(JSON.parse(await readFile(file, "utf8")) as object).sort()).toEqual(["from", "given", "projectId", "proofs", "record"]);
+      expect(await readFile(file, "utf8")).not.toContain(tmp);
+    }
+    if (process.platform !== "win32") expect((await stat(join(config(), "attention-held", "G"))).mode & 0o777).toBe(0o700);
+    // Again: nothing more to do.
+    await holdOutbox(config(), split, ["p1", "p2"]);
+    expect(await held()).toHaveLength(2);
+    await holdOutbox(config(), split, []);
+    expect(await kept("L")).toEqual([["p3", other]]);
+  });
+
+  it("an entry that cannot be held stays in the outbox, and the failure is told; a number that is none is refused", async () => {
+    const rec = unrecorded();
+    await writeOutbox(config(), "L", "p1", rec);
+    await mkdir(join(config(), "attention-held"), { recursive: true });
+    await writeFile(join(config(), "attention-held", "G"), "in the way");
+    await expect(holdOutbox(config(), split, ["p1"])).rejects.toThrow();
+    expect(await kept("L")).toEqual([["p1", rec]]);
+    await expect(holdEntry(config(), { ...split, given: "../x" }, "p1", rec)).rejects.toThrow("not a library id");
+    await expect(holdEntry(config(), { ...split, from: "a b" }, "p1", rec)).rejects.toThrow("not a library id");
+    expect(await readdir(join(config(), "attention-held"))).toEqual(["G"]);
+  });
+
+  it("stopped between holding and taking from the outbox: the entry is in both, and the next run leaves it held once", async () => {
+    const rec = unrecorded();
+    await writeOutbox(config(), "L", "p1", rec);
+    attentionSeams.crashAt = "outbox-moved";
+    await expect(holdOutbox(config(), split, ["p1"])).rejects.toBeInstanceOf(SimulatedCrash);
+    expect([await kept("L"), await held()]).toEqual([[["p1", rec]], [["G", "p1", rec.id]]]);
+    await holdOutbox(config(), split, ["p1"]);
+    expect([await kept("L"), await held()]).toEqual([[], [["G", "p1", rec.id]]]);
+  });
+
+  const takers: Array<{ what: string; meta: Record<string, unknown>; takes: boolean }> = [
+    { what: "the library with the number the split gave", meta: { libraryId: "G" }, takes: true },
+    { what: "a library split from that number", meta: { libraryId: "X", splitFrom: "G" }, takes: true },
+    { what: "a library whose list of what went away has one of the proofs", meta: { libraryId: "X", splitFrom: "Y", movedAway: [proof(7), proof(2)] }, takes: true },
+    { what: "a library without proof", meta: { libraryId: "X", splitFrom: "Y", movedAway: [proof(7)] }, takes: false },
+    { what: "the library that was split (it has the split's number, not the one given)", meta: { libraryId: "L" }, takes: false },
+    { what: "a library whose list is no list", meta: { libraryId: "X", movedAway: proof(2) }, takes: false },
+  ];
+  for (const { what, meta, takes } of takers) {
+    it(`${what} ${takes ? "takes the entry of a project it has, unchanged, under its own number, once" : "takes nothing"}`, async () => {
+      const rec = unrecorded();
+      await holdEntry(config(), split, "p1", rec);
+      const root = await place("Place", meta);
+      const id = meta.libraryId as string;
+      await takeHeld(config(), root, id, ["p0", "p1"]);
+      expect([await kept(id), await held()]).toEqual(takes ? [[["p1", rec]], []] : [[], [["G", "p1", rec.id]]]);
+      await takeHeld(config(), root, id, ["p0", "p1"]);
+      expect(await kept(id)).toHaveLength(takes ? 1 : 0);
+    });
+  }
+
+  it("a library with proof but without the project takes nothing; neither does one whose folder says another number than it was opened with, or no folder at all", async () => {
+    const rec = unrecorded();
+    await holdEntry(config(), split, "p1", rec);
+    const root = await place("Place", { libraryId: "X", splitFrom: "G", movedAway: split.proofs });
+    await takeHeld(config(), root, "X", ["p2"]);
+    await takeHeld(config(), root, "X", []);
+    await takeHeld(config(), await place("G", { libraryId: "G" }), "G", ["p2"]);
+    await takeHeld(config(), root, "Z", ["p1"]);
+    await takeHeld(config(), join(tmp, "nowhere"), "X", ["p1"]);
+    await takeHeld(config(), root, "no number", ["p1"]);
+    expect([await kept("X"), await kept("G"), await kept("Z"), await held()]).toEqual([[], [], [], [["G", "p1", rec.id]]]);
+  });
+
+  it("a held file with another number in it than its folder's, a bad name, a link, a folder, an oversized or unparsable body, or a record that is not valid stays where it is and steers nothing", async () => {
+    const good = unrecorded();
+    await holdEntry(config(), split, "p1", good);
+    const dir = join(config(), "attention-held", "G");
+    const body = (rec: UnrecordedAudit, over: Record<string, unknown> = {}) => JSON.stringify({ ...split, projectId: "p1", record: rec, ...over });
+    const name = () => `${newAttentionId()}.json`;
+    const foreign = unrecorded();
+    await writeFile(join(dir, `${foreign.id}.json`), body(foreign, { given: "H" }));
+    const badName = unrecorded();
+    await writeFile(join(dir, `entry-${badName.id}.json`), body(badName));
+    const otherId = unrecorded();
+    await writeFile(join(dir, name()), body(otherId));
+    const forged = unrecorded({ action: "key.unlock" });
+    await writeFile(join(dir, `${forged.id}.json`), body(forged));
+    const noFrom = unrecorded();
+    await writeFile(join(dir, `${noFrom.id}.json`), body(noFrom, { from: "../L" }));
+    const noProofs = unrecorded();
+    await writeFile(join(dir, `${noProofs.id}.json`), body(noProofs, { proofs: "all" }));
+    await writeFile(join(dir, name()), "{ torn");
+    await writeFile(join(dir, name()), "null");
+    const big = unrecorded();
+    await writeFile(join(dir, `${big.id}.json`), body(big, { padding: "x".repeat(1024 * 1024) }));
+    await mkdir(join(dir, name()));
+    const target = join(tmp, "elsewhere.json");
+    const linked = unrecorded();
+    await writeFile(target, body(linked));
+    await symlink(target, join(dir, `${linked.id}.json`));
+    // A folder of held entries that is a link, and one whose name is no number.
+    const elsewhere = join(tmp, "elsewhere");
+    await mkdir(elsewhere);
+    const viaLink = unrecorded();
+    await writeFile(join(elsewhere, `${viaLink.id}.json`), JSON.stringify({ ...split, given: "K", projectId: "p1", record: viaLink }));
+    await symlink(elsewhere, join(config(), "attention-held", "K"));
+    await mkdir(join(config(), "attention-held", "no number"));
+    const before = await heldFiles();
+    expect(await held()).toEqual([["G", "p1", good.id]]);
+    const root = await place("G", { libraryId: "G" });
+    await takeHeld(config(), root, "G", ["p1"]);
+    await takeHeld(config(), await place("K", { libraryId: "K" }), "K", ["p1"]);
+    await takeHeld(config(), await place("H", { libraryId: "H" }), "H", ["p1"]);
+    expect([await kept("G"), await kept("K"), await kept("H")]).toEqual([[["p1", good]], [], []]);
+    expect(await heldFiles()).toEqual(before.filter((n) => n !== `${good.id}.json`));
+    expect(await readdir(elsewhere)).toEqual([`${viaLink.id}.json`]);
+  });
+
+  it("proofs that are no digests are not kept, and one true proof among them is enough", async () => {
+    const rec = unrecorded();
+    await holdEntry(config(), { ...split, proofs: ["Projects/A", "", proof(3)] }, "p1", rec);
+    expect((await readHeld(config()))[0]!.proofs).toEqual([proof(3)]);
+    await takeHeld(config(), await place("A", { libraryId: "X", movedAway: ["Projects/A", ""] }), "X", ["p1"]);
+    expect(await held()).toHaveLength(1);
+    await takeHeld(config(), await place("B", { libraryId: "X", movedAway: [proof(3)] }), "X", ["p1"]);
+    expect([await kept("X"), await held()]).toEqual([[["p1", rec]], []]);
+  });
+
+  it("the outbox cannot be written: the entry stays held and the taking does not fail; stopped between writing and removing: in both, then once", async () => {
+    const rec = unrecorded();
+    await holdEntry(config(), split, "p1", rec);
+    const root = await place("G", { libraryId: "G" });
+    await mkdir(join(config(), "attention-outbox"), { recursive: true });
+    await writeFile(join(config(), "attention-outbox", "G"), "in the way");
+    await takeHeld(config(), root, "G", ["p1"]);
+    expect(await held()).toEqual([["G", "p1", rec.id]]);
+    await rm(join(config(), "attention-outbox", "G"));
+    attentionSeams.crashAt = "outbox-moved";
+    await expect(takeHeld(config(), root, "G", ["p1"])).rejects.toBeInstanceOf(SimulatedCrash);
+    expect([await kept("G"), await held()]).toEqual([[["p1", rec]], [["G", "p1", rec.id]]]);
+    await takeHeld(config(), root, "G", ["p1"]);
+    expect([await kept("G"), await held()]).toEqual([[["p1", rec]], []]);
+  });
+
+  it("at an opening: the library that has the project takes its held entry and records it, once, and says so; without the project it stays held", async () => {
+    const [mine, other] = [unrecorded(), unrecorded()];
+    await holdEntry(config(), { ...split, given: lib.id }, pid, mine);
+    await holdEntry(config(), { ...split, given: lib.id }, "p-elsewhere", other);
+    const r = await reopen();
+    expect(r.integrityWarnings.map((w) => [w.projectId, w.kind])).toEqual([[pid, "audit-recorded-late"]]);
+    expect((await events()).filter((e) => e.details?.attentionId === mine.id)).toHaveLength(1);
+    expect(await held()).toEqual([[lib.id, "p-elsewhere", other.id]]);
+    expect(await readOutbox(config(), lib.id)).toEqual([]);
+    const again = await reopen();
+    expect(again.integrityWarnings).toEqual([]);
+    expect((await events()).filter((e) => e.details?.attentionId === mine.id)).toHaveLength(1);
+    expect(await held()).toHaveLength(1);
   });
 });
 
