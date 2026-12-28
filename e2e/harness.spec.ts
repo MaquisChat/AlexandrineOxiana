@@ -97,6 +97,26 @@ test.describe("the environment every service starts with", () => {
   });
 });
 
+// FR-523: the test above starts a stand-in, so it cannot tell whether the real service is given the switch too. This one
+// asks the real service, in a way that does not depend on the machine: only the store in memory forgets a key on a restart.
+test("the real service keeps a key in memory only: a restart forgets it (FR-523)", async ({ app }) => {
+  const path = "/secrets/openalex-api-key";
+  // A service that has just started with the store in memory holds no key. Anything else (a key of this machine's own
+  // store, or no store at all) ends the test here, before anything is written.
+  expect(await app.api("GET", path)).toEqual({ status: 200, body: { stored: false } });
+  let forgotten = false;
+  try {
+    expect(await app.api("PUT", path, { apiKey: "synthetic-key-0000000000000000" })).toEqual({ status: 200, body: { stored: true } });
+    expect(await app.api("GET", path)).toEqual({ status: 200, body: { stored: true } });
+    await app.restart();
+    expect(await app.api("GET", path)).toEqual({ status: 200, body: { stored: false } });
+    forgotten = true;
+  } finally {
+    // Only when the switch did not reach the service: the synthetic key written above is taken out again.
+    if (!forgotten) await app.api("DELETE", path).catch(() => undefined);
+  }
+});
+
 test("app paths load the app; a missing asset or a path outside the build is not found", async ({ page }) => {
   await page.goto(`${APP_ORIGIN}/library`);
   await expect(page.getByRole("heading", { level: 1, name: "Choose a library" })).toBeVisible();
