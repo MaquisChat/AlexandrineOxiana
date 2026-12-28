@@ -426,15 +426,20 @@ export async function writeSourceFile(core: RepoCore, tx: Tx, sf: SourceFile): P
   let annotations = full.annotations;
   let join = anew && disk.status === "ok";
   let begins = false;
+  // FR-1180: a stored version in whose place the join puts another gets its lines in the change log, under the id that stays.
+  const replaced = (went: Annotation, stands: Annotation): void => tx.record("annotation", stands.id, went, stands);
   if (!read && (annotations.length || inside.length || join)) {
     if (disk.status === "ok") {
       const held = disk.held;
       // Counted, but not seen by the caller: a new one under a key the file holds was made in ignorance of it.
       if (counted && !anew && annotations.some((a) => a.externalKey !== undefined && held.some((h) => h.externalKey === a.externalKey && h.id !== a.id))) throw new AnnotationsUnreadableError();
-      annotations = joinAnnotations(held, annotations, inside, counted && !anew ? [] : (full.deletedAnnotationKeys ?? []), anew);
+      annotations = joinAnnotations(held, annotations, inside, counted && !anew ? [] : (full.deletedAnnotationKeys ?? []), anew, replaced);
       join = true;
     } else if (anew || disk.status === "unreadable" || aside.length) begins = true;
     else if (counted) throw new AnnotationsUnreadableError();
+  } else if (read && join && disk.status === "ok") {
+    // The caller's read made the join (readSourceFile) and this write stores it: the same join again, only for its lines.
+    joinAnnotations(disk.held, inside, inside, stored?.deletedAnnotationKeys ?? [], true, replaced);
   }
   if (disk.status === "ok") await noteEarlier(core, tx, folder, aside);
   if (disk.status === "unreadable") {
