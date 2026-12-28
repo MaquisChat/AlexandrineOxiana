@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { createLibrary, openLibrary, type Library } from "../library.js";
-import { attentionSeams, carryOutbox, holdEntry, holdOutbox, newAttentionId, readHeld, readOutbox, reasonOf, takeHeld, writeAttention, writeOutbox, type HeldFor, type UnrecordedAudit } from "./attention.js";
+import { attentionSeams, carryOutbox, holdEntry, holdOutbox, newAttentionId, readHeld, readOutbox, reasonOf, takeHeld, waitingFor, writeAttention, writeOutbox, type HeldFor, type UnrecordedAudit } from "./attention.js";
 import { NotFoundError, PolicyDeniedError } from "./errors.js";
 import { openRepo, projectWarnings, recordOrMark, type Repo } from "./repo.js";
 import { SimulatedCrash, openTestRepo, seams } from "./testing.js";
@@ -432,20 +432,13 @@ describe("FR-1105 (4): entries carried to another library's number", () => {
   });
 });
 
-describe("FR-1200: entries held until a library proves that it comes from the split and has the project", () => {
+describe("FR-1200: entries held for the library that has the number the split gave and has the project", () => {
   const config = () => join(tmp, "config");
   const proof = (n: number) => String(n).repeat(64);
   const split: HeldFor = { given: "G", from: "L", proofs: [proof(1), proof(2)] };
   const kept = async (id: string) => (await readOutbox(config(), id)).map((e) => [e.projectId, e.record]);
   const held = async () => (await readHeld(config())).map((e) => [e.given, e.projectId, e.record.id]);
   const heldFiles = (given = "G") => readdir(join(config(), "attention-held", given)).then((n) => n.sort());
-  /** A folder that says it holds the library `libraryId`. */
-  async function place(name: string, meta: Record<string, unknown>): Promise<string> {
-    await mkdir(join(tmp, name), { recursive: true });
-    await writeFile(join(tmp, name, "library.json"), JSON.stringify(meta));
-    return join(tmp, name);
-  }
-
   it("holds the named projects' entries only, unchanged and owner-only, with digests and no path; a file it cannot read stays in the outbox", async () => {
     const [one, two, other] = [unrecorded(), unrecorded({ state: "intent" }), unrecorded()];
     await writeOutbox(config(), "L", "p1", one);
@@ -495,38 +488,41 @@ describe("FR-1200: entries held until a library proves that it comes from the sp
     expect([await kept("L"), await held()]).toEqual([[], [["G", "p1", rec.id]]]);
   });
 
-  const takers: Array<{ what: string; meta: Record<string, unknown>; takes: boolean }> = [
-    { what: "the library with the number the split gave", meta: { libraryId: "G" }, takes: true },
-    { what: "a library split from that number", meta: { libraryId: "X", splitFrom: "G" }, takes: true },
-    { what: "a library whose list of what went away has one of the proofs", meta: { libraryId: "X", splitFrom: "Y", movedAway: [proof(7), proof(2)] }, takes: true },
-    { what: "a library without proof", meta: { libraryId: "X", splitFrom: "Y", movedAway: [proof(7)] }, takes: false },
-    { what: "the library that was split (it has the split's number, not the one given)", meta: { libraryId: "L" }, takes: false },
-    { what: "a library whose list is no list", meta: { libraryId: "X", movedAway: proof(2) }, takes: false },
-  ];
-  for (const { what, meta, takes } of takers) {
-    it(`${what} ${takes ? "takes the entry of a project it has, unchanged, under its own number, once" : "takes nothing"}`, async () => {
-      const rec = unrecorded();
-      await holdEntry(config(), split, "p1", rec);
-      const root = await place("Place", meta);
-      const id = meta.libraryId as string;
-      await takeHeld(config(), root, id, ["p0", "p1"]);
-      expect([await kept(id), await held()]).toEqual(takes ? [[["p1", rec]], []] : [[], [["G", "p1", rec.id]]]);
-      await takeHeld(config(), root, id, ["p0", "p1"]);
-      expect(await kept(id)).toHaveLength(takes ? 1 : 0);
-    });
-  }
-
-  it("a library with proof but without the project takes nothing; neither does one whose folder says another number than it was opened with, or no folder at all", async () => {
+  it("the library with the number the split gave takes the entry of a project it has, unchanged, under its own number, once; without the project, or with no number, nothing", async () => {
     const rec = unrecorded();
     await holdEntry(config(), split, "p1", rec);
-    const root = await place("Place", { libraryId: "X", splitFrom: "G", movedAway: split.proofs });
-    await takeHeld(config(), root, "X", ["p2"]);
-    await takeHeld(config(), root, "X", []);
-    await takeHeld(config(), await place("G", { libraryId: "G" }), "G", ["p2"]);
-    await takeHeld(config(), root, "Z", ["p1"]);
-    await takeHeld(config(), join(tmp, "nowhere"), "X", ["p1"]);
-    await takeHeld(config(), root, "no number", ["p1"]);
-    expect([await kept("X"), await kept("G"), await kept("Z"), await held()]).toEqual([[], [], [], [["G", "p1", rec.id]]]);
+    await takeHeld(config(), "G", ["p2"]);
+    await takeHeld(config(), "G", []);
+    await takeHeld(config(), "no number", ["p1"]);
+    expect([await kept("G"), await held()]).toEqual([[], [["G", "p1", rec.id]]]);
+    await takeHeld(config(), "G", ["p0", "p1"]);
+    expect([await kept("G"), await held()]).toEqual([[["p1", rec]], []]);
+    await takeHeld(config(), "G", ["p0", "p1"]);
+    expect(await kept("G")).toHaveLength(1);
+  });
+
+  it("a library with another number takes nothing: not the one that was split, and not one that has the project and comes from the split (that would be a notice in a new place)", async () => {
+    const rec = unrecorded();
+    await holdEntry(config(), split, "p1", rec);
+    for (const id of ["L", "X"]) await takeHeld(config(), id, ["p1"]);
+    expect([await kept("L"), await kept("X"), await held()]).toEqual([[], [], [["G", "p1", rec.id]]]);
+    expect([await waitingFor(config(), "L"), await waitingFor(config(), "X")]).toEqual([[], []]);
+  });
+
+  it("what waits for a library is its outbox and what is held under its number, each entry once", async () => {
+    const [inBox, both, heldOnly, elsewhere] = [unrecorded(), unrecorded(), unrecorded(), unrecorded()];
+    await writeOutbox(config(), "G", "p1", inBox);
+    await writeOutbox(config(), "G", "p1", both);
+    await holdEntry(config(), split, "p1", both);
+    await holdEntry(config(), split, "p2", heldOnly);
+    await holdEntry(config(), { ...split, given: "H" }, "p1", elsewhere);
+    const all = await waitingFor(config(), "G");
+    const byId = (rows: Array<[string, string, UnrecordedAudit]>) => rows.sort((a, b) => a[2].id.localeCompare(b[2].id));
+    expect(byId(all.map((e) => [e.libraryId, e.projectId, e.record as UnrecordedAudit]))).toEqual(byId([["G", "p1", inBox], ["G", "p1", both], ["G", "p2", heldOnly]]));
+    expect(await waitingFor(config(), "../G")).toEqual([]);
+    // Only that number's folder is read.
+    expect((await readHeld(config(), "H")).map((e) => e.record.id)).toEqual([elsewhere.id]);
+    expect(await readHeld(config(), "no number")).toEqual([]);
   });
 
   it("a held file with another number in it than its folder's, a bad name, a link, a folder, an oversized or unparsable body, or a record that is not valid stays where it is and steers nothing", async () => {
@@ -565,38 +561,31 @@ describe("FR-1200: entries held until a library proves that it comes from the sp
     await mkdir(join(config(), "attention-held", "no number"));
     const before = await heldFiles();
     expect(await held()).toEqual([["G", "p1", good.id]]);
-    const root = await place("G", { libraryId: "G" });
-    await takeHeld(config(), root, "G", ["p1"]);
-    await takeHeld(config(), await place("K", { libraryId: "K" }), "K", ["p1"]);
-    await takeHeld(config(), await place("H", { libraryId: "H" }), "H", ["p1"]);
+    for (const id of ["G", "K", "H"]) await takeHeld(config(), id, ["p1"]);
+    expect((await waitingFor(config(), "K")).length + (await waitingFor(config(), "H")).length).toBe(0);
     expect([await kept("G"), await kept("K"), await kept("H")]).toEqual([[["p1", good]], [], []]);
     expect(await heldFiles()).toEqual(before.filter((n) => n !== `${good.id}.json`));
     expect(await readdir(elsewhere)).toEqual([`${viaLink.id}.json`]);
   });
 
-  it("proofs that are no digests are not kept, and one true proof among them is enough", async () => {
+  it("proofs that are no digests are not kept", async () => {
     const rec = unrecorded();
     await holdEntry(config(), { ...split, proofs: ["Projects/A", "", proof(3)] }, "p1", rec);
     expect((await readHeld(config()))[0]!.proofs).toEqual([proof(3)]);
-    await takeHeld(config(), await place("A", { libraryId: "X", movedAway: ["Projects/A", ""] }), "X", ["p1"]);
-    expect(await held()).toHaveLength(1);
-    await takeHeld(config(), await place("B", { libraryId: "X", movedAway: [proof(3)] }), "X", ["p1"]);
-    expect([await kept("X"), await held()]).toEqual([[["p1", rec]], []]);
   });
 
   it("the outbox cannot be written: the entry stays held and the taking does not fail; stopped between writing and removing: in both, then once", async () => {
     const rec = unrecorded();
     await holdEntry(config(), split, "p1", rec);
-    const root = await place("G", { libraryId: "G" });
     await mkdir(join(config(), "attention-outbox"), { recursive: true });
     await writeFile(join(config(), "attention-outbox", "G"), "in the way");
-    await takeHeld(config(), root, "G", ["p1"]);
+    await takeHeld(config(), "G", ["p1"]);
     expect(await held()).toEqual([["G", "p1", rec.id]]);
     await rm(join(config(), "attention-outbox", "G"));
     attentionSeams.crashAt = "outbox-moved";
-    await expect(takeHeld(config(), root, "G", ["p1"])).rejects.toBeInstanceOf(SimulatedCrash);
+    await expect(takeHeld(config(), "G", ["p1"])).rejects.toBeInstanceOf(SimulatedCrash);
     expect([await kept("G"), await held()]).toEqual([[["p1", rec]], [["G", "p1", rec.id]]]);
-    await takeHeld(config(), root, "G", ["p1"]);
+    await takeHeld(config(), "G", ["p1"]);
     expect([await kept("G"), await held()]).toEqual([[["p1", rec]], []]);
   });
 

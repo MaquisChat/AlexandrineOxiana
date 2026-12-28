@@ -1802,7 +1802,8 @@ async function runSwitch(dest: string, j: Journal, rec: PendingOldCopy, deps: De
   // runs again whenever the switch does, and finds nothing more to do.
   // FR-1200: the old place's library.json could not be read, so the number it has now is not known (it may have been split
   // again, and the number this split gave gone on with the projects that split took). The entries are then held on this
-  // computer, where no opening writes them off, for the library that proves it comes from this split and has the project.
+  // computer, where no opening writes them off. The library with the number this split gave takes those of the projects
+  // it has; one with another number takes none (see takeHeld), and the digests kept with each entry are for the day it may.
   if (heldFor) await holdOutbox(deps.appConfigDir, heldFor, sw.excludedProjectIds);
   else for (const at of stayed) await carryOutbox(deps.appConfigDir, j.libraryId, at.libraryId, at.projectIds);
   // FR-1134: this computer's watched folders and their choices are kept by the library's number too: those of the projects

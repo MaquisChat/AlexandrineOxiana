@@ -139,12 +139,12 @@ import {
   markForSetAside,
   moveOutboxIntoProject,
   newAttentionId,
-  readOutbox,
   reasonOf,
   removeAttention,
   settleAttention,
   settleOrphanOutbox,
   takeHeld,
+  waitingFor,
   writeAttention,
   writeOutbox,
   type AttentionMark,
@@ -894,11 +894,11 @@ async function openInto(core: RepoCore, opts: RepoOptions & InternalOptions & Mo
   // Every log is read as if its cut-off line were not there (AuditStore.read); nothing is cut before all projects are read.
   const loaded = await loadProjects(core);
   for (const { events } of loaded) noteDevices(core, events);
-  // FR-1200: what this computer holds for a split whose old place gave no answer goes into the outbox of the library
-  // that comes from that split and has the project (these ones: no folder a split left behind, none left out). Before the
-  // loop that delivers the outbox; also read-only (nothing is written into the library, and the project then shows what
-  // waits for it); never in a move's opening of its own new place (FR-977). It fails no opening.
-  if (!opts.leaveAsCopied) await takeHeld(library.appConfigDir, core.root, library.id, loaded.map(({ st }) => st.project.id));
+  // FR-1200: what this computer holds under this library's number, for a split finished while this folder gave no
+  // answer, goes into its outbox for the projects it has (these ones: no folder a split left behind, none left out).
+  // Before the loop that delivers the outbox; also read-only (nothing is written into the library); never in a move's
+  // opening of its own new place (FR-977). It fails no opening.
+  if (!opts.leaveAsCopied) await takeHeld(library.appConfigDir, library.id, loaded.map(({ st }) => st.project.id));
 
   for (const { st, events, verify } of loaded) {
     core.projects.set(st.project.id, st);
@@ -1636,7 +1636,7 @@ export async function projectWarnings(repo: Repo, projectId: string): Promise<st
   // Actions not undone whose audit event, or permissions, could not be written (Task 50).
   out.push(...(await attentionWarnings(core.root, st.rel, st.recoveryPending === true || st.auditUnverified === true)));
   // Marks waiting on this device for this library's lock (R154 e).
-  if ((await readOutbox(core.library.appConfigDir, core.library.id)).some((e) => e.projectId === projectId)) out.push(AUDIT_WAITING_WARNING);
+  if ((await waitingFor(core.library.appConfigDir, core.library.id)).some((e) => e.projectId === projectId)) out.push(AUDIT_WAITING_WARNING);
   try {
     const raw = await readMaybe(join(core.root, "Backups", "backups-state.json"));
     const m = raw ? (JSON.parse(raw.toString("utf8")) as { failures?: Record<string, unknown>; pending?: Record<string, unknown>; undestroyed?: Record<string, unknown> }) : undefined;

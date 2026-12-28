@@ -39,10 +39,12 @@
  *
  * Held entries (FR-1200): a split finished while its old folder gives no answer cannot know that number (the folder
  * may have been split again since). The entries of the projects that stayed, and the split's own, then wait in
- * `<appConfigDir>/attention-held/<the number the split gave>/<id>.json` (`holdOutbox`, `holdEntry`), each with
- * digests that prove a library's descent from that split. No opening writes a held entry off. The opening (also a
- * read-only one, never a move's own) of a library that proves the descent and has the project puts the entry into the
- * outbox under its own number (`takeHeld`); from there it is an ordinary outbox entry.
+ * `<appConfigDir>/attention-held/<the number the split gave>/<id>.json` (`holdOutbox`, `holdEntry`). No opening writes
+ * a held entry off. The library that has the number the split gave counts them as waiting like its outbox
+ * (`waitingFor`), and its opening (also a read-only one, never a move's own) puts those of the projects it has into
+ * its outbox (`takeHeld`); from there they are ordinary outbox entries. An entry whose project is in a library with
+ * another number (the old folder was split again) stays held: each is kept with digests by which a library can prove
+ * that it comes from that split, for a build that may let such a library take it. This one does not.
  */
 import { createHash, randomBytes } from "node:crypto";
 import * as fsp from "node:fs/promises";
@@ -50,7 +52,7 @@ import { dirname, join } from "node:path";
 import type { AuditEvent } from "@ao/core";
 import { beforePlace, writeFileAtomic } from "../fs/atomic.js";
 import { absPath, assertContained, makeInside, readMaybe } from "./io.js";
-import { isClosed, projectMovedAway, type Library, type LibraryJson } from "../library.js";
+import { isClosed, projectMovedAway, type Library } from "../library.js";
 import { readLock } from "../lock.js";
 import { appendLibraryAudit, readLibraryAudit } from "./library-audit.js";
 import { SimulatedCrash } from "./seams.js";
@@ -363,7 +365,7 @@ export interface HeldEntry extends HeldFor {
 
 const heldDir = (appConfigDir: string, given: string) => join(appConfigDir, HELD, given);
 
-/** Package-internal: keeps one mark on this device for whichever library proves that it holds the project (`takeHeld`). */
+/** Package-internal: keeps one mark on this device, under no library's outbox, for the split `split` (see `takeHeld`). */
 export async function holdEntry(appConfigDir: string, split: HeldFor, projectId: string, record: AttentionRecord): Promise<void> {
   if (!ID.test(split.given) || !ID.test(split.from)) throw new Error("not a library id");
   const dir = heldDir(appConfigDir, split.given);
@@ -373,13 +375,16 @@ export async function holdEntry(appConfigDir: string, split: HeldFor, projectId:
   await writeFileAtomic(join(dir, `${record.id}.json`), JSON.stringify(body, null, 2), { mode: MODE });
 }
 
-/** This device's held marks, of every split (unreadable entries are kept and skipped; nothing here is followed if it is a link). */
-export async function readHeld(appConfigDir: string): Promise<HeldEntry[]> {
+/**
+ * This device's held marks: of every split, or of the split that gave the number `only` (unreadable entries are kept
+ * and skipped; nothing here is followed if it is a link).
+ */
+export async function readHeld(appConfigDir: string, only?: string): Promise<HeldEntry[]> {
   const out: HeldEntry[] = [];
   let givens: string[];
   try {
     if (!(await fsp.lstat(join(appConfigDir, HELD))).isDirectory()) return out;
-    givens = await fsp.readdir(join(appConfigDir, HELD));
+    givens = only === undefined ? await fsp.readdir(join(appConfigDir, HELD)) : [only];
   } catch {
     return out;
   }
@@ -435,36 +440,20 @@ export async function holdOutbox(appConfigDir: string, split: HeldFor, projectId
 }
 
 /**
- * At an opening of the library `libraryId` in the folder `root` (FR-1200): each held mark of a project among
- * `projectIds` (the projects this opening loaded: no folder a split left behind, none left out) goes into the outbox
- * under this library's number when the library comes from the mark's split: it has the number that split gave, or its
- * library.json names that number as `splitFrom`, or lists one of the proofs in `movedAway`. A library that proves the
- * descent without having the project takes nothing (a later split of the new place can list the same keys). Written
- * to the outbox before it goes from the holding place. Nothing is written into the library. A failure leaves the mark
- * held and is not told: the next opening tries again.
+ * At an opening of the library `libraryId` (FR-1200): each mark held under that number (the number its split gave)
+ * for a project among `projectIds` (the projects this opening loaded: no folder a split left behind, none left out)
+ * goes into the outbox under that number. Written to the outbox before it goes from the holding place. Nothing is
+ * written into the library. A failure leaves the mark held and is not told: the next opening tries again.
+ *
+ * Only by the number. A library with another number that comes from the split (the old folder split again) takes
+ * nothing, though the proofs kept with each mark could show its descent: its opening would then say of a late
+ * recording, or of a waiting mark, where it said nothing before, and no such notice is to show in a new place
+ * unasked. Those marks stay held.
  */
-export async function takeHeld(appConfigDir: string, root: string, libraryId: string, projectIds: string[]): Promise<void> {
-  if (!ID.test(libraryId)) return;
-  const entries = (await readHeld(appConfigDir)).filter((e) => projectIds.includes(e.projectId));
-  if (entries.length === 0) return;
-  let meta: Partial<LibraryJson> | null | undefined;
-  const comesFrom = async (e: HeldEntry): Promise<boolean> => {
-    if (e.given === libraryId) return true;
-    if (meta === undefined) {
-      meta = await fsp
-        .readFile(join(root, "library.json"), "utf8")
-        .then((t) => JSON.parse(t) as Partial<LibraryJson> | null)
-        .catch(() => null);
-    }
-    // Not the library that was opened any more (split by another computer meanwhile): it proves nothing.
-    if (!meta || meta.libraryId !== libraryId) return false;
-    if (meta.splitFrom === e.given) return true;
-    const listed = Array.isArray(meta.movedAway) ? meta.movedAway : [];
-    return e.proofs.some((p) => listed.includes(p));
-  };
-  for (const e of entries) {
+export async function takeHeld(appConfigDir: string, libraryId: string, projectIds: string[]): Promise<void> {
+  for (const e of await readHeld(appConfigDir, libraryId)) {
+    if (!projectIds.includes(e.projectId)) continue;
     try {
-      if (!(await comesFrom(e))) continue;
       await writeOutbox(appConfigDir, libraryId, e.projectId, e.record);
       crashPoint("outbox-moved");
       await removeHeld(appConfigDir, e.given, e.record.id);
@@ -473,6 +462,18 @@ export async function takeHeld(appConfigDir: string, root: string, libraryId: st
       // stays held
     }
   }
+}
+
+/**
+ * What waits on this device for the library `libraryId`: its outbox, and what is held under its number (FR-1200:
+ * a split finished while this library's folder gave no answer; until the next opening takes it, a library that was
+ * open meanwhile shows it as waiting all the same). Each mark once.
+ */
+export async function waitingFor(appConfigDir: string, libraryId: string): Promise<OutboxEntry[]> {
+  const out = await readOutbox(appConfigDir, libraryId);
+  const ids = new Set(out.map((e) => e.record.id));
+  for (const e of await readHeld(appConfigDir, libraryId)) if (!ids.has(e.record.id)) out.push({ libraryId, projectId: e.projectId, record: e.record });
+  return out;
 }
 
 // ---- library helpers ------------------------------------------------------------------------------
@@ -711,7 +712,7 @@ export async function listMarks(core: RepoCore, st: ProjectState): Promise<Atten
   return [
     ...records.map((r) => view(r, false)),
     ...unrecognised.map((u): AttentionMark => ({ id: u.id, kind: "unrecognised", name: u.name, canSetAside: true })),
-    ...(await readOutbox(core.library.appConfigDir, core.library.id)).filter((e) => e.projectId === st.project.id && !inFolder.has(e.record.id)).map((e) => view(e.record, true)),
+    ...(await waitingFor(core.library.appConfigDir, core.library.id)).filter((e) => e.projectId === st.project.id && !inFolder.has(e.record.id)).map((e) => view(e.record, true)),
   ];
 }
 
