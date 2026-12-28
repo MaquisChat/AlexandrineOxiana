@@ -85,7 +85,17 @@ export interface RepoOptions {
    * anchor-mismatch events and no re-anchoring; problems are only reported in integrityWarnings.
    */
   noHeal?: boolean;
+  /**
+   * FR-990: called when an export stands and only its "finished" audit entry could not be written, with the entry's
+   * action and what the append threw. For a log: the export's outcome does not depend on it, and what it throws is
+   * dropped. It runs inside the export's write turn and is not awaited, so it must be a plain function that returns
+   * nothing.
+   */
+  onExportUnrecorded?: (action: ExportAction, error: unknown) => void;
 }
+
+/** The audit actions of the exports that write a "started" and a "finished" entry (`publishRecorded`). */
+export type ExportAction = "export.bibliography" | "export.refman" | "export.project";
 
 /** `<Project>/project.json`. */
 export interface ProjectJson {
@@ -432,6 +442,8 @@ export class RepoCore {
   readonly tz: string;
   readonly clock: () => Date;
   readonly actor: string;
+  /** FR-990: see `RepoOptions.onExportUnrecorded`. */
+  readonly onExportUnrecorded: ((action: ExportAction, error: unknown) => void) | undefined;
   readonly device: string;
   readonly scryptN: number | undefined;
   readonly auditSegmentSize: number | undefined;
@@ -483,6 +495,7 @@ export class RepoCore {
     this.tz = opts.tz ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
     this.clock = opts.clock ?? (() => new Date());
     this.actor = opts.actor ?? "local-user";
+    this.onExportUnrecorded = opts.onExportUnrecorded;
     this.device = opts.device ?? library.deviceId;
     this.scryptN = opts.scryptN;
     this.auditSegmentSize = opts.auditSegmentSize;

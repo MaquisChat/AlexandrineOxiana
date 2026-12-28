@@ -101,7 +101,7 @@ import { readWatchOrigins, readWatchRegister, recordWatchedFiles, type WatchRegi
 import { appendFindEntries, mendFindQueueTail, readFindQueue, readFindQueueDetailed } from "../find/queue-store.js";
 import type { FindEntry } from "../find/types.js";
 import { DELETED_RECORDS_WARNING, deletedRecordsWarning, listMark, readTombstones, tombstoneHash } from "./tombstones.js";
-import { RepoCore, assertOpeningOutsideChange, damagedProjectFolders, loadProjects, logNotHere, noteDevices, noteOpening, pendingReason, runOpening, severalComputers, takeOverWriting, type ProjectState, type RepoOptions, type SourceWait } from "./state.js";
+import { RepoCore, assertOpeningOutsideChange, damagedProjectFolders, loadProjects, logNotHere, noteDevices, noteOpening, pendingReason, runOpening, severalComputers, takeOverWriting, type ExportAction, type ProjectState, type RepoOptions, type SourceWait } from "./state.js";
 import { loadPseudonyms, participantCodeOf, participantWholeNames } from "./pseudonyms.js";
 import { stampFor, type Stamp } from "../index/changes.js";
 import { removeTempFilesOf } from "../fs/atomic.js";
@@ -716,8 +716,8 @@ async function readAnchors(core: RepoCore, writable: boolean) {
  * handle turns read-only (its lock was lost, and the heartbeat saw it) stops writing and ends as a read-only one.
  */
 export function openRepo(library: Library, keyRing: KeyRing, opts: RepoOptions = {}): Promise<Repo> {
-  const { index, tz, clock, actor, device, noHeal } = opts;
-  return openRepoInternal(library, keyRing, { index, tz, clock, actor, device, ...(noHeal ? { noHeal } : {}) });
+  const { index, tz, clock, actor, device, noHeal, onExportUnrecorded } = opts;
+  return openRepoInternal(library, keyRing, { index, tz, clock, actor, device, ...(noHeal ? { noHeal } : {}), ...(onExportUnrecorded ? { onExportUnrecorded } : {}) });
 }
 
 /**
@@ -1121,14 +1121,14 @@ export function newSaveId(): string {
  * `<action>-started`, and a failure there stops the export. (A caller whose "started" entry had to come earlier, before a
  * long copy, wrote it itself with `saveId` and does not call it.) `<action>` follows the publication with the same
  * `details` and the same id. "Started" is never taken back, not even when publishing fails: that does not prove that
- * nothing was written. When only the second entry fails, what was published stays, `finished` is false and `error` says
- * why. No later opening adds anything. `details` holds counts and settings only, never a path, a name, a text or an id
+ * nothing was written. When only the second entry fails, what was published stays, `finished` is false, `error` says
+ * why, and the repository's `onExportUnrecorded`, if given, is told (FR-990). No later opening adds anything. `details` holds counts and settings only, never a path, a name, a text or an id
  * of a source.
  */
 export async function publishRecorded<T>(
   repo: Repo,
   projectId: string,
-  action: "export.bibliography" | "export.refman" | "export.project",
+  action: ExportAction,
   details: Record<string, string | number | boolean>,
   publish: (clock: () => Date, tz: string, started: () => Promise<void>, stillWritable: () => void) => Promise<T>,
   saveId = newSaveId(),
@@ -1163,6 +1163,15 @@ export async function publishRecorded<T>(
       return { result, finished: true };
     } catch (error) {
       if (error instanceof SimulatedCrash) throw error; // test seam: the process died here
+      // FR-990: the caller shows its one sentence and drops `error`; whoever opened the repository may log its kind.
+      // The answer does not depend on it: what it throws is dropped, and a promise it returns is neither awaited nor
+      // left to end the process with its rejection.
+      try {
+        const told: unknown = core.onExportUnrecorded?.(action, error);
+        if (told instanceof Promise) told.catch(() => {});
+      } catch {
+        // a log's failure is not the export's
+      }
       return { result, finished: false, error };
     }
   });

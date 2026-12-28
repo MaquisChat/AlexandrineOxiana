@@ -598,6 +598,32 @@ describe("FR-966: a project export that does not finish", () => {
   });
 });
 
+describe("FR-990: why a project export's finished entry could not be written", () => {
+  it("is handed once to the repository's onExportUnrecorded, with the action and the very error; the export and its notes are as without one", async () => {
+    const { p } = await projectWith();
+    const told: Array<[string, unknown]> = [];
+    await kit.reopen({ onExportUnrecorded: (action, error) => void told.push([action, error]) });
+    const failure = Object.assign(new Error("ENOSPC: no space left on device, write '/Users/ana/Fieldwork 2024/audit/000001.jsonl'"), { code: "ENOSPC" });
+    const spy = onEntry(FINISHED, () => Promise.reject(failure));
+    const r = await run(p);
+    spy.mockRestore();
+    expect(told).toHaveLength(1);
+    expect(told[0]![0]).toBe("export.project");
+    expect(told[0]![1]).toBe(failure);
+    expect(r.notes).toEqual(["The project was exported, but the audit log shows only that the export was started."]);
+    expect(r).toMatchObject({ exported: 1, withheld: 0, omittedFiles: 0 });
+    await expectWhole();
+    expect(await actions(p)).toEqual([STARTED]);
+
+    // A whole export, and one whose started entry fails, tell it nothing.
+    expect((await run(p)).notes).toEqual([]);
+    seams.failAuditAppendFor = p.id;
+    await expect(run(p)).rejects.toBeDefined();
+    seams.failAuditAppendFor = undefined;
+    expect(told).toHaveLength(1);
+  });
+});
+
 describe("FR-966: a close during a project export", () => {
   it("before the publishing turn: cancelled in its own sentence, no folder, the started entry alone", async () => {
     const { p } = await projectWith();

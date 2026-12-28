@@ -198,6 +198,28 @@ describe.each(FOLDERS)("FR-966: a failure in $folder", ({ folder }) => {
   });
 });
 
+describe("FR-990: why a saved bibliography's finished entry could not be written", () => {
+  it("is handed once to the repository's onExportUnrecorded, with the action and the very error; the save and its notes are as without one", async () => {
+    const p = await makeProject(kit, DEID_GOV, false, NAME);
+    const held = await addSource(kit, p, { title: "Withheld title", identifiable: true });
+    const told: Array<[string, unknown]> = [];
+    await kit.reopen({ onExportUnrecorded: (action, error) => void told.push([action, error]) });
+    const failure = Object.assign(new Error("EIO: i/o error, write '/Users/ana/Fieldwork 2024/audit/000001.jsonl'"), { code: "EIO" });
+    onEntry(FINISHED, () => Promise.reject(failure));
+    const r = await exportBibliography(kit.repo, p.id, { sourceIds: [held.source.id] }, "apa", "text");
+    vi.restoreAllMocks();
+    expect(told).toHaveLength(1);
+    expect(told[0]![0]).toBe("export.bibliography");
+    expect(told[0]![1]).toBe(failure);
+    expect(r.notes).toEqual([WITHHELD_NOTE(1), "The bibliography was saved, but the audit log shows only that the save was started."]);
+    expect(await readFile(r.path!, "utf8")).toBe(r.content);
+    expect(await actions(p)).toEqual([STARTED]);
+
+    expect((await save(p)).notes).toEqual([]);
+    expect(told).toHaveLength(1);
+  });
+});
+
 describe.each(FOLDERS)("FR-966: the program dies in $folder", ({ folder }) => {
   it("while writing the started entry: no file, and the cut-off line is trimmed as ever", async () => {
     const p = await makeProject(kit, OPEN_GOV, false, NAME);

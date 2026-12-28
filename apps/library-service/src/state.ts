@@ -1131,6 +1131,21 @@ export class ServiceState {
         // The service's clock (Task 49): the destruction retry's back-off and the audit log use the same time.
         clock: this.opts.now,
         ...(index ? { index: createIndexSink(index, { root: lib.root, keyRing: ring }, { holdStamps: () => stampHold.on }) } : {}),
+        // FR-990: the export stands and the person reads its one sentence; the cause is kept here, by its kind alone.
+        // Each call names its action by a literal: the log's guard takes no value by the name "action".
+        onExportUnrecorded: (action, error): void => {
+          switch (action) {
+            case "export.bibliography":
+              this.opts.log.warn({ ...errorLogFields(error), action: "export.bibliography" }, "an export's finished entry could not be written");
+              break;
+            case "export.refman":
+              this.opts.log.warn({ ...errorLogFields(error), action: "export.refman" }, "an export's finished entry could not be written");
+              break;
+            case "export.project":
+              this.opts.log.warn({ ...errorLogFields(error), action: "export.project" }, "an export's finished entry could not be written");
+              break;
+          }
+        },
       });
     } catch (err) {
       index?.close();
