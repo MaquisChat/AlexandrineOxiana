@@ -616,6 +616,8 @@ async function populate(
   const stamps: Stamps = await computeStamps(root, keyRing);
 
   const jobs: Array<() => Promise<void>> = [];
+  /** FR-1108 (4): the encrypted projects walked with their key, each checked against its manifest once the rows are written. */
+  const walkedWithKey: Array<{ id: string; rel: string }> = [];
   const reviewRows: ReviewItemRow[] = [];
   const jobRecords: JobRecord[] = [];
   for (const e of await listProjectEntries(root)) {
@@ -673,6 +675,7 @@ async function populate(
     // Plain projects are indexed fully here. An unlocked encrypted project gets manifest-level rows
     // only; its content is loaded into memory after the new file is in place (R30).
     const prot = k !== null;
+    if (prot) walkedWithKey.push({ id: project.id, rel: e.rel });
     if (!prot) indexProjectEntities(db, data, false);
     let names: string[] = [];
     try {
@@ -721,7 +724,49 @@ async function populate(
   for (const r of jobRecords) upsertJobRow(db, r);
   setMeta(db, "projectStamps", JSON.stringify(stamps));
   setMeta(db, "lastChangeId", newestChangeId(stamps) ?? "");
+  const apart: string[] = [];
+  for (const p of walkedWithKey) if (!(await rowsAreTheManifests(db, root, p.rel, p.id))) apart.push(p.id);
+  if (apart.length) setMeta(db, ROWS_APART, JSON.stringify(apart));
   return result;
+}
+
+/**
+ * In meta (FR-1108 (4)): the ids of the encrypted projects that this index's rebuild walked with their key and whose
+ * rows it could not write as their manifest names them (a source folder that has not arrived or cannot be read, an
+ * entry the manifest lacks). The stamp kept of such a project holds the manifest's time like any other, and it is the
+ * very stamp read while the project stays unlocked; but it does not stand for the project locked (`sameStamps`), so the
+ * next opening with the project locked rebuilds and writes the rows from the manifest. Only a rebuild writes or drops it
+ * (each builds a new file): a later change or unlock moves the stamp and leaves the mark.
+ */
+const ROWS_APART = "rowsApartFromManifest";
+
+function rowsApart(db: IndexDb): Set<string> {
+  try {
+    const raw = getMeta(db, ROWS_APART);
+    return new Set(raw ? (JSON.parse(raw) as string[]) : []);
+  } catch {
+    return new Set(); // not ours to read: as no mark (the stamps decide)
+  }
+}
+
+/**
+ * FR-1108 (4): whether the rows on disk of an encrypted project, as a walk of its source folders with the key wrote
+ * them, are the rows a rebuild with the project locked writes from `manifest.json` (id, type, year and folder of every
+ * source, and no other source). A manifest that is missing or cannot be read answers no.
+ */
+async function rowsAreTheManifests(db: IndexDb, root: string, rel: string, projectId: string): Promise<boolean> {
+  let named: string[];
+  try {
+    const raw = await readMaybe(join(root, rel, "manifest.json"));
+    if (!raw) return false;
+    const manifest = JSON.parse(raw.toString("utf8")) as Manifest;
+    named = (manifest.sources ?? []).map((m) => JSON.stringify([m.id, m.type, m.issuedYear ?? null, m.folder]));
+  } catch {
+    return false;
+  }
+  const rows = (db.prepare("SELECT id, type, issued_year, folder FROM main.sources WHERE project_id = ?").all(projectId) as Array<{ id: string; type: string; issued_year: string | null; folder: string }>)
+    .map((r) => JSON.stringify([r.id, r.type, r.issued_year || null, r.folder]));
+  return JSON.stringify(named.sort()) === JSON.stringify(rows.sort());
 }
 
 /**
@@ -744,7 +789,7 @@ export async function isIndexStale(
   const recorded = getMeta(db, "projectStamps");
   if (recorded === undefined) return true;
   const current = await computeStamps(root, keyRing);
-  return !sameStamps(JSON.parse(recorded) as Stamps, current, strict) || (await unreadAnnotationsAreBack(root, db));
+  return !sameStamps(JSON.parse(recorded) as Stamps, current, strict, rowsApart(db)) || (await unreadAnnotationsAreBack(root, db));
 }
 
 /** In meta: the sources with a set-aside annotations file are marked in this index (FR-1005). */
@@ -768,12 +813,15 @@ async function unreadAnnotationsAreBack(root: string, db: IndexDb): Promise<bool
   return false;
 }
 
-/** The same projects, and each kept stamp stands for the one read now (`stampStands`; FR-1108 (4)). */
-function sameStamps(recorded: Stamps, current: Stamps, strict: boolean): boolean {
+/**
+ * The same projects, and each kept stamp stands for the one read now (`stampStands`; FR-1108 (4)). Only as the very same
+ * stamp for a project in `apart` (`ROWS_APART`): its rows were not its manifest's when the rebuild stamped it.
+ */
+function sameStamps(recorded: Stamps, current: Stamps, strict: boolean, apart: Set<string>): boolean {
   const ka = Object.keys(recorded).sort();
   const kb = Object.keys(current).sort();
   if (ka.length !== kb.length || ka.some((k, i) => k !== kb[i])) return false;
-  return ka.every((k) => (strict ? JSON.stringify(recorded[k]) === JSON.stringify(current[k]) : stampStands(recorded[k], current[k])));
+  return ka.every((k) => (strict || apart.has(k) ? JSON.stringify(recorded[k]) === JSON.stringify(current[k]) : stampStands(recorded[k], current[k])));
 }
 
 /**

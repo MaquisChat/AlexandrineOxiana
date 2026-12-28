@@ -321,6 +321,10 @@ export async function stampFor(root: string, rel: string, data: ProjectJson, key
  * Not the other way round: a stamp kept of the locked project never stands for the project unlocked at the check (a key
  * carried over a reopen). The rebuild there loads the project's content anew, the net under an unlock whose load failed.
  * A change that moves a stamp does not ask here: it moves only the very stamp it read (`moveStamp` in sink.ts).
+ * The ground holds only while the rows on disk are the manifest's. A rebuild with the project locked writes them from
+ * it and a governed change keeps them so; an unlock only passes a kept stamp's word on (`inherits` in sink.ts); a rebuild
+ * with the key walks the source folders, and marks the project when its rows came out otherwise (`ROWS_APART` in
+ * rebuild.ts), which the staleness check reads before it asks here.
  */
 export function stampStands(recorded: Stamp | undefined, current: Stamp | undefined): boolean {
   if (JSON.stringify(recorded) === JSON.stringify(current)) return true;

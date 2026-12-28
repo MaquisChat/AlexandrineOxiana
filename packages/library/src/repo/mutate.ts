@@ -206,6 +206,8 @@ class TxImpl implements Tx {
   /** Trash entries to overwrite before they are removed (`destroy`). */
   readonly shred: string[] = [];
   auditEntity?: { type: EntityType; id: string };
+  /** FR-1108 (4): the time of the project's `manifest.json` just before this change's first write of it; undefined while it wrote none. */
+  manifestBefore: number | undefined;
 
   constructor(
     private readonly core: RepoCore,
@@ -318,6 +320,7 @@ class TxImpl implements Tx {
     // Small files (source.json, project.json, batch records) are written synchronously: cheaper
     // than the thread-pool round trips of the asynchronous path, with the same guarantees.
     await this.core.holdLock();
+    if (this.manifestBefore === undefined && rel === `${this.state.rel}/manifest.json`) this.manifestBefore = await manifestTime(this.core.root, this.state.rel);
     if (bytes.length <= SMALL_FILE_BYTES) await writeSmallFileAtomic(abs, bytes, { mode: opts.mode });
     else await writeFileAtomic(abs, bytes, { mode: opts.mode, [beforePlace]: () => this.core.holdLock() });
     // Inside a folder this change created there is no line before the write: its completion line says the file
@@ -608,10 +611,6 @@ export async function runMutation<T>(
     let stampBefore: Stamp | undefined;
     let pictureComments: PictureCommentUpdate | undefined = op === "project.governance" ? "clear" : undefined;
     try {
-      // FR-1108 (4): an encrypted project's stamp holds its manifest's time, and the change may write the manifest itself
-      // (`putManifest`) before the stamp is read below: the time is read here, before any write of the change, so that
-      // the stamp moves only when the manifest was the recorded one until the change began.
-      const manifestBefore = core.index.forChange && core.encrypted(st) ? await manifestTime(core.root, st.rel) : undefined;
       result = await fn(tx);
       const seal = core.encrypted(st)
         ? (() => {
@@ -626,7 +625,11 @@ export async function runMutation<T>(
       await tx.guard(join(st.audit.dir, "x"));
       if (core.index.forChange && (tx.changes.length || tx.indexHooks.length)) {
         stampBefore = await stampFor(core.root, st.rel, st.data, core.keyRing).catch(() => undefined);
-        if (stampBefore?.mode === "changes" && stampBefore.mtimeMs !== undefined && manifestBefore !== undefined) stampBefore = { ...stampBefore, mtimeMs: manifestBefore };
+        // FR-1108 (4): an encrypted project's stamp holds its manifest's time. A change that wrote the manifest itself
+        // (`putManifest`) reads its own write here: in its place goes the time the file had just before that write, so
+        // that the stamp moves only when the manifest was the recorded one until then. A change that wrote none keeps
+        // this reading: a manifest rewritten from outside while it ran is then not taken into the moved stamp.
+        if (stampBefore?.mode === "changes" && stampBefore.mtimeMs !== undefined && tx.manifestBefore !== undefined) stampBefore = { ...stampBefore, mtimeMs: tx.manifestBefore };
       }
       await appendChanges(core.abs(`${st.rel}/changes`), tx.changes, seal, seal ? undefined : CHANGE_LOG_MODE, onPlan, () => core.keepsLock());
       maybeCrash("before-audit");

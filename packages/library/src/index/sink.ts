@@ -155,7 +155,8 @@ async function recordProjectStamp(handle: IndexHandle, root: string, keyRing: Ke
     if (!mayStamp(db, id, beganEmpty)) return; // asked again: the index may have changed while the files were read
     const prev = getMeta(db, "projectStamps");
     const kept = prev ? (JSON.parse(prev) as Stamps) : {};
-    if (unlock && stamp.mode === "changes" && stamp.mtimeMs !== undefined && !inherits(db, id, kept[id], stamp.mtimeMs)) return;
+    // Either kind: an unlock whose load a lock cut short reads the manifest kind here, and has written rows all the same.
+    if (unlock && stamp.mtimeMs !== undefined && !inherits(db, id, kept[id], stamp.mtimeMs)) return;
     writeStamps(db, { ...kept, [id]: stamp });
   });
 }

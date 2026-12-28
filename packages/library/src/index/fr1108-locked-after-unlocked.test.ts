@@ -16,6 +16,7 @@ import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { createLibrary, type Library } from "../library.js";
 import type { IndexSink, Repo } from "../repo/index.js";
+import { pauseBetweenSourceFilesForTests } from "../repo/sources.js";
 import { openTestRepo } from "../repo/testing.js";
 import { stampStands, type Stamp } from "./changes.js";
 import { INDEX_FILE, IndexHandle, createIndexSink, getMeta, isIndexStale, openIndexChecked, rebuildIndexIfNeeded, search } from "./index.js";
@@ -157,6 +158,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  pauseBetweenSourceFilesForTests(undefined);
   for (const h of handles.splice(0)) {
     try {
       h.close();
@@ -352,6 +354,137 @@ describe("FR-1108 (4): the opening after a session in which an encrypted project
   });
 });
 
+const ADDED = "0190f0f0-0000-7000-8000-0000000000aa";
+const folderOf = async (id: string) => (JSON.parse(await readFile(manifestPath(), "utf8")) as { sources: Array<{ id: string; folder: string }> }).sources.find((m) => m.id === id)!.folder;
+/** The manifest names one source more, whose folder has not arrived (FR-1067: a sync brings the manifest first). */
+const nameAbsentSource = () => rewriteManifest((sources) => [...sources, { ...sources[0], id: ADDED, folder: `${srel}/Sources/not-yet` }]);
+/** The session locks the project and ends; then two openings with the project locked. */
+async function lockAndOpenTwice(o: { h: IndexHandle; repo: Repo }) {
+  await o.repo.lockProject(sid);
+  end(o);
+  const next = await opening();
+  const second = { rebuilt: next.rebuilt, kept: kept(next.h), listed: listedIn(next.h, sid) };
+  end(next);
+  const third = await opening();
+  return { second, third: { rebuilt: third.rebuilt, kept: kept(third.h) } };
+}
+
+describe("FR-1108 (4): a rebuild that ran while the project was unlocked", () => {
+  it("R: rows as the manifest names them (a source with a year among them): the opening after, with the project locked, builds nothing again", async () => {
+    const o = await opening();
+    await o.repo.unlockProject(sid, "pw");
+    const dated = (await o.repo.createSource(sid, { ...draft("Sealed almanac"), issued: "1911-03-02" }, files(), { provenance: prov() })).source.id;
+    await rebuildIndexIfNeeded(o.h, ring, lib, { force: true });
+    expect(Object.keys(stamps(o.h)[sid]!)).toEqual(["mode", "id", "lines", "mtimeMs"]);
+    expect(await stale(o.h)).toBe(false);
+    const all = [notes, letters, dated].sort();
+    expect(await lockAndOpenTwice(o)).toEqual({ second: { rebuilt: false, kept: all, listed: 3 }, third: { rebuilt: false, kept: all } });
+  });
+
+  it("A: a source whose record is damaged: the rebuild leaves it out, and the next opening with the project locked builds again and lists it", async () => {
+    const o = await opening();
+    await o.repo.unlockProject(sid, "pw");
+    await writeFile(join(lib.root, await folderOf(letters), "source.json.enc"), "torn");
+    await rebuildIndexIfNeeded(o.h, ring, lib, { force: true });
+    expect({ kept: kept(o.h), stale: await stale(o.h) }).toEqual({ kept: [notes], stale: false });
+    const both = [notes, letters].sort();
+    expect(await lockAndOpenTwice(o)).toEqual({ second: { rebuilt: true, kept: both, listed: 2 }, third: { rebuilt: false, kept: both } });
+  });
+
+  it("F: the manifest names a source whose folder has not arrived, and the opening has the key: the opening after, locked, builds again and lists it", async () => {
+    await nameAbsentSource();
+    const o = await opening((repo) => repo.unlockProject(sid, "pw"));
+    expect({ rebuilt: o.rebuilt, kept: kept(o.h), stale: await stale(o.h) }).toEqual({ rebuilt: true, kept: [notes, letters].sort(), stale: false });
+    const all = [notes, letters, ADDED].sort();
+    expect(await lockAndOpenTwice(o)).toEqual({ second: { rebuilt: true, kept: all, listed: 3 }, third: { rebuilt: false, kept: all } });
+  });
+
+  it("U: the same, the project unlocked while the opening's rebuild runs", async () => {
+    await nameAbsentSource();
+    const c = await openIndexChecked(lib.root);
+    const h = track(c.handle);
+    let held = true;
+    const repo = await repoOver(createIndexSink(h, { root: lib.root, keyRing: ring }, { holdStamps: () => held }));
+    let unlocking: Promise<void> | undefined;
+    await rebuildIndexIfNeeded(h, ring, lib, { onChecked: () => { held = false; }, onProgress: () => { unlocking ??= repo.unlockProject(sid, "pw"); } });
+    await unlocking;
+    expect({ keys: Object.keys(stamps(h)[sid]!), stale: await stale(h) }).toEqual({ keys: ["mode", "id", "lines", "mtimeMs"], stale: false });
+    const all = [notes, letters, ADDED].sort();
+    expect(await lockAndOpenTwice({ h, repo })).toEqual({ second: { rebuilt: true, kept: all, listed: 3 }, third: { rebuilt: false, kept: all } });
+  });
+
+  it("A2: T8b's source, then a forced rebuild while unlocked: still listed as a locked project's row at the next opening", async () => {
+    const o = await opening();
+    const folder = `${srel}/Sources/arrived`;
+    await mkdir(join(lib.root, folder));
+    await writeFile(join(lib.root, folder, "source.json"), '{"source":{"id":"0190');
+    await rewriteManifest((sources) => [...sources, { ...sources[0], id: ADDED, folder }]);
+    await o.repo.unlockProject(sid, "pw").catch(() => {});
+    await rebuildIndexIfNeeded(o.h, ring, lib, { force: true });
+    const all = [notes, letters, ADDED].sort();
+    expect((await lockAndOpenTwice(o)).second).toEqual({ rebuilt: true, kept: all, listed: 3 });
+  });
+
+  it("B: an entry taken out of the manifest from outside while its folder stays, an unlock, a forced rebuild: the next opening with the project locked builds again and does not list it", async () => {
+    const o = await opening();
+    await rewriteManifest((sources) => sources.filter((m) => m.id !== letters));
+    await o.repo.unlockProject(sid, "pw");
+    await rebuildIndexIfNeeded(o.h, ring, lib, { force: true });
+    expect(await lockAndOpenTwice(o)).toEqual({ second: { rebuilt: true, kept: [notes], listed: 1 }, third: { rebuilt: false, kept: [notes] } });
+  });
+});
+
+describe("FR-1108 (4): what a stamp may not take in", () => {
+  it("M: the manifest rewritten from outside while a change that does not write it runs: the stamp does not move, and the next opening builds again", async () => {
+    const o = await opening();
+    await o.repo.unlockProject(sid, "pw");
+    const before = stamps(o.h)[sid];
+    const folder = await folderOf(letters);
+    let ran = 0;
+    pauseBetweenSourceFilesForTests(async () => {
+      if (ran++) return;
+      await rm(join(lib.root, folder), { recursive: true });
+      await rewriteManifest((sources) => sources.filter((m) => m.id !== letters));
+    });
+    await o.repo.updateSource(sid, notes, titled("Quay registers"));
+    pauseBetweenSourceFilesForTests(undefined);
+    expect({ ran, stamp: stamps(o.h)[sid], stale: await stale(o.h) }).toEqual({ ran: 1, stamp: before, stale: true });
+    await o.repo.lockProject(sid);
+    end(o);
+    const next = await opening();
+    expect({ rebuilt: next.rebuilt, kept: kept(next.h), listed: listedIn(next.h, sid) }).toEqual({ rebuilt: true, kept: [notes], listed: 1 });
+  });
+
+  it("L: an unlock that ends without the key (a lock cut its load short) after the manifest changed outside: no stamp is recorded for the changed manifest", async () => {
+    const o = await opening();
+    const before = stamps(o.h)[sid];
+    await rm(join(lib.root, await folderOf(letters)), { recursive: true });
+    await rewriteManifest((sources) => sources.filter((m) => m.id !== letters));
+    // The sink's part of an unlock, the key gone by then.
+    await createIndexSink(o.h, { root: lib.root, keyRing: ring }).projectUnlocked!(sid, async () => {});
+    expect({ stamp: stamps(o.h)[sid], stale: await stale(o.h), kept: kept(o.h) }).toEqual({ stamp: before, stale: true, kept: [notes, letters].sort() });
+    end(o);
+    const next = await opening();
+    expect({ rebuilt: next.rebuilt, kept: kept(next.h) }).toEqual({ rebuilt: true, kept: [notes] });
+  });
+
+  it("N: an unlock when the index keeps rows of the project and no stamp of it: none is recorded", async () => {
+    const o = await opening();
+    const { [sid]: _gone, ...others } = stamps(o.h);
+    o.h.db.prepare("UPDATE meta SET value = ? WHERE key = 'projectStamps'").run(JSON.stringify(others));
+    await o.repo.unlockProject(sid, "pw");
+    expect({ stamped: Object.keys(stamps(o.h)).sort(), kept: kept(o.h), stale: await stale(o.h) }).toEqual({ stamped: Object.keys(others).sort(), kept: [notes, letters].sort(), stale: true });
+  });
+
+  it("T3b: the manifest's time set back (an older copy put in its place): the opening builds again", async () => {
+    await sessionWithAnUnlock();
+    const at = new Date((await manifestTime()) - 5000);
+    await utimes(manifestPath(), at, at);
+    const next = await opening();
+    expect({ rebuilt: next.rebuilt, listed: listedIn(next.h, sid) }).toEqual({ rebuilt: true, listed: 2 });
+  });
+});
+
 describe("FR-1108 (4): when a kept stamp stands for what is read now", () => {
   const changes = (mtimeMs?: number): Stamp => ({ mode: "changes", id: "a", lines: 3, ...(mtimeMs === undefined ? {} : { mtimeMs }) });
   const manifest = (mtimeMs: number): Stamp => ({ mode: "manifest", mtimeMs });
@@ -375,6 +508,8 @@ describe("FR-1108 (4): when a kept stamp stands for what is read now", () => {
       stampStands(changes(5), undefined),
       // no manifest file at either reading: nothing to stand on
       stampStands(changes(-1), manifest(-1)),
-    ]).toEqual(new Array(11).fill(false));
+      // a kept time later than the manifest's (a manifest set back, an older copy)
+      stampStands(changes(6), manifest(5)),
+    ]).toEqual(new Array(12).fill(false));
   });
 });
