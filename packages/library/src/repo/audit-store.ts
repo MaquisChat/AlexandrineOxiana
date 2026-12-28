@@ -4,6 +4,10 @@
  * (R12): the latest head {seq, hash} of every project, kept in
  * `<appConfigDir>/audit-anchors.json`, outside the library folder, so that a
  * rewrite or truncation of the log inside the library is noticed on open.
+ *
+ * The anchors file is one file for every library and project of this computer and is saved whole. Its
+ * writers (each open library, a move, the command line in a process of its own) take turns within a
+ * process and compare the file with what they read just before they save (FR-056, see `AnchorStore`).
  */
 import * as fsp from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -355,7 +359,39 @@ function validAnchors(v: unknown): v is AnchorsJson {
   );
 }
 
-/** `<appConfigDir>/audit-anchors.json`, keyed by `libraryId/projectId`. */
+/**
+ * One change of an anchors file at a time within this process (FR-056), per file and not per store: every open
+ * library has a store of its own and a move makes another, all on the same file. A turn that failed does not hold
+ * up the next one.
+ */
+const turns = new Map<string, Promise<unknown>>();
+function inTurn<T>(path: string, work: () => Promise<T>): Promise<T> {
+  const run = (turns.get(path) ?? Promise.resolve()).then(work, work);
+  const settled = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  turns.set(path, settled);
+  void settled.then(() => {
+    if (turns.get(path) === settled) turns.delete(path);
+  });
+  return run;
+}
+
+/** Tries of one change before it is saved over a file that keeps changing under it (FR-056). */
+const UPDATE_TRIES = 5;
+
+/**
+ * `<appConfigDir>/audit-anchors.json`, keyed by `libraryId/projectId`.
+ *
+ * The file is saved whole, so a writer that saved what it had read earlier would put back every other record as it
+ * was then and lose what another writer saved in between (FR-056). `set` and `carryOver` therefore run one at a time
+ * within this process (`inTurn`), and each compares the file's bytes with the bytes it read just before it saves; on
+ * a difference (the command line writes this file too, in a process of its own) the change is made again on the
+ * file as it is then, at most UPDATE_TRIES times, after which it is saved all the same. No lock is held between
+ * processes, so a window stays open from the last comparison to the rename (wider where the save is not
+ * synchronous). Readers take no turn: each save is an atomic rename, so a read sees a whole file.
+ */
 export class AnchorStore {
   constructor(readonly path: string) {}
 
@@ -365,9 +401,14 @@ export class AnchorStore {
 
   /** Throws AnchorsUnreadableError when the file exists but is unparseable or the wrong shape. */
   async readAll(): Promise<Anchors> {
+    return (await this.read()).anchors;
+  }
+
+  /** The records and the bytes they were read from (null: no file), for a writer's comparison before its save. */
+  private async read(): Promise<{ anchors: Anchors; raw: Buffer | null }> {
     // A file briefly held by another program is waited for, as a held rename is (FR-732 2).
     const raw = await readMaybeWithRetry(this.path);
-    if (!raw) return {};
+    if (!raw) return { anchors: {}, raw };
     let j: unknown;
     try {
       j = JSON.parse(raw.toString("utf8"));
@@ -379,7 +420,21 @@ export class AnchorStore {
     for (const head of Object.values(j.anchors)) {
       if (head.pictureComments !== undefined && !validPin(head.pictureComments, head)) delete head.pictureComments;
     }
-    return j.anchors;
+    return { anchors: j.anchors, raw };
+  }
+
+  /**
+   * Whether the file is no longer what a writer read (other bytes, gone, or there now). A comparison that cannot
+   * read the file says no: the save goes on as it would have without the comparison.
+   */
+  private async changedSince(raw: Buffer | null): Promise<boolean> {
+    let now: Buffer | null;
+    try {
+      now = await readMaybeWithRetry(this.path);
+    } catch {
+      return false;
+    }
+    return raw === null || now === null ? raw !== now : !raw.equals(now);
   }
 
   /** Moves an unreadable anchors file aside (never deleted: it is evidence). Returns the new path. */
@@ -389,21 +444,29 @@ export class AnchorStore {
     return to;
   }
 
-  /** Records a head. Refuses (throws) rather than overwrite an unreadable file. */
-  async set(key: string, head: Head, at: string, update?: PictureCommentUpdate): Promise<void> {
-    const anchors = await this.readAll();
-    // Re-anchoring on open may advance the head. Never promote a log entry to an approval here.
-    const current = { seq: head.seq, hash: head.hash };
-    const previous = anchors[key];
-    let pin = previous?.pictureComments;
-    if (update === "enable") pin = current;
-    else if (update === "clear") pin = undefined;
-    else if (update) {
-      // A carry can advance only the same head and pin checked by the verifier earlier in this turn.
-      pin = matches(update.head, previous) && matches(update.pin, pin) ? current : undefined;
-    }
-    anchors[key] = { ...current, at, ...(pin && validPin(pin, current) ? { pictureComments: pin } : {}) };
-    await this.write(anchors);
+  /**
+   * Records a head. Refuses (throws) rather than overwrite an unreadable file, also one that became unreadable
+   * between this writer's read and its save. In this file's turn; the record is worked out again from the file as
+   * it is at each try (FR-056), so the pin is judged against the record that is saved over.
+   */
+  set(key: string, head: Head, at: string, update?: PictureCommentUpdate): Promise<void> {
+    return inTurn(this.path, async () => {
+      for (let tries = 1; ; tries++) {
+        const { anchors, raw } = await this.read();
+        // Re-anchoring on open may advance the head. Never promote a log entry to an approval here.
+        const current = { seq: head.seq, hash: head.hash };
+        const previous = anchors[key];
+        let pin = previous?.pictureComments;
+        if (update === "enable") pin = current;
+        else if (update === "clear") pin = undefined;
+        else if (update) {
+          // A carry can advance only the same head and pin checked by the verifier earlier in this turn.
+          pin = matches(update.head, previous) && matches(update.pin, pin) ? current : undefined;
+        }
+        anchors[key] = { ...current, at, ...(pin && validPin(pin, current) ? { pictureComments: pin } : {}) };
+        if (await this.save(anchors, raw, tries)) return;
+      }
+    });
   }
 
   /** Fails when the file cannot be read. A damaged one does not fail: the next opening deals with it. */
@@ -417,28 +480,42 @@ export class AnchorStore {
    * A damaged file has nothing to carry: the next opening records the missing record (R82). One that cannot be read or
    * written throws.
    */
-  async carryOver(from: string, to: string, ids: readonly string[]): Promise<void> {
-    const anchors = await this.readable();
-    if (!anchors) return;
-    const kept = ids.filter((id) => anchors[`${from}/${id}`]);
-    if (kept.length === 0) return;
-    for (const id of kept) anchors[`${to}/${id}`] = anchors[`${from}/${id}`]!;
-    await this.write(anchors);
+  carryOver(from: string, to: string, ids: readonly string[]): Promise<void> {
+    // In this file's turn, and from the file as it is at each try (FR-056): a file found damaged or without the
+    // records at a later try has nothing to carry either.
+    return inTurn(this.path, async () => {
+      for (let tries = 1; ; tries++) {
+        const read = await this.readable();
+        if (!read) return;
+        const { anchors, raw } = read;
+        const kept = ids.filter((id) => anchors[`${from}/${id}`]);
+        if (kept.length === 0) return;
+        for (const id of kept) anchors[`${to}/${id}`] = anchors[`${from}/${id}`]!;
+        if (await this.save(anchors, raw, tries)) return;
+      }
+    });
   }
 
-  /** The records; undefined when the file is damaged. Any other failure to read it throws. */
-  private async readable(): Promise<Anchors | undefined> {
+  /** The records and their bytes; undefined when the file is damaged. Any other failure to read it throws. */
+  private async readable(): Promise<{ anchors: Anchors; raw: Buffer | null } | undefined> {
     try {
-      return await this.readAll();
+      return await this.read();
     } catch (err) {
       if (err instanceof AnchorsUnreadableError) return undefined;
       throw err;
     }
   }
 
-  private async write(anchors: Anchors): Promise<void> {
+  /**
+   * Saves the whole file unless it is no longer the one read as `raw`: then nothing is written and the answer is
+   * false, for the caller to make its change again. The last try saves without comparing. The folder is made before
+   * the comparison, so that nothing of ours is awaited between the comparison and the save.
+   */
+  private async save(anchors: Anchors, raw: Buffer | null, tries: number): Promise<boolean> {
     await fsp.mkdir(join(this.path, ".."), { recursive: true });
+    if (tries < UPDATE_TRIES && (await this.changedSince(raw))) return false;
     const body: AnchorsJson = { formatVersion: 1, anchors };
     await writeSmallFileAtomic(this.path, JSON.stringify(body, null, 2), { mode: 0o600 });
+    return true;
   }
 }

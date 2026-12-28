@@ -77,8 +77,9 @@ describe("FR-732 (2): an export that finds the anchors file briefly held by anot
     held.failing = 2;
     const out = await exportProjectOpenFormats(kit.repo, p.id, join(kit.tmp, "out"));
     expect(held.failing).toBe(0);
-    // Two held reads and the one that succeeds, then the reads that record the head after the export's two audit entries.
-    expect(held.reads).toBe(5);
+    // Two held reads and the one that succeeds, then the reads that record the head after the export's two audit entries:
+    // each of those two reads the file and reads it once more just before its save, to compare (FR-056).
+    expect(held.reads).toBe(7);
     expect(waits).toEqual([20, 40]);
     expect((await readFile(join(out.path, "notes.txt"), "utf8")).split("\n").filter((l) => /destroyed/u.test(l))).toEqual([OWN_RULE]);
   });
