@@ -467,6 +467,26 @@ describe("Library page — a request names the library on screen (FR-1198)", () 
     await waitFor(() => expect(hasPendingFind()).toBe(false));
   });
 
+  it("a page that stays drops words of a search set after it was told to leave, each time it is told again: at another library's state, and at a state with none open", async () => {
+    window.history.replaceState(null, "", "/");
+    const svc = service();
+    onTestFinished(() => clearPendingFind());
+    render(<Library api={testApi()} current={A as never} />);
+    await screen.findByRole("button", { name: IN_A.source });
+    await waitFor(() => expect(svc.of("GET", "/events").length).toBeGreaterThan(0));
+    await act(async () => {});
+    setPendingFind("p1", "s1", "tide");
+    svc.say("library.state", svc.stateOf(B));
+    await waitFor(() => expect(hasPendingFind()).toBe(false));
+    // The leaving was asked; the page is still there. Told again, it drops what was set since.
+    setPendingFind("p1", "s1", "tide");
+    svc.say("library.state", svc.stateOf(B));
+    await waitFor(() => expect(hasPendingFind()).toBe(false));
+    setPendingFind("p1", "s1", "tide");
+    svc.say("library.state", { open: false });
+    await waitFor(() => expect(hasPendingFind()).toBe(false));
+  });
+
   it("a state that names no library, heard after the leaving was asked, counts as this page's own: a later close leaves again", async () => {
     window.history.replaceState(null, "", "/");
     const svc = service();

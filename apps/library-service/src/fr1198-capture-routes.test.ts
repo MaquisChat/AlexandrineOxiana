@@ -419,6 +419,45 @@ it("the extension's second list, waiting for its first, when another library is 
   expect(await contents(otherPath)).toEqual(before);
 }, 60_000);
 
+it("the extension's second list, waiting for its first, when its library is closed and opened again at its place meanwhile: the same library, so it is captured there", async () => {
+  const worker = standIn();
+  // A close gives running work this long, then goes on: the first list's download outlasts it, as a long one does.
+  await start(worker, { closeGraceMs: 50 });
+  const made = await call("POST", "/projects", { name: "Study", governanceYaml: rules, encryption: { enabled: false } });
+  expect(made.statusCode, made.body).toBe(200);
+  const pid: string = made.json().project.id;
+  await svc.state.idle();
+  const session = svc.state.requireSession();
+  const ext = await extensionToken();
+  const first = await fromExtension(ext, pid, [YT]);
+  expect(first.statusCode, first.body).toBe(200);
+  const second = await fromExtension(ext, pid, [YT2]);
+  expect(second.statusCode, second.body).toBe(200);
+  const waiting: string = second.json().queueId;
+  await until(() => worker.calls.length === 1);
+  const events: Array<{ type: string; data: any }> = [];
+  const off = svc.state.events.subscribe((e: { type: string; data: unknown }) => events.push(e));
+  onTestFinished(off);
+  // The library is closed and opened again while the first list's download is still out.
+  expect((await call("POST", "/libraries/close")).statusCode).toBe(200);
+  const opened = await call("POST", "/libraries/open", { path });
+  expect(opened.json(), opened.body).toMatchObject({ mode: "read-write" });
+  // Another session of the same library.
+  expect(svc.state.requireSession()).not.toBe(session);
+  expect(svc.state.requireSession().lib.id).toBe(session.lib.id);
+  // What an opening does in the background has ended: only the two lists are left (the first one's download is held).
+  await until(() => svc.state.workKinds().every((k) => k === "capture"));
+  worker.release();
+  await until(() => events.some((e) => e.type === "capture.progress" && e.data.queueId === waiting && e.data.finished));
+  await svc.state.idle();
+  // The helper was handed the second list's address once, and the list did not end as one whose library was closed.
+  expect(worker.calls.map((j) => JSON.stringify(j)).filter((j) => j.includes("aoTest00002"))).toHaveLength(1);
+  const end = events.filter((e) => e.type === "capture.progress" && e.data.queueId === waiting && e.data.finished);
+  expect(end).toHaveLength(1);
+  expect(end[0]!.data.error).toBeUndefined();
+  expect(end[0]!.data.outcome).toMatchObject({ status: "failed", errorCode: "TOOL_NOT_INSTALLED" });
+}, 60_000);
+
 it("the extension's second list, waiting for its first, when the library is moved meanwhile: it is captured in the moved library, as before", async () => {
   const worker = standIn();
   await start(worker);

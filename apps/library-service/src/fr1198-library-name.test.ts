@@ -328,6 +328,8 @@ it("a library named in a malformed way never counts as none; the open library's 
   const m = await project();
   await svc.state.idle();
   const before = await contents(path);
+  // The id in capitals is another text than the id (FR-1209 (6)).
+  expect(m.libraryId.toUpperCase()).not.toBe(m.libraryId);
   for (const c of changes) {
     for (const name of ["", "x".repeat(65)]) {
       const refused = await send(m, c, name);
@@ -342,6 +344,7 @@ it("a library named in a malformed way never counts as none; the open library's 
     expect([twice.statusCode, twice.json().error.code], c.what).toEqual([400, "VALIDATION"]);
     refusedAsOther(await send(m, c, "a, a"), c.what);
     refusedAsOther(await send(m, c, ` ${m.libraryId}x`), c.what);
+    refusedAsOther(await send(m, c, m.libraryId.toUpperCase()), c.what);
   }
   for (const r of reads) {
     expect((await call("GET", urlOf(m, r), undefined, "")).statusCode, r.what).toBe(400);
