@@ -652,13 +652,27 @@ describe("the Mac workflow (.github/workflows/desktop-macos.yml)", () => {
 
     it("is its own job on Linux, after plan only, so it neither waits for nor depends on the Mac build", () => {
       const e = ext();
-      assert.match(e, /^ {4}runs-on: ubuntu-latest$/m);
+      assert.match(e, /^ {4}runs-on: ubuntu-24\.04$/m);
       assert.match(e, /^ {4}needs: plan$/m);
       assert.doesNotMatch(e, /^ {4}if:/m, "no condition on the Mac build's outcome");
       assert.doesNotMatch(e, /matrix\.|needs\.build|strategy:/);
       assert.match(e, /^ {4}timeout-minutes: \d+$/m);
       // The Mac job does not wait for it either.
       assert.match(job("build"), /^ {4}needs: plan$/m);
+    });
+
+    it("names the Linux image of every job that runs on Linux: the plan job too, and no job takes whatever is newest (FR-716)", () => {
+      assert.match(job("plan"), /^ {4}runs-on: ubuntu-24\.04$/m);
+      // Every job's runner, in the file's order: the two Linux jobs by version, the Mac build from its matrix.
+      const runners = wf.split("\n").map((l) => /^ {4}runs-on: (.*)$/.exec(l)?.[1]).filter((v) => v !== undefined);
+      assert.deepEqual(runners, ["ubuntu-24.04", "${{ matrix.runner }}", "ubuntu-24.04"]);
+    });
+
+    it("keeps the job's label on GitHub's run page word for word, whatever image it runs on (FR-716)", () => {
+      // A label a person reads, and a branch rule may ask for the check by it: it changes only when the owner
+      // approves the new one, and this line with it. The image is held by the tests above, not by the label.
+      assert.match(ext(), /^ {4}name: Browser extension \(ubuntu-latest\)$/m);
+      assert.equal(ext().split("\n").filter((l) => /^ {4}name:/.test(l)).length, 1, "one label on the job");
     });
 
     it("installs from the lock file, runs the packaging script and uploads the zip and its SHA-256 for 30 days", () => {
