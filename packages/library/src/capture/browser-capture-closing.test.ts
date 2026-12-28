@@ -284,7 +284,11 @@ it.each(["HTTP", "own process"])("stops before launching transcription when the 
     await expect(captureWithWorker(worker, p.id)).rejects.toBeInstanceOf(LibraryClosedError);
     expect(isClosed(kit.lib)).toBe(true);
     expect(start).not.toHaveBeenCalled();
-    expect(vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    // One job was handed to the worker: the download. Its end is acknowledged with one cancel (FR-863), which is a
+    // POST too, so the jobs are counted by their address.
+    const posts = vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === "POST").map(([url]) => new URL(String(url)).pathname);
+    expect(posts.filter(path => path === "/jobs")).toHaveLength(1);
+    expect(posts.filter(path => path !== "/jobs")).toEqual([expect.stringMatching(/^\/jobs\/[^/]+\/cancel$/)]);
   } finally {
     await worker.close();
   }

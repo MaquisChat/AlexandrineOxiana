@@ -538,8 +538,10 @@ describe("the jobs' journal", () => {
     else giveUpLock(A.lib);
     // Read-only by now, the library records no end, and the caller has its result.
     expect(await soon(o)).toBe({ locked: "ProjectLockedError:", closed: "WorkerUnavailableError:", offline: "saved", lost: "saved" }[end]);
+    process.stderr.write(`TMPDBG answer() @${Math.round(performance.now())}\n`);
     answer();
     await wait(50);
+    process.stderr.write(`TMPDBG outcomeStored returns @${Math.round(performance.now())}\n`);
     return it;
   }
   /** The pending jobs taken up again, as the service does it. */
