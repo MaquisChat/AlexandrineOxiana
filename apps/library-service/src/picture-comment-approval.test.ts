@@ -700,6 +700,124 @@ it("names the library that was read, not the one open when the answer leaves", a
   expect(read.statusCode, read.body).toBe(200);
 });
 
+// FR-1109 (2): a save of the rules while another library is opened. Each save names the first library.
+const savesDuringSwitch = [
+  ["an ordinary save", "approved", off, undefined],
+  ["a carry", "approved", revised, carry],
+  ["an enable", "off", on, enable],
+] as const;
+
+it.each(savesDuringSwitch)("writes nothing anywhere when the library changes before the write of %s", async (_run, rules, yaml, decision) => {
+  const { id, url, folder, firstId, otherId, otherPath, sha256, open } = await twoLibraries(rules, rules);
+  const before = { yaml: rules === "approved" ? on : off, sha256 };
+  const otherUntouched = await untouched(otherPath, folder);
+  const here = svc.state.requireWritable().repo;
+  const read = here.getGovernance.bind(here);
+  const write = vi.spyOn(here, "setGovernance");
+  let switched = false;
+  // Several If-Match tags make the save read the current version: the only wait before its write.
+  vi.spyOn(here, "getGovernance").mockImplementationOnce(async (...args) => {
+    const current = await read(...args);
+    await open(otherPath);
+    switched = true;
+    return current;
+  });
+  const result = await svc.app.inject({
+    method: "PUT", url, payload: { yaml, libraryId: firstId, ...(decision ? { pictureComments: decision } : {}) },
+    headers: { authorization: `Bearer ${token}`, "if-match": `"${"0".repeat(64)}", "${sha256}"` },
+  });
+  expect(switched).toBe(true);
+  expect(svc.state.requireSession().lib.id).toBe(otherId);
+  // The library open at the moment of the write is not the one the save was made for.
+  const there = svc.state.requireWritable().repo;
+  expect(await there.getGovernance(id)).toMatchObject(before);
+  expect(await there.hasPictureCommentApproval(id)).toBe(rules === "approved");
+  await otherUntouched();
+  noDecisionText(result.body);
+  namesNoLibrary(result.body, firstId, otherId);
+  const back = await open(path);
+  expect(await back.getGovernance(id)).toMatchObject(before);
+  expect(await back.hasPictureCommentApproval(id)).toBe(rules === "approved");
+  expect(result.statusCode, result.body).toBe(409);
+  expect(result.json().error.reason).toBeUndefined();
+  if (decision) {
+    // A decision is stopped by the check that its session is still the open one, before any write is tried.
+    expect(write).not.toHaveBeenCalled();
+    expect(result.json().error.code).toBe("CONFLICT");
+    expect(result.json().error.message).toBe(new GovernanceConflictError().message);
+  } else {
+    expect(result.json().error.code).toBe("LIBRARY_CLOSED");
+    expect(result.json().error.message).toBe(LIBRARY_CLOSED_TEXT);
+  }
+});
+
+it.each(savesDuringSwitch)("keeps %s in the library it was written to when the library changes before the answer leaves", async (_run, rules, yaml, decision) => {
+  const { id, url, folder, firstId, otherId, otherPath, sha256, open } = await twoLibraries(rules, rules);
+  const otherUntouched = await untouched(otherPath, folder);
+  const here = svc.state.requireWritable().repo;
+  const save = here.setGovernance.bind(here);
+  let switched = false;
+  vi.spyOn(here, "setGovernance").mockImplementationOnce(async (...args) => {
+    const saved = await save(...args);
+    await open(otherPath);
+    switched = true;
+    return saved;
+  });
+  const result = await call("PUT", url, { yaml, baseSha256: sha256, libraryId: firstId, ...(decision ? { pictureComments: decision } : {}) });
+  expect(switched).toBe(true);
+  expect(svc.state.requireSession().lib.id).toBe(otherId);
+  const there = svc.state.requireWritable().repo;
+  expect(await there.getGovernance(id)).toMatchObject({ yaml: rules === "approved" ? on : off, sha256 });
+  expect(await there.hasPictureCommentApproval(id)).toBe(rules === "approved");
+  await otherUntouched();
+  noDecisionText(result.body);
+  const back = await open(path);
+  expect((await back.getGovernance(id)).yaml).toBe(yaml);
+  expect(await back.hasPictureCommentApproval(id)).toBe(decision !== undefined);
+  if (decision) {
+    // Today's answer for a decision whose session is gone when its proof is checked: the decision is written,
+    // approved and audited in its own library and still answered as a conflict. Recorded here, not judged right.
+    namesNoLibrary(result.body, firstId, otherId);
+    expect(result.statusCode, result.body).toBe(409);
+    expect(result.json().error.code).toBe("CONFLICT");
+    expect(result.json().error.reason).toBeUndefined();
+  } else {
+    expect(result.statusCode, result.body).toBe(200);
+    // The answer names the library that was written, not the one open as the answer leaves.
+    expect(result.json()).toMatchObject({ libraryId: firstId, pictureCommentsApproved: false });
+  }
+});
+
+it.each(savesDuringSwitch.slice(1))("drops the proof of %s when the library changes while it is checked", async (_run, rules, yaml, decision) => {
+  const { id, url, folder, firstId, otherId, otherPath, sha256, open } = await twoLibraries(rules, rules);
+  const otherUntouched = await untouched(otherPath, folder);
+  const here = svc.state.requireWritable().repo;
+  const verify = here.hasPictureCommentApproval.bind(here);
+  let proven: boolean | undefined;
+  vi.spyOn(here, "hasPictureCommentApproval").mockImplementationOnce(async (...args) => {
+    const approved = await verify(...args);
+    await open(otherPath);
+    proven = approved;
+    return approved;
+  });
+  const result = await call("PUT", url, { yaml, baseSha256: sha256, libraryId: firstId, pictureComments: decision });
+  // The proof itself held: only the change of library stands between it and the answer.
+  expect(proven).toBe(true);
+  expect(svc.state.requireSession().lib.id).toBe(otherId);
+  const there = svc.state.requireWritable().repo;
+  expect(await there.getGovernance(id)).toMatchObject({ yaml: rules === "approved" ? on : off, sha256 });
+  expect(await there.hasPictureCommentApproval(id)).toBe(rules === "approved");
+  await otherUntouched();
+  noDecisionText(result.body);
+  namesNoLibrary(result.body, firstId, otherId);
+  const back = await open(path);
+  expect((await back.getGovernance(id)).yaml).toBe(yaml);
+  expect(await back.hasPictureCommentApproval(id)).toBe(true);
+  expect(result.statusCode, result.body).toBe(409);
+  expect(result.json().error.code).toBe("CONFLICT");
+  expect(result.json().error.reason).toBeUndefined();
+});
+
 it("refuses a decision that names no library with a refusal of its own, after the input checks", async () => {
   const { id, repo, base, url, libraryId, approve } = await project();
   const unnamedEnable = await call("PUT", url, { yaml: on, baseSha256: base, pictureComments: enable });
