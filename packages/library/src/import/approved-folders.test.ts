@@ -21,7 +21,7 @@ vi.mock("node:fs/promises", async (orig) => {
 });
 
 import { deviceNoticesIdle, readDeviceNotices } from "../device-notices.js";
-import { ApprovedFoldersUnreadableError, approvedFolders, carryApprovedFolders, rememberApprovedFolders } from "./approved-folders.js";
+import { ApprovedFoldersUnreadableError, approvedFolders, carryApprovedFolders, dropCarriedApprovedFolders, rememberApprovedFolders } from "./approved-folders.js";
 
 const FILE = "approved-import-folders.json";
 let dir: string;
@@ -203,5 +203,105 @@ describe("FR-1134: after a split, the library that stays keeps the folders appro
     expect(err).toBeInstanceOf(ApprovedFoldersUnreadableError);
     expect((err as Error).message).not.toContain(dir);
     expect(await snapshot()).toEqual(before);
+  });
+});
+
+describe("FR-1207 (6): a split given up before its mark takes the copy of the approved folders back", () => {
+  const config = () => join(dir, "config");
+  const read = async () => JSON.parse(await readFile(cfg(FILE), "utf8")) as Record<string, string[]>;
+  const at = (id: string) => ({ id, appConfigDir: config() });
+
+  it("the copy says what it wrote under the new number, and nothing when it wrote nothing", async () => {
+    await writeFile(cfg(FILE), JSON.stringify({ L1: ["/a", "/b"], R2: ["/b", "/c"] }));
+    expect(await carryApprovedFolders(config(), "L1", "R1")).toEqual(["/a", "/b"]);
+    expect(await carryApprovedFolders(config(), "L1", "R2")).toEqual(["/b", "/c", "/a"]);
+    expect(await carryApprovedFolders(config(), "L1", "R1")).toBeUndefined();
+    expect(await carryApprovedFolders(config(), "L9", "R3")).toBeUndefined();
+    expect(await carryApprovedFolders(config(), "L1", "L1")).toBeUndefined();
+  });
+
+  it("taken back after the copy: the file is byte for byte as before, the library keeps its approvals, others keep theirs", async () => {
+    await rememberApprovedFolders(at("L1"), [a, b]);
+    await rememberApprovedFolders(at("Other"), [b]);
+    const before = await snapshot();
+    const list = await approvedFolders(at("L1"));
+    const carried = await carryApprovedFolders(config(), "L1", "R1");
+    expect(carried).toEqual(list);
+    expect(Object.keys(await read())).toEqual(["L1", "Other", "R1"]);
+    await dropCarriedApprovedFolders(config(), "R1", carried!);
+    expect(await snapshot()).toEqual(before);
+    expect(await approvedFolders(at("L1"))).toEqual(list);
+    expect(await approvedFolders(at("R1"))).toEqual([]);
+  });
+
+  it("a file written by hand: the same content afterwards, and the number is only a key", async () => {
+    await writeFile(cfg(FILE), JSON.stringify({ L1: ["/a", "/b"], Other: ["/x/y"] }));
+    for (const to of ["R1", "__proto__", "constructor"]) {
+      const carried = await carryApprovedFolders(config(), "L1", to);
+      expect(Object.keys(await read())).toEqual(["L1", "Other", to]);
+      await dropCarriedApprovedFolders(config(), to, carried!);
+      expect(await read()).toEqual({ L1: ["/a", "/b"], Other: ["/x/y"] });
+      expect(Object.keys(await read())).toEqual(["L1", "Other"]);
+    }
+  });
+
+  it("the list under the new number changed since (more, fewer, another order): no byte changes", async () => {
+    await rememberApprovedFolders(at("L1"), [a, b]);
+    const carried = (await carryApprovedFolders(config(), "L1", "R1"))!;
+    const c = join(dir, "C");
+    await mkdir(c);
+    await rememberApprovedFolders(at("R1"), [c]);
+    const more = await snapshot();
+    await dropCarriedApprovedFolders(config(), "R1", carried);
+    expect(await snapshot()).toEqual(more);
+    for (const list of [[carried[0]!], [carried[1]!, carried[0]!], [carried[0]!, "/else"], []]) {
+      await writeFile(cfg(FILE), JSON.stringify({ L1: carried, R1: list }));
+      const now = await snapshot();
+      await dropCarriedApprovedFolders(config(), "R1", carried);
+      expect(await snapshot(), JSON.stringify(list)).toEqual(now);
+    }
+  });
+
+  it("nothing under the new number, or no file at all: no byte changes and no file is made", async () => {
+    await dropCarriedApprovedFolders(config(), "R1", ["/a"]);
+    expect(await snapshot()).toEqual({});
+    await writeFile(cfg(FILE), JSON.stringify({ L1: ["/a"], Other: ["/a"] }));
+    const before = await snapshot();
+    await dropCarriedApprovedFolders(config(), "R1", ["/a"]);
+    await dropCarriedApprovedFolders(config(), "toString", ["/a"]);
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it("the file is damaged by then: no byte changes, nothing is set aside, no notice", async () => {
+    for (const content of [JSON.stringify({ L1: ["/a", "relative"], R1: ["/a"] }), JSON.stringify({ R1: ["/a"], Other: 5 }), "{ nope"]) {
+      await writeFile(cfg(FILE), content);
+      const before = await snapshot();
+      await dropCarriedApprovedFolders(config(), "R1", ["/a"]);
+      expect(await snapshot(), content).toEqual(before);
+    }
+    expect((await readdir(config())).filter((n) => n.includes(".corrupt-"))).toEqual([]);
+    await deviceNoticesIdle();
+    expect(await readDeviceNotices(config())).toEqual([]);
+  });
+
+  it("the file cannot be read: refused, nothing written; the next change still works", async () => {
+    await writeFile(cfg(FILE), JSON.stringify({ L1: ["/a"], R1: ["/a"] }));
+    const before = await snapshot();
+    io.failRead = FILE;
+    const err = await dropCarriedApprovedFolders(config(), "R1", ["/a"]).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApprovedFoldersUnreadableError);
+    expect(await snapshot()).toEqual(before);
+    io.failRead = undefined;
+    await dropCarriedApprovedFolders(config(), "R1", ["/a"]);
+    expect(await read()).toEqual({ L1: ["/a"] });
+  });
+
+  it("with other changes at once, each lands: the taking back waits its turn", async () => {
+    await rememberApprovedFolders(at("L1"), [a]);
+    const carried = (await carryApprovedFolders(config(), "L1", "R1"))!;
+    await Promise.all([rememberApprovedFolders(at("L1"), [b]), dropCarriedApprovedFolders(config(), "R1", carried), rememberApprovedFolders(at("Other"), [b])]);
+    const now = await read();
+    expect(Object.keys(now).sort()).toEqual(["L1", "Other"]);
+    expect(now.L1).toHaveLength(2);
   });
 });
