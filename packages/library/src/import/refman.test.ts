@@ -89,11 +89,16 @@ afterAll(async () => {
   await shutdownExtractors();
 });
 
-/** Runs `fn` and returns how long it took, in ms. */
+/**
+ * Runs `fn` and returns the processor time this thread spent on it, in ms (thread-cpu.ts). Not elapsed time (FR-1103):
+ * that also counts the wait for a free core, and R776 saw a parse of well under a second take 1.1 to 2.7 s from load
+ * alone. A reader gone non-linear spends its time on this thread, so the limits hold as before. Not counted: the
+ * reading of the file and anything else done off this thread; for that only the 30 s of vitest.config.ts remain.
+ */
 async function timed(fn: () => Promise<unknown>): Promise<number> {
-  const t = performance.now();
+  const spent = threadCpu();
   await fn();
-  return performance.now() - t;
+  return spent();
 }
 
 async function writeExport(name: string, text: string): Promise<string> {
@@ -1132,9 +1137,10 @@ describe("adversarial inputs: linear parsing (1 MB each, < 1 s)", () => {
     "spaces": `@article{k, title={${" ".repeat(N)}x}}`,
   };
   /**
-   * R776: "unterminated entries" failed from load alone (1.1 to 2.2 s at a load of 12 on 4 cores). It guards that the
-   * scan of an entry that is never closed does not go back over the rest of the file for each "@a{": on these 350 000
-   * openings that would take minutes, so 5 s still catches it, and a busy shared machine does not fail it.
+   * R776: "unterminated entries" failed from load alone (1.1 to 2.2 s of elapsed time at a load of 12 on 4 cores). It
+   * guards that the scan of an entry that is never closed does not go back over the rest of the file for each "@a{": on
+   * these 350 000 openings that would take minutes, so 5 s still catches it. The 5 s were chosen for elapsed time on a
+   * busy shared machine; they are kept as they were and are now this thread's processor time (FR-1103, `timed`).
    */
   const BIB_LIMIT: Record<string, number> = { "unterminated entries": 5000 };
   /**
@@ -2471,9 +2477,10 @@ describe("R362 g: a line beginning with @ inside a field's value", () => {
     it("a 2 MB line of prose after an entry is read in well under a second", () => {
       for (const line of ["word ".repeat(400_000), "= ".repeat(1_000_000), "a ".repeat(1_000_000) + "=", "}".repeat(2_000_000), "x}".repeat(1_000_000)]) {
         const src = `@article{a, title={A}}\n${line}\n@book{b}`;
-        const t = performance.now();
+        // This thread's processor time, not elapsed time (FR-1103): the scan is synchronous, and load does not stretch it.
+        const spent = threadCpu();
         scanDoubt(src);
-        expect(performance.now() - t).toBeLessThan(1000);
+        expect(spent()).toBeLessThan(1000);
       }
     });
   });
@@ -2493,7 +2500,8 @@ describe("R362 g: a line beginning with @ inside a field's value", () => {
     expect(BIB_DOUBTS.eof).toBe("The BibTeX entry was not closed before the end of the file; its fields may be incomplete or hold text from what followed it.");
   });
 
-  // A generous bound (R366 h): quadratic work on these 1 MB files takes minutes, and a loaded machine a few seconds at most.
+  // A generous bound (R366 h): quadratic work on these 1 MB files takes minutes. It was chosen for elapsed time, of which a
+  // loaded machine needs a few seconds at most; it is kept and is now this thread's processor time (FR-1103, `timed`).
   it("stays linear with many '@' lines, pasted entries and unclosed entries (1 MB each, < 5 s)", async () => {
     const LIMIT = 5000;
     const inside = await writeExport("lin1.bib", `@article{k, title={T}, abstract={${"\n@someuser replied".repeat(MB / 18)}}, doi={10.5555/x}}`);
