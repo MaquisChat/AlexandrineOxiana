@@ -15,7 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("node:fs/promises", async (orig) => {
   const actual = await orig<typeof import("node:fs/promises")>();
-  return { ...actual, open: vi.fn(actual.open), stat: vi.fn(actual.stat), readFile: vi.fn(actual.readFile), rename: vi.fn(actual.rename), unlink: vi.fn(actual.unlink) };
+  return { ...actual, open: vi.fn(actual.open), stat: vi.fn(actual.stat), readFile: vi.fn(actual.readFile), rename: vi.fn(actual.rename), unlink: vi.fn(actual.unlink), realpath: vi.fn(actual.realpath) };
 });
 import * as fsp from "node:fs/promises";
 const real = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
@@ -92,6 +92,7 @@ afterEach(async () => {
   vi.mocked(fsp.readFile).mockImplementation(real.readFile);
   vi.mocked(fsp.rename).mockImplementation(real.rename);
   vi.mocked(fsp.unlink).mockImplementation(real.unlink);
+  vi.mocked(fsp.realpath).mockImplementation(real.realpath as typeof fsp.realpath);
   await rm(tmp, { recursive: true, force: true });
 });
 
@@ -820,6 +821,102 @@ describe("FR-1199 (3): a removal of the lock file still under way, and a take of
     h!.go();
     await giving;
     expect({ early, got: await soFar(taking, 2_000), lock: await onDisk() }).toEqual({ early: "waits", got: { acquired: true }, lock: 200 });
+  });
+
+  it("of two removals the first ends: a take begun then still waits for the second", async () => {
+    const deps = await taken();
+    const [first, second] = heldRemovals(2);
+    const giving = [releaseLock(root, deps)];
+    await first!.there;
+    giving.push(releaseLock(root, deps));
+    await second!.there;
+    first!.go();
+    await giving[0];
+    const taking = acquireLock(root, deps);
+    const early = [await soFar(taking), await onDisk()];
+    second!.go();
+    await giving[1];
+    expect({ early, got: await soFar(taking, 2_000), lock: await onDisk() }).toEqual({ early: ["waits", "none"], got: { acquired: true }, lock: 200 });
+  });
+
+  it("a second removal begun while the take waits for the first: it waits for that one too, and writes nothing before", async () => {
+    const deps = await taken();
+    const [first, second] = heldRemovals(2);
+    const giving = [releaseLock(root, deps)];
+    await first!.there;
+    const taking = acquireLock(root, deps);
+    await wait(50);
+    giving.push(releaseLock(root, deps));
+    await second!.there;
+    first!.go();
+    await giving[0];
+    const early = [await soFar(taking), await onDisk()];
+    second!.go();
+    await giving[1];
+    expect({ early, got: await soFar(taking, 2_000), lock: await onDisk() }).toEqual({ early: ["waits", "none"], got: { acquired: true }, lock: 200 });
+  });
+
+  it("a removal begun while the first attempt judges another's old lock: the second attempt waits for it as well", async () => {
+    const deps = mkDeps();
+    // Old by the clock, its file written just now: the take measures it with a probe and then looks again.
+    await plantLock(holderA(now - 10 * MIN));
+    const [h] = heldRemovals(1);
+    let giving: Promise<void> | undefined;
+    vi.mocked(fsp.open).mockImplementation((async (p: Parameters<typeof real.open>[0], ...rest: unknown[]) => {
+      if (!giving && String(p).startsWith(`${root}/`) && !isTempNameOf(basename(String(p)), ".lock")) {
+        // As the probe is made, this process's own lock lies there (another opening's) and is being given back.
+        await plantLock({ deviceId: "dev-B", hostname: "host-B", pid: 200, openedAt: new Date(now).toISOString(), heartbeatAt: new Date(now).toISOString() });
+        giving = releaseLock(root, deps);
+        await h!.there;
+      }
+      return (real.open as (...a: unknown[]) => ReturnType<typeof real.open>)(p, ...rest);
+    }) as typeof real.open);
+    const taking = acquireLock(root, deps);
+    const early = await soFar(taking);
+    h!.go();
+    await giving;
+    expect({ early, got: await soFar(taking, 2_000), lock: await onDisk() }).toEqual({ early: "waits", got: { acquired: true }, lock: 200 });
+  });
+
+  it("a removal in one folder holds up no take in another folder by the same process", async () => {
+    const deps = await taken();
+    const other = join(tmp, "Lib2");
+    await fsp.mkdir(other);
+    const [h] = heldRemovals(1);
+    const giving = releaseLock(root, deps);
+    await h!.there;
+    expect(await soFar(acquireLock(other, deps))).toEqual({ acquired: true });
+    h!.go();
+    await giving;
+    expect(await onDisk()).toBe("none");
+  });
+
+  it("nothing lies between the asking of `free` and the removal: no call to the drive and not one turn", async () => {
+    const deps = await taken();
+    const seen: string[] = [];
+    vi.mocked(fsp.realpath).mockImplementation(((...a: Parameters<typeof real.realpath>) => {
+      seen.push("realpath");
+      return real.realpath(...a);
+    }) as typeof fsp.realpath);
+    vi.mocked(fsp.readFile).mockImplementation(((...a: Parameters<typeof real.readFile>) => {
+      seen.push("readFile");
+      return real.readFile(...a);
+    }) as typeof real.readFile);
+    vi.mocked(fsp.stat).mockImplementation(((...a: Parameters<typeof real.stat>) => {
+      seen.push("stat");
+      return real.stat(...a);
+    }) as typeof fsp.stat);
+    vi.mocked(fsp.unlink).mockImplementation(((p: Parameters<typeof real.unlink>[0]) => {
+      seen.push("unlink");
+      return real.unlink(p);
+    }) as typeof real.unlink);
+    await releaseLock(root, deps, () => {
+      seen.push("free");
+      queueMicrotask(() => seen.push("turn"));
+      return true;
+    });
+    expect(seen.slice(seen.indexOf("free"))).toEqual(["free", "unlink", "turn"]);
+    expect(seen).toContain("realpath");
   });
 
   it("a lock that is not ours, or that `free` keeps, is not removed and holds no take up", async () => {

@@ -1,11 +1,11 @@
 /** FR-1151: the lock after a sleep, and a computer that sleeps inside a single step of its work. "A" sleeps, "B" takes over. */
-import { existsSync, readdirSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { markOffline, markOnline } from "../library.js";
+import { markOffline, markOnline, openLibrary } from "../library.js";
 import { importChange } from "./repo.js";
 import { SimulatedCrash, seams } from "./testing.js";
-import { NO_ANSWER, PASS, REFUSED, SOON, STORE, at, byHand, cleanUp, computer, gate, holdAt, holder, lockFile, lockOfB, log, markers, note, openLib, openRepoOn, root, said, silent, sleep10, soon, start, text, w, wait, wall, type Call } from "./sleep-test-kit.js";
+import { NO_ANSWER, PASS, REFUSED, SOON, STORE, at, byHand, cleanUp, computer, deps, gate, holdAt, holder, lockFile, lockOfB, log, markers, note, openLib, openRepoOn, root, said, silent, sleep10, soon, start, text, w, wait, wall, type Call } from "./sleep-test-kit.js";
 
 afterEach(cleanUp);
 
@@ -56,6 +56,17 @@ describe("taking, renewing and giving back the lock", () => {
     expect([early, holder(), lib.mode]).toEqual(["waits", "dev-A", "read-write"]);
     await w.ticks.get("A")!();
     expect([holder(), lib.mode]).toEqual(["dev-A", "read-write"]);
+  });
+  // FR-1199 (3): the folder is told by where it really is, so another spelling of it (a link) waits for the same removal.
+  it("a close stands still in its removal of the lock while this computer opens the library through a link to its folder: the opening waits, and its lock stays", async () => {
+    await start(); const A = await computer("A");
+    const link = join(w.kit.tmp, "link-to-library"); symlinkSync(root(), link);
+    const h = holdAt((e) => e.name === "unlink" && e.path === lockFile());
+    const c = A.lib.close(); await h.there;
+    const o = openLibrary(link, deps("A"), {}).then((l) => (w.libs.push(l), l));
+    const early = await Promise.race([o.then((l) => l.mode), wait(150).then(() => "waits")]);
+    h.go(); await c; const lib = await o;
+    expect([early, holder(), lib.mode]).toEqual(["waits", "dev-A", "read-write"]);
   });
   it("a check given up writes nothing later", async () => {
     const p = await start(); const A = await computer("A", SOON); await sleep10();

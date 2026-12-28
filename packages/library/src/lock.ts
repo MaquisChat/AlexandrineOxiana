@@ -533,6 +533,7 @@ export async function releaseLock(root: string, deps: Deps, free: () => boolean 
   const l = await readLock(root);
   if (l === null || typeof l === "string" || !isOurs(l, deps) || !free()) return;
   // Begun here and now (up to the call's own first wait); a throw of the call itself becomes its failure.
+  // No `await` may come between `free`, this call and `removals.set` below: a take could look at the map in that gap.
   const removal = (async () => unlink(lockPath(root)))();
   const earlier = removals.get(key);
   const ended: Promise<void> = Promise.allSettled([earlier, removal]).then(() => {
