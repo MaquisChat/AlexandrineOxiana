@@ -241,6 +241,9 @@ describe("N1 (R154 e): nothing is written into a library another device holds, o
     expect(done.done, moved.body).toBe(true);
     const lock = join(tmp, "Lib", ".lock");
     asked = () => {
+      // Only as the deletion asks about its own lock: background work of the open library reads this clock too, and a
+      // read of its while the lock is being taken would refuse the deletion before it began (403, nothing changed).
+      if (!new Error().stack?.includes("heldOnceAnswered")) return;
       if (!existsSync(lock) || JSON.parse(readFileSync(lock, "utf8")).deviceId !== deps.deviceId) return;
       asked = undefined;
       ahead = 20 * 60_000;
