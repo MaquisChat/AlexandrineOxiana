@@ -67,6 +67,8 @@ describe("transcription as a job", () => {
     const versions = transcriptVersions(await kit.repo.getSource(p.id, sf.source.id));
     expect(versions.map((v) => v.mime).sort()).toEqual(["application/json", "text/vtt"]);
     expect(stored).toEqual({ files: versions.map((v) => v.path), flaggedSegments: 1 });
+    // FR-864: both files carry the job's id, beside what the run's parameters were before.
+    expect(versions.map((v) => v.derivation?.params)).toEqual([0, 1].map(() => ({ model: "small", detectedLanguages: ["en"], language: "pt", job: id })));
     const t = await readTranscript(kit.repo, p.id, sf.source.id, versions[0]!.id);
     expect(t.segments.map((s) => s.flags)).toEqual([[], ["outside-speech"]]);
     const recs = await transcriptionRecords(kit.repo, p.id, sf.source.id);
@@ -100,8 +102,33 @@ describe("transcription as a job", () => {
     const versions = transcriptVersions(await kit.repo.getSource(p.id, sf.source.id));
     expect(versions).toHaveLength(2);
     expect(versions.every((v) => v.encrypted)).toBe(true);
+    // FR-864: a rerun that stores writes the job's id too (a second crash is then passed over as well).
+    expect(versions.map((v) => v.derivation?.params)).toEqual([0, 1].map(() => ({ model: "small", detectedLanguages: ["en"], job: id })));
     expect((await transcriptionRecords(kit.repo, p.id, sf.source.id)).map((x) => x.status)).toEqual(["done"]);
     expect(await c.resumePending(undefined, { prepare: (rec) => transcriptionRerun(kit.repo, rec) })).toEqual([]);
+  });
+
+  it("FR-864: a rerun is not passed over for another job's transcript of the same source: it stores its own, with its own id", async () => {
+    const p = await makeProject(kit, OPEN_GOV, true);
+    const sf = await audioSource(p);
+    const a = randomUUID();
+    await (await client()).submit(p.id, await transcriptionJob(kit.repo, p.id, sf.source.id, { model: "small" }, { id: a }));
+    const first = transcriptVersions(await kit.repo.getSource(p.id, sf.source.id)).map((v) => v.id);
+    expect(first).toHaveLength(2);
+    const down = await stubWorker(() => ({ status: "done" }), { closers });
+    await closers.pop()!();
+    const b = randomUUID();
+    const job = await transcriptionJob(kit.repo, p.id, sf.source.id, { model: "small" }, { id: b });
+    await expect(new WorkerClient({ repo: kit.repo, worker: down, pollMs: 5 }).submit(p.id, job)).rejects.toBeInstanceOf(WorkerUnavailableError);
+    const stored: unknown[] = [];
+    const out = await (await client()).resumePending(undefined, { prepare: (rec) => transcriptionRerun(kit.repo, rec, (s) => stored.push(s)) });
+    expect(out.map((x) => [x.id, x.error])).toEqual([[b, undefined]]);
+    const versions = transcriptVersions(await kit.repo.getSource(p.id, sf.source.id));
+    expect(versions).toHaveLength(4);
+    const own = versions.filter((v) => !first.includes(v.id));
+    expect(own.map((v) => v.derivation?.params.job)).toEqual([b, b]);
+    expect(versions.filter((v) => first.includes(v.id)).map((v) => v.derivation?.params.job)).toEqual([a, a]);
+    expect(stored).toEqual([{ files: own.map((v) => v.path), flaggedSegments: 1 }]);
   });
 
   it("S3 (R486 c): two reruns of one pending job at once: the second is told the job is not its own, never that it failed; one run, stored once", async () => {
@@ -303,6 +330,48 @@ describe("R367: an allowed transcription is audited once, where it runs", () => 
       expect((await repo.verifyAudit(p.id)).ok).toBe(true);
     });
   }
+
+  it("FR-864: a stop after the store's commit and before the `done` line: the rerun stores no second transcript, tells what is stored, and ends done; one `store` entry", async () => {
+    const p = await makeProject(kit, OPEN_GOV, true);
+    const sf = await audioSource(p);
+    const repo = kit.repo;
+    const before = (await auditEvents(kit, p)).length;
+    const id = randomUUID();
+    const original = repo.addDerivedAssets.bind(repo);
+    repo.addDerivedAssets = (async (...args: Parameters<typeof original>) => {
+      await original(...args); // the change is committed
+      throw new JobInterruptedError(); // the process stops here: the journal still says running, nothing is kept in memory
+    }) as typeof original;
+    const firstRun: unknown[] = [];
+    const job = await transcriptionJob(repo, p.id, sf.source.id, { model: "small" }, { id, onStored: (s) => firstRun.push(s) });
+    await expect((await client()).submit(p.id, job)).rejects.toBeInstanceOf(JobInterruptedError);
+    repo.addDerivedAssets = original;
+    expect(firstRun).toEqual([]);
+    const committed = transcriptVersions(await repo.getSource(p.id, sf.source.id));
+    expect(committed.map((v) => v.mime).sort()).toEqual(["application/json", "text/vtt"]);
+    expect((await transcriptionRecords(repo, p.id, sf.source.id)).map((x) => [x.id, x.status])).toEqual([[id, "running"]]);
+    // The next launch: the recognition runs again (left as it is, FR-864's other half), its finish step passes the store by.
+    let submitted = 0;
+    const c = await client(async (j) => {
+      submitted++;
+      return transcribe(j);
+    });
+    const stored: unknown[] = [];
+    const out = await c.resumePending(undefined, { prepare: (rec) => transcriptionRerun(repo, rec, (s) => stored.push(s)) });
+    expect(out.map((x) => [x.id, x.error])).toEqual([[id, undefined]]);
+    expect(submitted).toBe(1);
+    const versions = transcriptVersions(await repo.getSource(p.id, sf.source.id));
+    expect(versions.map((v) => v.id)).toEqual(committed.map((v) => v.id)); // the same two, no second pair
+    const inRecordOrder = (await repo.getSource(p.id, sf.source.id)).assets.filter((x) => x.kind === "transcript").map((x) => x.path);
+    expect(stored).toEqual([{ files: inRecordOrder, flaggedSegments: 1 }]);
+    expect(inRecordOrder).toHaveLength(2);
+    expect((await transcriptionRecords(repo, p.id, sf.source.id)).map((x) => [x.id, x.status])).toEqual([[id, "done"]]);
+    expect(await c.resumePending(undefined, { prepare: (rec) => transcriptionRerun(repo, rec) })).toEqual([]);
+    const events = (await auditEvents(kit, p)).slice(before);
+    expect(ofJob(events).map((e) => [e.action, e.decision?.result])).toEqual([["process", "allow"], ["store", "allow"]]);
+    expect(events.filter(isStore)).toHaveLength(1);
+    expect((await repo.verifyAudit(p.id)).ok).toBe(true);
+  });
 
   it("allowed, then refused at the store: the `process` entry is there, no allowed `store` entry", async () => {
     const gov = OPEN_GOV.replace("containsIdentifiable: false", "containsIdentifiable: false\n  pseudonymizeFileNames: false");
