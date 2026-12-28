@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ExifTool } from "exiftool-vendored";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { planProxies } from "../import/proxies.js";
 import { locationUnread, mayHaveLocation } from "../import/resolve.js";
 import { extractExif, setExifReaderForTests } from "./exif.js";
 import { extractMetadata, mediaFromTags, shutdownExtractors } from "./index.js";
@@ -215,7 +216,11 @@ describe("files read by the real tool", () => {
     expect(said((await extractMetadata(path, "audio/mp4")).media!, "audio/mp4")).toEqual(expected);
   });
 
-  it.each([["a film's bytes read as a recording", "mov", "audio/mp4"], ["the kind of file written in capitals", "m4a", "AUDIO/MP4"]] as const)("a track of two good points, %s: located", async (name, kind, mime) => {
+  it.each([
+    ["a film's bytes read as a recording", "mov", "audio/mp4"],
+    ["the kind of file written in capitals", "m4a", "AUDIO/MP4"],
+    ["the kind of file with a parameter after it", "m4a", "audio/mp4; codecs=mp4a.40.2"],
+  ] as const)("a track of two good points, %s: located", async (name, kind, mime) => {
     const path = join(tmp, `sound-${name.replace(/\W+/gu, "-")}.${kind}`);
     await writeFile(path, placeFilm(kind, { track: [POINT, POINT] }));
     const { media } = await extractMetadata(path, mime);
@@ -233,6 +238,92 @@ describe("files read by the real tool", () => {
     expect(said(media!, "audio/mp4")).toEqual(NO_PLACE);
     expect(media).toEqual({ durationSec: 1 });
     expect(media).toEqual((await extractExif(path)).media);
+  });
+
+  // FR-1225, after its review: what the first tests did not hold.
+  it("a recording of more than a few kB, the good point after a hundred plain lines: located", async () => {
+    const bytes = placeFilm("m4a", { track: [...Array.from({ length: 100 }, (_, i) => `Chapter ${i + 1}, a line of plain words and nothing else`), POINT] });
+    expect(bytes.length).toBeGreaterThan(4096);
+    const path = join(tmp, "sound-long.m4a");
+    await writeFile(path, bytes);
+    const { media } = await extractMetadata(path, "audio/mp4");
+    expect(said(media!, "audio/mp4")).toEqual(LOCATED);
+    expect(media!.gps).toEqual({ lat: 51.424838, lon: 13.402057 });
+  });
+
+  it.each<[string, () => Promise<unknown>]>([
+    ["fails", () => Promise.reject(new Error("timeout"))],
+    ["gives an error of the tool", () => Promise.resolve({ Error: "File format error", errors: ["File format error"] })],
+  ])("the reading of a recording %s: not read, so it may have a place, and it is not read a second time", async (_name, first) => {
+    const path = join(tmp, "sound-read-fails.m4a");
+    await writeFile(path, placeFilm("m4a", { track: [POINT, POINT] }));
+    let asked = 0;
+    setExifReaderForTests(() => (asked++ === 0 ? first() : Promise.resolve({ Duration: 1, errors: [] })));
+    try {
+      const { media } = await extractMetadata(path, "audio/mp4");
+      expect(media).toEqual({ readFailed: true });
+      expect(said(media!, "audio/mp4")).toEqual(UNREAD);
+      expect(asked).toBe(1);
+    } finally {
+      setExifReaderForTests(undefined);
+    }
+  });
+
+  it("the embedded data is asked for a recording and a film, and not for a photo", async () => {
+    const files = [
+      ["asked.m4a", placeFilm("m4a", {}), "audio/mp4", true],
+      ["asked.mov", placeFilm("mov", {}), "video/quicktime", true],
+      ["asked.jpg", asJpeg(placePhoto()), "image/jpeg", false],
+    ] as const;
+    for (const [name, bytes, mime, embedded] of files) {
+      const path = join(tmp, name);
+      await writeFile(path, bytes);
+      const spy = vi.spyOn(ExifTool.prototype, "read");
+      try {
+        await extractMetadata(path, mime);
+        expect(spy.mock.calls.length).toBeGreaterThan(0);
+        expect([name, spy.mock.calls.some((args) => JSON.stringify(args).includes('"-ee"'))]).toEqual([name, embedded]);
+      } finally {
+        spy.mockRestore();
+      }
+    }
+  });
+
+  // The way of bulk import, watched folders and device import to the same reading.
+  it("the plan for an item's files: a recording with a route is located, one whose route ends without a fix is unread, and neither gets a viewing copy", async () => {
+    const route = join(tmp, "plan-route.m4a");
+    const noFix = join(tmp, "plan-no-fix.m4a");
+    const plain = join(tmp, "plan-plain.m4a");
+    await writeFile(route, placeFilm("m4a", { track: [POINT, POINT] }));
+    await writeFile(noFix, placeFilm("m4a", { track: [POINT, POINT_ZERO] }));
+    await writeFile(plain, placeFilm("m4a", { track: ["Chapter one", "Chapter two"] }));
+    expect(await planProxies([{ path: route, mime: "audio/mp4" }])).toEqual({ located: true, proxies: [] });
+    expect(await planProxies([{ path: noFix, mime: "audio/mp4" }], { all: true })).toEqual({ located: true, unread: true, proxies: [] });
+    expect(await planProxies([{ path: plain, mime: "audio/mp4" }, { path: route, mime: "audio/mp4" }])).toEqual({ located: true, proxies: [] });
+    expect(await planProxies([{ path: plain, mime: "audio/mp4" }])).toEqual({ located: false, proxies: [] });
+  });
+
+  // A known effect of reading sound as film is read: the whole file is looked at, also what follows the sound.
+  it.each([["before", true], ["after", false]] as const)("a recording (.wav) that names a country in a chunk %s the sound: located by the name", async (where, first) => {
+    const chunk = (id: string, body: Buffer) => {
+      const head = Buffer.alloc(8);
+      head.write(id, 0, "latin1");
+      head.writeUInt32LE(body.length, 4);
+      return Buffer.concat([head, body, Buffer.alloc(body.length % 2)]);
+    };
+    const format = Buffer.alloc(16);
+    [1, 1].forEach((n, i) => format.writeUInt16LE(n, i * 2)); // PCM, one channel
+    [8000, 16000].forEach((n, i) => format.writeUInt32LE(n, 4 + i * 4));
+    [2, 16].forEach((n, i) => format.writeUInt16LE(n, 12 + i * 2));
+    const sound = chunk("data", Buffer.alloc(16000));
+    const names = chunk("LIST", Buffer.concat([Buffer.from("INFO", "latin1"), chunk("ICNT", Buffer.from("Germany\0", "latin1"))]));
+    const body = Buffer.concat([Buffer.from("WAVE", "latin1"), chunk("fmt ", format), ...(first ? [names, sound] : [sound, names])]);
+    const path = join(tmp, `country-${where}.wav`);
+    await writeFile(path, chunk("RIFF", body));
+    const { media } = await extractMetadata(path, "audio/wav");
+    expect(said(media!, "audio/wav")).toEqual(LOCATED);
+    expect(media!.locationText).toBe(true);
+    expect(media!.gps).toBeUndefined();
   });
 
   it.each<[string, Record<string, unknown>]>([
