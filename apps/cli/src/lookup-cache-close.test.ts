@@ -32,6 +32,7 @@ vi.mock("node:fs/promises", async (original) => {
 
 const ENTRY = fileURLToPath(new URL("./index.ts", import.meta.url));
 const PRELOAD = pathToFileURL(fileURLToPath(new URL("../tests/held-cache-write.mjs", import.meta.url))).href;
+const ZOTERO_HELD = pathToFileURL(fileURLToPath(new URL("../tests/zotero-held.mts", import.meta.url))).href;
 const LOOKUP_HOSTS = ["https://api.crossref.org", "https://api.openalex.org"];
 
 let tmp: string;
@@ -522,6 +523,58 @@ describe("ao zotero sync", () => {
     } finally {
       quiet.release();
       await command.catch(() => undefined);
+    }
+  });
+
+  it("FR-1109 (8): Ctrl+C to the program itself cuts a Zotero page request in the air, exits 130 with the lock released; the next sync finishes the same batch and the item is in once", async () => {
+    // A spawned `ao zotero sync` with its own stand-in Zotero (tests/zotero-held.mts: one article, no host reached).
+    const children: Array<ReturnType<typeof spawn>> = [];
+    const start = (hold: boolean) => {
+      const child = spawn(process.execPath, ["--import", "tsx", "--import", ZOTERO_HELD, ENTRY, "zotero", "sync"], {
+        env: hold ? { ...process.env, AO_TEST_ZOTERO_HOLD: "listing" } : process.env,
+        stdio: ["ignore", "pipe", "pipe", "ipc"],
+      });
+      children.push(child);
+      const io = { stdout: "", stderr: "" };
+      const heldNow = signal();
+      const cutNow = signal();
+      const messages: unknown[] = [];
+      child.stdout!.on("data", (d: Buffer) => (io.stdout += d.toString("utf8")));
+      child.stderr!.on("data", (d: Buffer) => (io.stderr += d.toString("utf8")));
+      child.on("message", (m) => {
+        messages.push(m);
+        if (m === "held") heldNow.send();
+        else cutNow.send();
+      });
+      const ended = new Promise<number | null>((r) => child.on("close", (code) => r(code)));
+      return { child, io, messages, held: heldNow.ready, cut: cutNow.ready, ended };
+    };
+    try {
+      const first = start(true);
+      await Promise.race([first.held, first.ended]); // the batch has started; the first page of its listing is with Zotero, unanswered
+      expect(first.messages, first.io.stderr + first.io.stdout).toEqual(["held"]);
+      expect(existsSync(lockFile)).toBe(true);
+      first.child.kill("SIGINT");
+      // The stand-in never answers the held request: the program can end only because the stop cut it.
+      expect(await within(first.ended, 30_000), first.io.stderr + first.io.stdout).toBe(130);
+      await within(first.cut, 5000); // the channel's messages are not waited for by the child's end
+      expect(first.messages).toEqual(["held", { cut: "AbortError" }]);
+      expect(first.io.stderr.trim()).toBe("Stopping... closing the library safely.");
+      expect(existsSync(lockFile)).toBe(false);
+      const stopped = await lastRun();
+      expect(stopped).toMatchObject({ outcome: "stopped", reason: "stopped-by-you" });
+      const batchId = stopped?.batchId;
+      expect(batchId).toEqual(expect.any(String));
+      expect(await onDisk()).toEqual({ batches: [{ batchId, state: "cancelled" }], sources: 0 });
+
+      // Nothing comes in twice: the next sync finishes the same batch, and the article is in once.
+      const second = start(false);
+      expect(await within(second.ended, 60_000), second.io.stderr + second.io.stdout).toBe(0);
+      expect(second.messages).toEqual([]);
+      expect(await lastRun()).toMatchObject({ outcome: "finished", batchId });
+      expect(await onDisk()).toEqual({ batches: [{ batchId, state: "finished" }], sources: 1 });
+    } finally {
+      for (const child of children) child.kill("SIGKILL");
     }
   });
 });
