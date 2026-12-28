@@ -32,11 +32,14 @@ afterEach(async () => {
   await rm(tmp, { recursive: true, force: true });
 });
 
-/** The environment the test runs in, without any AO_ variable, plus `extra`. */
+/**
+ * The environment the test runs in, without any of its AO_ variables, plus the service's own and `extra`. The service keeps
+ * keys in its memory (FR-1224 (2)): the switch is looked at only in test mode, so both are written out.
+ */
 function baseEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) if (!k.toUpperCase().startsWith("AO_")) env[k] = v;
-  return { ...env, AO_SERVICE_PORT: "0", AO_CONFIG_DIR: deps.appConfigDir, ...extra };
+  return { ...env, NODE_ENV: "test", AO_SECRETS: "memory", AO_SERVICE_PORT: "0", AO_CONFIG_DIR: deps.appConfigDir, ...extra };
 }
 
 interface Run {

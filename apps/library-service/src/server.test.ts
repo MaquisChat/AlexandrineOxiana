@@ -1374,7 +1374,8 @@ describe("entry point", () => {
     const child = spawn(process.execPath, ["--import", "tsx", entry], {
       cwd: fileURLToPath(new URL("../", import.meta.url)),
       // The token goes on standard input (R98), never in the environment.
-      env: { ...process.env, AO_SERVICE_PORT: "0", AO_CONFIG_DIR: deps.appConfigDir, AO_LIBRARY: path, AO_NO_WORKER: "1" },
+      // The service keeps keys in its memory (FR-1224 (2)); the switch is looked at only in test mode.
+      env: { ...process.env, NODE_ENV: "test", AO_SECRETS: "memory", AO_SERVICE_PORT: "0", AO_CONFIG_DIR: deps.appConfigDir, AO_LIBRARY: path, AO_NO_WORKER: "1" },
       stdio: ["pipe", "pipe", "pipe"],
     });
     child.stdin!.on("error", () => {});

@@ -838,7 +838,7 @@ describe("D5: the library open when the service last ran is reopened at start", 
   /** Starts the entry point as a launcher does (R98, R155): the token on standard input, kept open. */
   async function runEntry(configDir: string): Promise<{ port: number; stop: () => Promise<void> }> {
     const entry = fileURLToPath(new URL("./main.ts", import.meta.url));
-    const env: Record<string, string | undefined> = { ...process.env, AO_SERVICE_PORT: "0", AO_CONFIG_DIR: configDir, AO_NO_WORKER: "1" };
+    const env: Record<string, string | undefined> = { ...process.env, NODE_ENV: "test", AO_SECRETS: "memory", AO_SERVICE_PORT: "0", AO_CONFIG_DIR: configDir, AO_NO_WORKER: "1" };
     delete env.AO_LIBRARY;
     delete env.AO_SERVICE_TOKEN;
     const child = spawn(process.execPath, ["--import", "tsx", entry], { cwd: fileURLToPath(new URL("../", import.meta.url)), env, stdio: ["pipe", "pipe", "pipe"] });
