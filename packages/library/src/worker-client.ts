@@ -1199,63 +1199,67 @@ export class WorkerClient {
       }
       throw err;
     } finally {
-      lockStop?.removeEventListener("abort", onLock);
-      destroyStop.removeEventListener("abort", onDestroy);
-      this.records.delete(id);
-      this.dropKey(id);
-      this.active.delete(id);
-      // FR-879: a turn taken and not handed to the job's process (the copy failed or was cut, a stop came after the
-      // grant) is given back here, once; and only after the work folder (the copy in it) is gone, so that the next
-      // job's copy does not begin beside it. (Removed as below; a folder left to a destruction is that destruction's.)
-      if (turn !== undefined && !turnHandedOver) {
-        if (!leftInPlace) await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
-        turn();
-      }
-      // FR-825 (R852 1, 2): what took the place of a folder the lock removed stays, and its name held, while the worker
-      // may still be writing (it did not say within the bound that the job ended): a tail, without the key, waits for it.
-      if (leftInPlace) {
-        // FR-834 (R891 2): a folder a destruction cut that could not be moved aside is left to the destruction, which
-        // overwrites it in place and removes it; then its place is released, or waited for by the tail as at a lock.
-        // FR-837 (R892, attack B11): when the overwrite failed the owner keeps the place held until it is done; after a
-        // FAILED destruction the job's re-offer then found the place held, so it is offered again once the place is released.
-        if (cut.posted && !cut.ended) void ending.shredded.then(() => this.tail(tmp, cut, workerId, posting, projectId));
-        else
-          void ending.shredded.then(() => {
-            releasePlace(tmp);
-            if (life.destroyed === false) this.reofferIfFree(projectId);
-          });
-      } else if (cut.at && cut.posted && !cut.ended && ownRef.proc) {
-        // FR-828 point 4: a lock's bound passed before the job's process exited: its place and its slot stay held until
-        // the exit.
-        this.exitTail(tmp, ownRef.proc, projectId, ownRef.release);
-      } else if (cut.at && cut.posted && !cut.ended) {
-        this.tail(tmp, cut, workerId, posting, projectId);
-      } else {
-        await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
-        heldTemp.delete(`worker-${id}`);
-        // FR-834: a job a destruction cut is offered again only once the destruction failed (ruling 5).
-        if (cut.at && cut.by !== "destroy") life.cutEnded = true;
-      }
-      activeTemp.delete(`worker-${id}`);
-      if (sealedDir !== undefined) {
-        // Only the app writes there, and it is done: the folder goes, or a lock's empty file. A destruction's empty file is
-        // the destruction's (it frees the place once the job has left); a folder made after it is empty, and goes here.
-        if (destroyStop.aborted) await fsp.rmdir(sealedDir).catch(() => {});
-        else {
-          await fsp.rm(sealedDir, { recursive: true, force: true }).catch(() => {});
-          heldTemp.delete(basename(sealedDir));
+      try {
+        lockStop?.removeEventListener("abort", onLock);
+        destroyStop.removeEventListener("abort", onDestroy);
+        this.records.delete(id);
+        this.dropKey(id);
+        this.active.delete(id);
+        // FR-879: a turn taken and not handed to the job's process (the copy failed or was cut, a stop came after the
+        // grant) is given back here, once; and only after the work folder (the copy in it) is gone, so that the next
+        // job's copy does not begin beside it. (Removed as below; a folder left to a destruction is that destruction's.)
+        if (turn !== undefined && !turnHandedOver) {
+          if (!leftInPlace) await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
+          turn();
         }
-        activeTemp.delete(basename(sealedDir));
+        // FR-825 (R852 1, 2): what took the place of a folder the lock removed stays, and its name held, while the worker
+        // may still be writing (it did not say within the bound that the job ended): a tail, without the key, waits for it.
+        if (leftInPlace) {
+          // FR-834 (R891 2): a folder a destruction cut that could not be moved aside is left to the destruction, which
+          // overwrites it in place and removes it; then its place is released, or waited for by the tail as at a lock.
+          // FR-837 (R892, attack B11): when the overwrite failed the owner keeps the place held until it is done; after a
+          // FAILED destruction the job's re-offer then found the place held, so it is offered again once the place is released.
+          if (cut.posted && !cut.ended) void ending.shredded.then(() => this.tail(tmp, cut, workerId, posting, projectId));
+          else
+            void ending.shredded.then(() => {
+              releasePlace(tmp);
+              if (life.destroyed === false) this.reofferIfFree(projectId);
+            });
+        } else if (cut.at && cut.posted && !cut.ended && ownRef.proc) {
+          // FR-828 point 4: a lock's bound passed before the job's process exited: its place and its slot stay held until
+          // the exit.
+          this.exitTail(tmp, ownRef.proc, projectId, ownRef.release);
+        } else if (cut.at && cut.posted && !cut.ended) {
+          this.tail(tmp, cut, workerId, posting, projectId);
+        } else {
+          await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
+          heldTemp.delete(`worker-${id}`);
+          // FR-834: a job a destruction cut is offered again only once the destruction failed (ruling 5).
+          if (cut.at && cut.by !== "destroy") life.cutEnded = true;
+        }
+        activeTemp.delete(`worker-${id}`);
+        if (sealedDir !== undefined) {
+          // Only the app writes there, and it is done: the folder goes, or a lock's empty file. A destruction's empty file is
+          // the destruction's (it frees the place once the job has left); a folder made after it is empty, and goes here.
+          if (destroyStop.aborted) await fsp.rmdir(sealedDir).catch(() => {});
+          else {
+            await fsp.rm(sealedDir, { recursive: true, force: true }).catch(() => {});
+            heldTemp.delete(basename(sealedDir));
+          }
+          activeTemp.delete(basename(sealedDir));
+        }
+      } finally {
+        // FR-1210 (2), the job's last step. A destruction came (also after the listener above was removed): what is still
+        // held is zeroed, and the job's end waits for it at most one bound from the zeroing's start, so that the
+        // destruction, which waits for this end within its own bounds, usually reports with the zeros written. A lock or
+        // the client's close ends the wait at once (the lock's answer waits for this `finally`, and never for a zeroing);
+        // a zeroing not finished then goes on by itself and closes its descriptor. No destruction: closed, nothing written.
+        // FR-1222 (7): the step stands in a `finally` of its own, so that nothing before it in the job's end can skip it.
+        if (destroyStop.aborted) zeroHeld();
+        if (zeroing !== undefined) await settledOrStopped(zeroing, zeroingAt + LOCK_CANCEL_BOUND_MS, [lockStop, this.ending.signal]);
+        letGo();
+        lockStop?.removeEventListener("abort", letGo);
       }
-      // FR-1210 (2), the job's last step. A destruction came (also after the listener above was removed): what is still
-      // held is zeroed, and the job's end waits for it at most one bound from the zeroing's start, so that the
-      // destruction, which waits for this end within its own bounds, usually reports with the zeros written. A lock or
-      // the client's close ends the wait at once (the lock's answer waits for this `finally`, and never for a zeroing);
-      // a zeroing not finished then goes on by itself and closes its descriptor. No destruction: closed, nothing written.
-      if (destroyStop.aborted) zeroHeld();
-      if (zeroing !== undefined) await settledOrStopped(zeroing, zeroingAt + LOCK_CANCEL_BOUND_MS, [lockStop, this.ending.signal]);
-      letGo();
-      lockStop?.removeEventListener("abort", letGo);
     }
   }
 
