@@ -707,6 +707,18 @@ const savesDuringSwitch = [
   ["an enable", "off", on, enable],
 ] as const;
 
+/** The rules saves a project's log gained since this was called. The log only grows: what was there stays, byte for byte. */
+async function savesAudited(root: string, folder: string) {
+  const log = join(root, folder, "audit", "0001.jsonl");
+  const before = await readFile(log, "utf8");
+  return async () => {
+    const now = await readFile(log, "utf8");
+    expect(now.startsWith(before)).toBe(true);
+    const added = now.slice(before.length).split("\n").filter(Boolean).map((line) => JSON.parse(line) as { projectId?: string; details?: Record<string, unknown> });
+    return added.filter((event) => event.details?.op === "project.governance");
+  };
+}
+
 it.each(savesDuringSwitch)("writes nothing anywhere when the library changes before the write of %s", async (_run, rules, yaml, decision) => {
   const { id, url, folder, firstId, otherId, otherPath, sha256, open } = await twoLibraries(rules, rules);
   const before = { yaml: rules === "approved" ? on : off, sha256 };
@@ -754,6 +766,7 @@ it.each(savesDuringSwitch)("writes nothing anywhere when the library changes bef
 it.each(savesDuringSwitch)("keeps %s in the library it was written to when the library changes before the answer leaves", async (_run, rules, yaml, decision) => {
   const { id, url, folder, firstId, otherId, otherPath, sha256, open } = await twoLibraries(rules, rules);
   const otherUntouched = await untouched(otherPath, folder);
+  const audited = await savesAudited(path, folder);
   const here = svc.state.requireWritable().repo;
   const save = here.setGovernance.bind(here);
   let switched = false;
@@ -772,13 +785,18 @@ it.each(savesDuringSwitch)("keeps %s in the library it was written to when the l
   await otherUntouched();
   noDecisionText(result.body);
   const back = await open(path);
+  // The save is audited once, in the library it was made for, as the kind of save it was.
+  const saves = await audited();
+  expect(saves).toHaveLength(1);
+  expect(saves[0]).toMatchObject({ projectId: id });
+  expect(saves[0]!.details!.pictureComments).toEqual(decision && { v: 1, action: decision.action, beforeSha256: sha256, afterSha256: (await back.getGovernance(id)).sha256 });
   expect((await back.getGovernance(id)).yaml).toBe(yaml);
   expect(await back.hasPictureCommentApproval(id)).toBe(decision !== undefined);
   if (decision) {
     // Today's answer for a decision whose session is gone when its proof is checked: the decision is written,
     // approved and audited in its own library and still answered as a conflict. Recorded here, not judged right.
-    namesNoLibrary(result.body, firstId, otherId);
     expect(result.statusCode, result.body).toBe(409);
+    namesNoLibrary(result.body, firstId, otherId);
     expect(result.json().error.code).toBe("CONFLICT");
     expect(result.json().error.reason).toBeUndefined();
   } else {
@@ -791,6 +809,7 @@ it.each(savesDuringSwitch)("keeps %s in the library it was written to when the l
 it.each(savesDuringSwitch.slice(1))("drops the proof of %s when the library changes while it is checked", async (_run, rules, yaml, decision) => {
   const { id, url, folder, firstId, otherId, otherPath, sha256, open } = await twoLibraries(rules, rules);
   const otherUntouched = await untouched(otherPath, folder);
+  const audited = await savesAudited(path, folder);
   const here = svc.state.requireWritable().repo;
   const verify = here.hasPictureCommentApproval.bind(here);
   let proven: boolean | undefined;
@@ -803,6 +822,8 @@ it.each(savesDuringSwitch.slice(1))("drops the proof of %s when the library chan
   const result = await call("PUT", url, { yaml, baseSha256: sha256, libraryId: firstId, pictureComments: decision });
   // The proof itself held: only the change of library stands between it and the answer.
   expect(proven).toBe(true);
+  // The status before the texts: an answer that kept the proof fails here, by its own name.
+  expect(result.statusCode, result.body).toBe(409);
   expect(svc.state.requireSession().lib.id).toBe(otherId);
   const there = svc.state.requireWritable().repo;
   expect(await there.getGovernance(id)).toMatchObject({ yaml: rules === "approved" ? on : off, sha256 });
@@ -811,9 +832,13 @@ it.each(savesDuringSwitch.slice(1))("drops the proof of %s when the library chan
   noDecisionText(result.body);
   namesNoLibrary(result.body, firstId, otherId);
   const back = await open(path);
+  // The decision is audited once, in the library it was made for.
+  const saves = await audited();
+  expect(saves).toHaveLength(1);
+  expect(saves[0]).toMatchObject({ projectId: id });
+  expect(saves[0]!.details!.pictureComments).toEqual({ v: 1, action: decision!.action, beforeSha256: sha256, afterSha256: (await back.getGovernance(id)).sha256 });
   expect((await back.getGovernance(id)).yaml).toBe(yaml);
   expect(await back.hasPictureCommentApproval(id)).toBe(true);
-  expect(result.statusCode, result.body).toBe(409);
   expect(result.json().error.code).toBe("CONFLICT");
   expect(result.json().error.reason).toBeUndefined();
 });
