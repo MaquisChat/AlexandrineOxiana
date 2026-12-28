@@ -11,10 +11,10 @@ import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { Dispatcher, MockAgent } from "undici";
 import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
-import { FOLDER_NOT_ANSWERING_TEXT, attachClosedSentence } from "@ao/shared";
+import { FOLDER_NOT_ANSWERING_TEXT, IN_LIBRARY_TEXT, attachClosedSentence } from "@ao/shared";
 import { buildPdf } from "../../../../tests/fixtures/generate.mjs";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
@@ -613,5 +613,132 @@ describe("a link swapped in at the dropped file's own name between the hash and 
     const stored = (await Promise.all(before.map((id) => repo.getSource(p.id, id)))).flatMap((sf) => sf.assets.map((a) => a.sha256));
     expect(stored).not.toContain(sha(secret));
     expect(noTemp(await walk(lib.root))).toEqual([]);
+  });
+});
+
+describe("a dropped path that does not resolve is not read, even when a link in it is re-pointed afterwards (FR-623, R375 a)", () => {
+  const sha = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+  const READS: SourceStep[] = ["stat", "sniff", "hash", "metadata", "open", "copy"];
+  /**
+   * At the second real-path step of `path` (the in-library check: a path that does not resolve keeps its names as
+   * written, so the check is asked for the same path), `repoint` runs: the first resolve has answered by then.
+   */
+  const repointAtCheck = (path: string, repoint: () => Promise<void>) => {
+    let asked = 0;
+    let swapped = false;
+    sourceTest.before = async (step, p) => {
+      seen.push([step, p]);
+      if (p !== path || step !== "realpath" || ++asked !== 2) return;
+      await repoint();
+      swapped = true;
+    };
+    return { swapped: () => swapped };
+  };
+  /** A file stored in ANOTHER project of the same library (its bytes are in no source of the project attached to). */
+  const storedElsewhere = async () => {
+    const q = await project();
+    const [r] = await attachWith().attachFiles(q.id, [await put("held.pdf", "A file of another project", "Private")]);
+    const sf = await repo.getSource(q.id, r!.sourceId!);
+    return join(lib.root, sf.assets.find((a) => a.role === "original")!.path);
+  };
+
+  it.each([
+    ["a dangling folder link on the way", "folder", "onto an existing source", true],
+    ["a dangling folder link on the way", "folder", "as a new source", false],
+    ["the file's own name a dangling link", "own", "onto an existing source", true],
+    ["the file's own name a dangling link", "own", "as a new source", false],
+  ] as const)("%s (%s), re-pointed into the library after the first resolve, %s: missing; nothing read, nothing stored", async (_what, shape, _how, onto) => {
+    const p = await project();
+    const stored = await storedElsewhere();
+    let toSourceId: string | undefined;
+    if (onto) {
+      const [r] = await attachWith().attachFiles(p.id, [await put("first.pdf", "The source's own paper")]);
+      toSourceId = r!.sourceId!;
+    }
+    const drop = join(tmp, "Drop");
+    await mkdir(drop, { recursive: true });
+    const link = shape === "folder" ? join(drop, "way") : join(drop, "own.pdf");
+    const path = shape === "folder" ? join(link, basename(stored)) : link;
+    await symlink(join(tmp, "nowhere", "at-all"), link);
+    const before = repo.listSourceIds(p.id);
+    const files = await snapshot(lib.root);
+    seen = [];
+    const swap = repointAtCheck(path, async () => {
+      await rm(link);
+      await symlink(shape === "folder" ? dirname(stored) : stored, link);
+    });
+    const out = await attachWith().attachFiles(p.id, [path], toSourceId ? { toSourceId } : {});
+    expect(swap.swapped()).toBe(true);
+    expect(sha(path)).toBe(sha(stored)); // the path now does lead to the stored file
+    expect(out).toEqual([{ path, outcome: "failed", reason: ATTACH_REASONS.missing }]);
+    expect(repo.listSourceIds(p.id)).toEqual(before);
+    const shas = (await Promise.all(before.map((id) => repo.getSource(p.id, id)))).flatMap((sf) => sf.assets.map((a) => a.sha256));
+    expect(shas).not.toContain(sha(stored));
+    expect(await snapshot(lib.root)).toEqual(files);
+    expect(noTemp(await walk(lib.root))).toEqual([]);
+    expect(readsOf(path).map(([st]) => st)).toEqual(["realpath", "realpath"]);
+    expect(seen.filter(([st]) => READS.includes(st))).toEqual([]);
+  });
+
+  describe("what an honest drop is told stays as it was", () => {
+    it("a dangling link never re-pointed: missing", async () => {
+      const p = await project();
+      const path = join(tmp, "Drop", "own.pdf");
+      await mkdir(dirname(path), { recursive: true });
+      await symlink(join(tmp, "nowhere.pdf"), path);
+      expect(await attachWith().attachFiles(p.id, [path])).toEqual([{ path, outcome: "failed", reason: ATTACH_REASONS.missing }]);
+      expect(repo.listSourceIds(p.id)).toEqual([]);
+    });
+
+    it("a path outside the library that is not there: missing", async () => {
+      const p = await project();
+      const path = join(tmp, "Drop", "never", "gone.pdf");
+      expect(await attachWith().attachFiles(p.id, [path])).toEqual([{ path, outcome: "failed", reason: ATTACH_REASONS.missing }]);
+    });
+
+    it("a path inside the library that is not there: the in-library sentence", async () => {
+      const p = await project();
+      const path = join(lib.root, "Exports", "not-yet", "x.pdf");
+      expect(await attachWith().attachFiles(p.id, [path])).toEqual([{ path, outcome: "failed", reason: IN_LIBRARY_TEXT.file }]);
+    });
+
+    it("a dangling link outside the library whose missing target would be inside it: missing", async () => {
+      const p = await project();
+      const path = join(tmp, "Drop", "into.pdf");
+      await mkdir(dirname(path), { recursive: true });
+      await symlink(join(lib.root, "Exports", "not-yet", "x.pdf"), path);
+      expect(await attachWith().attachFiles(p.id, [path])).toEqual([{ path, outcome: "failed", reason: ATTACH_REASONS.missing }]);
+      expect(repo.listSourceIds(p.id)).toEqual([]);
+    });
+
+    it.each([
+      ["through a folder that is not there and back out", (file: string) => `${tmp}/not-there/../Share/${basename(file)}`],
+      ["with a separator at its end", (file: string) => `${file}/`],
+    ] as const)("a file written %s still comes in", async (_what, written) => {
+      const p = await project();
+      const file = await put("paper.pdf", "A paper written the long way");
+      const path = written(file);
+      const out = await attachWith().attachFiles(p.id, [path]);
+      expect(out).toEqual([expect.objectContaining({ path, outcome: "needs-review" })]);
+      const [id] = repo.listSourceIds(p.id);
+      expect((await repo.getSource(p.id, id!)).assets.map((a) => a.sha256)).toContain(sha(file));
+    });
+
+    it("a link to a file outside the library still comes in, read through the file it leads to", async () => {
+      const p = await project();
+      const file = await put("paper.pdf", "A paper behind a healthy link");
+      const link = join(tmp, "Elsewhere", "link.pdf");
+      await mkdir(dirname(link), { recursive: true });
+      await symlink(file, link);
+      const out = await attachWith().attachFiles(p.id, [link]);
+      expect(out).toEqual([expect.objectContaining({ path: link, outcome: "needs-review" })]);
+      const [id] = repo.listSourceIds(p.id);
+      expect((await repo.getSource(p.id, id!)).assets.map((a) => a.sha256)).toContain(sha(file));
+      expect(seen.filter(([, x]) => x === link || x === file).slice(0, 3)).toEqual([
+        ["realpath", link],
+        ["realpath", file],
+        ["stat", file],
+      ]);
+    });
   });
 });
