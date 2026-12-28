@@ -22,6 +22,12 @@ const test = base.extend<{ site: Awaited<ReturnType<typeof startPastedSite>> }>(
     }
   },
   pastedPagePort: async ({ site }, use) => use(site.port),
+  // FR-991: the /tools handler of openCapture may still be reading an answer when a test ends; its routes are
+  // taken off the page before the context closes, and what a handler still running throws after that is dropped.
+  page: async ({ page }, use) => {
+    await use(page);
+    await page.unrouteAll({ behavior: "ignoreErrors" }).catch(() => {});
+  },
 });
 
 test.skip(({ browserName }) => browserName !== "chromium", "The pasted-page rehearsal runs in Chromium.");
@@ -253,4 +259,10 @@ test("a social-media default alone cannot authorize a pasted page", async ({ app
   expect(site.slowRequests()).toBe(0);
   expect(await sources(app, projectId)).toMatchObject({ total: 0, items: [] });
   expect(capturePosts, "The form must reject the missing legal basis before posting").toBe(0);
+});
+
+// FR-991: the fixture that takes the routes off the page must not turn a test that closed its own page into a failure.
+test("a test that closes its page itself still ends without an error", async ({ app, page }) => {
+  await openCapture(app, page, "on");
+  await page.close();
 });
