@@ -211,6 +211,54 @@ def test_a_cancel_that_found_the_job_running_is_seen_when_its_end_is_written(mon
     assert [a["status"] for a in answers] in (["running"], ["cancelled"]) and "result" not in answers[0]
 
 
+def test_a_job_that_failed_stays_failed_when_a_cancel_lands_in_that_window(monkeypatch):
+    """Only a job that was done turns cancelled in the window: one that failed keeps its state and its error, and is
+    forgotten at the request that answers it (a cancel was asked)."""
+    m = _manager(_fails)
+    answers = []
+    real = jobs._remove_workdir
+
+    def cancel_in_the_window(job, delayed=False):
+        answers.append(m.cancel(job.id).to_json())
+        return real(job, delayed=delayed)
+
+    monkeypatch.setattr(jobs, "_remove_workdir", cancel_in_the_window)
+    job = m.submit("pdf.ocr", f"/in-{MARKER}.pdf", f"/nowhere/out-{MARKER}.pdf", {})
+    _until(job)
+    try:
+        assert [a["status"] for a in answers] == ["running"]
+        assert job.status == "failed" and job.result is None
+        fetched = m.get(job.id).to_json()
+        assert fetched["status"] == "failed" and fetched["error"]["code"] == "OCR_FAILED" and "result" not in fetched
+        assert m.get(job.id) is None
+    finally:
+        m.shutdown()
+
+
+def test_a_job_cancelled_while_it_waited_for_its_turn_is_forgotten_at_the_request_that_answers_it():
+    """A queued job's cancel counts as a cancel asked: the keeping manager forgets the job at its fetch, as before."""
+    started, release = threading.Event(), threading.Event()
+
+    def waits(job, ctx):
+        started.set()
+        release.wait(10)
+        return {"output": job.output}
+
+    m = _manager(waits, max_running=1)
+    try:
+        first = m.submit("pdf.ocr", "/in-a.pdf", "/nowhere/a.pdf", {})
+        assert started.wait(5)
+        second = m.submit("pdf.ocr", "/in-b.pdf", "/nowhere/b.pdf", {})
+        assert second.status == "queued"
+        assert m.cancel(second.id).to_json()["status"] == "cancelled"
+        assert m.get(second.id).to_json()["status"] == "cancelled"
+        assert m.get(second.id) is None and second.id not in m.jobs
+        assert first.status == "running"
+    finally:
+        release.set()
+        m.shutdown()
+
+
 def test_a_tool_install_that_completed_in_that_window_is_still_installed(monkeypatch):
     m = JobManager({"tool.install": lambda job, ctx: {"tool": "ffmpeg", "installed": ["ffmpeg"]}}, max_running=1, cancel_after_return=False)
     real = jobs._remove_workdir

@@ -1527,6 +1527,8 @@ export class WorkerClient {
             this.tails.delete(self);
             this.lateTails.add(self);
             await this.acknowledge(workerId, cut, state, AbortSignal.timeout(LOCK_CANCEL_BOUND_MS));
+            // Closed meanwhile: nothing is removed after a close; the place stays held, as for every tail a close ends.
+            if (ending.aborted) return;
             releasePlace(tmp);
             this.reofferIfFree(projectId); // R857 3: the job's life is over
             return;

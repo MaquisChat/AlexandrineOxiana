@@ -406,9 +406,33 @@ describe("FR-863, an encrypted project: after a lock the worker holds no result 
     expect(heldTemp.has(dir!)).toBe(false);
   });
 
+  it("N6c. the same, and the worker does not answer the acknowledgement: lockProject still returns within the bound counted from the lock, not from the acknowledgement", async () => {
+    const { pid, input, output } = await encryptedProject();
+    const worker = await keepingWorker(ocrDone, { hold: true, dropCancels: 1, hangAcks: true });
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    const ac = new AbortController();
+    const t = settle(client.submit(pid, { type: "pdf.ocr", input, inputEncrypted: true, output, params: {}, signal: ac.signal }));
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    ac.abort();
+    await until(() => worker.jobs[0]!.cancelRequests === 1); // sent, cut on its way: nothing registered
+    const job = worker.jobs[0]!;
+
+    const t0 = Date.now();
+    const locking = repo.lockProject(pid);
+    await pause(LOCK_CANCEL_BOUND_MS / 2);
+    worker.finish(job); // half the bound is gone when the job ends done; the lock's next question fetches it
+    await until(() => job.cancelRequests === 2); // the acknowledgement: never answered
+    await locking;
+    await t.run;
+    const took = Date.now() - t0;
+    expect(took).toBeGreaterThanOrEqual(LOCK_CANCEL_BOUND_MS - 100);
+    expect(took).toBeLessThan(LOCK_CANCEL_BOUND_MS + 500);
+    expect(existsSync(output)).toBe(false);
+  });
+
   it("N10. the lock's cancel got no answer within the bound; later the worker answers the tail with the job it kept: acknowledged, and only then the place is released", async () => {
     const { pid, input, output } = await encryptedProject();
-    const worker = await keepingWorker(ocrDone, { hold: true, hangCancels: 1 });
+    const worker = await keepingWorker(ocrDone, { hold: true, hangCancels: 1, cancelAnswerMs: 300 });
     const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
     const t = settle(client.submit(pid, { type: "pdf.ocr", input, inputEncrypted: true, output, params: {} }));
     await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
@@ -422,7 +446,10 @@ describe("FR-863, an encrypted project: after a lock the worker holds no result 
 
     worker.finish(job); // the cancel was never registered: done, kept with its result
     expect(worker.holds(job)).toBe(true);
+    await until(() => job.acks === 1); // the acknowledgement has reached the worker; its answer is on its way
+    expect(heldTemp.has(dir!)).toBe(true); // the place goes only after the acknowledgement
     await client.tailsEnded();
+    expect(worker.cancelOutcomes).toEqual(["answered"]);
     expect({ requests: job.cancelRequests, acks: job.acks, holds: worker.holds(job) }).toEqual({ requests: 2, acks: 1, holds: false });
     expect(heldTemp.has(dir!)).toBe(false);
     expect(existsSync(output)).toBe(false);
@@ -437,6 +464,7 @@ describe("FR-863, an encrypted project: after a lock the worker holds no result 
     await repo.lockProject(pid);
     expect(await t.run).toBeInstanceOf(ProjectLockedError);
     const job = worker.jobs[0]!;
+    const [dir] = await workDirs();
     worker.finish(job);
     await until(() => job.cancelRequests === 2); // the tail fetched the kept job and sent its acknowledgement: not answered
 
@@ -445,6 +473,9 @@ describe("FR-863, an encrypted project: after a lock the worker holds no result 
     expect(Date.now() - t0).toBeLessThan(LOCK_CANCEL_BOUND_MS / 2);
     await client.tailsEnded(); // the acknowledgement ends at its own bound
     expect(Date.now() - t0).toBeGreaterThan(LOCK_CANCEL_BOUND_MS / 2);
+    // Nothing is removed after a close: the place stays held, as for every other tail a close ends.
+    expect(heldTemp.has(dir!)).toBe(true);
+    expect((await workDirs()).includes(dir!)).toBe(true);
   });
 
   it("an unlocked encrypted project is as a plain one: done, sealed, acknowledged once", async () => {
