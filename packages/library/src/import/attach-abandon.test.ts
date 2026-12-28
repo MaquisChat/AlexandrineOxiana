@@ -9,7 +9,7 @@
  */
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { Dispatcher, MockAgent } from "undici";
@@ -680,7 +680,72 @@ describe("a dropped path that does not resolve is not read, even when a link in 
     expect(seen.filter(([st]) => READS.includes(st))).toEqual([]);
   });
 
+  // No program re-points anything here: the path as dropped does not resolve (one link too many for the system), but
+  // the path the two checks are asked with (its real folder, then the name as written) does. Whether the path is
+  // "there" is decided by the first, strict resolve alone; a second look at the checks' path would read through the
+  // links still in it. (At the start of FR-623 this drop was read and then refused by the copy; now it is not read.)
+  it.skipIf(process.platform === "win32")("a path that does not resolve as dropped, though the path the checks use does: missing; nothing read", async () => {
+    const p = await project();
+    const file = await put("paper.pdf", "A paper behind too many links");
+    const sub = join(tmp, "Chain");
+    await mkdir(sub);
+    // The longest chain of links the system still follows from the real folder (40 on Linux, 32 on macOS).
+    let head = file;
+    for (let i = 0; i < 100; i++) {
+      const l = join(sub, `n${i}`);
+      await symlink(head, l);
+      if (!(await stat(l).catch(() => null))) {
+        await rm(l);
+        break;
+      }
+      head = l;
+    }
+    expect(head).not.toBe(file);
+    await symlink(sub, join(tmp, "chain-link"));
+    const path = join(tmp, "chain-link", basename(head));
+    await expect(realpath(path)).rejects.toThrow(); // one link more than the system follows
+    expect(await realpath(head)).toBe(file); // the checks' path does resolve
+    const files = await snapshot(lib.root);
+    seen = [];
+    expect(await attachWith().attachFiles(p.id, [path])).toEqual([{ path, outcome: "failed", reason: ATTACH_REASONS.missing }]);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+    expect(await snapshot(lib.root)).toEqual(files);
+    expect(seen.filter(([st]) => READS.includes(st))).toEqual([]);
+    expect(seen.map(([st]) => st)).toEqual(["realpath", "realpath"]);
+  });
+
   describe("what an honest drop is told stays as it was", () => {
+    // The link to a folder INSIDE the library is the one only the real parent tells: the library's own folder is also
+    // known by what it is on the disk, whatever the name it is reached by.
+    it.each([
+      ["the library's folder", () => lib.root],
+      ["a project's folder in the library", (pid: string) => join(lib.root, repo.getProject(pid).folder)],
+    ] as const)("a path that is not there, written through a link to %s: the in-library sentence (by its real parent)", async (_what, target) => {
+      const p = await project();
+      await symlink(target(p.id), join(tmp, "lib-link"));
+      const path = join(tmp, "lib-link", "not-yet", "x.pdf");
+      expect(await attachWith().attachFiles(p.id, [path])).toEqual([{ path, outcome: "failed", reason: IN_LIBRARY_TEXT.file }]);
+      expect(repo.listSourceIds(p.id)).toEqual([]);
+    });
+
+    it("a path that is not there, written through a link into a folder whose abandoned read is still held: the folder did not answer", async () => {
+      const p = await project();
+      const held = await put("held.pdf", "A paper that stops answering");
+      const hold = holdAt("hash", held);
+      const stop = new AbortController();
+      const first = attachWith().attachFiles(p.id, [held], { stop: stop.signal });
+      await within(hold.reached, 20_000, "the hash to reach the seam");
+      stop.abort();
+      expect(await within(first, 10_000, "the first attach")).toEqual([{ path: held, outcome: "cancelled" }]);
+      const way = join(tmp, "Elsewhere", "way");
+      await mkdir(dirname(way), { recursive: true });
+      await symlink(dirname(held), way);
+      const path = join(way, "not-there.pdf");
+      expect(await within(attachWith().attachFiles(p.id, [path]), 10_000, "the attach through a link")).toEqual([{ path, outcome: "failed", reason: ATTACH_REASONS.notAnswering }]);
+      expect(ATTACH_REASONS.notAnswering).toBe(NOT_ANSWERING);
+      expect(repo.listSourceIds(p.id)).toEqual([]);
+    });
+
     it("a dangling link never re-pointed: missing", async () => {
       const p = await project();
       const path = join(tmp, "Drop", "own.pdf");
