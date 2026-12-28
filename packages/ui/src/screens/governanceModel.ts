@@ -445,6 +445,37 @@ export function opened(text: string): Document {
   return doc;
 }
 
+/** A whole number as YAML 1.2 writes it: decimal, hexadecimal or octal. */
+const WHOLE = /^(?:[-+]?[0-9]+|0x[0-9a-fA-F]+|0o[0-7]+)$/;
+
+/**
+ * The document as text. A whole number beyond 2^53 is written as it stands in the file, not rounded (FR-1187): for the
+ * time of writing it has its exact value, and the document is left as it was, so that what reads it compares numbers.
+ */
+export function written(doc: Document): string {
+  const exact: Array<[Scalar, unknown]> = [];
+  visit(doc, {
+    Scalar(_, part) {
+      const { value, source } = part;
+      if (typeof value !== "number" || Number.isSafeInteger(value) || typeof source !== "string" || !WHOLE.test(source)) return;
+      let whole: bigint;
+      try {
+        whole = BigInt(source);
+      } catch {
+        return;
+      }
+      if (Number(whole) !== value) return; // changed since it was read, or read another way (YAML 1.1 octal): written as it is
+      exact.push([part, value]);
+      part.value = whole;
+    },
+  });
+  try {
+    return String(doc);
+  } finally {
+    for (const [part, was] of exact) part.value = was;
+  }
+}
+
 /** `node`, with the comments of what it takes the place of. */
 const instead = <T extends Node>(was: unknown, node: T): T => (isNode(was) ? Object.assign(node, { commentBefore: was.commentBefore, comment: was.comment }) : node);
 
@@ -609,7 +640,7 @@ export function setLine(doc: Document, path: string[], value: unknown): void {
 export function setManyIn(text: string, entries: Array<[string, unknown]>): string {
   const doc = opened(text);
   for (const [path, value] of entries) setLine(doc, path.split("."), value);
-  return String(doc);
+  return written(doc);
 }
 
 /** Evaluate just the basis rule. Other fields in the raw editor may still be incomplete. */
@@ -656,7 +687,7 @@ export function removeIn(text: string, path: string): string {
   ownLine(doc, path.split("."), "remove");
   if (!doc.hasIn(path.split("."))) return text;
   doc.deleteIn(path.split("."));
-  return String(doc);
+  return written(doc);
 }
 
 /** Sets `path` to `value` in the YAML text, keeping comments and layout elsewhere. */
@@ -685,13 +716,13 @@ export function writeFilesBasis(text: string, basis: string | null): string {
   if (basis === null) {
     if (!now && !old) return text;
     for (const name of [FILES_LEGAL_CATEGORY, OLD_FILES_LEGAL_CATEGORY]) doc.deleteIn([...section, name]);
-    return String(doc);
+    return written(doc);
   }
   if (now && old) doc.deleteIn([...section, OLD_FILES_LEGAL_CATEGORY]);
   else if (old) (old.key as Scalar).value = FILES_LEGAL_CATEGORY;
   else if (isScalar(bases) && bases.value === null) doc.setIn(section, instead(bases, doc.createNode({}) as Node)); // "defaultLegalBasis:" not filled in
   doc.setIn(path, instead((now ?? old)?.value, doc.createNode(basis) as Node));
-  return String(doc);
+  return written(doc);
 }
 
 /** Off means absent for older readers. Return null if the permission cannot be edited independently. */
@@ -723,7 +754,7 @@ export function editPictureComments(text: string, enabled: boolean): string | nu
     } else if (enabled) doc.setIn(["consent", field], true);
     else return text;
 
-    const result = String(doc);
+    const result = written(doc);
     return readConfig(result).consent.instagramPictureComments === (enabled ? true : undefined) ? result : null;
   } catch {
     return null;
@@ -739,7 +770,7 @@ export function addException(text: string, e: Config["exceptions"][number]): str
     list.add(doc.createNode(e));
   } else if (list === undefined || (isScalar(list) && list.value === null)) doc.setIn(["exceptions"], instead(list, doc.createNode([e]) as Node));
   else throw new Error("exceptions is not a list");
-  return String(doc);
+  return written(doc);
 }
 
 /** Now, in the form governance.yaml wants for exceptions (UTC, seconds). */
