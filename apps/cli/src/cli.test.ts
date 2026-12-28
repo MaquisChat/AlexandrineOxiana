@@ -402,6 +402,9 @@ describe.skipIf(!HAVE_WORKER)("capture, with the real media worker and the fake 
   });
 
   it("transcribe adds a transcript (and flags) to a captured video source", async () => {
+    // The test makes the video it needs: new when the test runs alone, already there after the group's first test.
+    const made = await cap(["capture", YT, "--project", "Open", "--no-transcribe"]);
+    expect(made.code, made.stdout + made.stderr).toBe(0);
     const list = json(await cap(["--json", "list", "--project", "Open"]));
     const vid = list.sources.find((s: any) => s.title.includes("Market day in Kumasi"));
     expect(vid).toBeTruthy();
