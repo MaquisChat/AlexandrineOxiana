@@ -156,6 +156,8 @@ def _load_model(name: str, compute_type: str):
             try:
                 # A folder path: faster-whisper loads it as is and never calls the hub.
                 _model_cache[key] = WhisperModel(path, device="auto", compute_type=compute_type, cpu_threads=os.cpu_count() or 4)
+            except (JobError, JobCancelled):  # already an answer of the worker's own: passed on as it is (FR-894)
+                raise
             except ValueError as e:  # e.g. float16 on a CPU without support
                 raise JobError("INVALID_PARAMS", f"compute type {compute_type} is not supported on this device") from e
             except (OSError, RuntimeError) as e:  # damaged or incomplete model files
