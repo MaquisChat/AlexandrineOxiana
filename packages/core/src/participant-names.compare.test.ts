@@ -130,6 +130,30 @@ describe("FR-678: names that share a first unit do not cost each place of the te
     expect(msScan).toBeGreaterThanOrEqual(200);
     expect(msScan).toBeGreaterThanOrEqual(5 * msTree);
   }, 120_000);
+
+  it("the reference is the old way in the second reading too, of a text inside a bidi override", () => {
+    // Read as written the text holds no name's first word ("airam", "dna"); only the reversed reading of the
+    // override's content ("maria and maria and … maria family77") meets the 4,000 names that begin "maria".
+    // So the time of the reference here is the time of that second reading alone. (4,000 names, not 2,000: both
+    // ways read and reverse the text, which is most of the tree's time; measured about 150 ms against 2,500 ms.)
+    const map = new Map<string, string>();
+    for (let k = 0; k < 4_000; k++) map.set(`Maria Family${k}`, code(k));
+    const names: NameSet = { map };
+    const shown = `${"maria and ".repeat(20_000)}maria family77`;
+    const text = `\u202E${[...shown].reverse().join("")}`;
+    hitsBy("warm up", names, {}, "tree");
+    const spentTree = threadCpu();
+    const tree = hitsBy(text, names, {}, "tree");
+    const msTree = spentTree();
+    const spentScan = threadCpu();
+    const scan = hitsBy(text, names, {}, "scan");
+    const msScan = spentScan();
+    tell(msTree, msScan);
+    expect(tree).toEqual([{ start: 1, end: 15, code: code(77) }]);
+    expect(scan).toEqual(tree);
+    expect(msScan).toBeGreaterThanOrEqual(200);
+    expect(msScan).toBeGreaterThanOrEqual(5 * msTree);
+  }, 120_000);
 });
 
 // ---------------------------------------------------------------------------------------------------------------
