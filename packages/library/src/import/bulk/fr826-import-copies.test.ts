@@ -56,6 +56,8 @@ const seams = vi.hoisted(() => ({
   /** Awaited before, and after, each folder is made (`fs/promises` mkdir), with its path. */
   beforeMkdir: undefined as undefined | ((path: string) => Promise<void>),
   afterMkdir: undefined as undefined | ((path: string) => Promise<void>),
+  /** Awaited before each look at a path (`fs/promises` lstat), with its path. */
+  beforeLstat: undefined as undefined | ((path: string) => Promise<void>),
   /** Awaited after an archive was unpacked, with the folder it was unpacked into. */
   afterUnpack: undefined as undefined | ((dest: string) => Promise<void>),
   /** A destruction counts as in progress in every project. */
@@ -84,7 +86,11 @@ vi.mock("node:fs/promises", async (orig) => {
     await seams.afterMkdir?.(String(path));
     return made;
   }) as typeof real.mkdir;
-  return { ...real, default: { ...real, rm, mkdir }, rm, mkdir };
+  const lstat = (async (path: unknown, ...rest: unknown[]) => {
+    await seams.beforeLstat?.(String(path));
+    return (real.lstat as (...a: unknown[]) => Promise<unknown>)(path, ...rest);
+  }) as typeof real.lstat;
+  return { ...real, default: { ...real, rm, mkdir, lstat }, rm, mkdir, lstat };
 });
 vi.mock("../../extract/zip.js", async (orig) => {
   const real = await orig<typeof import("../../extract/zip.js")>();
@@ -183,6 +189,7 @@ afterEach(async () => {
   seams.beforePrivate = undefined;
   seams.beforeMkdir = undefined;
   seams.afterMkdir = undefined;
+  seams.beforeLstat = undefined;
   seams.afterUnpack = undefined;
   seams.destroying = false;
   for (const k of Object.keys(bulkSpaceSeams) as Array<keyof typeof bulkSpaceSeams>) delete bulkSpaceSeams[k];
@@ -477,6 +484,65 @@ describe("FR-826 (3): a lock during such an import", () => {
     expect(await assetCounts(p.id)).toEqual([1, 1]);
   });
 
+  // What these two hold is the outcome. The run's own checks of the lock where it looks at its work folder (and where a
+  // file of it is missing) make no difference a test can see at these moments: the run ends at the lock before them.
+  for (const when of ["before", "during"] as const) {
+    it(`2e. the work folder taken by a lock between two entries, ${when} the run's next look at it: the run ends as at a lock, never as stopped for a file not found; unlocked and resumed, every entry is in once (FR-1206)`, async () => {
+      const p = await encrypted();
+      const [a, b] = [await marked("First notes", M1), await marked("Second notes", M2)];
+      let looks = 0;
+      let locking: Promise<void> | undefined;
+      // Where the work folder is once the lock's own step has run. Kept and compared after the run: the run does not
+      // hear of what is thrown inside its look at the folder.
+      let placeAtLock: string | undefined;
+      /** A source of the ZIP kind: both entries unpacked, the work folder asked for again between the two. */
+      const adapter = (lockNow: boolean): ImportSourceAdapter => ({
+        kind: "zip",
+        location: "synthetic-fr1206.zip",
+        roots: [],
+        async *scan(_signal, ctx): AsyncGenerator<ScanItem> {
+          const work = await ctx!.workDir();
+          const dir = join(work, "zip-1");
+          await mkdir(dir);
+          await writeFile(join(dir, "a.pdf"), a);
+          await writeFile(join(dir, "b.pdf"), b);
+          yield { key: "synthetic-fr1206.zip!/a.pdf", files: [{ path: join(dir, "a.pdf"), mime: "application/pdf", bytes: a.length }] };
+          if (lockNow && when === "before") await repo.lockProject(p.id);
+          if (lockNow && when === "during") {
+            seams.beforeLstat = async (path) => {
+              if (path !== work) return;
+              seams.beforeLstat = undefined;
+              looks++;
+              // Not awaited: the lock's own step has removed the folder, and the look that was asked for goes on.
+              locking = repo.lockProject(p.id);
+              placeAtLock = placeOf(work);
+            };
+          }
+          await ctx!.workDir();
+          yield { key: "synthetic-fr1206.zip!/b.pdf", files: [{ path: join(dir, "b.pdf"), mime: "application/pdf", bytes: b.length }] };
+        },
+      });
+      const h = await bulk.startBatch(p.id, adapter(true));
+      const r = await h.done;
+      await locking;
+      expect(looks).toBe(when === "during" ? 1 : 0);
+      expect(placeAtLock).toBe(when === "during" ? "held" : undefined);
+      expect(repo.isUnlocked(p.id)).toBe(false);
+      expect([r.state, r.counts.failed]).toEqual(["failed", 0]);
+      expect([batchNames(activeTemp), batchNames(heldTemp), privateBatches(), libraryBatches()]).toEqual([[], [], [], []]);
+      expect([await inLibrary(), await inPrivate()]).toEqual([[], []]);
+
+      await repo.unlockProject(p.id, "pw");
+      // A run stopped by the lock has no note; one stopped for its folder would say that a file was not found.
+      expect(await notesOf(p.id, h.batchId)).toEqual([]);
+      expect(repo.listSourceIds(p.id)).toHaveLength(1);
+      const again = await (await bulk.resumeBatch(p.id, h.batchId, adapter(false))).done;
+      expect([again.state, again.counts.failed]).toEqual(["finished", 0]);
+      expect(await assetCounts(p.id)).toEqual([1, 1]);
+      expect([await inLibrary(), await inPrivate(), privateBatches()]).toEqual([[], [], []]);
+    });
+  }
+
   it("2d. the trial scan, locked while the private folder is looked for: the locked refusal, and nothing made or held", async () => {
     const p = await encrypted();
     const zip = await twoEntryZip();
@@ -708,6 +774,37 @@ describe("FR-826 (3): a source's link into a private folder of the app is refuse
     expect(lines.filter((l) => l.outcome === "failed").map((l) => l.reason)).toEqual([IN_LIBRARY_TEXT.file]);
     expect(existsSync(file)).toBe(true);
   });
+
+  // Each kind whose run writes its files into the work folder: the condition holds for every one of them.
+  for (const kind of ["zip", "folder", "zotero-web"] as const) {
+    it(`7c. a file a source of the kind ${kind} names as linked in place, lying in this run's own work folder: not exempt as the run's own; not imported, with the words of a file inside the library (FR-1206)`, async () => {
+      const p = await encrypted();
+      const [own, linked] = [await marked("First notes", M1), await marked("Second notes", M2)];
+      const location = kind === "folder" ? join(tmp, "src-fr1206") : "synthetic-fr1206-link";
+      if (kind === "folder") await mkdir(location, { recursive: true });
+      /** A source of that kind, made by hand, that names a second file in the work folder as a link. */
+      const adapter: ImportSourceAdapter = {
+        kind,
+        location,
+        roots: [],
+        async *scan(_signal, ctx): AsyncGenerator<ScanItem> {
+          const dir = join(await ctx!.workDir(), "zip-1");
+          await mkdir(dir);
+          await writeFile(join(dir, "a.pdf"), own);
+          await writeFile(join(dir, "b.pdf"), linked);
+          yield { key: "synthetic-fr1206-link!/a.pdf", files: [{ path: join(dir, "a.pdf"), mime: "application/pdf", bytes: own.length }] };
+          yield { key: "synthetic-fr1206-link!/b.pdf", files: [{ path: join(dir, "b.pdf"), mime: "application/pdf", bytes: linked.length, link: true }] };
+        },
+      };
+      const h = await bulk.startBatch(p.id, adapter, { approveOutside: { folders: [await privateFolder(lib.root)] } });
+      const r = await h.done;
+      expect([r.state, r.counts.created + r.counts.needsReview, r.counts.failed]).toEqual(["finished", 1, 1]);
+      expect(await assetCounts(p.id)).toEqual([1]);
+      const lines = await readJournal(repo, p.id, await dirOf(p.id, h.batchId));
+      expect(lines.filter((l) => l.outcome === "failed").map((l) => [l.key, l.reason])).toEqual([["synthetic-fr1206-link!/b.pdf", IN_LIBRARY_TEXT.file]]);
+      expect([await inLibrary(), await inPrivate(), privateBatches()]).toEqual([[], [], []]);
+    });
+  }
 
   it("7b. a BibTeX file field, its folder approved: the record comes in without the file, with the note of a file inside the library", async () => {
     const p = await encrypted();

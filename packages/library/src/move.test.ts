@@ -2720,9 +2720,12 @@ describe("FR-755 (R583): split moves, the check before finishing, and what canno
     await f.lib.close();
     const at = join(dest, f.a.folder, ".DS_Store");
     await rm(at);
-    await symlink("project.json", at);
-    await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: 1 } });
-    await rm(at);
+    // Only the link step is left out on Windows (making a link needs a right an ordinary account has not, FR-1212).
+    if (process.platform !== "win32") {
+      await symlink("project.json", at);
+      await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: 1 } });
+      await rm(at);
+    }
     await mkdir(at);
     await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: 1 } });
     await rm(at, { recursive: true });
@@ -2764,9 +2767,12 @@ describe("FR-755 (R583): split moves, the check before finishing, and what canno
     await writeFile(join(dest, a.folder, await aPdf(dest, a.folder)), "changed");
     const at = join(lib.root, a.folder, ".DS_Store");
     await rm(at);
-    await symlink("project.json", at);
-    await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: 1, oldWhole: false } });
-    await rm(at);
+    // Only the link step is left out on Windows (making a link needs a right an ordinary account has not, FR-1212).
+    if (process.platform !== "win32") {
+      await symlink("project.json", at);
+      await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: 1, oldWhole: false } });
+      await rm(at);
+    }
     await mkdir(at);
     await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: 1, oldWhole: false } });
     await rm(at, { recursive: true });

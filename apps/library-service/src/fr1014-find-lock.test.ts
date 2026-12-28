@@ -4,6 +4,7 @@
  * arriving) nor, of a file being taken, in the sign-in window's; no more of a body is taken; a file of another project in
  * the same inbox stays. No request leaves the service.
  */
+import { readdirSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -26,6 +27,8 @@ const inboxFs = vi.hoisted(() => ({
   making: undefined as undefined | ((path: string) => Promise<unknown>),
   before: undefined as undefined | ((path: string) => Promise<unknown>),
   after: undefined as undefined | ((path: string) => Promise<unknown>),
+  /** Just after a file opened there was closed (a body written into it has been read whole by then). */
+  closed: undefined as undefined | ((path: string) => Promise<unknown>),
   /** Pieces written through a file opened there. */
   pieces: 0,
 }));
@@ -38,6 +41,11 @@ vi.mock("node:fs/promises", async (orig) => {
     const fh = await (real.open as (...a: unknown[]) => Promise<import("node:fs/promises").FileHandle>)(path, ...rest);
     const write = fh.write.bind(fh) as (...a: unknown[]) => unknown;
     fh.write = ((...a: unknown[]) => (inboxFs.pieces++, write(...a))) as typeof fh.write;
+    const close = fh.close.bind(fh);
+    fh.close = async () => {
+      await close();
+      await inboxFs.closed?.(path);
+    };
     await inboxFs.after?.(path);
     return fh;
   }) as typeof real.open;
@@ -89,7 +97,7 @@ beforeEach(async () => {
   inboxFs.pieces = 0;
 });
 afterEach(async () => {
-  inboxFs.making = inboxFs.before = inboxFs.after = undefined;
+  inboxFs.making = inboxFs.before = inboxFs.after = inboxFs.closed = undefined;
   vi.useRealTimers();
   await svc.close();
   temp.restore();
@@ -194,6 +202,37 @@ describe("a file from the browser that is still arriving", () => {
     });
   }
 
+  it("a lock after the last piece, before the file is handed to Find: the answer of a ticket that does not wait, no file is left, the entry comes back (FR-1203)", async () => {
+    const pid = await project();
+    const eid = await entry(pid);
+    const ticket = await browserWaits(pid, eid);
+    let locks = 0;
+    let whole: Buffer | undefined;
+    let leftAtLock: string[] | undefined;
+    inboxFs.closed = async (path) => {
+      if (locks++ > 0) return;
+      // The body was read whole: the file in the inbox is complete.
+      whole = await readFile(path);
+      await lock(pid);
+      // Before the route itself has done anything more with the file.
+      leftAtLock = await browserInbox();
+    };
+    const answer = await send(ticket, pdf);
+    inboxFs.closed = undefined;
+    expect(whole).toEqual(pdf);
+    // When the lock has answered, the whole file is gone from the inbox.
+    expect(leftAtLock).toEqual([]);
+    expect(locks).toBe(1);
+    // The body was read to its end, so the connection is not closed with the answer.
+    expect({ ...answer, connection: undefined }).toEqual({ ...NOT_WAITING, connection: undefined });
+    expect(answer.connection).not.toBe("close");
+    expect(await browserInbox()).toEqual([]);
+    await unlock(pid);
+    await until(async () => (await stateOf(pid, eid)) === "no-open-copy", "the entry to come back");
+    expect((await send(await browserWaits(pid, eid), pdf)).json).toEqual({ outcome: "held", sentence: FIND_BROWSER_TEXT.held });
+    expect(await browserInbox()).toEqual([]);
+  });
+
   it("the lock of another project does not cut it", async () => {
     const pid = await project();
     const eid = await entry(pid);
@@ -246,6 +285,38 @@ describe("a file from the sign-in window that is being taken", () => {
     await handle({ id: TWO, ticket: next.ticket, path: join(inbox, `${TWO}.pdf`) });
     expect(await stateOf(q, f)).toBe("needs-check");
     expect(await readdir(inbox)).toEqual([]);
+    await unlock(p);
+    await until(async () => (await stateOf(p, e)) === "no-open-copy", "the entry to come back");
+  });
+});
+
+describe("a file from the sign-in window for a project locked on the repository, its ticket still open (FR-1203)", () => {
+  it("is gone from its inbox when the handler has returned; another project's file in it stays; the entry comes back", async () => {
+    const [ONE, TWO] = ["0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"];
+    const p = await project();
+    const e = await entry(p);
+    const inbox = inboxOf(svc.state.deps.appConfigDir);
+    await mkdir(inbox, { recursive: true, mode: 0o700 });
+    await chmod(inbox, 0o700);
+    for (const id of [ONE, TWO]) await writeFile(join(inbox, `${id}.pdf`), pdf, { mode: 0o600 });
+    const { ticket } = await ok("POST", `/projects/${p}/find/${e}/library/start`);
+    // Not through the lock route, which stops Find first and so ends the ticket: the repository's own lock, as the
+    // reopen of a library whose folder was gone locks a project whose time ran out.
+    await svc.state.session!.repo.lockProject(p);
+    expect(svc.state.session!.repo.lockStopOf(p).aborted).toBe(true);
+    let opened = 0;
+    inboxFs.before = async (path) => {
+      if (basename(path) === `${ONE}.pdf`) opened++;
+    };
+    const handled = libraryFileHandler(svc.state)({ id: ONE, ticket, path: join(inbox, `${ONE}.pdf`) });
+    // In the handler's first step, before it waits for anything: the file is gone as soon as the ticket has ended.
+    const leftAtOnce = readdirSync(inbox);
+    await handled;
+    expect(leftAtOnce).toEqual([`${TWO}.pdf`]);
+    expect(await readdir(inbox)).toEqual([`${TWO}.pdf`]);
+    expect(await readFile(join(inbox, `${TWO}.pdf`))).toEqual(pdf);
+    // Nothing of the file was read.
+    expect(opened).toBe(0);
     await unlock(p);
     await until(async () => (await stateOf(p, e)) === "no-open-copy", "the entry to come back");
   });

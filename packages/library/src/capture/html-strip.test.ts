@@ -233,13 +233,16 @@ describe("stripHtmlSnapshot round 4 (R107)", () => {
   it("the pre-scan is linear: 4 MB in well under a second; attribute bytes are capped at 4 MB", async () => {
     const { prescan, PRESCAN_LIMITS } = await import("./html-strip.mjs");
     expect(PRESCAN_LIMITS.attributeBytes).toBe(4 * 1024 * 1024);
-    const block = `<section class="c"><h2 id="h">Title</h2><p>Some <b>text</b> &amp; <a href="/x?y=1">a link</a>.</p><!-- note --><script>if(a<b&&c<d){x()}</script></section>`;
-    // Comment-, script- and attribute-heavy shapes, and the adversarial ones above, at `mb` megabytes (about).
+    const block = `<section class="c"><h2>Title</h2><p>Some <b>text</b> &amp; <a href="/x?y=1">a link</a>, and a sentence long enough that four megabytes of these stay under the limits on elements and attributes.</p><!-- note --><script>if(a<b&&c<d){x()}</script></section>`;
+    // Comment-, script- and attribute-heavy shapes and a run of unmatched end tags, at `mb` megabytes (about). Each
+    // stays under every limit at both sizes, so that the whole of it is scanned (FR-1145: a shape that is refused
+    // early is timed over its first part only); the loop below checks that. The refusals are held by the tests above.
     const shapes = (mb: number) => [
       block.repeat(Math.ceil((mb * 1024 * 1024) / block.length)),
       "<!--<div>-->".repeat(87_500 * mb),
-      `<p title="${"a".repeat(mb * 1024 * 1024)}">`,
-      "<div></x>".repeat(100_000 * mb),
+      `<p title="${"a".repeat(mb * 1024 * 1024 - 64)}">`,
+      // End tags with no match under 1 900 open elements: a scan that walked the open elements for each would be quadratic.
+      "<div>".repeat(1_900) + "</x>".repeat(250_000 * mb),
       `<script>${"<div>".repeat(200_000 * mb)}</script>`,
     ];
     /** The processor time of one scan in ms, best of three: this thread's own, where the whole scan runs (FR-931). */
@@ -257,6 +260,9 @@ describe("stripHtmlSnapshot round 4 (R107)", () => {
       // What this guards is that the scan is linear, not its speed (the product's own limit is the worker's 20 s budget,
       // HTML_STRIP_TIMEOUT_MS). A quadratic scan of 4 MB takes minutes, so 5 s still catches it, and a busy shared
       // machine does not fail it (R776: a bound of 700 ms failed under load).
+      // `null` is the answer of a scan that reached the end of the input: only then is the time below that of the whole shape.
+      expect(prescan(s), `${s.slice(0, 30)}: 4 MB is scanned to its end`).toBeNull();
+      expect(prescan(small[i]!), `${s.slice(0, 30)}: 1 MB is scanned to its end`).toBeNull();
       const t0 = performance.now();
       prescan(s);
       expect(performance.now() - t0, s.slice(0, 30)).toBeLessThan(5_000);

@@ -38,6 +38,18 @@ vi.mock("./file-check.js", async (orig) => {
   const m = await orig<typeof import("./file-check.js")>();
   return { ...m, checkFileAgainstRecord: vi.fn(m.checkFileAgainstRecord) };
 });
+/** Called before a handed-over file's type is read by its bytes (the take has ended by then). */
+const typeSeam: { before?: (path: string) => Promise<void> } = {};
+vi.mock("./fetch-file.js", async (orig) => {
+  const real = await orig<typeof import("./fetch-file.js")>();
+  return {
+    ...real,
+    fileTypeByBytes: async (...a: Parameters<typeof real.fileTypeByBytes>) => {
+      await typeSeam.before?.(a[0]);
+      return real.fileTypeByBytes(...a);
+    },
+  };
+});
 /** Called once the private folder is known, before the caller hears of it. */
 const placeSeam: { found?: () => void } = {};
 vi.mock("../working-copies.js", async (orig) => {
@@ -190,6 +202,7 @@ afterEach(async () => {
   copySeam.before = undefined;
   copySeam.after = undefined;
   placeSeam.found = undefined;
+  typeSeam.before = undefined;
   workingCopySeams.locationEnv = undefined;
   for (const g of gates) g();
   for (const r of runners) await r.stopAll();
@@ -524,6 +537,65 @@ describe("a lock: when lockProject has returned nothing readable is left, and no
     expect(await done).toEqual({ outcome: "not-kept", why: "unreadable" });
     await nothingLeft(p, eid);
     expect(await entryOf(p, eid)).toMatchObject({ state: "no-open-copy" });
+    expect(heldFiles(p)).toEqual([]);
+  });
+
+  it("unlocked again before a take that refuses the file as too large has ended: the cut work says nothing of the file's size (FR-1203)", async () => {
+    const { p, r, eid } = await handedOver();
+    const g = gate();
+    let taking = false;
+    let discarded = 0;
+    // A take that writes nothing and, once let go, refuses the file for its size: only the guard after the take
+    // stands between that answer and the entry.
+    const file: HandedFile = {
+      async take() {
+        taking = true;
+        await g.wait;
+        return { ok: false, why: "too-large" };
+      },
+      async discard() {
+        discarded++;
+      },
+    };
+    const done = accept(r, p, eid, file);
+    await until(() => taking, "the take");
+    expect(lockNow(p)).toEqual([[], []]);
+    await repo.unlockProject(p.id, PASS); // nobody called the runner
+    g.open();
+    expect(await done).toEqual({ outcome: "not-kept", why: "unreadable" });
+    expect(discarded).toBe(0);
+    await nothingLeft(p, eid);
+    const back = await entryOf(p, eid);
+    expect(back).toMatchObject({ state: "no-open-copy" });
+    expect(JSON.stringify(back)).not.toContain("too-large");
+    expect(heldFiles(p)).toEqual([]);
+  });
+
+  it("unlocked again while the type of a handed-over file, taken whole, is read: the cut work never says the file is no PDF (FR-1203)", async () => {
+    const { p, r, eid } = await handedOver();
+    const h = handed();
+    let reads = 0;
+    // What was seen where the type is read. Kept and compared after the work has ended: the runner does not hear of
+    // what is thrown while the type is read.
+    const seen: { path?: string; before?: string[]; atLock?: unknown } = {};
+    typeSeam.before = async (path) => {
+      reads++;
+      // The take has ended and answered ok: the whole file is there. The lock takes it away before its type is read.
+      seen.path = path;
+      seen.before = [...inPrivate(), ...inLibrary()];
+      seen.atLock = lockNow(p);
+      await repo.unlockProject(p.id, PASS); // nobody called the runner
+    };
+    const end = await accept(r, p, eid, h.file).finally(() => { typeSeam.before = undefined; });
+    expect(reads).toBe(1);
+    expect(seen.path).toBe(h.at());
+    expect(seen.before).toHaveLength(1);
+    expect(seen.atLock).toEqual([[], []]);
+    expect(end).toEqual({ outcome: "not-kept", why: "unreadable" });
+    await nothingLeft(p, eid);
+    const back = await entryOf(p, eid);
+    expect(back).toMatchObject({ state: "no-open-copy" });
+    expect(JSON.stringify(back)).not.toContain("not-pdf");
     expect(heldFiles(p)).toEqual([]);
   });
 

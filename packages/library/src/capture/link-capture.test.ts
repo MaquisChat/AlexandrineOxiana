@@ -1379,6 +1379,74 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
     expect(worker.submitted.filter((j) => j.type === "capture.download")).toHaveLength(1);
   });
 
+  for (const encrypted of [false, true]) {
+    it(`FR-1108 (5): the repository knows a new post before the index has its row (${encrypted ? "encrypted, unlocked" : "plain"} project)`, async () => {
+      // A guard of an order, not of a fault: `findExisting` takes the ids from the repository and the rows from the index
+      // in one step, so it must never meet a row whose source the repository does not know yet.
+      const lib2 = await createLibrary(join(tmp, "Lib2"), "Lib2", deps());
+      const handle2 = new IndexHandle(lib2.root);
+      closers.push(async () => {
+        handle2.close();
+        await lib2.close();
+      });
+      const inner = createIndexSink(handle2, { root: lib2.root, keyRing: ring });
+      // What a lookup would see at each write of the post's index row: is the source among the repository's ids, and has
+      // it a row? The first write recorded need not be the creating change's own (a capture writes the row again in later
+      // changes): what is held is "no row before the repository knows the source".
+      const seen: Array<{ id: string; known: boolean; rowBefore: boolean; rowAfter: boolean }> = [];
+      let ids: () => string[] = () => [];
+      let keepRows = false;
+      const row = (id: string) => handle2.db.prepare("SELECT 1 FROM v_sources WHERE id = ?").get(id) !== undefined;
+      const sink: typeof inner = {
+        ...inner,
+        async indexSource(sf, text) {
+          const id = sf.source.id;
+          const at = { id, known: ids().includes(id), rowBefore: row(id) };
+          await inner.indexSource(sf, text);
+          if (sf.source.identifiers.platformPostId) seen.push({ ...at, rowAfter: row(id) });
+        },
+        removeSource: (id) => (keepRows ? Promise.resolve() : inner.removeSource(id)),
+        forChange: (id, stamps) => inner.forChange!.call(sink, id, stamps),
+      };
+      const repo2 = await openTestRepo(lib2, ring, { scryptN: FAST, actor: "tester", index: sink });
+      const mk = async (name: string) => (await repo2.createProject({ name, governanceYaml: encrypted ? ENC_GOV : GOV, encryption: encrypted ? { enabled: true, passphrase: "pw" } : { enabled: false } })).project;
+      const p = await mk("Guard");
+      const other = await mk("Beside");
+      const c = createLinkCapture({ repo: repo2, worker: new WorkerClient({ repo: repo2, worker, index: { db: handle2.db }, pollMs: 5 }), index: handle2 });
+      const downloads = () => worker.submitted.filter((j) => j.type === "capture.download").length;
+      ids = () => repo2.listSourceIds(p.id);
+      const out = await c.captureUrl(p.id, YT, { transcribe: false });
+      expect(out.status).toBe("created");
+      expect(seen[0]).toEqual({ id: out.sourceId, known: true, rowBefore: false, rowAfter: true });
+      for (const s of seen) expect(s).toMatchObject({ id: out.sourceId, known: true, rowAfter: true });
+      // and once the change is over the index alone answers: a second capture is a duplicate, with no download
+      expect(await c.captureUrl(p.id, YT, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: out.sourceId });
+      expect(downloads()).toBe(1);
+      // a source without its row, while the recorded stamp is the files' stamp: the miss is not final, the files answer
+      handle2.db.prepare("DELETE FROM main.sources WHERE id = ?").run(out.sourceId);
+      handle2.db.prepare("DELETE FROM temp.t_sources WHERE id = ?").run(out.sourceId);
+      expect(row(out.sourceId!)).toBe(false);
+      expect(await c.captureUrl(p.id, YT, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: out.sourceId });
+      expect(downloads()).toBe(1);
+      await inner.indexSource(await repo2.getSource(p.id, out.sourceId!));
+      expect(row(out.sourceId!)).toBe(true);
+      // the post belongs to its project only: beside it, the same link is a new source
+      const beside = await c.captureUrl(other.id, YT, { transcribe: false });
+      expect(beside.status).toBe("created");
+      expect(beside.sourceId).not.toBe(out.sourceId);
+      expect(downloads()).toBe(2);
+      // a removed source whose row stayed behind is not the post: the repository's ids drop the row, the link is new again
+      keepRows = true;
+      await repo2.deleteSource(p.id, out.sourceId!);
+      keepRows = false;
+      expect(row(out.sourceId!)).toBe(true);
+      const again = await c.captureUrl(p.id, YT, { transcribe: false });
+      expect(again.status).toBe("created");
+      expect(again.sourceId).not.toBe(out.sourceId);
+      expect(downloads()).toBe(3);
+    });
+  }
+
   it("I7/M5: 'public' only for a post the platform marks public, seen without a session; access is recorded", async () => {
     const p = await project();
     const pub = await repo.getSource(p.id, (await capture.captureUrl(p.id, YT, { transcribe: false })).sourceId!);
