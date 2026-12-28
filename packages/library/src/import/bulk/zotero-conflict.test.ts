@@ -1469,6 +1469,54 @@ describe("FR-1201: an update notes the tags and collections it found on the sour
     expect((await bulk().batchReport(p.id, second.batchId)).keptFields).toEqual([{ item: `zotero:${item}`, fields: ["highlight on page 1 (changed here, kept)"] }]);
   });
 
+  it("FR-1211 (3): a highlight changed here while the update runs: the change finds nothing to do, and its line and the report still say what was kept", async () => {
+    const p = await project();
+    // No tag and no collection: the line has nothing "found" to carry the record, only what was kept.
+    const item = z.addItem(U, { itemType: "journalArticle", title: "Annotated" });
+    const att = z.addItem(U, { itemType: "attachment", contentType: "application/pdf", filename: "f.pdf" }, { parent: item, file: { bytes: await buildPdf({ extra: "Annotated" }) } });
+    const pos = JSON.stringify({ pageIndex: 0, rects: [[10, 20, 110, 40]] });
+    const h1 = z.addItem(U, { itemType: "annotation", annotationType: "highlight", annotationText: "informal markets", annotationColor: "#ffd400", annotationPosition: pos }, { parent: att });
+    await go(p);
+    const sf = await sourceOf(p, item);
+    const { id } = sf.source;
+    z.editItem(U, h1, { annotationText: "informal markets (Zotero's)" });
+    // The highlight is changed here between the update's first read of the source (which still plans to take Zotero's
+    // text) and its change (which then keeps the researcher's).
+    const real = repo.getSource.bind(repo);
+    let edited = false;
+    (repo as { getSource: Repo["getSource"] }).getSource = async (...a: Parameters<Repo["getSource"]>) => {
+      const read = await real(...a);
+      if (a[1] === id && !edited) {
+        edited = true;
+        await repo.updateAnnotation(p.id, id, sf.annotations[0]!.id, { colorName: "blue", body: "my note" });
+      }
+      return read;
+    };
+    let second: Awaited<ReturnType<typeof go>>;
+    try {
+      second = await go(p);
+    } finally {
+      (repo as { getSource: Repo["getSource"] }).getSource = real;
+    }
+    expect(edited).toBe(true);
+    expect(second.r.counts).toMatchObject({ unchanged: 1, updated: 0 });
+    const line = (await journal(p, 2)).find((e) => e.sourceId === id)!;
+    expect(line.outcome).toBe("unchanged");
+    // The change was opened and wrote nothing: no snapshot, and nothing found, so the line names no source to undo on.
+    expect(line.snapshot).toBeUndefined();
+    expect(line.mergedInto).toBeUndefined();
+    expect(line.merge?.found).toBeUndefined();
+    expect(line.merge?.kept).toHaveLength(1);
+    expect((await bulk().batchReport(p.id, second.batchId)).keptFields).toEqual([{ item: `zotero:${item}`, fields: ["highlight on page 1 (changed here, kept)"] }]);
+    expect(await reportMd(p, 2)).toContain("highlight on page 1 (changed here, kept)");
+    // The researcher's highlight stands, and the import's undo opens no change for this line.
+    const kept = async () => (await repo.getSource(p.id, id)).annotations.map((a) => [a.quote, a.colorName ?? null, a.body ?? null]);
+    expect(await kept()).toEqual([["informal markets", "blue", "my note"]]);
+    await bulk().undoBatch(p.id, second.batchId);
+    expect(await kept()).toEqual([["informal markets", "blue", "my note"]]);
+    expect(await undoMerges(p)).toBe(0);
+  });
+
   it("only an unchanged line without a snapshot is passed over: an update's line that lost its snapshot is still undone", async () => {
     const { p, id, third } = await three();
     const file = join(lib.root, p.folder, "imports", "batch-0003", "journal.jsonl");

@@ -48,7 +48,7 @@
  * locked (`HttpClient.purgeSensitive`); the Repo has no lock hook or event yet (carried to Task 30).
  */
 import * as fsp from "node:fs/promises";
-import { basename } from "node:path";
+import { basename, resolve } from "node:path";
 import { libraryVersion } from "../resources.js";
 import { fileTypeFromFile } from "file-type";
 import { eventStamp, findDuplicate, type DupKey, type FileNamePattern, type SourceFile } from "@ao/core";
@@ -490,16 +490,29 @@ export function createAttach(deps: AttachDeps): Attach {
     // or holds it, and a link in it to anywhere else is refused, both by real path (watch.ts); and every call it makes
     // on its folder goes through that folder's one gate, which a call made here would bypass.
     // R368 c: resolved once; checked; read through (a watched folder reads `path` itself, through its gate).
-    const real = deps.readable ? path : await abandonable(now, "realpath", path, () => realOrNearest(path));
+    // FR-623 (R375 a): resolved strictly. A path that does not resolve (not there, a link that leads nowhere) is
+    // resolved by its nearest existing parent for the two checks below only, with its other names as written; it may
+    // still hold a link, so nothing is read through it (a link re-pointed after the checks would be followed).
+    const { real, there } = deps.readable
+      ? { real: path, there: true }
+      : await abandonable(now, "realpath", path, async () => {
+          try {
+            // Of the path made absolute by its letters first, as `realOrNearest` does (a `..`, a separator at the end).
+            return { real: await fsp.realpath(resolve(path)), there: true };
+          } catch {
+            return { real: await realOrNearest(path), there: false };
+          }
+        });
     if (real !== path && sourceFolderOutstanding(real)) return failed(path, REASONS.notAnswering); // its real folder too
     if (!deps.readable && (await abandonable(now, "realpath", real, () => realInsideLibrary(real, repoLibrary(repo))))) return failed(path, IN_LIBRARY_TEXT.file);
+    if (!there) return failed(path, REASONS.missing); // FR-623 (R375 a): it did not resolve, so it is not read at all
     const st = await abandonable(now, "stat", real, () => fsp.stat(real).catch(() => null));
     if (!st) return failed(path, REASONS.missing);
     if (st.isDirectory()) return failed(path, FOLDER_REASON);
     if (!st.isFile()) return failed(path, REASONS.notAFile);
     // Before the first byte is read (the type sniff below), and again before EACH later open (the hash, the
     // metadata, the copy): a file that is not on this computer, or no longer as it was checked, is not read (A6).
-    // Every open goes through `real`, the path checked above (no link on the way when it was resolved); a watched
+    // Every open goes through `real`, the path checked above (fully resolved: no link in it at that moment); a watched
     // folder's opens follow a link and rely on the comparison made immediately before each (a link swapped in fails
     // it); only the watched folder's own hash refuses a link outright (O_NOFOLLOW).
     if (await notReadable(path)) return failed(path, NOT_DOWNLOADED_REASON);

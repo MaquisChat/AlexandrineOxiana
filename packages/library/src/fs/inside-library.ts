@@ -110,7 +110,8 @@ export async function overlapsLibrary(dir: string, lib: { root: string }): Promi
 /**
  * Whether `real`, a path already resolved (by `realOrNearest`), is inside the library. For a caller that checks a path
  * and then reads it (the attach, R368 c): it resolves the real path ONCE, checks that, and reads through it, so a link
- * re-pointed after the check changes nothing.
+ * re-pointed after the check changes nothing. That holds only for a path that resolved in full: one resolved by its
+ * nearest existing parent may still hold a link, and the caller must not read through it (FR-623, R375 a).
  */
 export async function realInsideLibrary(real: string, lib: { root: string }, stat: StatId = statId): Promise<boolean> {
   if (insideFolder(await libraryRealRoot(lib.root), real)) return true;
