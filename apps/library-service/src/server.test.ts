@@ -4450,6 +4450,8 @@ describe("worker jobs rerun at an unlock (Task 51 N-2)", () => {
     const { WorkerClient } = await import("@ao/library");
     const { workerClientFor } = await import("./state.js");
     const runs: Array<{ n: number; cancelled: boolean }> = [];
+    /** FR-863: the runs whose end this stand-in has answered. */
+    const ended = new Set<number>();
     const outputs = new Map<string, string>();
     let onFirst: (() => void) | undefined;
     const server = createServer(async (req, res) => {
@@ -4474,7 +4476,9 @@ describe("worker jobs rerun at an unlock (Task 51 N-2)", () => {
         return res.end(JSON.stringify({ id: `w${run.n}` }));
       }
       const run = runs[Number((m?.[1] ?? "w0").slice(1)) - 1];
-      if (m?.[2] && run) run.cancelled = true;
+      // FR-863: a cancel after the job's end was answered is the engine's acknowledgement of that answer, not a cancel of the work.
+      if (m?.[2] && run && !ended.has(run.n)) run.cancelled = true;
+      if (!m?.[2] && run && !run.cancelled) ended.add(run.n);
       res.end(JSON.stringify({ id: m?.[1], status: run?.cancelled ? "cancelled" : "done", progress: 1, result: { output: outputs.get(m?.[1] ?? ""), meta: {} } }));
     });
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));

@@ -24,7 +24,8 @@
  *      for the one case `copiesArePrivate` leaves there; a result that goes into the job's own folder of the library (a
  *      transcription's) goes, sealed, into `<Library>/.tmp/worker-sealed-<id>/`. FR-1074: a download of ANY project works
  *      there too (the browser's sign-ins lie where the tool works); its details files come over without them (`withoutSignIns`).
- *   4. polling every 500 ms, progress forwarded; an aborted signal cancels the worker job.
+ *   4. polling every 500 ms, progress forwarded; an aborted signal cancels the worker job. FR-863: the worker keeps a
+ *      finished job until one cancel reaches it, so the job's end, once fetched, is acknowledged with that cancel.
  *   5. outputs are moved to the caller's `output` (encrypted with the project key when the project
  *      is encrypted or the decision requires it); the temp folder is removed in `finally`.
  *      FR-825 point 4: an encrypted project's transcription asks the worker for its two texts in the
@@ -342,6 +343,8 @@ interface LockCut {
   posted: boolean;
   /** The one cancel was sent (by the lock or by the caller's own abort). */
   cancelSent: boolean;
+  /** FR-863: a cancel of this job was answered by the worker (it has dropped, or will never set, the job's result). */
+  cancelAnswered: boolean;
   /** The worker reported the job ended: it writes nothing more. */
   ended: boolean;
   /** FR-834: what cut the job first: its project's lock, or a destruction of its input (unset while neither has). */
@@ -815,7 +818,7 @@ export class WorkerClient {
     // FR-834: a cancel the caller (or a failure) sends: bounded by the lock in an encrypted project (FR-825), and given
     // up when a destruction ends the job (no time-out of its own in a plain project, as before).
     const cancelStop = lockBound(lockStop ? stop : undefined) ?? destroyStop;
-    const cut: LockCut = { at: 0, posted: false, cancelSent: false, ended: false };
+    const cut: LockCut = { at: 0, posted: false, cancelSent: false, cancelAnswered: false, ended: false };
     const lockedNow = () => dataKey !== null && (lockStop?.aborted === true || !this.repo.isUnlocked(projectId));
     // FR-834: what ended the job, if anything has: what cut it first, else a destruction, else its project's lock.
     const endedBy = (): "lock" | "destroy" | undefined => cut.by ?? (destroyStop.aborted ? "destroy" : lockedNow() ? "lock" : undefined);
@@ -1014,7 +1017,7 @@ export class WorkerClient {
           // Not recorded as running: the worker must not go on with a job the library is not tracking.
           // FR-825 (R857 4): for a job of an encrypted project the cancel waits neither past a lock nor for ever.
           cut.cancelSent = true;
-          await this.request("POST", `/jobs/${encodeURIComponent(workerId)}/cancel`, undefined, cancelStop).catch(() => {});
+          await this.sendCancel(workerId, cut, cancelStop);
           throw err;
         }
         const polled = await this.poll(workerId, job, cut, stop, cancelStop);
@@ -1200,7 +1203,7 @@ export class WorkerClient {
         cut.cancelSent = true;
         // FR-825 (R852 3): for a job of an encrypted project the caller's cancel waits neither past a lock nor for ever.
         // FR-834: nor, in any project, past a destruction of the job's input.
-        await this.request("POST", `/jobs/${encodeURIComponent(workerId)}/cancel`, undefined, cancelStop).catch(() => {});
+        await this.sendCancel(workerId, cut, cancelStop);
       }
       await sleepUnless(this.pollMs, lockStop);
       if (lockStop?.aborted) return undefined;
@@ -1219,7 +1222,7 @@ export class WorkerClient {
         // folder we are about to delete. The job stays pending and is resubmitted on next launch.
         // FR-825 (R857 4): for a job of an encrypted project the cancel waits neither past a lock nor for ever.
         cut.cancelSent = true;
-        await this.request("POST", `/jobs/${encodeURIComponent(workerId)}/cancel`, undefined, cancelStop).catch(() => {});
+        await this.sendCancel(workerId, cut, cancelStop);
         throw err;
       }
       if (typeof state.progress === "number" && state.progress !== last && state.status !== "cancelled") {
@@ -1230,8 +1233,37 @@ export class WorkerClient {
           // a progress callback must not break the job
         }
       }
-      if (TERMINAL.has(state.status)) return state;
+      if (TERMINAL.has(state.status)) {
+        // FR-863: the worker keeps the job until it hears this. Cut neither by the lock nor by a destruction (a lock
+        // that lands now must still leave the worker without the result), only by the bound; a lock that came just
+        // before counts the bound from itself.
+        await this.acknowledge(workerId, cut, state, AbortSignal.timeout(cut.at ? Math.max(1, cut.at + LOCK_CANCEL_BOUND_MS - Date.now()) : LOCK_CANCEL_BOUND_MS));
+        return state;
+      }
     }
+  }
+
+  /** One cancel of the worker's job, sent and awaited; never rejects. `cut.cancelAnswered` says whether the worker answered it (FR-863). */
+  private sendCancel(workerId: string, cut: LockCut, signal: AbortSignal | undefined): Promise<void> {
+    return this.request("POST", `/jobs/${encodeURIComponent(workerId)}/cancel`, undefined, signal).then(
+      () => {
+        cut.cancelAnswered = true;
+      },
+      () => {},
+    );
+  }
+
+  /**
+   * FR-863: the acknowledgement of a job's end the worker has just handed over (`state`). The worker keeps a finished
+   * job, result included, until one cancel reaches it (an answer lost on its way can be asked for again); this is that
+   * cancel. Nothing is sent when a cancel of the job was already answered (the worker then held no result to hand
+   * over, and forgot the job at the request that answered its end), nor for a job reported cancelled (only a cancel the
+   * worker received makes it so). Never rejects; the job ends as `state` says whatever becomes of this.
+   */
+  private async acknowledge(workerId: string, cut: LockCut, state: WorkerJobState, signal: AbortSignal): Promise<void> {
+    if (cut.cancelAnswered || state.status === "cancelled") return;
+    cut.cancelSent = true;
+    await this.sendCancel(workerId, cut, signal);
   }
 
   /**
@@ -1474,7 +1506,7 @@ export class WorkerClient {
       // R866 2, R869 1: the ONE cancel, by the id that arrived, bounded by its own time-out only (never cut by a close).
       if (!cut.cancelSent) {
         cut.cancelSent = true;
-        await this.request("POST", `${path}/cancel`, undefined, AbortSignal.timeout(LOCK_CANCEL_BOUND_MS)).catch(() => {});
+        await this.sendCancel(workerId, cut, AbortSignal.timeout(LOCK_CANCEL_BOUND_MS));
       }
       // Closed meanwhile: nothing more is asked, and the place stays held (nobody confirmed the job stopped).
       if (ending.aborted) return;
@@ -1490,6 +1522,11 @@ export class WorkerClient {
           failures = 0;
           if (TERMINAL.has(state.status)) {
             cut.ended = true;
+            // FR-863: a job the worker kept (the one cancel never reached it) is acknowledged before its place goes;
+            // as that one cancel, bounded by its own time-out only and not waited for by a close.
+            this.tails.delete(self);
+            this.lateTails.add(self);
+            await this.acknowledge(workerId, cut, state, AbortSignal.timeout(LOCK_CANCEL_BOUND_MS));
             releasePlace(tmp);
             this.reofferIfFree(projectId); // R857 3: the job's life is over
             return;
@@ -1535,13 +1572,15 @@ export class WorkerClient {
     const path = `/jobs/${encodeURIComponent(workerId)}`;
     if (!cut.cancelSent) {
       cut.cancelSent = true;
-      if (left() > 0) await this.request("POST", `${path}/cancel`, undefined, AbortSignal.timeout(left())).catch(() => {});
+      if (left() > 0) await this.sendCancel(workerId, cut, AbortSignal.timeout(left()));
     }
     while (left() > 0) {
       try {
         const state = await this.request<WorkerJobState>("GET", path, undefined, AbortSignal.timeout(left()));
         if (TERMINAL.has(state.status)) {
           cut.ended = true;
+          // FR-863: a job the worker kept (no cancel of it was answered) is acknowledged, within the lock's bound.
+          await this.acknowledge(workerId, cut, state, AbortSignal.timeout(Math.max(1, left())));
           return;
         }
       } catch {

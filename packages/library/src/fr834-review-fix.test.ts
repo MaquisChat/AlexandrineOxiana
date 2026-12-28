@@ -141,12 +141,16 @@ interface HeldJob {
 /** "ok" ends a job "cancelled" at once when asked; "never" never answers the cancel, nor any poll after it. */
 async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: "ok" | "never" = "ok") {
   const jobs: HeldJob[] = [];
+  /** FR-863: the jobs whose end this stand-in has answered. */
+  const ended = new Set<string>();
   let lastId = 0;
   const hanging: ServerResponse[] = [];
   const server: Server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
     const send = (status: number, body: unknown) => {
+      const end = body as { id?: string; status?: string };
+      if (status === 200 && end.id !== undefined && (end.status === "done" || end.status === "failed")) ended.add(end.id);
       res.writeHead(status, { "Content-Type": "application/json" });
       res.end(JSON.stringify(body));
     };
@@ -161,6 +165,10 @@ async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: "
     const job = jobs.find((j) => j.id === m?.[1]);
     if (!job) return send(404, { error: { code: "NOT_FOUND", message: "no" } });
     if (m![2]) {
+      // FR-863: a cancel after the job's end was answered is the engine's acknowledgement of that answer, not a cancel of the work.
+      if (ended.has(job.id)) {
+        return send(202, { id: job.id, status: "cancelled" });
+      }
       job.cancelAsks++;
       job.cancelled = true;
       if (cancelMode === "never") return void hanging.push(res);

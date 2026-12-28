@@ -46,6 +46,7 @@ import {
   type JobResult,
   type WorkerJob,
 } from "./worker-client.js";
+import { keepingWorker } from "./worker-testing.js";
 import { ownTempPlace, type OwnTempPlace } from "./working-copies-testing.js";
 
 // FR-837 (R892): `renameSync` is wrapped (pass-through unless a test sets the hook), as in fr834-review-fix.test.ts.
@@ -134,6 +135,8 @@ type CancelMode = "ok" | "never" | "slow";
 
 async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: CancelMode = "ok", opts: { onCancel?: (job: HeldJob) => void | Promise<void> } = {}) {
   const jobs: HeldJob[] = [];
+  /** FR-863: the jobs whose end this stand-in has answered. */
+  const ended = new Set<string>();
   let lastId = 0;
   const requests: string[] = [];
   const hanging: ServerResponse[] = [];
@@ -141,6 +144,8 @@ async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: C
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
     const send = (status: number, body: unknown) => {
+      const end = body as { id?: string; status?: string };
+      if (status === 200 && end.id !== undefined && (end.status === "done" || end.status === "failed")) ended.add(end.id);
       res.writeHead(status, { "Content-Type": "application/json" });
       res.end(JSON.stringify(body));
     };
@@ -156,6 +161,10 @@ async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: C
     const job = jobs.find((j) => j.id === m?.[1]);
     if (!job) return send(404, { error: { code: "NOT_FOUND", message: "no" } });
     if (m![2]) {
+      // FR-863: a cancel after the job's end was answered is the engine's acknowledgement of that answer, not a cancel of the work.
+      if (ended.has(job.id)) {
+        return send(202, { id: job.id, status: "cancelled" });
+      }
       job.cancelAsks++;
       await opts.onCancel?.(job);
       if (cancelMode === "never") {
@@ -422,6 +431,42 @@ describe("FR-834: a destruction ends the worker jobs on its files and destroys t
     expect(await workEntries()).toEqual([]);
     expect(heldTemp.has(dir)).toBe(false);
     expect(worker.jobs[0]!.cancelAsks).toBe(1);
+    expect(unhandled).toEqual([]);
+  });
+
+  it("FR-863 (N8): a destruction when the job is done in the worker and its end was not fetched yet: the one cancel drops what the worker kept, the worker answers cancelled, the place is freed; nothing stored, and the worker holds no result", async () => {
+    const p = await makeProject(kit, GOV(false));
+    const sf = await rawSource(p);
+    // A worker that keeps and forgets its jobs as the real one does (worker-testing.ts): the job has ended before it is asked.
+    const worker = await keepingWorker(
+      async (job) => {
+        await mkdir(job.body.output, { recursive: true });
+        await writeFile(join(job.body.output, "transcript.vtt"), `WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n${OUT_MARK}\n`);
+        await writeFile(join(job.body.output, "segments.json"), JSON.stringify([{ start: 0, end: 1, text: OUT_MARK }]));
+        return { status: "done", result: { output: job.body.output, meta: { model: "small", detectedLanguages: ["en"], flaggedCount: 0, words: OUT_MARK } } };
+      },
+      { token: TOKEN, closers },
+    );
+    const c = new WorkerClient({ repo: kit.repo, worker, pollMs: 800 }); // the engine asks only after 800 ms
+    closers.push(() => c.close());
+    const t = await transcribe(c, p, sf);
+    await until(() => worker.jobs.length === 1);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(worker.requests).toEqual(["POST /jobs"]);
+    expect(worker.holds(worker.jobs[0]!)).toBe(true);
+
+    kit.clock.now = DAY;
+    await destroyRaw(kit.repo, p.id, [sf.assets[0]!.id], "tester", { includeDerived: true });
+    expect(t.settled()).toBe(true);
+    expect(await t.run).toBeInstanceOf(JobEndedByDestructionError);
+    const job = worker.jobs[0]!;
+    expect(worker.requests).toEqual(["POST /jobs", "POST /jobs/k1/cancel", "GET /jobs/k1"]);
+    expect({ acks: job.acks, holds: worker.holds(job), status: job.status, answered: job.answered }).toEqual({ acks: 1, holds: false, status: undefined, answered: ["cancelled"] });
+    await c.tailsEnded();
+    expect(heldTemp.has(`worker-${t.id}`)).toBe(false);
+    expect(await workEntries()).toEqual([]);
+    expect(await plainInTmp()).toEqual([]);
+    expect(await statusOf(p, sf.source.id, sf.assets[0]!.id)).toBe("destroyed");
     expect(unhandled).toEqual([]);
   });
 

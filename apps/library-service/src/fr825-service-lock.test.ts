@@ -106,6 +106,8 @@ async function writeOutputs(job: HeldJob): Promise<void> {
 /** `slowCancel`: a cancel is answered, but the job goes on "running" until `stopCancelled` (a worker slow to stop). */
 async function heldWorker(opts: { slowCancel?: boolean } = {}): Promise<HeldWorker> {
   const jobs: HeldJob[] = [];
+  /** FR-863: the jobs whose end this stand-in has answered. */
+  const ended = new Set<string>();
   /** Ids are given as each send arrives: a job is listed only after `writeOutputs`, so sends at once would share an id. */
   let lastId = 0;
   let released = false;
@@ -113,6 +115,8 @@ async function heldWorker(opts: { slowCancel?: boolean } = {}): Promise<HeldWork
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
     const send = (status: number, body: unknown) => {
+      const end = body as { id?: string; status?: string };
+      if (status === 200 && end.id !== undefined && (end.status === "done" || end.status === "failed")) ended.add(end.id);
       res.writeHead(status, { "Content-Type": "application/json" });
       res.end(JSON.stringify(body));
     };
@@ -126,6 +130,10 @@ async function heldWorker(opts: { slowCancel?: boolean } = {}): Promise<HeldWork
     const job = jobs.find((j) => j.id === m?.[1]);
     if (!job) return send(404, { error: { code: "NOT_FOUND", message: "no" } });
     if (m![2]) {
+      // FR-863: a cancel after the job's end was answered is the engine's acknowledgement of that answer, not a cancel of the work.
+      if (ended.has(job.id)) {
+        return send(202, { id: job.id, status: "cancelled" });
+      }
       job.cancelAsks++;
       if (!opts.slowCancel) job.cancelled = true;
       return send(202, { id: job.id, status: "running" });
