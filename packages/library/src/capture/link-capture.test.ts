@@ -1379,6 +1379,43 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
     expect(worker.submitted.filter((j) => j.type === "capture.download")).toHaveLength(1);
   });
 
+  it("FR-1108 (5): the repository knows a new post before the index has its row", async () => {
+    // A guard of an order, not of a fault: `findExisting` takes the ids from the repository and the rows from the index
+    // in one step, so it must never meet a row whose source the repository does not know yet.
+    const lib2 = await createLibrary(join(tmp, "Lib2"), "Lib2", deps());
+    const handle2 = new IndexHandle(lib2.root);
+    closers.push(async () => {
+      handle2.close();
+      await lib2.close();
+    });
+    const inner = createIndexSink(handle2, { root: lib2.root, keyRing: ring });
+    // What a lookup would see at each write of the post's index row: is the source among the repository's ids, and has it a row?
+    const seen: Array<{ id: string; known: boolean; rowBefore: boolean; rowAfter: boolean }> = [];
+    let ids: () => string[] = () => [];
+    const row = (id: string) => handle2.db.prepare("SELECT 1 FROM v_sources WHERE id = ?").get(id) !== undefined;
+    const sink: typeof inner = {
+      ...inner,
+      async indexSource(sf, text) {
+        const id = sf.source.id;
+        const at = { id, known: ids().includes(id), rowBefore: row(id) };
+        await inner.indexSource(sf, text);
+        if (sf.source.identifiers.platformPostId) seen.push({ ...at, rowAfter: row(id) });
+      },
+      forChange: (id, stamps) => inner.forChange!.call(sink, id, stamps),
+    };
+    const repo2 = await openTestRepo(lib2, ring, { scryptN: FAST, actor: "tester", index: sink });
+    const { project: p } = await repo2.createProject({ name: "Guard", governanceYaml: GOV, encryption: { enabled: false } });
+    ids = () => repo2.listSourceIds(p.id);
+    const c = createLinkCapture({ repo: repo2, worker: new WorkerClient({ repo: repo2, worker, index: { db: handle2.db }, pollMs: 5 }), index: handle2 });
+    const out = await c.captureUrl(p.id, YT, { transcribe: false });
+    expect(out.status).toBe("created");
+    expect(seen[0]).toEqual({ id: out.sourceId, known: true, rowBefore: false, rowAfter: true });
+    for (const s of seen) expect(s).toMatchObject({ id: out.sourceId, known: true, rowAfter: true });
+    // and once the change is over the index alone answers: a second capture is a duplicate, with no download
+    expect(await c.captureUrl(p.id, YT, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: out.sourceId });
+    expect(worker.submitted.filter((j) => j.type === "capture.download")).toHaveLength(1);
+  });
+
   it("I7/M5: 'public' only for a post the platform marks public, seen without a session; access is recorded", async () => {
     const p = await project();
     const pub = await repo.getSource(p.id, (await capture.captureUrl(p.id, YT, { transcribe: false })).sourceId!);
