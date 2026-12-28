@@ -402,9 +402,15 @@ def test_bad_content_length_is_400(worker):
 
     host = urlsplit(worker.base)
     # FR-085: the superscript digits arrive as the single bytes 0xB2/0xB3/0xB9 and are isdigit() but
-    # no number; a digit string longer than int() converts (default limit) is no number either. Both
-    # used to leave the handler, so the connection was dropped without an answer.
-    values = ("-5", "abc", "\u00b2", "\u00b3\u00b9", "1\u00b2", "9" * 5000, "0" * 5000)
+    # no number; a digit string longer than int() converts is no number either. Both used to leave
+    # the handler, so the connection was dropped without an answer.
+    values = ["-5", "abc", "\u00b2", "\u00b3\u00b9", "1\u00b2"]
+    # The worker runs in this process, so its limit is this one. One digit over it is refused
+    # whatever the limit is set to (PYTHONINTMAXSTRDIGITS); with the limit off (0) int() refuses no
+    # length, and there is nothing to send.
+    limit = sys.get_int_max_str_digits()
+    if limit:
+        values += ["9" * (limit + 1), "0" * (limit + 1)]
     failures = []
     for value in values:
         label = ascii(value) if len(value) < 20 else f"{value[0]!r} * {len(value)}"
