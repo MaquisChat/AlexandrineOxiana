@@ -53,13 +53,13 @@ def main() -> int:
         return 2
 
     work = Path(tempfile.mkdtemp(prefix="ao-live-check-"))
-    tools_dir = args.tools_dir or work / "tools"
+    tools_dir = (args.tools_dir or work / "tools").resolve()  # whole: the tool is started in another folder (FR-1184)
     tools_dir.mkdir(parents=True, exist_ok=True)
     os.environ["AO_TOOLS_DIR"] = str(tools_dir)
     os.environ.pop("AO_YTDLP_BIN", None)
 
     from ao_worker import tools, toolpins
-    from ao_worker.download import build_ytdlp_args, managed_ytdlp_path, map_error, redact
+    from ao_worker.download import _STARTED_IN_THE_FOLDER, build_ytdlp_args, managed_ytdlp_path, map_error, redact
     from ao_worker.jobs import child_env
 
     def yt_path() -> str:
@@ -87,7 +87,9 @@ def main() -> int:
         out.mkdir()
         # Exactly the arguments a capture uses (download.run), metadata only, the runtime named.
         argv = [yt_path(), *build_ytdlp_args(args.url, str(out), {"metadataOnly": True}, js_runtime=tools.deno_path())]
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=600, env=child_env(str(work)), stdin=subprocess.DEVNULL)
+        # Started in the folder, as download.run starts it: the arguments name no folder (FR-1184).
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=600, env={**child_env(str(work)), **_STARTED_IN_THE_FOLDER},
+                           stdin=subprocess.DEVNULL, cwd=out)
         stderr_lines = (r.stderr or "").splitlines()
         infos = sorted(out.glob("*.info.json"))
         code = map_error(r.stderr or "") if r.returncode != 0 else None

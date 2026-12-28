@@ -218,6 +218,13 @@ def test_the_tools_are_started_in_the_folder_and_are_given_no_path_into_the_libr
     # What the job tells of its files is whole paths, as before.
     assert job["result"]["output"] == str(out) and all(os.path.dirname(f) == str(out) for f in job["result"]["meta"]["files"])
 
+    # A run with no second one after it: the first run's own surroundings (the caption run writes over the file above).
+    (tmp_path / "env.json").unlink()
+    Path(f"{argv_file}.caption").unlink()
+    job = worker.run("capture.download", URL, str(old / ".tmp" / "capture-3"), {"tool": "yt-dlp", "metadataOnly": True})
+    assert job["status"] == "done" and not Path(f"{argv_file}.caption").exists(), job
+    assert json.loads((tmp_path / "env.json").read_text())["PYTHONSAFEPATH"] == "1"
+
     pictures(monkeypatch)
     out2 = old / ".tmp" / "capture-2"
     job = worker.run("capture.download", PICTURES, str(out2), {"tool": "gallery-dl"})
@@ -226,3 +233,27 @@ def test_the_tools_are_started_in_the_folder_and_are_given_no_path_into_the_libr
     assert [a for a in args if str(old) in a] == [] and args[args.index("-D") + 1] == "."
     assert os.path.realpath(Path(f"{argv_file}.cwd").read_text()) == os.path.realpath(out2)
     assert [os.path.dirname(f) for f in job["result"]["meta"]["files"]] == [str(out2)]
+
+
+def test_programs_found_by_a_relative_folder_on_the_path_are_still_found_from_the_jobs_folder(worker, tmp_path, monkeypatch):
+    """PATH may name a folder relative to where the helper runs. The tool is started in the job's folder: it, and the
+    programs it is told of, are named whole, or they would be looked for from there."""
+    import json
+
+    old, out = library(tmp_path)
+    progs = tmp_path / "progs"
+    progs.mkdir()
+    (progs / "yt-dlp").symlink_to(FAKE_BIN / "yt-dlp")
+    for name in ("ffmpeg", "deno"):
+        (progs / name).write_text("#!/bin/sh\nexit 0\n")
+        (progs / name).chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    rest = [d for d in os.environ["PATH"].split(os.pathsep) if d != str(FAKE_BIN)]
+    monkeypatch.setenv("PATH", os.pathsep.join(["progs", *rest]))
+    argv_file = tmp_path / "argv.json"
+    monkeypatch.setenv("FAKE_ARGV_FILE", str(argv_file))
+    job = worker.run("capture.download", URL, str(out), {"tool": "yt-dlp", "quality": "ready"})
+    assert job["status"] == "done", job
+    args = json.loads(argv_file.read_text())
+    assert args[args.index("--ffmpeg-location") + 1] == str(progs / "ffmpeg")
+    assert args[args.index("--js-runtimes") + 1] == f"deno:{progs / 'deno'}"

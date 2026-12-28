@@ -918,6 +918,16 @@ def test_a_browser_without_any_cookie_is_told_by_the_video_tool_on_its_output(wo
     assert job["status"] == "done" and job["result"]["meta"]["signInNotUsed"] is True
 
 
+def test_the_picture_tools_whole_list():
+    """Byte for byte; the library's stand-in for the helper pins the same list (packages/library/src/capture/testing.test.ts)."""
+    from ao_worker.download import build_gallerydl_args
+
+    assert build_gallerydl_args("https://www.instagram.com/x/", "/out", {}) == [
+        "--config-ignore", "--write-metadata", "-D", ".", "--sleep", "3-8", "-o", "user-cache=memory", "-o", "cache.file=:memory:",
+        "--", "https://www.instagram.com/x/",
+    ]
+
+
 def test_a_list_of_the_picture_tool_says_more_and_only_its_error_lines_are_kept(worker, tmp_path, monkeypatch, caplog):
     from ao_worker.download import build_gallerydl_args
 

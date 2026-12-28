@@ -541,7 +541,15 @@ def _on_tiktok(url: str) -> bool:
 _STARTED_IN_THE_FOLDER = {"PYTHONSAFEPATH": "1"}
 
 
+def _from_any_folder(program: str | None) -> str | None:
+    """A program found on PATH has a relative path when PATH names a relative folder. Started in the job's folder, the
+    tool would be looked for from there, and so would the programs it is told of (FR-1184). A bare name is left to PATH."""
+    return os.path.abspath(program) if program and os.path.dirname(program) else program
+
+
 def build_ytdlp_args(url: str, out: str, params: dict, js_runtime: str | None = None, ffmpeg: str | None = None) -> list[str]:
+    """`out` is in no argument: whoever starts the tool with these starts it in that folder (`cwd=out`), or the files
+    land in the folder the caller itself runs in (FR-1184)."""
     args = [
         "--ignore-config", "--newline", "--no-color",
         "-o", "%(id)s.%(ext)s",  # no folder: see _STARTED_IN_THE_FOLDER
@@ -679,6 +687,7 @@ def _browser_for_site(url: str, browser: str) -> str:
 
 
 def build_gallerydl_args(url: str, out: str, params: dict) -> list[str]:
+    """`out` is in no argument: as for `build_ytdlp_args`, the tool is to be started in that folder (FR-1184)."""
     args = ["--config-ignore", "--write-metadata", "-D", "."]  # the folder it is started in: see _STARTED_IN_THE_FOLDER
     if not params.get("flatList"):
         # Before every file, also one that is not downloaded: a list downloads none (FR-1035). The tool's own pause
@@ -925,18 +934,19 @@ def run(job: Job, ctx: JobContext) -> dict:
         resolved = resolve_ytdlp(download=False)
         if resolved is None:
             raise not_installed("video-downloader")
-        ffmpeg = tools.which("ffmpeg")
+        ffmpeg = _from_any_folder(tools.which("ffmpeg"))
         downloads = not (params.get("flatList") or params.get("metadataOnly"))
         if ffmpeg is None and downloads and params.get("quality") not in (None, *QUALITY_WITHOUT_FFMPEG):
             raise not_installed("ffmpeg")
-        cmd = [resolved[0]]
+        cmd = [_from_any_folder(resolved[0])]
         version = tool_version(cmd)
-        argv = [*cmd, *build_ytdlp_args(job.input, str(out), params, js_runtime=deno_path(), ffmpeg=ffmpeg)]
+        argv = [*cmd, *build_ytdlp_args(job.input, str(out), params, js_runtime=_from_any_folder(deno_path()), ffmpeg=ffmpeg)]
     else:
         g = gallerydl_cmd()
         if g is None:
             raise not_installed("image-downloader")
         cmd, extra_env = g
+        cmd = [_from_any_folder(cmd[0]), *cmd[1:]]
         version = gallerydl_version()
         argv = [*cmd, *build_gallerydl_args(job.input, str(out), params)]
 
