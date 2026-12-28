@@ -7,9 +7,18 @@
  * The job processes are stand-ins the test drives (frames pushed by hand, the exit decided by the test). The slot is the
  * real one, which the test itself holds where a job must wait. Every test has a temporary place of its own (TMPDIR), so
  * that tests running side by side do not meet in one private folder.
+ *
+ * FR-1210 (tests 18 on): the caller's stop ends a copy in progress; a destruction of the recording that comes between
+ * the process's exit and the job's last step zeroes the removed copy through a descriptor the job kept; and a work
+ * folder a destruction could not move aside is left to it. What a copy holds after its name has gone is read through a
+ * descriptor the test opened while the copy had its name.
+ *
+ * Tests 33 on (after FR-1210's review) pin lines that no test held: a destruction that comes during the job's very last
+ * steps, one that comes while the copy's name is being removed, a lock or a destruction alone during the copy of a job
+ * that carries a caller's signal, and that no descriptor is closed on the service's thread.
  */
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { basename, join, relative, sep } from "node:path";
@@ -17,6 +26,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project, SourceFile } from "@ao/core";
 import { PASS, OPEN_GOV, addSource, makeKit, makeProject, scratchFile, type Kit } from "./export/test-kit.js";
 import { beginDestruction, coverPlan, endDestruction, endJobsOn } from "./destroy-jobs.js";
+import { shredSeams } from "./fs/shred.js";
 import { parseJobJournal } from "./job-journal.js";
 import { acquireSlot, jobProcessSeams, resetSlotsForTest, type JobProcess, type JobProcessExit, type JobProcessLauncher, type JobProcessRequest, type OneJobEvent } from "./job-process.js";
 import { ProjectLockedError } from "./repo/errors.js";
@@ -25,7 +35,7 @@ import { projectDataKey } from "./repo/repo.js";
 import { destroyRaw } from "./retention.js";
 import { heldTemp } from "./tmp-registry.js";
 import { transcriptionJob } from "./transcription-jobs.js";
-import { JobEndedByDestructionError, LOCK_CANCEL_BOUND_MS, WorkerClient, WorkerJobError, WorkerUnavailableError, type JobResult, type WorkerJob } from "./worker-client.js";
+import { JobEndedByDestructionError, JobInterruptedError, LOCK_CANCEL_BOUND_MS, WorkerClient, WorkerJobError, WorkerUnavailableError, type JobResult, type WorkerJob } from "./worker-client.js";
 import { ownTempPlace, type OwnTempPlace } from "./working-copies-testing.js";
 
 /** Test seam around each atomic copy (the input's decryption is the only one of a transcription's run before its end). */
@@ -34,6 +44,10 @@ const copySeam = vi.hoisted(() => ({
   asked: [] as string[],
   before: undefined as undefined | ((src: string, dest: string) => Promise<void>),
   after: undefined as undefined | ((src: string, dest: string) => Promise<void>),
+  /** The real copy rejected (with `err`); called before the rejection goes on. */
+  failed: undefined as undefined | ((err: unknown) => Promise<void>),
+  /** Called each time the copy asks whether it may write: once before it opens its file, then before every write. */
+  write: undefined as undefined | (() => void),
 }));
 vi.mock("./fs/atomic.js", async (orig) => {
   const real = await orig<typeof import("./fs/atomic.js")>();
@@ -42,9 +56,41 @@ vi.mock("./fs/atomic.js", async (orig) => {
     copyFileAtomic: async (...a: Parameters<typeof real.copyFileAtomic>) => {
       copySeam.asked.push(a[1]);
       await copySeam.before?.(a[0], a[1]);
-      const r = await real.copyFileAtomic(...a);
+      const seen = copySeam.write;
+      if (seen) {
+        const own = a[2]?.[real.checkWrite];
+        a[2] = {
+          ...a[2],
+          [real.checkWrite]: () => {
+            own?.();
+            seen();
+          },
+        };
+      }
+      let r;
+      try {
+        r = await real.copyFileAtomic(...a);
+      } catch (err) {
+        await copySeam.failed?.(err);
+        throw err;
+      }
       await copySeam.after?.(a[0], a[1]);
       return r;
+    },
+  };
+});
+
+/** Test seam around the zeroing of a file whose name is gone: which files it was asked for (by inode), and a hold before it writes. */
+const shredSeam = vi.hoisted(() => ({ hold: undefined as undefined | Promise<void>, inodes: [] as bigint[] }));
+vi.mock("./fs/shred.js", async (orig) => {
+  const real = await orig<typeof import("./fs/shred.js")>();
+  const fs = await import("node:fs");
+  return {
+    ...real,
+    overwriteDetached: async (fd: number) => {
+      shredSeam.inodes.push(fs.fstatSync(fd, { bigint: true }).ino);
+      await shredSeam.hold;
+      return real.overwriteDetached(fd);
     },
   };
 });
@@ -61,6 +107,18 @@ vi.mock("node:fs", async (orig) => {
     return real.renameSync(from as string, to as string);
   }) as typeof real.renameSync;
   return { ...real, default: { ...real, renameSync }, renameSync };
+});
+
+/** Test seam before a removal (`rm` of node:fs/promises): for a path it answers with a promise, the removal begins only once that has settled. */
+const rmSeam = vi.hoisted(() => ({ before: undefined as undefined | ((path: string) => Promise<void> | undefined) }));
+vi.mock("node:fs/promises", async (orig) => {
+  const real = await orig<typeof import("node:fs/promises")>();
+  const rm = ((path: unknown, options: unknown) => {
+    const held = rmSeam.before?.(String(path));
+    const go = () => real.rm(path as string, options as Parameters<typeof real.rm>[1]);
+    return held ? held.then(go) : go();
+  }) as typeof real.rm;
+  return { ...real, default: { ...real, rm }, rm };
 });
 
 const IN_MARK = "FR879-input-audio-Hq2Lm6";
@@ -88,6 +146,46 @@ async function until(fn: () => boolean | Promise<boolean>, ms = 20_000): Promise
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** `p`, or "late" when it has not settled within `ms`. */
 const within = <T>(p: Promise<T>, ms: number): Promise<T | "late"> => Promise.race([p, new Promise<"late">((r) => setTimeout(() => r("late"), ms))]);
+
+/** Descriptors the tests opened (closed after each test). */
+const opened: number[] = [];
+/** A reading descriptor on `p`: what the file holds can be read through it after its name has gone. */
+const readFd = (p: string) => {
+  const fd = openSync(p, "r");
+  opened.push(fd);
+  return fd;
+};
+function readAll(fd: number): Buffer {
+  const size = fstatSync(fd).size;
+  const buf = Buffer.alloc(size);
+  for (let off = 0; off < size; ) {
+    const n = readSync(fd, buf, off, size - off, off);
+    if (n === 0) break;
+    off += n;
+  }
+  return buf;
+}
+/** Zeros only, over a length above 0. */
+const zeros = (fd: number) => {
+  const buf = readAll(fd);
+  return buf.length > 0 && buf.every((b) => b === 0);
+};
+/** Whether this system lists a process's descriptors under /proc (the checks that read them run only there). */
+const linux = process.platform === "linux";
+/** The descriptors of this process that point at the file with inode `ino` (any name, or none). Linux only. */
+function fdsOn(ino: bigint): number[] {
+  const out: number[] = [];
+  for (const n of readdirSync("/proc/self/fd")) {
+    try {
+      if (statSync(`/proc/self/fd/${n}`, { bigint: true }).ino === ino) out.push(Number(n));
+    } catch {
+      // a descriptor closed meanwhile
+    }
+  }
+  return out;
+}
+/** How often the zeroing of a file whose name is gone was asked for the file with inode `ino`. */
+const detachedOn = (ino: bigint) => shredSeam.inodes.filter((i) => i === ino).length;
 
 /** Whether the one transcription slot is free now (taken and given back at once when it is; never left taken). */
 async function slotFree(ms = 100): Promise<boolean> {
@@ -340,8 +438,21 @@ afterEach(async () => {
   copySeam.asked.length = 0;
   copySeam.before = undefined;
   copySeam.after = undefined;
+  copySeam.failed = undefined;
+  copySeam.write = undefined;
+  shredSeam.hold = undefined;
+  shredSeam.inodes.length = 0;
+  shredSeams.failFor = undefined;
+  for (const fd of opened.splice(0)) {
+    try {
+      closeSync(fd);
+    } catch {
+      // closed already
+    }
+  }
   renameSeam.fails = undefined;
   renameSeam.refused = 0;
+  rmSeam.before = undefined;
   jobProcessSeams.beforeSpawn = undefined;
   jobProcessSeams.afterSpawn = undefined;
   for (const c of cleanups.splice(0).reverse()) await c();
@@ -900,5 +1011,612 @@ describe("FR-879: an encrypted recording gets its unencrypted copy only when its
     expect(workPaths()).toEqual([]);
     expect(await plainFiles()).toEqual([]);
     expect(await slotFree()).toBe(true);
+  });
+});
+
+/** A first transcription of an encrypted project, held in its finish step: its process has exited, its copy's name is gone. */
+async function heldInFinish(opts: { finishFails?: boolean; atCopy?: (dest: string) => void } = {}) {
+  const { p, input } = await encrypted();
+  const launcher = fakeLauncher();
+  const { c, offers } = newClient(launcher);
+  let letFinish!: () => void;
+  const held = new Promise<void>((r) => (letFinish = r));
+  cleanups.push(() => letFinish());
+  let finishing = false;
+  let fd = -1;
+  let copy = "";
+  copySeam.after = async (_src, dest) => {
+    copy = dest;
+    fd = readFd(dest); // opened while the copy has its name
+    opts.atCopy?.(dest);
+  };
+  const job = tjob(input, true, {
+    finish: async () => {
+      finishing = true;
+      await held;
+      if (opts.finishFails) throw new Error("the finish step did not store the transcript");
+    },
+  });
+  const t = track(c.submit(p.id, job));
+  await until(() => launcher.procs.length === 1);
+  launcher.procs[0]!.finish();
+  await until(() => finishing);
+  expect(t.settled).toBe(false);
+  expect(existsSync(copy)).toBe(false); // the name went at the process's exit, as before
+  expect(readAll(fd).toString("utf8")).toBe(`audio bytes ${IN_MARK} of E`);
+  const ino = fstatSync(fd, { bigint: true }).ino;
+  /** A destruction of the recording, begun and covering it (its jobs not yet ended). */
+  const destruction = () => {
+    const d = beginDestruction(kit.lib.root, p.id);
+    coverPlan(d, [{ sourceId: "s1", assetId: "a1", path: relative(kit.lib.root, input).split(sep).join("/") }]);
+    return d;
+  };
+  return { p, input, c, offers, t, fd, ino, copy: () => copy, letFinish, destruction };
+}
+/** On Linux: this process holds no descriptor on the file but the test's own (`fd`). True elsewhere (not checked). */
+const onlyTheTests = (ino: bigint, fd: number) => !linux || (fdsOn(ino).length === 1 && fdsOn(ino)[0] === fd);
+const cancelledError = { code: "CANCELLED", message: "the job was cancelled" };
+const told = (err: unknown) => ({ code: (err as WorkerJobError).code, message: (err as WorkerJobError).message });
+
+describe("FR-1210 (3): the caller's stop ends a copy in progress", () => {
+  it("18. the caller's stop as the copy begins: cancelled at once, the copy never completed, nothing started, the folder gone, the slot free", async () => {
+    const { p, input } = await encrypted();
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    const ac = new AbortController();
+    const completed: string[] = [];
+    copySeam.before = async () => ac.abort();
+    copySeam.after = async (_src, dest) => void completed.push(dest);
+    const err = await within(c.submit(p.id, tjob(input, true, { signal: ac.signal })).catch((e: unknown) => e), 5_000);
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect(told(err)).toEqual(cancelledError);
+    expect(copySeam.asked).toHaveLength(1);
+    expect(completed).toEqual([]); // no file ever stood at the destination
+    expect(launcher.procs).toHaveLength(0);
+    expect(await statuses(p.id)).toEqual([
+      ["queued", undefined, true],
+      ["cancelled", "CANCELLED", false],
+    ]);
+    expect(workPaths()).toEqual([]);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+  });
+
+  it("19. the caller's stop in the middle of a copy of several megabytes: the rest is not written", async () => {
+    const p = await makeProject(kit, OPEN_GOV, true, "E");
+    const { key, keyId } = projectDataKey(kit.repo, p.id)!;
+    const input = join(files, "long-interview.m4a.enc");
+    const megabytes = 12;
+    await writeFile(input, await encryptBytes(key, keyId, Buffer.alloc(megabytes * 1024 * 1024, `audio ${IN_MARK} `)));
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    const ac = new AbortController();
+    const completed: string[] = [];
+    let writes = 0;
+    // The copy asks before it opens its file (1) and before each write: the stop comes with the first write.
+    copySeam.write = () => {
+      if (++writes === 2) ac.abort();
+    };
+    copySeam.after = async (_src, dest) => void completed.push(dest);
+    const err = await within(c.submit(p.id, tjob(input, true, { signal: ac.signal })).catch((e: unknown) => e), 10_000);
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect(told(err)).toEqual(cancelledError);
+    expect(completed).toEqual([]);
+    expect(writes).toBeGreaterThanOrEqual(2);
+    expect(writes).toBeLessThan(megabytes / 2); // a whole copy is one write for each megabyte, at least
+    expect(launcher.procs).toHaveLength(0);
+    expect(workPaths()).toEqual([]);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+  });
+
+  it("20. an interrupt as the copy begins: the run ends with it, the job stays pending (its line kept), no copy placed, the slot free", async () => {
+    const { p, input } = await encrypted();
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    const ac = new AbortController();
+    const interrupt = new JobInterruptedError();
+    const completed: string[] = [];
+    copySeam.before = async () => ac.abort(interrupt);
+    copySeam.after = async (_src, dest) => void completed.push(dest);
+    const err = await within(c.submit(p.id, tjob(input, true, { signal: ac.signal })).catch((e: unknown) => e), 5_000);
+    expect(err).toBe(interrupt);
+    expect(completed).toEqual([]);
+    expect(launcher.procs).toHaveLength(0);
+    expect(await statuses(p.id)).toEqual([["queued", undefined, true]]);
+    expect(workPaths()).toEqual([]);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+  });
+
+  it("21a. the caller's stop and a lock together during the copy: the caller's stop decides (cancelled), nothing readable once the lock has answered", async () => {
+    const { p, input } = await encrypted();
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    const ac = new AbortController();
+    let locked: Promise<unknown> | undefined;
+    let readableAfterLock: string[] | undefined;
+    const completed: string[] = [];
+    copySeam.before = async () => {
+      ac.abort();
+      locked = kit.repo.lockProject(p.id).then(async () => {
+        readableAfterLock = await plainFiles();
+      });
+    };
+    copySeam.after = async (_src, dest) => void completed.push(dest);
+    const err = await within(c.submit(p.id, tjob(input, true, { signal: ac.signal })).catch((e: unknown) => e), LOCK_CANCEL_BOUND_MS + 3_000);
+    await locked;
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect(told(err)).toEqual(cancelledError);
+    expect(completed).toEqual([]);
+    expect(readableAfterLock).toEqual([]);
+    expect(launcher.procs).toHaveLength(0);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    await until(() => heldTemp.size === 0, 5_000).catch(() => {});
+    await kit.repo.unlockProject(p.id, PASS);
+    expect(await statuses(p.id)).toEqual([
+      ["queued", undefined, true],
+      ["cancelled", "CANCELLED", false],
+    ]);
+  });
+
+  it("21b. the caller's stop and a destruction of the recording together during the copy: the caller's stop decides (cancelled), as after a complete copy", async () => {
+    const { p, input } = await encrypted();
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    const ac = new AbortController();
+    let d: ReturnType<typeof beginDestruction> | undefined;
+    let ending: Promise<void> | undefined;
+    const completed: string[] = [];
+    copySeam.before = async () => {
+      ac.abort();
+      d = beginDestruction(kit.lib.root, p.id);
+      coverPlan(d, [{ sourceId: "s1", assetId: "a1", path: relative(kit.lib.root, input).split(sep).join("/") }]);
+      ending = endJobsOn(d, LOCK_CANCEL_BOUND_MS);
+    };
+    copySeam.after = async (_src, dest) => void completed.push(dest);
+    const err = await within(c.submit(p.id, tjob(input, true, { signal: ac.signal })).catch((e: unknown) => e), LOCK_CANCEL_BOUND_MS + 3_000);
+    await ending;
+    await endDestruction(d!, false, LOCK_CANCEL_BOUND_MS);
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect(told(err)).toEqual(cancelledError);
+    expect(completed).toEqual([]);
+    expect(launcher.procs).toHaveLength(0);
+    expect(await statuses(p.id)).toEqual([
+      ["queued", undefined, true],
+      ["cancelled", "CANCELLED", false],
+    ]);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    await until(() => workPaths().length === 0, 5_000).catch(() => {});
+    expect(workPaths()).toEqual([]);
+  });
+
+  it("22. a copy that fails by itself (a damaged recording), and the caller's stop a moment after it has failed: the job fails with the copy's own error, as without a stop; not cancelled", async () => {
+    const { p, input } = await encrypted();
+    const sealed = await readFile(input);
+    await writeFile(input, sealed.subarray(0, sealed.length - 9));
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    const ac = new AbortController();
+    let own: unknown;
+    copySeam.failed = async (err) => {
+      own = err;
+      ac.abort();
+    };
+    const err = await within(c.submit(p.id, tjob(input, true, { signal: ac.signal })).catch((e: unknown) => e), 5_000);
+    expect(own).toBeInstanceOf(Error);
+    expect(err).toBe(own);
+    expect(err).not.toBeInstanceOf(WorkerJobError);
+    expect((await statuses(p.id)).map((s) => s[0])).toEqual(["queued", "failed"]);
+    expect(launcher.procs).toHaveLength(0);
+    expect(workPaths()).toEqual([]);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+  });
+
+  it("23. a second transcription that waits behind one stopped during its copy is granted the turn and runs", async () => {
+    const give = await holdSlot();
+    const a = await encrypted("A");
+    const b = await encrypted("B");
+    const launcher = fakeLauncher({ auto: 20 });
+    const { c } = newClient(launcher);
+    const ac = new AbortController();
+    const completed: string[] = [];
+    copySeam.before = async (src) => {
+      if (src === a.input) ac.abort();
+    };
+    copySeam.after = async (src) => void completed.push(src);
+    const first = track(c.submit(a.p.id, tjob(a.input, true, { signal: ac.signal })));
+    await until(() => first.settled || withTmp().length === 1);
+    const second = track(c.submit(b.p.id, tjob(b.input, true)));
+    await until(() => second.settled || withTmp().length === (first.settled ? 1 : 2));
+    give();
+    expect(told(await within(first.run, 5_000))).toEqual(cancelledError);
+    expect(await within(second.run, 5_000)).toMatchObject({ type: "audio.transcribe", encrypted: true });
+    expect(completed).toEqual([b.input]);
+    expect(launcher.procs).toHaveLength(1);
+    expect(launcher.procs[0]!.inputAtStart).toBe(`audio bytes ${IN_MARK} of B`);
+    expect(workPaths()).toEqual([]);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+  });
+
+  it("24. a client without a launcher (the job would go to the helper): the caller's stop as the copy begins: cancelled, the copy never completed, nothing sent", async () => {
+    const { p, input } = await encrypted();
+    const { c } = newClient(undefined);
+    const ac = new AbortController();
+    const completed: string[] = [];
+    copySeam.before = async () => ac.abort();
+    copySeam.after = async (_src, dest) => void completed.push(dest);
+    const err = await within(c.submit(p.id, tjob(input, true, { signal: ac.signal })).catch((e: unknown) => e), 5_000);
+    expect(err).toBeInstanceOf(WorkerJobError);
+    expect(told(err)).toEqual(cancelledError);
+    expect(copySeam.asked).toHaveLength(1);
+    expect(completed).toEqual([]);
+    expect(httpRequests).toEqual([]);
+    expect(await statuses(p.id)).toEqual([
+      ["queued", undefined, true],
+      ["cancelled", "CANCELLED", false],
+    ]);
+    expect(workPaths()).toEqual([]);
+    expect(await plainFiles()).toEqual([]);
+  });
+});
+
+describe("FR-1210 (2): a destruction of the recording between its transcription's process exit and the job's last step", () => {
+  for (const destroyed of [true, false]) {
+    it(`25${destroyed ? "" : "b"}. the copy's bytes are zeros, the job ends as before, the destruction waits no longer than before${destroyed ? "" : "; after a destruction that failed the job is offered again"}`, async () => {
+      const h = await heldInFinish({ finishFails: true });
+      const d = h.destruction();
+      const t0 = Date.now();
+      const ending = endJobsOn(d, LOCK_CANCEL_BOUND_MS);
+      // Seen while the finish step is still held: nothing waits for the job's end.
+      const zeroed = await until(() => zeros(h.fd), 1_500).then(
+        () => true,
+        () => false,
+      );
+      expect(h.t.settled).toBe(false);
+      await ending;
+      // A job in its finish step is waited for one bound, as before.
+      expect(Date.now() - t0).toBeLessThan(LOCK_CANCEL_BOUND_MS + 1_000);
+      h.letFinish();
+      const t1 = Date.now();
+      expect(await within(h.t.run, 5_000)).toBeInstanceOf(JobEndedByDestructionError);
+      expect(Date.now() - t1).toBeLessThan(1_000); // the zeroing was done: the job's end waited for nothing
+      await endDestruction(d, destroyed, LOCK_CANCEL_BOUND_MS);
+      if (destroyed) expect((await journalLines(h.p.id)).at(-1)).toMatchObject({ status: "cancelled", kept: false });
+      else {
+        expect((await statuses(h.p.id)).map((s) => s[0])).toEqual(["queued", "running"]);
+        await until(() => h.offers.includes(h.p.id), 3_000).catch(() => {});
+        expect(h.offers).toContain(h.p.id);
+      }
+      expect(zeroed).toBe(true);
+      expect(zeros(h.fd)).toBe(true);
+      await until(() => onlyTheTests(h.ino, h.fd), 2_000).catch(() => {});
+      expect(onlyTheTests(h.ino, h.fd)).toBe(true);
+      expect(await plainFiles()).toEqual([]);
+      expect(await slotFree()).toBe(true);
+      await until(() => workPaths().length === 0, 5_000).catch(() => {});
+      expect(workPaths()).toEqual([]);
+    });
+  }
+
+  it("26. a destruction in that window whose finish step still stores the transcript: the job is done as before, and the copy's bytes are zeros", async () => {
+    const h = await heldInFinish();
+    const d = h.destruction();
+    const ending = endJobsOn(d, LOCK_CANCEL_BOUND_MS);
+    const zeroed = await until(() => zeros(h.fd), 1_500).then(
+      () => true,
+      () => false,
+    );
+    h.letFinish();
+    expect(await within(h.t.run, 5_000)).toMatchObject({ type: "audio.transcribe", encrypted: true });
+    await ending;
+    await endDestruction(d, false, LOCK_CANCEL_BOUND_MS);
+    expect((await statuses(h.p.id)).map((s) => s[0])).toEqual(["queued", "running", "done"]);
+    expect(zeroed).toBe(true);
+    await until(() => onlyTheTests(h.ino, h.fd), 2_000).catch(() => {});
+    expect(onlyTheTests(h.ino, h.fd)).toBe(true);
+    expect(await slotFree()).toBe(true);
+  });
+
+  it("27. no destruction: the copy is removed and never written to, and after the job's end the app holds no descriptor on it", async () => {
+    const h = await heldInFinish();
+    await pause(100);
+    expect(readAll(h.fd).toString("utf8")).toBe(`audio bytes ${IN_MARK} of E`);
+    h.letFinish();
+    expect(await within(h.t.run, 5_000)).toMatchObject({ type: "audio.transcribe", encrypted: true });
+    await until(() => onlyTheTests(h.ino, h.fd), 2_000).catch(() => {});
+    expect(onlyTheTests(h.ino, h.fd)).toBe(true);
+    expect(readAll(h.fd).toString("utf8")).toBe(`audio bytes ${IN_MARK} of E`);
+    expect(detachedOn(h.ino)).toBe(0);
+    expect(workPaths()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+  });
+
+  it("28. a lock in that window, no destruction, the finish step still held: the lock answers as fast as before, the app holds no descriptor on the copy shortly after, nothing is written; a destruction after that lock finds nothing to overwrite", async () => {
+    const h = await heldInFinish();
+    const t0 = Date.now();
+    await kit.repo.lockProject(h.p.id);
+    expect(Date.now() - t0).toBeLessThan(1_000);
+    await until(() => onlyTheTests(h.ino, h.fd), 500).catch(() => {});
+    expect(onlyTheTests(h.ino, h.fd)).toBe(true);
+    expect(h.t.settled).toBe(false); // the finish step is still held
+    const d = h.destruction();
+    const ending = endJobsOn(d, LOCK_CANCEL_BOUND_MS);
+    await pause(300);
+    expect(readAll(h.fd).toString("utf8")).toBe(`audio bytes ${IN_MARK} of E`);
+    expect(detachedOn(h.ino)).toBe(0);
+    h.letFinish();
+    expect(await within(h.t.run, LOCK_CANCEL_BOUND_MS + 3_000)).not.toBe("late");
+    await ending;
+    await endDestruction(d, false, LOCK_CANCEL_BOUND_MS);
+    expect(readAll(h.fd).toString("utf8")).toBe(`audio bytes ${IN_MARK} of E`);
+    expect(onlyTheTests(h.ino, h.fd)).toBe(true);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    await until(() => heldTemp.size === 0, 5_000).catch(() => {});
+  });
+
+  for (const how of ["refused", "second name"] as const) {
+    it(`29. the guarded open ${how === "refused" ? "refuses the copy" : "finds a copy with a second name (a link another program made)"}: nothing is held and nothing written; the job and a destruction end as before`, async () => {
+      let link: string | undefined;
+      const h = await heldInFinish({
+        atCopy: (dest) => {
+          if (how === "refused") shredSeams.failFor = (path) => path === dest;
+          else linkSync(dest, (link = join(temp.dir, `second-name-${randomUUID()}`)));
+        },
+      });
+      if (link) cleanups.push(() => rmSync(link!, { force: true }));
+      expect(onlyTheTests(h.ino, h.fd)).toBe(true); // nothing held, while the finish step runs
+      const d = h.destruction();
+      const ending = endJobsOn(d, LOCK_CANCEL_BOUND_MS);
+      await pause(300);
+      expect(readAll(h.fd).toString("utf8")).toBe(`audio bytes ${IN_MARK} of E`);
+      expect(detachedOn(h.ino)).toBe(0);
+      h.letFinish();
+      expect(await within(h.t.run, 5_000)).toMatchObject({ type: "audio.transcribe", encrypted: true });
+      await ending;
+      await endDestruction(d, false, LOCK_CANCEL_BOUND_MS);
+      expect(onlyTheTests(h.ino, h.fd)).toBe(true);
+      expect(await slotFree()).toBe(true);
+    });
+  }
+
+  for (const how of ["a lock", "the client's close", "nothing (the bound)"] as const) {
+    it(`30. a destruction in that window whose zeroing takes long, the job in its last wait, then ${how}: ${how === "nothing (the bound)" ? "the job's end waits one bound from the zeroing's start, no longer" : "the job's end does not wait for the zeroing"}; the zeroing goes on and the descriptor is closed after it`, async () => {
+      const h = await heldInFinish({ finishFails: true });
+      let letZero!: () => void;
+      shredSeam.hold = new Promise<void>((r) => (letZero = r));
+      cleanups.push(() => letZero());
+      const d = h.destruction();
+      const t0 = Date.now();
+      const ending = endJobsOn(d, LOCK_CANCEL_BOUND_MS);
+      await until(() => detachedOn(h.ino) === 1, 1_000);
+      h.letFinish();
+      // The job has left its finish step and its key is gone: it is in its `finally`.
+      await until(() => h.c.heldKeys === 0, 1_000);
+      await pause(150);
+      expect(h.t.settled).toBe(false); // it waits for the zeroing
+      expect(readAll(h.fd).toString("utf8")).toBe(`audio bytes ${IN_MARK} of E`);
+      if (how === "nothing (the bound)") {
+        await h.t.run;
+        const took = Date.now() - t0;
+        expect(took).toBeGreaterThanOrEqual(LOCK_CANCEL_BOUND_MS - 100);
+        expect(took).toBeLessThan(LOCK_CANCEL_BOUND_MS + 1_000);
+      } else {
+        const t1 = Date.now();
+        if (how === "a lock") {
+          void kit.repo.lockProject(h.p.id);
+          await h.c.settledFor(h.p.id, Date.now() + LOCK_CANCEL_BOUND_MS);
+        } else await h.c.close();
+        expect(await within(h.t.run, 300)).not.toBe("late");
+        expect(Date.now() - t1).toBeLessThan(600);
+        expect(Date.now() - t0).toBeLessThan(LOCK_CANCEL_BOUND_MS - 400); // ended by it, not by the bound
+      }
+      expect(h.t.value).toBeInstanceOf(JobEndedByDestructionError);
+      expect(readAll(h.fd).toString("utf8")).toBe(`audio bytes ${IN_MARK} of E`); // the zeroing is still held
+      expect(linux ? fdsOn(h.ino).length : 2).toBe(2); // the app's descriptor stays open for it
+      letZero();
+      await until(() => zeros(h.fd), 2_000).catch(() => {});
+      expect(zeros(h.fd)).toBe(true);
+      await until(() => onlyTheTests(h.ino, h.fd), 2_000).catch(() => {});
+      expect(onlyTheTests(h.ino, h.fd)).toBe(true);
+      expect(detachedOn(h.ino)).toBe(1); // begun once
+      await ending;
+      await endDestruction(d, false, LOCK_CANCEL_BOUND_MS);
+      await until(() => heldTemp.size === 0, 5_000).catch(() => {});
+    });
+  }
+});
+
+describe("FR-1210 (4): a work folder that a destruction could not move aside is the destruction's to overwrite in place", () => {
+  it("31. cut while its process runs: the copy is not removed at the process's exit; the destruction overwrites it under its name", async () => {
+    const { p, input } = await encrypted();
+    const launcher = fakeLauncher({ exitAfterKillMs: 20 });
+    const { c } = newClient(launcher);
+    let fd = -1;
+    copySeam.after = async (_src, dest) => void (fd = readFd(dest));
+    const t = track(c.submit(p.id, tjob(input, true)));
+    await until(() => launcher.procs.length === 1);
+    const [dir] = workPaths();
+    renameSeam.fails = (from) => from === dir;
+    const d = beginDestruction(kit.lib.root, p.id);
+    coverPlan(d, [{ sourceId: "s1", assetId: "a1", path: relative(kit.lib.root, input).split(sep).join("/") }]);
+    await endJobsOn(d, LOCK_CANCEL_BOUND_MS);
+    expect(renameSeam.refused).toBe(1);
+    expect(launcher.procs[0]!.kills).toBe(1);
+    expect(await within(t.run, 3_000)).toBeInstanceOf(JobEndedByDestructionError);
+    expect(zeros(fd)).toBe(true);
+    expect(detachedOn(fstatSync(fd, { bigint: true }).ino)).toBe(0); // overwritten where it lay, by the destruction: never through a descriptor the job kept
+    await endDestruction(d, false, LOCK_CANCEL_BOUND_MS);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    await until(() => workPaths().length === 0, 5_000).catch(() => {});
+    expect(workPaths()).toEqual([]);
+  });
+
+  it("32. cut when its copy is complete and its process not yet started: the folder is not removed with the turn; the destruction overwrites the copy", async () => {
+    const { p, input } = await encrypted();
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    let fd = -1;
+    let d: ReturnType<typeof beginDestruction> | undefined;
+    let ending: Promise<void> | undefined;
+    copySeam.after = async (_src, dest) => {
+      fd = readFd(dest);
+      const dir = workPaths().find((w) => dest.startsWith(w + sep));
+      renameSeam.fails = (from) => from === dir;
+      d = beginDestruction(kit.lib.root, p.id);
+      coverPlan(d, [{ sourceId: "s1", assetId: "a1", path: relative(kit.lib.root, input).split(sep).join("/") }]);
+      ending = endJobsOn(d, LOCK_CANCEL_BOUND_MS);
+    };
+    const err = await within(c.submit(p.id, tjob(input, true)).catch((e: unknown) => e), 5_000);
+    expect(err).toBeInstanceOf(JobEndedByDestructionError);
+    await ending;
+    expect(renameSeam.refused).toBe(1);
+    expect(zeros(fd)).toBe(true);
+    expect(launcher.procs).toHaveLength(0);
+    await endDestruction(d!, false, LOCK_CANCEL_BOUND_MS);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    await until(() => workPaths().length === 0, 5_000).catch(() => {});
+    expect(workPaths()).toEqual([]);
+  });
+});
+
+describe("FR-1210, after its review: lines that no test held", () => {
+  it("33. a destruction that comes during the job's very last steps (its work folder is being removed, the job no longer listens for one): the copy's bytes are zeros when the job has ended, the descriptor closed", async () => {
+    const h = await heldInFinish();
+    const [dir] = workPaths();
+    let letRm!: () => void;
+    const held = new Promise<void>((r) => (letRm = r));
+    cleanups.push(() => letRm());
+    let atRm = false;
+    rmSeam.before = (path) => {
+      if (path !== dir) return undefined;
+      atRm = true;
+      return held;
+    };
+    h.letFinish();
+    await until(() => atRm, 3_000);
+    expect(h.c.heldKeys).toBe(0); // the job is in its `finally`
+    expect(detachedOn(h.ino)).toBe(0);
+    const d = h.destruction();
+    const ending = endJobsOn(d, LOCK_CANCEL_BOUND_MS);
+    await pause(100);
+    expect(h.t.settled).toBe(false);
+    letRm();
+    expect(await within(h.t.run, 5_000)).toMatchObject({ type: "audio.transcribe", encrypted: true }); // done before the destruction came
+    expect(zeros(h.fd)).toBe(true); // the job's end waited for it
+    expect(detachedOn(h.ino)).toBe(1);
+    await ending;
+    await endDestruction(d, false, LOCK_CANCEL_BOUND_MS);
+    await until(() => onlyTheTests(h.ino, h.fd), 2_000).catch(() => {});
+    expect(onlyTheTests(h.ino, h.fd)).toBe(true);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    await until(() => workPaths().length === 0 && heldTemp.size === 0, 5_000).catch(() => {});
+    expect(workPaths()).toEqual([]);
+  });
+
+  it("34. a destruction that comes while the copy's name is being removed, of a work folder that cannot be moved aside: the zeroing waits until the name has gone, then the bytes are zeros", async () => {
+    const { p, input } = await encrypted();
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    let fd = -1;
+    copySeam.after = async (_src, dest) => void (fd = readFd(dest));
+    const t = track(c.submit(p.id, tjob(input, true)));
+    await until(() => launcher.procs.length === 1);
+    const [dir] = workPaths();
+    const ino = fstatSync(fd, { bigint: true }).ino;
+    let letRm!: () => void;
+    const held = new Promise<void>((r) => (letRm = r));
+    cleanups.push(() => letRm());
+    let atRm = false;
+    rmSeam.before = (path) => {
+      if (path !== join(dir!, "in")) return undefined;
+      atRm = true;
+      return held;
+    };
+    launcher.procs[0]!.finish();
+    await until(() => atRm, 3_000);
+    expect(existsSync(join(dir!, "in"))).toBe(true); // the removal has begun and is held: the copy still has its name
+    renameSeam.fails = (from) => from === dir;
+    const d = beginDestruction(kit.lib.root, p.id);
+    coverPlan(d, [{ sourceId: "s1", assetId: "a1", path: relative(kit.lib.root, input).split(sep).join("/") }]);
+    const ending = endJobsOn(d, LOCK_CANCEL_BOUND_MS);
+    await pause(150);
+    expect(renameSeam.refused).toBe(1);
+    // Zeroing a file that still has a name writes nothing and gives the descriptor up: it must not have been asked for yet.
+    expect(detachedOn(ino)).toBe(0);
+    expect(readAll(fd).toString("utf8")).toBe(`audio bytes ${IN_MARK} of E`);
+    letRm();
+    expect(await within(t.run, 5_000)).toBeInstanceOf(JobEndedByDestructionError);
+    await until(() => zeros(fd), 2_000).catch(() => {});
+    expect(zeros(fd)).toBe(true);
+    expect(detachedOn(ino)).toBe(1);
+    await ending;
+    await endDestruction(d, false, LOCK_CANCEL_BOUND_MS);
+    await until(() => onlyTheTests(ino, fd), 2_000).catch(() => {});
+    expect(onlyTheTests(ino, fd)).toBe(true);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    await until(() => workPaths().length === 0, 5_000).catch(() => {});
+    expect(workPaths()).toEqual([]);
+  });
+
+  for (const by of ["a lock", "a destruction of the recording"] as const) {
+    it(`35. ${by} alone in the middle of a copy of several megabytes, of a job that carries a caller's signal (never used): the rest is not written, the job ends as ${by === "a lock" ? "a lock" : "a destruction"} ends it`, async () => {
+      const p = await makeProject(kit, OPEN_GOV, true, "E");
+      const { key, keyId } = projectDataKey(kit.repo, p.id)!;
+      const input = join(files, "long-interview.m4a.enc");
+      const megabytes = 12;
+      await writeFile(input, await encryptBytes(key, keyId, Buffer.alloc(megabytes * 1024 * 1024, `audio ${IN_MARK} `)));
+      const launcher = fakeLauncher();
+      const { c } = newClient(launcher);
+      const ac = new AbortController(); // the app's Stop, which nobody presses
+      let writes = 0;
+      let locked: Promise<unknown> | undefined;
+      let d: ReturnType<typeof beginDestruction> | undefined;
+      let ending: Promise<void> | undefined;
+      // The copy asks before it opens its file (1) and before each write: the lock or the destruction comes with the first write.
+      copySeam.write = () => {
+        if (++writes !== 2) return;
+        if (by === "a lock") locked = kit.repo.lockProject(p.id);
+        else {
+          d = beginDestruction(kit.lib.root, p.id);
+          coverPlan(d, [{ sourceId: "s1", assetId: "a1", path: relative(kit.lib.root, input).split(sep).join("/") }]);
+          ending = endJobsOn(d, LOCK_CANCEL_BOUND_MS);
+        }
+      };
+      const err = await within(c.submit(p.id, tjob(input, true, { signal: ac.signal })).catch((e: unknown) => e), 10_000);
+      expect(err).toBeInstanceOf(by === "a lock" ? ProjectLockedError : JobEndedByDestructionError);
+      expect(ac.signal.aborted).toBe(false);
+      expect(writes).toBeGreaterThanOrEqual(2);
+      expect(writes).toBeLessThan(megabytes / 2); // a whole copy is one write for each megabyte, at least
+      expect(launcher.procs).toHaveLength(0);
+      await locked;
+      await ending;
+      if (d) await endDestruction(d, false, LOCK_CANCEL_BOUND_MS);
+      expect(await plainFiles()).toEqual([]);
+      expect(await slotFree()).toBe(true);
+      await until(() => heldTemp.size === 0, 5_000).catch(() => {});
+      if (by === "a lock") {
+        await kit.repo.unlockProject(p.id, PASS);
+        expect(await statuses(p.id)).toEqual([
+          ["queued", undefined, true],
+          ["cancelled", "PROJECT_LOCKED", true],
+        ]);
+      }
+    });
+  }
+
+  it("36. no descriptor is closed on the service's thread: the job's code has no synchronous close (the last close of a removed file frees its blocks)", () => {
+    const source = readFileSync(new URL("./worker-client.ts", import.meta.url), "utf8");
+    expect(source).toContain("close as closeFd");
+    expect(source).not.toMatch(/closeSync/);
   });
 });
