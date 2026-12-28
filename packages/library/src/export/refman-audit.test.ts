@@ -7,12 +7,14 @@
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuditEvent, Project } from "@ao/core";
 import { IN_LIBRARY_TEXT } from "@ao/shared";
 import * as atomic from "../fs/atomic.js";
 import { markOffline } from "../library.js";
 import { LibraryClosedError, ProjectLockedError, ReadOnlyLibraryError } from "../repo/errors.js";
+import { openRepo, publishRecorded } from "../repo/repo.js";
 import { SimulatedCrash, seams } from "../repo/testing.js";
 import { DEIDENTIFIED_NOTE, EXPORT_FILE_IS_FOLDER, EXPORT_FILE_IS_LINK, PARTICIPANT_CODE_MISSING_NOTE, REFMAN_UNFINISHED_NOTE, exportRefman, writeRefmanExport } from "./refman-export.js";
 import { DEID_GOV, OPEN_GOV, addSource, auditEvents, makeKit, makeProject, type Kit } from "./test-kit.js";
@@ -194,6 +196,135 @@ describe("FR-966: a completed reference export", () => {
     await expect(exportRefman(kit.repo, p.id, ids, "bibtex")).rejects.toThrow("simulated audit append failure");
     seams.failAuditAppendFor = undefined;
     expect(await actions(p)).toEqual([FINISHED]);
+  });
+});
+
+/** What a repository opened with this `onExportUnrecorded` was told, call by call. */
+function listener() {
+  const told: Array<[action: string, error: unknown]> = [];
+  return { told, onExportUnrecorded: (action: string, error: unknown) => void told.push([action, error]) };
+}
+
+describe("FR-990: why a reference export's finished entry could not be written", () => {
+  it("is handed once to the repository's onExportUnrecorded, with the action and the very error; the export, its notes, its file and the log are as without one", async () => {
+    const p = await makeProject(kit, DEID_GOV, false, NAME);
+    const kept = await addSource(kit, p, { title: TITLE });
+    const held = await addSource(kit, p, { title: "Withheld title", identifiable: true });
+    const out = join(dirOf("a chosen folder"), FILE);
+    const { told, onExportUnrecorded } = listener();
+    await kit.reopen({ onExportUnrecorded });
+    const failure = Object.assign(new Error("ENOSPC: no space left on device, write '/Users/ana/Fieldwork 2024/audit/000001.jsonl'"), { code: "ENOSPC" });
+    const spy = onEntry(FINISHED, () => Promise.reject(failure));
+    const r = await save(p, [kept.source.id, held.source.id], out);
+    spy.mockRestore();
+    expect(told).toHaveLength(1);
+    expect(told[0]![0]).toBe("export.refman");
+    expect(told[0]![1]).toBe(failure);
+    expect(r.notes).toEqual([LEFT_OUT, "The references were exported, but the audit log shows only that the export was started."]);
+    expect(r).toMatchObject({ exported: 1, excluded: [{ sourceId: held.source.id, reason: DEIDENTIFIED_NOTE }] });
+    expect(await readFile(out, "utf8")).toBe(r.text);
+    expect(await actions(p)).toEqual([STARTED]);
+    await unchangedByReopening(p);
+  });
+
+  it("is told with the store's own failure too (the seam), by a repository opened as the app opens one", async () => {
+    const { p, ids } = await projectWith();
+    const out = join(dirOf("the library's Exports"), FILE);
+    const { told, onExportUnrecorded } = listener();
+    kit.repo = await openRepo(kit.lib, kit.ring, { clock: () => kit.clock.now, tz: "UTC", actor: "tester", onExportUnrecorded });
+    const spy = onPublish(out, async (write) => {
+      await write();
+      seams.failAuditAppendFor = p.id;
+    });
+    const r = await save(p, ids, out);
+    seams.failAuditAppendFor = undefined;
+    spy.mockRestore();
+    expect(r.notes).toEqual([REFMAN_UNFINISHED_NOTE]);
+    expect(told.map(([action]) => action)).toEqual(["export.refman"]);
+    expect(told[0]![1]).toBeInstanceOf(Error);
+    expect((told[0]![1] as Error).message).toBe("simulated audit append failure");
+  });
+
+  it.each([
+    { how: "throws", listen: (): void => { throw new Error("the listener broke"); } },
+    { how: "is an async function that rejects (its promise is not handed on, and does not end the process)", listen: (async () => { throw new Error("the listener rejected"); }) as unknown as () => void },
+    // FR-990 review: the write turn does not wait for what a listener returns. Awaited, this case would never end.
+    { how: "returns a promise that never settles (the write turn does not wait for it)", listen: (() => new Promise(() => {})) as unknown as () => void },
+    // A promise of another realm is no `Promise` of this one, and its rejection ends the process as well.
+    { how: "returns another realm's promise that rejects (it does not end the process either)", listen: (() => runInNewContext("Promise.reject(new Error('rejected elsewhere'))")) as unknown as () => void },
+  ])("a listener that $how changes nothing: the same successful export, the same notes, the started entry alone", async ({ listen }) => {
+    const { p, ids } = await projectWith();
+    const out = join(dirOf("a chosen folder"), FILE);
+    // Counted by hand: a spy would take the rejection of what the listener returns for itself.
+    let calls = 0;
+    await kit.reopen({
+      onExportUnrecorded: () => {
+        calls++;
+        return listen();
+      },
+    });
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    try {
+      const spy = onEntry(FINISHED, () => Promise.reject(new Error("no entry")));
+      const r = await save(p, ids, out);
+      spy.mockRestore();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(calls).toBe(1);
+      expect(r.notes).toEqual([REFMAN_UNFINISHED_NOTE]);
+      expect(r.exported).toBe(1);
+      expect(await readFile(out, "utf8")).toBe(r.text);
+      expect(await actions(p)).toEqual([STARTED]);
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off("unhandledRejection", unhandled);
+    }
+    // The repository is whole: the next export has both entries.
+    expect((await save(p, ids, out)).notes).toEqual([]);
+    expect(await actions(p)).toEqual([STARTED, STARTED, FINISHED]);
+  });
+
+  it("publishRecorded itself still answers with what was published, finished false and the very error", async () => {
+    const { p } = await projectWith();
+    const { told, onExportUnrecorded } = listener();
+    await kit.reopen({ onExportUnrecorded });
+    const failure = Object.assign(new Error("The disk said no"), { code: "EIO" });
+    const spy = onEntry(FINISHED, () => Promise.reject(failure));
+    const answer = await publishRecorded(kit.repo, p.id, "export.refman", { exported: 1 }, async (_clock, _tz, started) => {
+      await started();
+      return "put";
+    });
+    spy.mockRestore();
+    expect(answer).toEqual({ result: "put", finished: false, error: failure });
+    expect((answer as { error: unknown }).error).toBe(failure);
+    expect(told).toEqual([["export.refman", failure]]);
+    expect(await actions(p)).toEqual([STARTED]);
+  });
+
+  it("is not told of a whole export, of a failed started entry, of a failed writing, of the program's death at the finished entry, or of the text handed out without a file", async () => {
+    const { p, ids } = await projectWith();
+    const out = join(dirOf("a chosen folder"), FILE);
+    const { told, onExportUnrecorded } = listener();
+    await kit.reopen({ onExportUnrecorded });
+
+    expect((await save(p, ids, out)).notes).toEqual([]);
+    expect(await actions(p)).toEqual([STARTED, FINISHED]);
+
+    seams.failAuditAppendFor = p.id;
+    await expect(save(p, ids, out)).rejects.toThrow("simulated audit append failure");
+    await expect(exportRefman(kit.repo, p.id, ids, "bibtex")).rejects.toThrow("simulated audit append failure");
+    seams.failAuditAppendFor = undefined;
+
+    const failure = Object.assign(new Error("The disk said no"), { code: "EIO" });
+    const publish = onPublish(out, () => Promise.reject(failure));
+    await expect(save(p, ids, out)).rejects.toBe(failure);
+    publish.mockRestore();
+
+    const entry = onEntry(FINISHED, () => Promise.reject(new SimulatedCrash("died before the finished entry")));
+    await expect(save(p, ids, out)).rejects.toBeInstanceOf(SimulatedCrash);
+    entry.mockRestore();
+
+    expect(told).toEqual([]);
   });
 });
 
