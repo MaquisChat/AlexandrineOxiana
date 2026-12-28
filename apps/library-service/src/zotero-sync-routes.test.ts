@@ -420,7 +420,13 @@ describe("settings (Accept 3)", () => {
       expect(syncEvents()).toEqual([]);
       expect(await historyFile()).toBeUndefined();
     } finally {
-      vi.useRealTimers();
+      // Closed while the timers are still the fake ones: a wait the lock's heartbeat began on a fake timer (its check
+      // after the day's jump) never ends once they are taken away, and the close in afterEach would wait for it for ever.
+      try {
+        await svc.close();
+      } finally {
+        vi.useRealTimers();
+      }
     }
   });
 });
