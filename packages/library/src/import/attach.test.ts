@@ -15,7 +15,7 @@ import { FIXTURE_DOI, buildCameraTiff, buildDoiPdf, buildMixedPdf, buildPdf, tin
 import { KeyRing } from "../crypto/keys.js";
 import { shutdownExtractors } from "../extract/index.js";
 import { extractExif, setExifReaderForTests } from "../extract/exif.js";
-import { HALF_PLACE, placePhoto } from "../extract/place-testing.js";
+import { HALF_PLACE, ROUTE_POINT, placeFilm, placePhoto } from "../extract/place-testing.js";
 import { pdfSeams } from "../extract/pdf.js";
 import type { Deps } from "../deps.js";
 import { createLibrary, type Library } from "../library.js";
@@ -884,6 +884,36 @@ processing:
       expect(denies.map((e) => [e.action, e.decision?.reason])).toEqual([["store", LOCATION_NEEDS_ENCRYPTION]]);
     });
   }
+
+  // FR-1225: a recording's route is looked at as a film's is. The second case shows that the refusal is not new for a recording.
+  for (const mode of ["coarsen", "strip"] as const) {
+    it.each<[string, Parameters<typeof placeFilm>[1]]>([
+      ["a recorded route", { track: [ROUTE_POINT, ROUTE_POINT] }],
+      ["a position of its own", { keys: "+40.6892-074.0445/" }],
+    ])(`FR-1225: locationMetadata ${mode} in a project that is not encrypted: a recording with %s is refused with the same reason`, async (name, place) => {
+      const p = await project(gov(mode).replace("atRest: required", "atRest: optional"), false);
+      const m4a = await put(`walk-${name.replace(/\W+/gu, "-")}.m4a`, placeFilm("m4a", place));
+      expect(await attach.attachFiles(p.id, [m4a])).toEqual([{ path: m4a, outcome: "failed", reason: LOCATION_NEEDS_ENCRYPTION }]);
+      expect(repo.listSourceIds(p.id)).toEqual([]);
+      const denies = (await auditEvents(p.folder)).filter((e) => e.decision?.result === "deny");
+      expect(denies.map((e) => [e.action, e.decision?.reason])).toEqual([["store", LOCATION_NEEDS_ENCRYPTION]]);
+    });
+  }
+
+  it("FR-1225: locationMetadata coarsen in an encrypted project: a recording with a recorded route is stored under the location condition, with no viewing copy and no note", async () => {
+    const p = await project(gov("coarsen"), true);
+    const m4a = await put("walk-route.m4a", placeFilm("m4a", { track: [ROUTE_POINT, ROUTE_POINT] }));
+    const [r] = await attach.attachFiles(p.id, [m4a]);
+    expect(["created", "needs-review"]).toContain(r!.outcome);
+    expect(r!.note).toBeUndefined();
+    const sf = await repo.getSource(p.id, r!.sourceId!);
+    expect(sf.assets.filter((a) => a.role === "original").map((a) => [a.mime, a.encrypted])).toEqual([["audio/mp4", true]]);
+    expect(sf.pendingProxies ?? []).toEqual([]);
+    const events = await auditEvents(p.folder);
+    expect(events.filter((e) => e.decision?.result === "deny")).toEqual([]);
+    const store = events.find((e) => e.action === "store" && e.entity?.id === sf.source.id)!;
+    expect(store.decision?.conditions).toContainEqual({ type: "location", mode: "coarsen" });
+  });
 
   it("R85: a place name alone (IPTC/XMP City, Sub-location, LocationCreated) counts as a location", async () => {
     const enc = await project(gov("coarsen"), true);

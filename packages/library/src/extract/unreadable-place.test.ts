@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { ExifTool } from "exiftool-vendored";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { locationUnread, mayHaveLocation } from "../import/resolve.js";
-import { setExifReaderForTests } from "./exif.js";
+import { extractExif, setExifReaderForTests } from "./exif.js";
 import { extractMetadata, mediaFromTags, shutdownExtractors } from "./index.js";
 import { DAMAGES, HALF_LAT, HALF_LON, HALF_PLACE, NOTHING, ROUTE_POINT, ROUTE_POINT_ZERO, asJpeg, damagedPhoto, photoWithOtherFault, placeFilm, placePhoto, type Dms, type PlaceBlock } from "./place-testing.js";
 
@@ -201,6 +201,38 @@ describe("files read by the real tool", () => {
     const path = join(tmp, `track-${name.replace(/\W+/gu, "-")}.mov`);
     await writeFile(path, placeFilm("mov", place));
     expect(said((await extractMetadata(path, "video/quicktime")).media!, "video/quicktime")).toEqual(expected);
+  });
+
+  // FR-1225: a recording's embedded data is read as a film's is; the mime alone must not decide.
+  it.each<[string, Parameters<typeof placeFilm>[1], object]>([
+    ["a good point last", { track: [POINT_ZERO, POINT] }, LOCATED],
+    ["a good point and then 0/0", { track: [POINT, POINT_ZERO] }, UNREAD],
+    ["the same, and the recording's own position 0/0", { keys: "+00.0000+000.0000/", track: [POINT, POINT_ZERO] }, UNREAD],
+    ["only 0/0", { track: [POINT_ZERO, POINT_ZERO] }, NO_PLACE],
+  ])("a recording with a track of points, %s", async (name, place, expected) => {
+    const path = join(tmp, `sound-track-${name.replace(/\W+/gu, "-")}.m4a`);
+    await writeFile(path, placeFilm("m4a", place));
+    expect(said((await extractMetadata(path, "audio/mp4")).media!, "audio/mp4")).toEqual(expected);
+  });
+
+  it.each([["a film's bytes read as a recording", "mov", "audio/mp4"], ["the kind of file written in capitals", "m4a", "AUDIO/MP4"]] as const)("a track of two good points, %s: located", async (name, kind, mime) => {
+    const path = join(tmp, `sound-${name.replace(/\W+/gu, "-")}.${kind}`);
+    await writeFile(path, placeFilm(kind, { track: [POINT, POINT] }));
+    const { media } = await extractMetadata(path, mime);
+    expect(said(media!, "audio/mp4")).toEqual(LOCATED);
+    expect(media!.gps).toEqual({ lat: 51.424838, lon: 13.402057 });
+  });
+
+  it.each<[string, Parameters<typeof placeFilm>[1]]>([
+    ["without a track", {}],
+    ["whose track holds plain words", { track: ["Chapter one", "Chapter two"] }],
+  ])("a recording %s: no place, and every detail as the plain reading gives it", async (name, place) => {
+    const path = join(tmp, `sound-plain-${name.replace(/\W+/gu, "-")}.m4a`);
+    await writeFile(path, placeFilm("m4a", place));
+    const { media } = await extractMetadata(path, "audio/mp4");
+    expect(said(media!, "audio/mp4")).toEqual(NO_PLACE);
+    expect(media).toEqual({ durationSec: 1 });
+    expect(media).toEqual((await extractExif(path)).media);
   });
 
   it.each<[string, Record<string, unknown>]>([
