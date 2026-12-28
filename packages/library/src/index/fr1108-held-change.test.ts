@@ -297,7 +297,12 @@ describe("FR-1108 (1): the bound that stays, and what no repair may give up", ()
     await madeElsewhere();
     const after = await filesStamp();
     expect(after).not.toEqual(before);
-    const lie = (): ChangeStamps => ({ before, after, own: new Set([newId()]) });
+    if (before.mode !== "changes" || after.mode !== "changes") throw new Error("change logs expected");
+    // As many ids of its own as the log gained lines, none of them the last line's: the count fits, so only the look
+    // at whose line the last one is can refuse it.
+    const gained = after.lines - before.lines;
+    expect(gained).toBeGreaterThan(0);
+    const lie = (): ChangeStamps => ({ before, after, own: new Set(Array.from({ length: gained }, () => newId())) });
     await (s.sink as unknown as Viewing).forChange(pid, lie).finish(true);
     expect(kept(s.h)[pid]).toEqual(before);
     s.release();
