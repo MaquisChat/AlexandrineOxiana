@@ -4895,6 +4895,54 @@ describe("move/status says what is true after a lost connection (R379, FR-A19)",
     svc.state.quiesce = quiesce;
   });
 
+  it("a second move refused while one runs keeps its reason under its own attempt (R399 c, FR-687)", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let entered!: () => void;
+    const inMove = new Promise<void>((r) => (entered = r));
+    await start({ beforeExecuteMove: async () => (entered(), gate) });
+    await openNewLibrary();
+    await newProject();
+    const refusal = { code: "CONFLICT", message: "A move of this library is already running." };
+    const moving = call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved"), attempt: "a-1" } });
+    try {
+      await inMove;
+      // Refused before its handler runs (the global 409): only the route's own onSend can keep the reason.
+      const second = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Other"), attempt: "a-2" } });
+      expect(second.status).toBe(409);
+      expect(second.json.error).toEqual(refusal);
+      // Kept under the refused request's own attempt and destination, while the first move goes on unharmed.
+      const st = (await call({ url: "/libraries/move/status" })).json;
+      expect(st).toMatchObject({ running: true, pending: null });
+      expect(st.failed).toEqual({ newRoot: join(tmp, "Other"), attempt: "a-2", error: refusal });
+    } finally {
+      release();
+    }
+    expect((await moving).body).toContain('"done":true');
+    // The finished move forgets the refusal; the refused request's mark ends as its answer closes.
+    expect((await call({ url: "/libraries/move/status" })).json).toMatchObject({ pending: { newRoot: join(tmp, "Moved") }, failed: null });
+    await vi.waitFor(async () => expect((await call({ url: "/libraries/move/status" })).json.running).toBe(false));
+  });
+
+  it("a move request whose body cannot be read leaves an earlier kept failure as it was (FR-687)", async () => {
+    await start({
+      beforeExecuteMove: async () => {
+        throw new Error("the copy failed");
+      },
+    });
+    await openNewLibrary();
+    await newProject();
+    const dest = join(tmp, "Moved");
+    await call({ method: "POST", url: "/libraries/move", body: { dest, attempt: "a-1" } });
+    const kept = (await call({ url: "/libraries/move/status" })).json.failed;
+    expect(kept).toMatchObject({ newRoot: dest, attempt: "a-1" });
+    // Refused before its handler, with no body to take a destination or an attempt from.
+    const broken = await svc.app.inject({ method: "POST", url: "/libraries/move", headers: { ...auth, "content-type": "application/json" }, payload: "{" });
+    expect(broken.statusCode).toBe(400);
+    expect((await call({ url: "/libraries/move/status" })).json.failed).toEqual(kept);
+    await vi.waitFor(async () => expect((await call({ url: "/libraries/move/status" })).json.running).toBe(false));
+  });
+
   it("an attempt that is not a short plain string is refused before anything starts", async () => {
     await start();
     await openNewLibrary();
