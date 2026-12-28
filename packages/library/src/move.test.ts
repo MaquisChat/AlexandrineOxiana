@@ -33,7 +33,7 @@ import { addWatchedFolder, listWatchedFolders, removeWatchedFolder, setWatchFold
 import { getWatchChoices, reserveWatchDownload, setWatchChoices } from "./import/watch-choices.js";
 import { ZOTERO_SYNC_FILE, ZOTERO_SYNC_HISTORY_FILE, pauseLink, putZoteroSyncRun, readZoteroSyncHistory, readZoteroSyncSettings, setZoteroSyncUnfinished, writeZoteroSyncSettings, zoteroHistoryBackoff, type ZoteroSyncRun } from "./import/zotero-sync-settings.js";
 import "./consent-docs.js"; // its hook of an opening (R117 I5) is registered only when the module is loaded
-import { backupProject, backupSeams, listBackups, pruneBackups, restoreBackup } from "./export/backup.js";
+import { backupProject, backupSeams, listBackups, pruneBackups, recordMovedAwayBackups, restoreBackup } from "./export/backup.js";
 import { exportBibliography } from "./export/bibliography.js";
 import { writeRefmanExport } from "./export/refman-export.js";
 import { OldCopiesUnreadableError, addPendingOldCopy, logsMovedFrom, markPendingComplete } from "./old-copies.js";
@@ -3770,9 +3770,9 @@ describe("FR-682: a split move takes the moved projects' backups with them", () 
     const stateBefore = await stateOf(f.lib.root);
     await deleteOldCopy(f.lib.root, res.confirmToken);
     expect(await backupsOf(f.lib.root)).toEqual(made.b);
-    // The record: the moved backups' names, nothing else (no path); the books are not written from here.
+    // The record: the moved backups' names and the moved project's id, nothing else (no path); the books are not written from here.
     const record = await readFile(recordAt(f.lib.root), "utf8");
-    expect(JSON.parse(record)).toEqual({ formatVersion: 1, forget: [...made.a!].sort() });
+    expect(JSON.parse(record)).toEqual({ formatVersion: 1, forget: [...made.a!].sort(), projects: [f.a.id] });
     expect(record).not.toContain(tmp);
     expect(record).not.toContain("/");
     expect(await manifestOf(f.lib.root)).toEqual(manifestBefore);
@@ -3904,11 +3904,22 @@ describe("FR-682: a split move takes the moved projects' backups with them", () 
   });
 
   it("FR-799: a torn or foreign record is removed at the next writable opening and nothing is forgotten", async () => {
-    for (const body of ["{ torn", JSON.stringify({ formatVersion: 2, forget: [] }), JSON.stringify({ formatVersion: 1, forget: ["../Projects/x - backup - modified 2026-11-09 1200.zip"] })]) {
+    // The last ones name the moved backups rightly and the projects wrongly: taken as valid, they would forget A's entries.
+    const bodies: Array<(names: string[]) => string> = [
+      () => "{ torn",
+      () => JSON.stringify({ formatVersion: 2, forget: [] }),
+      () => JSON.stringify({ formatVersion: 1, forget: ["../Projects/x - backup - modified 2026-11-09 1200.zip"] }),
+      (names) => JSON.stringify({ formatVersion: 1, forget: names, projects: "x" }),
+      (names) => JSON.stringify({ formatVersion: 1, forget: names, projects: [1] }),
+      (names) => JSON.stringify({ formatVersion: 1, forget: names, projects: [""] }),
+      (names) => JSON.stringify({ formatVersion: 1, forget: names, projects: ["a\u0000b"] }),
+    ];
+    for (const bodyOf of bodies) {
       const f = await fixture();
       const made = await withBackups(f);
       const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
       await deleteOldCopy(f.lib.root, res.confirmToken);
+      const body = bodyOf([...made.a!].sort());
       await writeFile(recordAt(f.lib.root), body);
       const manifestBefore = await manifestOf(f.lib.root);
       const stateBefore = await stateOf(f.lib.root);
@@ -3922,6 +3933,96 @@ describe("FR-682: a split move takes the moved projects' backups with them", () 
       await rm(join(tmp, "Dest"), { recursive: true, force: true });
       await rm(join(tmp, "config"), { recursive: true, force: true });
     }
+  });
+
+  const FORGOTTEN = { failures: undefined, undestroyed: undefined, destructionProblems: undefined, oldCopiesUndestroyed: undefined, retries: {} };
+
+  it("FR-799 (R803): a record that does not name the moved project (the old form, or another project's id) has its gone backups forgotten from the list and forgets no notes", async () => {
+    for (const how of ["old form", "another id"] as const) {
+      const f = await fixture();
+      const made = await withBackups(f);
+      await withNotes(f);
+      const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+      await deleteOldCopy(f.lib.root, res.confirmToken);
+      await writeFile(recordAt(f.lib.root), JSON.stringify({ formatVersion: 1, forget: made.a, ...(how === "another id" ? { projects: [f.b.id] } : {}) }));
+      const stateBefore = await stateOf(f.lib.root);
+      expect(ofProject(stateBefore, f.a.id).failures, how).toBeDefined();
+      await openRemaining(f.lib.root);
+      expect(await listedFiles(f.lib.root), how).toEqual(made.b);
+      expect(await stat(recordAt(f.lib.root)).catch(() => null), how).toBeNull();
+      const st = await stateOf(f.lib.root);
+      expect(ofProject(st, f.a.id), how).toEqual(ofProject(stateBefore, f.a.id));
+      expect(ofProject(st, f.b.id), how).toEqual(ofProject(stateBefore, f.b.id));
+      expect(st.owners, how).toEqual(stateBefore.owners);
+      for (const l of open.splice(0)) await l.close();
+      await rm(join(tmp, "Src"), { recursive: true, force: true });
+      await rm(join(tmp, "Dest"), { recursive: true, force: true });
+      await rm(join(tmp, "config"), { recursive: true, force: true });
+    }
+  });
+
+  it("FR-799 (R803): a record naming a gone backup that is on record for a project that was never part of the move leaves that project's notes", async () => {
+    const f = await fixture();
+    await withBackups(f);
+    await withNotes(f);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    await deleteOldCopy(f.lib.root, res.confirmToken);
+    // By hand: a project P this library does not hold, with notes, and a backup of its that is gone.
+    const P = newId();
+    const x = "Made up - backup - modified 2026-11-09 1200.zip";
+    const statePath = join(f.lib.root, "Backups", "backups-state.json");
+    const hand = await stateOf(f.lib.root);
+    hand.owners = { ...hand.owners, [x]: P };
+    hand.failures = { ...hand.failures, [P]: { at: NOW, reason: "P's failure" } };
+    hand.undestroyed = { ...hand.undestroyed, [P]: { [`cert-${P}.json`]: ["some backup.zip"] } };
+    hand.destructionProblems = { ...hand.destructionProblems, [P]: { [`cert-${P}.json`]: "A problem." } };
+    hand.retries = { ...hand.retries, [`${P}:cert-${P}.json`]: { attempts: 1 } };
+    hand.oldCopiesUndestroyed = { ...hand.oldCopiesUndestroyed, [P]: { [`cert-${P}.json`]: { copies: [{ id: "copy-1", movedAt: NOW }] } } };
+    await writeFile(statePath, JSON.stringify(hand));
+    await writeFile(recordAt(f.lib.root), JSON.stringify({ formatVersion: 1, forget: [x], projects: [f.a.id] }));
+    const stateBefore = await stateOf(f.lib.root);
+    expect(ofProject(stateBefore, P).failures).toBeDefined();
+    expect(Object.keys(ofProject(stateBefore, P).retries as object)).toHaveLength(1);
+    await openRemaining(f.lib.root);
+    expect(await stat(recordAt(f.lib.root)).catch(() => null)).toBeNull();
+    const st = await stateOf(f.lib.root);
+    expect(ofProject(st, P)).toEqual(ofProject(stateBefore, P));
+    expect(ofProject(st, f.b.id)).toEqual(ofProject(stateBefore, f.b.id));
+  });
+
+  it("FR-799 (R803): a record set by hand that names the moved project forgets its notes, as the app's own record does", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    await withNotes(f);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    await deleteOldCopy(f.lib.root, res.confirmToken);
+    await writeFile(recordAt(f.lib.root), JSON.stringify({ formatVersion: 1, forget: made.a, projects: [f.a.id] }));
+    const stateBefore = await stateOf(f.lib.root);
+    await openRemaining(f.lib.root);
+    expect(await listedFiles(f.lib.root)).toEqual(made.b);
+    expect(await stat(recordAt(f.lib.root)).catch(() => null)).toBeNull();
+    const st = await stateOf(f.lib.root);
+    expect(ofProject(st, f.a.id)).toEqual(FORGOTTEN);
+    expect(ofProject(st, f.b.id)).toEqual(ofProject(stateBefore, f.b.id));
+  });
+
+  it("FR-799 (R803): a record written beside one not yet acted on joins the names and the projects' ids; an earlier record in the old form brings names only; no names, no record", async () => {
+    const root = join(tmp, "Rec");
+    await mkdir(join(root, "Backups"), { recursive: true });
+    const hold = async () => {};
+    const [n1, n2, n3] = ["One - backup - modified 2026-11-09 1200.zip", "Two - backup - modified 2026-11-09 1300.zip", "Three - backup - modified 2026-11-09 1400.zip"] as const;
+    const read = async () => JSON.parse(await readFile(recordAt(root), "utf8")) as unknown;
+    await recordMovedAwayBackups(root, [], ["p-none"], hold);
+    expect(await stat(recordAt(root)).catch(() => null)).toBeNull();
+    await recordMovedAwayBackups(root, [n2], ["p-y", "p-y"], hold);
+    expect(await read()).toEqual({ formatVersion: 1, forget: [n2], projects: ["p-y"] });
+    expect((await stat(recordAt(root))).mode & 0o777).toBe(0o600);
+    await recordMovedAwayBackups(root, [n1], ["p-x", "p-a"], hold);
+    expect(await read()).toEqual({ formatVersion: 1, forget: [n1, n2], projects: ["p-a", "p-x", "p-y"] });
+    // An earlier record in the old form: its names, and the new call's ids only.
+    await writeFile(recordAt(root), JSON.stringify({ formatVersion: 1, forget: [n3] }));
+    await recordMovedAwayBackups(root, [n1], ["p-z"], hold);
+    expect(await read()).toEqual({ formatVersion: 1, forget: [n1, n3], projects: ["p-z"] });
   });
 
   it("FR-799 (R799 3): a name with a control character in the record is skipped; the valid names beside it are acted on and the record is removed", async () => {
