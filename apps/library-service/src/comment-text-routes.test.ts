@@ -19,6 +19,8 @@ const engine = vi.hoisted(() => ({
 }));
 vi.mock("@ao/library", async (original) => ({ ...await original<typeof import("@ao/library")>(), ...engine }));
 
+/** A wait is given up after 20 seconds, not one: on a loaded machine real work of the engine takes longer than a second. */
+const SLOW = { timeout: 20_000 };
 const token = "ui-token-0123456789abcdefghijklmnopqrstuvwxyz";
 const secret = "correct horse battery staple";
 const governanceYaml = `identifiability:
@@ -94,7 +96,7 @@ async function reel(files = 1, rows: unknown = ROWS): Promise<SourceFile> {
 }
 const found = (text: string) => search(svc.state.requireSession().index!.db, { text, projectId: pid }).items.map((i) => i.id);
 const audit = async () => (await svc.state.requireSession().repo.readAudit(pid, { limit: 1000 })).events;
-const finished = () => vi.waitFor(() => expect(progress.at(-1)).toMatchObject({ finished: true }));
+const finished = () => vi.waitFor(() => expect(progress.at(-1)).toMatchObject({ finished: true }), SLOW);
 
 beforeEach(async () => {
   tmp = await mkdtemp(join(tmpdir(), "ao-comment-text-"));
@@ -159,7 +161,7 @@ it("reserves one job even while the list is made, reports both numbers and live 
   engine.earlierComments.mockImplementationOnce(async () => { await scan.waiting; return lists(["a", "b"], ["x"]); });
   engine.makeCommentsSearchable.mockRejectedValueOnce(new Error("private reel Oldwordqz")).mockImplementationOnce(async () => { await video.waiting; return "searchable"; });
   const starting = call("POST");
-  await vi.waitFor(() => expect(engine.earlierComments).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(engine.earlierComments).toHaveBeenCalledTimes(2), SLOW);
   const conflict = await call("POST");
   expect(conflict.statusCode).toBe(409);
   expect(SERVICE_ERROR_CODES).toContain("COMMENT_TEXT_RUNNING");
@@ -175,7 +177,7 @@ it("reserves one job even while the list is made, reports both numbers and live 
   expect((await call("GET")).json()).toEqual({ missing: 2, beyondHelp: 1, running: { jobId, total: 2, done: 1 } });
   expect((await call("POST")).statusCode).toBe(409);
   video.release();
-  await vi.waitFor(() => expect(progress).toHaveLength(3));
+  await vi.waitFor(() => expect(progress).toHaveLength(3), SLOW);
   const base = { kind: "comment-text", projectId: pid, jobId, total: 2 };
   expect(progress).toEqual([
     { ...base, done: 1, finished: false },
@@ -190,7 +192,7 @@ it("reserves one job even while the list is made, reports both numbers and live 
   // After it has ended a press does only what is left.
   engine.earlierComments.mockResolvedValue(lists(["b"], ["x"]));
   expect((await call("POST")).json().total).toBe(1);
-  await vi.waitFor(() => expect(progress).toHaveLength(5));
+  await vi.waitFor(() => expect(progress).toHaveLength(5), SLOW);
   expect(progress.at(-1)).toMatchObject({ finished: true, made: 1, failed: 0, done: 1, total: 1 });
   expect(engine.makeCommentsSearchable).toHaveBeenCalledTimes(3);
 });
@@ -247,13 +249,13 @@ it("a lock hides the numbers and ends the job even when unlocked before the vide
   expect((await call("POST", `/projects/${pid}/unlock`, { secret })).statusCode).toBe(200);
   expect((await call("GET")).json().running).toBeNull();
   video.release();
-  await vi.waitFor(() => expect(progress).toEqual([{ kind: "comment-text", projectId: pid, jobId: expect.any(String), done: 0, total: 0, finished: true, stopped: "locked" }]));
+  await vi.waitFor(() => expect(progress).toEqual([{ kind: "comment-text", projectId: pid, jobId: expect.any(String), done: 0, total: 0, finished: true, stopped: "locked" }]), SLOW);
   expect(engine.makeCommentsSearchable).toHaveBeenCalledTimes(1);
   expect((await call("GET")).json().running).toBeNull();
   // The new unlock's job is its own.
   engine.earlierComments.mockResolvedValue(lists(["b"]));
   expect((await call("POST")).json().total).toBe(1);
-  await vi.waitFor(() => expect(progress.at(-1)).toMatchObject({ finished: true, made: 1 }));
+  await vi.waitFor(() => expect(progress.at(-1)).toMatchObject({ finished: true, made: 1 }), SLOW);
 });
 
 it("a failed list releases its reservation and a lock exception stops before the next video", async () => {
@@ -264,7 +266,7 @@ it("a failed list releases its reservation and a lock exception stops before the
   expect(failed.body).not.toMatch(PRIVATE);
   engine.makeCommentsSearchable.mockRejectedValueOnce(new ProjectLockedError(pid));
   expect((await call("POST")).statusCode).toBe(200);
-  await vi.waitFor(() => expect(progress).toMatchObject([{ done: 0, total: 0, finished: true, stopped: "locked" }]));
+  await vi.waitFor(() => expect(progress).toMatchObject([{ done: 0, total: 0, finished: true, stopped: "locked" }]), SLOW);
   expect(engine.makeCommentsSearchable).toHaveBeenCalledTimes(1);
 });
 
@@ -274,7 +276,7 @@ it("does not carry a job into a reopened library", async () => {
   engine.makeCommentsSearchable.mockImplementationOnce(async () => { await video.waiting; return "searchable"; });
   expect((await call("POST")).statusCode).toBe(200);
   const closing = call("POST", "/libraries/close");
-  await vi.waitFor(() => expect(svc.state.session).toBeUndefined());
+  await vi.waitFor(() => expect(svc.state.session).toBeUndefined(), SLOW);
   video.release();
   expect((await closing).statusCode).toBe(200);
   expect(progress).toMatchObject([{ done: 0, total: 0, finished: true, stopped: "closed" }]);
@@ -314,13 +316,13 @@ it("a job whose video returns when another library is open publishes nothing the
   engine.makeCommentsSearchable.mockImplementationOnce(async () => { await video.waiting; return "searchable"; });
   expect((await call("POST")).statusCode).toBe(200);
   const closing = call("POST", "/libraries/close");
-  await vi.waitFor(() => expect(svc.state.session).toBeUndefined());
+  await vi.waitFor(() => expect(svc.state.session).toBeUndefined(), SLOW);
   const opening = call("POST", "/libraries", { path: join(tmp, "Second"), name: "Second" });
-  await vi.waitFor(() => expect(svc.state.session).toBeDefined());
+  await vi.waitFor(() => expect(svc.state.session).toBeDefined(), SLOW);
   video.release();
   expect((await closing).statusCode).toBe(200);
   expect((await opening).statusCode).toBe(200);
-  await vi.waitFor(() => expect(svc.state.workKinds()).not.toContain("comment-text"));
+  await vi.waitFor(() => expect(svc.state.workKinds()).not.toContain("comment-text"), SLOW);
   // Neither an end with the first library's project in the second library's feed, nor any count.
   expect(progress).toEqual([]);
   expect(everything.filter((e) => e.includes(pid))).toEqual([]);
@@ -347,7 +349,7 @@ it("a job stopped for a move is not handed over when the moved library already h
   // A press in the moved library, still making its list.
   engine.earlierComments.mockImplementationOnce(async () => { await list.waiting; return lists(["c"]); });
   const pressed = call("POST");
-  await vi.waitFor(() => expect(engine.earlierComments).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(engine.earlierComments).toHaveBeenCalledTimes(2), SLOW);
   restart();
   expect(svc.state.stoppedWorkCount()).toBe(0);
   expect((await call("POST")).json().error.code).toBe("COMMENT_TEXT_RUNNING");
@@ -356,7 +358,7 @@ it("a job stopped for a move is not handed over when the moved library already h
   expect(second).toEqual({ jobId: expect.any(String), total: 1 });
   expect(second.jobId).not.toBe(first.jobId);
   await finished();
-  await vi.waitFor(() => expect(svc.state.workKinds()).not.toContain("comment-text"));
+  await vi.waitFor(() => expect(svc.state.workKinds()).not.toContain("comment-text"), SLOW);
   // The first job's second video is never taken, and it says nothing more.
   expect(engine.makeCommentsSearchable.mock.calls.map((c) => c[3])).toEqual(["a", "c"]);
   expect(progress).toEqual([
@@ -386,7 +388,7 @@ it("a job stopped for a move is not handed over when the project was locked whil
   expect(response.statusCode, response.body).toBe(200);
   expect(svc.state.requireSession().repo).not.toBe(old.repo);
   expect(svc.state.stoppedWorkCount()).toBe(0);
-  await vi.waitFor(() => expect(svc.state.workKinds()).not.toContain("comment-text"));
+  await vi.waitFor(() => expect(svc.state.workKinds()).not.toContain("comment-text"), SLOW);
   const unlocked = await call("POST", `/projects/${pid}/unlock`, { secret });
   expect([200, 409]).toContain(unlocked.statusCode);
   expect((await call("GET")).json().running).toBeNull();
@@ -399,7 +401,7 @@ it("coalesces concurrent reads and rejects every old list after a lock and unloc
   const scan = hold();
   engine.earlierComments.mockImplementation(async () => { await scan.waiting; return lists(["private-id"], ["private-other"]); });
   const calls = [call("GET"), call("GET"), call("POST")];
-  await vi.waitFor(() => expect(engine.earlierComments).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(engine.earlierComments).toHaveBeenCalledTimes(2), SLOW);
   expect((await call("POST", `/projects/${pid}/lock`)).statusCode).toBe(200);
   expect((await call("POST", `/projects/${pid}/unlock`, { secret })).statusCode).toBe(200);
   scan.release();
@@ -416,7 +418,7 @@ it("drops the result of a list if another library opened while it was read", asy
   const scan = hold();
   engine.earlierComments.mockImplementationOnce(async () => { await scan.waiting; return lists(["private-id"]); });
   const old = call("GET");
-  await vi.waitFor(() => expect(engine.earlierComments).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect(engine.earlierComments).toHaveBeenCalledOnce(), SLOW);
   expect((await call("POST", "/libraries", { path: join(tmp, "Second"), name: "Second" })).statusCode).toBe(200);
   scan.release();
   const response = await old;
@@ -436,11 +438,11 @@ it("a count requested after completion does not join a stale list, and one after
   engine.makeCommentsSearchable.mockImplementationOnce(async () => { await video.waiting; return "searchable"; });
   expect((await call("POST")).statusCode).toBe(200);
   const during = call("GET");
-  await vi.waitFor(() => expect(engine.earlierComments).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(engine.earlierComments).toHaveBeenCalledTimes(2), SLOW);
   video.release();
-  await vi.waitFor(() => expect(progress.at(-1)).toMatchObject({ finished: true, made: 1 }));
+  await vi.waitFor(() => expect(progress.at(-1)).toMatchObject({ finished: true, made: 1 }), SLOW);
   const after = call("GET");
-  await vi.waitFor(() => expect(engine.earlierComments).toHaveBeenCalledTimes(3));
+  await vi.waitFor(() => expect(engine.earlierComments).toHaveBeenCalledTimes(3), SLOW);
   pending.release();
   await new Promise<void>((resolve) => setImmediate(resolve));
   fresh.release();
@@ -472,7 +474,7 @@ it("a pages job and a comments job of one project run at the same time and end w
   expect(pageProgress).toEqual([]);
   expect((await call("GET", pagePath)).json().running).toEqual({ jobId: pages.jobId, total: 3, done: 0 });
   page.release();
-  await vi.waitFor(() => expect(pageProgress.at(-1)).toMatchObject({ finished: true }));
+  await vi.waitFor(() => expect(pageProgress.at(-1)).toMatchObject({ finished: true }), SLOW);
   expect(progress.at(-1)).toEqual({ kind: "comment-text", projectId: pid, jobId: comments.jobId, total: 2, done: 2, made: 1, failed: 1, finished: true });
   expect(pageProgress.at(-1)).toEqual({ kind: "page-text", projectId: pid, jobId: pages.jobId, total: 3, done: 3, added: 2, failed: 1, finished: true });
 });
@@ -542,7 +544,7 @@ it.each([false, true])("the earlier videos stay out of the search until the pres
 
   // A second press has nothing left to do and writes nothing.
   expect((await call("POST")).json().total).toBe(0);
-  await vi.waitFor(() => expect(progress).toHaveLength(4));
+  await vi.waitFor(() => expect(progress).toHaveLength(4), SLOW);
   expect(progress.at(-1)).toMatchObject({ total: 0, done: 0, made: 0, failed: 0, finished: true });
   expect((await audit()).length).toBe(before + 2);
   expect(s.repo.indexErrors).toEqual([]);
@@ -590,7 +592,7 @@ it("the two counts asked for at the same moment read each record once; the saved
     return ids;
   });
   const slow = call("GET", pagePath);
-  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(3), SLOW);
   const started = await call("POST");
   expect(started.json().total).toBe(1);
   expect(read).toHaveBeenCalledTimes(6);
@@ -645,13 +647,13 @@ it("a count asked for while the job runs, or at its end, never takes records a w
   });
   const read = vi.spyOn(s.repo, "getSourceRecordWithAssets");
   const slow = call("GET", pagePath);
-  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2), SLOW);
   engine.makeCommentsSearchable.mockImplementationOnce(actual.makeCommentsSearchable).mockImplementationOnce(async (...args) => {
     await second.waiting;
     return actual.makeCommentsSearchable(...args);
   });
   const { jobId } = (await call("POST")).json();
-  await vi.waitFor(() => expect(progress).toHaveLength(1));
+  await vi.waitFor(() => expect(progress).toHaveLength(1), SLOW);
   // After the first video: one is left, by the records as they are now.
   expect((await call("GET")).json()).toEqual({ missing: 1, beyondHelp: 0, running: { jobId, total: 2, done: 1 } });
   second.release();
@@ -683,9 +685,9 @@ it("a saved pages' count after the pages job never takes records the comments' w
   });
   const read = vi.spyOn(s.repo, "getSourceRecordWithAssets");
   const slow = call("GET");
-  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1), SLOW);
   expect((await call("POST", pagePath)).json().total).toBe(1);
-  await vi.waitFor(() => expect(pageProgress.at(-1)).toMatchObject({ finished: true, added: 1, failed: 0 }));
+  await vi.waitFor(() => expect(pageProgress.at(-1)).toMatchObject({ finished: true, added: 1, failed: 0 }), SLOW);
   expect((await call("GET", pagePath)).json()).toEqual({ missing: 0, running: null });
   walk.release();
   expect((await slow).json()).toEqual({ missing: 0, beyondHelp: 0, running: null });
