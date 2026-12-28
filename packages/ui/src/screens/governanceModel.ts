@@ -223,7 +223,8 @@ export function readConfig(text: string): Config {
  * a list belongs) is for the service to refuse and for the person to correct here, so it must not stop the screen: a
  * section that is none counts as not written, a list that is none as empty, a legal basis that is no text as not there,
  * a value that cannot be made into a text as empty. An empty yes/no rule counts as not written, as an empty section does
- * (FR-1187); with `emptyStays` it stays empty.
+ * (FR-1187); with `emptyStays` it stays empty, and so does a section with nothing after its name: it holds each of its
+ * lines empty. A section that is a text or a list counts as not written either way.
  */
 function shaped(cfg: Config, emptyStays = false): Config {
   const out: Record<string, unknown> = { ...cfg };
@@ -231,7 +232,9 @@ function shaped(cfg: Config, emptyStays = false): Config {
     if (Array.isArray(preset)) {
       if (!Array.isArray(out[name])) out[name] = [];
     } else {
-      const section: Record<string, unknown> = { ...(isObj(out[name]) ? (out[name] as Record<string, unknown>) : (preset as Record<string, unknown>)) };
+      // Each line named and set to null: one left out would read as no text at all below, not as an empty line.
+      const empty = emptyStays && out[name] === null ? Object.fromEntries(Object.keys(preset).map((key) => [key, null])) : (preset as Record<string, unknown>);
+      const section: Record<string, unknown> = { ...(isObj(out[name]) ? (out[name] as Record<string, unknown>) : empty) };
       for (const [key, value] of Object.entries(preset as Record<string, unknown>)) {
         if (Array.isArray(value)) {
           if (!Array.isArray(section[key])) section[key] = [];
@@ -311,7 +314,7 @@ export const forProfile = <T>(table: Partial<Record<Profile, T>>, profile: unkno
 /** `readConfig`, as the screen can show it (`shaped`). */
 export const readRules = (text: string): Config => shaped(readConfig(text));
 
-/** `readRules` to turn a profile on from: an empty yes/no rule is not taken for its default, so the profile fills it in (FR-1187). */
+/** `readRules` to turn a profile on from: an empty section, yes/no rule or level is not taken for its default, so the profile fills it in (FR-1187). */
 export const readForProfile = (text: string): Config => shaped(readConfig(text), true);
 
 /** Profiles (selected) that require something of `control`. */
@@ -371,11 +374,11 @@ export function belowProfile(cfg: Config, control: string, value: unknown): Prof
   return null;
 }
 
-/** The value a profile requirement forces when a profile is turned on (null: leave as is). */
+/** The value a profile requirement forces when a profile is turned on: the requirement where `current` asks for less or is an empty line (FR-1187), else `current`. */
 export function tightened(control: string, current: unknown, req: Requirement): unknown {
   if (req.kind === "not-public-cloud") return Array.isArray(current) ? current.filter((x) => x !== "cloud") : current;
   if (req.kind === "present") return current;
-  return isLooser(control, req.value, current) ? req.value : current;
+  return current === null || isLooser(control, req.value, current) ? req.value : current;
 }
 
 /**
