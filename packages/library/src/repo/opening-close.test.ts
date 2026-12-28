@@ -804,6 +804,28 @@ describe("FR-1131: the lock lost while the library opens", () => {
     expect(await read()).toBe(then);
   });
 
+  it("a move's own opening leaves the cut lines at the library's root and says the two it looks at; the next ordinary opening removes all three (FR-1158)", async () => {
+    await withOwnLog();
+    for (const f of [OWN, MONTH, REASONS]) await cutLine(f);
+    const l = await handle();
+    const r = await openTestRepo(l, kit.ring, { clock: () => kit.clock.now, tz: "UTC", actor: "tester", scryptN: FAST, leaveAsCopied: true });
+    expect(l.mode).toBe("read-write");
+    // `isCut` answers true once the cut line is gone: all three are still there.
+    expect(await Promise.all([OWN, MONTH, REASONS].map(isCut))).toEqual([false, false, false]);
+    // (The log still ends in its cut line, so it is read as text here.)
+    expect(await readFile(join(kit.lib.root, OWN), "utf8")).not.toContain(TRIMMED);
+    const lines = r.integrityWarnings.filter((w) => w.projectId === "*" && /incomplete-audit-line/u.test(w.kind));
+    expect(lines.map((w) => [w.kind, w.file])).toEqual([["incomplete-audit-line-pending", OWN], ["incomplete-audit-line-pending", MONTH]]);
+    expect(lines.map((w) => w.detail)).toEqual([OWN, MONTH].map((f) => `${f} ended in an incomplete line of 5 byte(s) (an interrupted write); it will be removed when the library is opened read-write`));
+    expect(ownSaid(r)).toEqual([["incomplete-audit-line-pending", OWN], ["incomplete-audit-line-pending", MONTH]]);
+    await l.close();
+    const again = await open(await handle());
+    expect(ownSaid(again)).toEqual([["trimmed-incomplete-audit-line", OWN], ["trimmed-incomplete-audit-line", MONTH]]);
+    expect(await Promise.all([OWN, MONTH, REASONS].map(isCut))).toEqual([true, true, true]);
+    expect((await ownLog()).filter((e) => e.action === TRIMMED).map((e) => e.details?.file)).toEqual([OWN]);
+    expect(verifyChain(await ownLog())).toMatchObject({ ok: true });
+  });
+
   it("a move's own opening follows the handle too, and still tidies nothing (FR-1113)", async () => {
     await broken();
     const l = await handle();
