@@ -844,13 +844,22 @@ describe("FR-866: the log of an index set aside as unreadable is zeroed, not onl
   const allClosed = () => spy.opened.every((o) => o.fh.fd === -1);
   const writesUnderAName = () => spy.writes.filter((w) => w.nlink > 0n);
   const keptAside = () => names().filter((n) => n.startsWith(`${INDEX_FILE}.corrupt-`));
+  /**
+   * The log is the only file opened for an overwrite, and once: never the database or its -shm (R-5: closing a
+   * descriptor on either drops SQLite's locks), and no second hold on the log.
+   */
+  const onlyTheLogOpened = () => expect(spy.opened.map((o) => o.path)).toEqual([walPath()]);
 
-  /** The index removed; `database` put in its place (text, nothing, or a folder) beside a text log holding `word`. */
-  async function leave(database: string | "folder", word: string): Promise<void> {
+  /**
+   * The index removed; `database` put in its place (text, nothing, a folder, or no name at all) beside a text log
+   * holding `word`, and a -shm of text (no connection uses it: the test may see whether it is opened).
+   */
+  async function leave(database: string | "folder" | "absent", word: string): Promise<void> {
     handle.close();
     for (const s of ["", "-wal", "-shm"]) await rm(dbPath() + s, { force: true });
     if (database === "folder") await mkdir(dbPath());
-    else await writeFile(dbPath(), database);
+    else if (database !== "absent") await writeFile(dbPath(), database);
+    await writeFile(`${dbPath()}-shm`, Buffer.from("shm ".repeat(200)));
     await writeFile(walPath(), logText(word));
   }
   function setAside(checked: Awaited<ReturnType<typeof openIndexChecked>>): void {
@@ -868,7 +877,7 @@ describe("FR-866: the log of an index set aside as unreadable is zeroed, not onl
     handle = checked.handle;
     setAside(checked);
     readsZeros(fd, "the log of the index set aside");
-    expect(spy.opened.map((o) => o.path)).toContain(walPath());
+    onlyTheLogOpened();
     expect(allClosed()).toBe(true);
     expect(writesUnderAName()).toEqual([]);
   });
@@ -881,6 +890,7 @@ describe("FR-866: the log of an index set aside as unreadable is zeroed, not onl
     setAside(checked);
     expect(fstatSync(fd).nlink).toBe(0);
     readsZeros(fd, "the log beside a folder");
+    onlyTheLogOpened();
     expect(allClosed()).toBe(true);
     expect(writesUnderAName()).toEqual([]);
   });
@@ -891,7 +901,7 @@ describe("FR-866: the log of an index set aside as unreadable is zeroed, not onl
     const boom = new Error("synthetic clock failure");
     await expect(openIndexChecked(kit.lib.root, () => { throw boom; })).rejects.toBe(boom);
     readsZeros(fd, "the log when the set-aside failed");
-    expect(spy.opened.map((o) => o.path)).toContain(walPath());
+    onlyTheLogOpened();
     expect(allClosed()).toBe(true);
     expect(keptAside()).toEqual([]);
   });
@@ -905,7 +915,7 @@ describe("FR-866: the log of an index set aside as unreadable is zeroed, not onl
     handle = checked.handle;
     expect(checked.needsRebuild).toBeUndefined();
     expect(checked.warnings).toEqual([]);
-    expect(spy.opened.map((o) => o.path)).toContain(walPath());
+    onlyTheLogOpened();
     expect(allClosed()).toBe(true);
     expect(writesUnderAName()).toEqual([]);
     expect(found("ffourlivewordqz")).toEqual([sf.source.id]);
@@ -922,6 +932,7 @@ describe("FR-866: the log of an index set aside as unreadable is zeroed, not onl
     expect(statSync(other).nlink).toBe(1);
     expect(spy.writes).toEqual([]);
     expect(writesUnderAName()).toEqual([]);
+    onlyTheLogOpened();
     expect(allClosed()).toBe(true);
   });
 
@@ -935,8 +946,26 @@ describe("FR-866: the log of an index set aside as unreadable is zeroed, not onl
     expect(handle.isOpen).toBe(true);
     expect(fstatSync(fd).nlink).toBe(0);
     readsZeros(fd, "the log beside an empty database");
+    onlyTheLogOpened();
     expect(allClosed()).toBe(true);
     expect(writesUnderAName()).toEqual([]);
+  });
+
+  it("T7: no index and a log left: the log is overwritten under its name before it goes (FR-833), with no hold taken before that", async () => {
+    await leave("absent", "fsevenwalwordqz");
+    const fd = hold(walPath());
+    const checked = await openIndexChecked(kit.lib.root);
+    handle = checked.handle;
+    expect(checked.needsRebuild).toBe("missing");
+    expect(checked.warnings).toEqual([]);
+    expect(keptAside()).toEqual([]);
+    expect(fstatSync(fd).nlink).toBe(0);
+    readsZeros(fd, "the log without its index");
+    // One open and one write for each of the two files, each written while its name still reached it: a hold on the
+    // log taken before this removal would show as a second open of the log and a write at link count 0.
+    expect(spy.opened.map((o) => o.path)).toEqual([walPath(), `${dbPath()}-shm`]);
+    expect(spy.writes.map((w) => w.nlink)).toEqual([1n, 1n]);
+    expect(allClosed()).toBe(true);
   });
 });
 
