@@ -541,6 +541,45 @@ describe("C1: a rebuild stopped half-way is never taken as complete", () => {
     expect((await call({ url: `/projects/${pid}/sources` })).json.total).toBe(3);
   });
 
+  it("a move alone takes the current index along: nothing is rebuilt at the new place, and every source is listed", async () => {
+    // FR-1109 (4). The app's own changes keep the index current (FR-897), and the move copies it with the library.
+    const calls: Array<{ root: string; rebuilt: boolean }> = [];
+    let swaps = 0;
+    await start({
+      rebuildIndexIfNeeded: async (h, ring, lib, o = {}) => {
+        const r = await rebuildIndexIfNeeded(h, ring, lib, { ...o, rebuild: { ...o.rebuild, afterSwap: () => void swaps++ } });
+        calls.push({ root: h.root, rebuilt: r !== undefined });
+        return r;
+      },
+    });
+    const { pid } = await libraryWithSources();
+    await svc!.state.idle();
+    const before = { calls: calls.length, swaps };
+    const seen: string[] = [];
+    const off = svc!.state.events.subscribe((e) => {
+      if (e.type === "job.progress" && e.data.kind === "index") seen.push("progress");
+      if (e.type === "library.state" && (e.data as { index?: { state?: string } }).index?.state === "rebuilding") seen.push("rebuilding");
+    });
+    const dest = join(tmp, "Moved", "Lib");
+    await mkdir(dirname(dest), { recursive: true });
+    const moved = await call({ method: "POST", url: "/libraries/move", body: { dest } });
+    expect(moved.status, moved.body).toBe(200);
+    expect(moved.body).toContain('"done":true');
+    await svc!.state.idle();
+    off();
+    // The opening at the new place did ask whether the index is current (else nothing below says anything) ...
+    const since = calls.slice(before.calls);
+    expect(since.length).toBeGreaterThan(0);
+    expect(since.map((c) => c.root)).toContain(svc!.state.session!.lib.root);
+    // ... and it was: no rebuild, no swap, nothing said of one.
+    expect(since.filter((c) => c.rebuilt)).toEqual([]);
+    expect(swaps).toBe(before.swaps);
+    expect(seen).toEqual([]);
+    expect(svc!.state.libraryState().index).toBeUndefined();
+    // The index that came along holds both sources.
+    expect((await call({ url: `/projects/${pid}/sources` })).json.total).toBe(2);
+  });
+
   it("R570 b: a move leaves the old copy's index closed (no working files); every file of the old copy is at the new place, byte for byte", async () => {
     /** Every file under `root`, relative, `/`-separated. */
     const filesUnder = async (root: string) =>

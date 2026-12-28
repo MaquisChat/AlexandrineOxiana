@@ -3541,6 +3541,70 @@ describe("review round 4: stopped work, in-flight changes, refusals, resumes (R1
       expect((await call({ url: `/projects/${pid}/sources?limit=100` })).json.total).toBe(20);
     }, 60_000);
 
+  it("FR-897: a move with a paused import and no change from outside rebuilds nothing at the new place: all 20 come in", async () => {
+    // FR-1109 (4). The order is fixed here: the import resumes at the new place only once the opening's check of the
+    // index has answered. A change the import ended before that would be in the change log and not in the stamp (the
+    // stamps are held until the check, M6), and the rebuild that follows from it is as designed, not what is asked here.
+    const { rebuildIndexIfNeeded: real } = await import("@ao/library");
+    let swaps = 0;
+    let moving = false;
+    const checks: boolean[] = [];
+    const rebuilt: boolean[] = [];
+    let waiting: Array<{ projectId: string; batchId: string }> | undefined;
+    const order: string[] = [];
+    await start({
+      rebuildIndexIfNeeded: async (h, k, l, o = {}) => {
+        const r = await real(h, k, l, {
+          ...o,
+          onChecked: (stale) => {
+            o.onChecked?.(stale);
+            if (!moving) return;
+            checks.push(stale);
+            order.push("checked");
+            const list = waiting;
+            waiting = undefined;
+            if (list) resume(list);
+          },
+          rebuild: { ...o.rebuild, afterSwap: () => void swaps++ },
+        });
+        if (moving) rebuilt.push(r !== undefined);
+        return r;
+      },
+    });
+    const resume = svc.state.resumeBatches.bind(svc.state);
+    await openNewLibrary();
+    const pid = await newProject();
+    const dir = await pdfFolder(20, "rs");
+    const p = holdBatch((d) => d.done >= 2);
+    const { batchId } = (await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dir } } })).json;
+    await p;
+    const before = swaps;
+    moving = true;
+    svc.state.resumeBatches = (list) => {
+      order.push("resume");
+      if (checks.length > 0) resume(list);
+      else waiting = [...(waiting ?? []), ...list];
+    };
+    try {
+      expect((await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } })).body).toContain('"done":true');
+      await svc.state.idle();
+    } finally {
+      svc.state.resumeBatches = resume;
+    }
+    // The opening at the new place asked, and found the index it took along current ...
+    expect(checks[0]).toBe(false);
+    expect(order.filter((x) => x === "resume")).toEqual(["resume"]);
+    expect(waiting).toBeUndefined();
+    // ... and neither it nor the import's later changes rebuilt anything (no follow-up either).
+    expect(checks).toEqual(checks.map(() => false));
+    expect(rebuilt.length).toBeGreaterThan(0);
+    expect(rebuilt).toEqual(rebuilt.map(() => false));
+    expect(swaps).toBe(before);
+    expect(await batchState(pid, batchId)).toBe("finished");
+    expect((await call({ url: `/imports/${batchId}/report` })).json.counts).toMatchObject({ failed: 0, duplicates: 0 });
+    expect((await call({ url: `/projects/${pid}/sources?limit=100` })).json.total).toBe(20);
+  }, 60_000);
+
   it("FR-973: \"Rebuild library from folder\" while an import is paused, then resumed: all 20 come in, none fails", async () => {
     await start();
     await openNewLibrary();
