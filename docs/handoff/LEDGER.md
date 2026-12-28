@@ -6582,6 +6582,6 @@ Written 14:40 UTC. The joined line is `wip/r1166-join` at `d71073cbf`.
 9. **Free repairs still unbuilt.** Of the scout's 44: FR-708 and FR-485 (larger than a repair), FR-1209 (6) (n19, tests; FR-1243), FR-1218 (6) with (3) (needs the owner), and the four that wait for G23 (2), (3), (4) and (7): FR-1108 (1), FR-1204 (2), FR-1202 (2), FR-1187 (3).
 10. **The list.** FR-1229 to FR-1244 are new (what the repairs leave and change, the repairs that wait, FR-1242 found while FR-1218 was read, FR-1243 for the step not run, FR-1244 from point 7). The repaired entries carry their marks; the marks of FR-678, FR-1187, FR-1234 and FR-1236 say that a second reviewer followed. The owner's questions have a new heading G23 with ten points; 75 headings wait.
 
-**Addendum.** GitHub's run of the R1183 state was still going when this was written; its result is added here when it ends.
+**Addendum.** GitHub's run of `ef47dd5e3` passed every unit test (22,724) and failed in the speed test of bulk import alone (123.9 s and 120.3 s against a limit of 120 s; [52278389286](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/52278389286)). Measured on this machine the states before and after R1182 and R1183 take the same time and do the same disk work, so it is the drive and not a repair (FR-1245; the limit is the owner's, G23 (11)). Afterwards two test-only branches were joined (`717e0f845`): `wip/fr1209-guard-tests` (four guard tests; FR-1243 answered in part, FR-1246) and `wip/fr1244-fake-clock-close` (no other test hangs as FR-1244's did; one comment). GitHub's run of the final state: added below when it ends.
 
-Next ruling R1184. Next list number FR-1245.
+Next ruling R1184. Next list number FR-1247.
