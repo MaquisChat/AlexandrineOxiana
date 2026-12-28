@@ -492,6 +492,9 @@ describe("FR-826 (3): a lock during such an import", () => {
       const [a, b] = [await marked("First notes", M1), await marked("Second notes", M2)];
       let looks = 0;
       let locking: Promise<void> | undefined;
+      // Where the work folder is once the lock's own step has run. Kept and compared after the run: the run does not
+      // hear of what is thrown inside its look at the folder.
+      let placeAtLock: string | undefined;
       /** A source of the ZIP kind: both entries unpacked, the work folder asked for again between the two. */
       const adapter = (lockNow: boolean): ImportSourceAdapter => ({
         kind: "zip",
@@ -512,7 +515,7 @@ describe("FR-826 (3): a lock during such an import", () => {
               looks++;
               // Not awaited: the lock's own step has removed the folder, and the look that was asked for goes on.
               locking = repo.lockProject(p.id);
-              expect(placeOf(work)).toBe("held");
+              placeAtLock = placeOf(work);
             };
           }
           await ctx!.workDir();
@@ -523,6 +526,7 @@ describe("FR-826 (3): a lock during such an import", () => {
       const r = await h.done;
       await locking;
       expect(looks).toBe(when === "during" ? 1 : 0);
+      expect(placeAtLock).toBe(when === "during" ? "held" : undefined);
       expect(repo.isUnlocked(p.id)).toBe(false);
       expect([r.state, r.counts.failed]).toEqual(["failed", 0]);
       expect([batchNames(activeTemp), batchNames(heldTemp), privateBatches(), libraryBatches()]).toEqual([[], [], [], []]);
@@ -771,31 +775,36 @@ describe("FR-826 (3): a source's link into a private folder of the app is refuse
     expect(existsSync(file)).toBe(true);
   });
 
-  it("7c. a file the source names as linked in place, lying in this run's own work folder: not exempt as the run's own; not imported, with the words of a file inside the library (FR-1206)", async () => {
-    const p = await encrypted();
-    const [own, linked] = [await marked("First notes", M1), await marked("Second notes", M2)];
-    /** A source of the ZIP kind (one whose run writes its files into the work folder) that names a second file there as a link. */
-    const adapter: ImportSourceAdapter = {
-      kind: "zip",
-      location: "synthetic-fr1206-link.zip",
-      roots: [],
-      async *scan(_signal, ctx): AsyncGenerator<ScanItem> {
-        const dir = join(await ctx!.workDir(), "zip-1");
-        await mkdir(dir);
-        await writeFile(join(dir, "a.pdf"), own);
-        await writeFile(join(dir, "b.pdf"), linked);
-        yield { key: "synthetic-fr1206-link.zip!/a.pdf", files: [{ path: join(dir, "a.pdf"), mime: "application/pdf", bytes: own.length }] };
-        yield { key: "synthetic-fr1206-link.zip!/b.pdf", files: [{ path: join(dir, "b.pdf"), mime: "application/pdf", bytes: linked.length, link: true }] };
-      },
-    };
-    const h = await bulk.startBatch(p.id, adapter, { approveOutside: { folders: [await privateFolder(lib.root)] } });
-    const r = await h.done;
-    expect([r.state, r.counts.created + r.counts.needsReview, r.counts.failed]).toEqual(["finished", 1, 1]);
-    expect(await assetCounts(p.id)).toEqual([1]);
-    const lines = await readJournal(repo, p.id, await dirOf(p.id, h.batchId));
-    expect(lines.filter((l) => l.outcome === "failed").map((l) => [l.key, l.reason])).toEqual([["synthetic-fr1206-link.zip!/b.pdf", IN_LIBRARY_TEXT.file]]);
-    expect([await inLibrary(), await inPrivate(), privateBatches()]).toEqual([[], [], []]);
-  });
+  // Each kind whose run writes its files into the work folder: the condition holds for every one of them.
+  for (const kind of ["zip", "folder", "zotero-web"] as const) {
+    it(`7c. a file a source of the kind ${kind} names as linked in place, lying in this run's own work folder: not exempt as the run's own; not imported, with the words of a file inside the library (FR-1206)`, async () => {
+      const p = await encrypted();
+      const [own, linked] = [await marked("First notes", M1), await marked("Second notes", M2)];
+      const location = kind === "folder" ? join(tmp, "src-fr1206") : "synthetic-fr1206-link";
+      if (kind === "folder") await mkdir(location, { recursive: true });
+      /** A source of that kind, made by hand, that names a second file in the work folder as a link. */
+      const adapter: ImportSourceAdapter = {
+        kind,
+        location,
+        roots: [],
+        async *scan(_signal, ctx): AsyncGenerator<ScanItem> {
+          const dir = join(await ctx!.workDir(), "zip-1");
+          await mkdir(dir);
+          await writeFile(join(dir, "a.pdf"), own);
+          await writeFile(join(dir, "b.pdf"), linked);
+          yield { key: "synthetic-fr1206-link!/a.pdf", files: [{ path: join(dir, "a.pdf"), mime: "application/pdf", bytes: own.length }] };
+          yield { key: "synthetic-fr1206-link!/b.pdf", files: [{ path: join(dir, "b.pdf"), mime: "application/pdf", bytes: linked.length, link: true }] };
+        },
+      };
+      const h = await bulk.startBatch(p.id, adapter, { approveOutside: { folders: [await privateFolder(lib.root)] } });
+      const r = await h.done;
+      expect([r.state, r.counts.created + r.counts.needsReview, r.counts.failed]).toEqual(["finished", 1, 1]);
+      expect(await assetCounts(p.id)).toEqual([1]);
+      const lines = await readJournal(repo, p.id, await dirOf(p.id, h.batchId));
+      expect(lines.filter((l) => l.outcome === "failed").map((l) => [l.key, l.reason])).toEqual([["synthetic-fr1206-link!/b.pdf", IN_LIBRARY_TEXT.file]]);
+      expect([await inLibrary(), await inPrivate(), privateBatches()]).toEqual([[], [], []]);
+    });
+  }
 
   it("7b. a BibTeX file field, its folder approved: the record comes in without the file, with the note of a file inside the library", async () => {
     const p = await encrypted();
