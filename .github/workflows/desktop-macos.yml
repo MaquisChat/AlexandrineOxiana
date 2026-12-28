@@ -70,7 +70,9 @@ jobs:
   # Which downloads this run builds, from the choice or the tag; a tag that is not a version, or names
   # another version than the app's, stops the run here, on Linux.
   plan:
-    runs-on: ubuntu-latest
+    # Ubuntu 24.04 by name, not "ubuntu-latest" (R459, FR-716): the same version as the check (ci.yml, where
+    # the reason stands), so this job and the extension's below are built on an image the project names.
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.targets.outputs.matrix }}
@@ -366,8 +368,10 @@ jobs:
   # apps/browser-extension/README.md, "Installing the extension from the download".
   extension:
     needs: plan
+    # The label is kept word for word as it was (a branch rule may ask for the check by it); the image the
+    # job really runs on is the line below it.
     name: Browser extension (ubuntu-latest)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

@@ -652,13 +652,20 @@ describe("the Mac workflow (.github/workflows/desktop-macos.yml)", () => {
 
     it("is its own job on Linux, after plan only, so it neither waits for nor depends on the Mac build", () => {
       const e = ext();
-      assert.match(e, /^ {4}runs-on: ubuntu-latest$/m);
+      assert.match(e, /^ {4}runs-on: ubuntu-24\.04$/m);
       assert.match(e, /^ {4}needs: plan$/m);
       assert.doesNotMatch(e, /^ {4}if:/m, "no condition on the Mac build's outcome");
       assert.doesNotMatch(e, /matrix\.|needs\.build|strategy:/);
       assert.match(e, /^ {4}timeout-minutes: \d+$/m);
       // The Mac job does not wait for it either.
       assert.match(job("build"), /^ {4}needs: plan$/m);
+    });
+
+    it("names the Linux image of every job that runs on Linux: the plan job too, and no job takes whatever is newest (FR-716)", () => {
+      assert.match(job("plan"), /^ {4}runs-on: ubuntu-24\.04$/m);
+      // Every job's runner, in the file's order: the two Linux jobs by version, the Mac build from its matrix.
+      const runners = wf.split("\n").map((l) => /^ {4}runs-on: (.*)$/.exec(l)?.[1]).filter((v) => v !== undefined);
+      assert.deepEqual(runners, ["ubuntu-24.04", "${{ matrix.runner }}", "ubuntu-24.04"]);
     });
 
     it("installs from the lock file, runs the packaging script and uploads the zip and its SHA-256 for 30 days", () => {
