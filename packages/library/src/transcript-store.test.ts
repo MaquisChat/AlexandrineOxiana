@@ -12,7 +12,7 @@ import type { Project } from "@ao/core";
 import { OPEN_GOV, PASS, addSource, auditEvents, makeKit, makeProject, scratchFile, type Kit } from "./export/test-kit.js";
 import { SimulatedCrash, seams, type CrashPoint } from "./repo/testing.js";
 import { transcriptVersions } from "./source-actions.js";
-import { storeTranscript } from "./transcript-store.js";
+import { storeTranscript, transcriptOfJob } from "./transcript-store.js";
 import type { JobResult } from "./worker-client.js";
 
 let kit: Kit;
@@ -73,6 +73,28 @@ describe("a transcript's two files in one governed change (FR-393, R464 c)", () 
       { asset: versions.find((v) => v.mime === "application/json")!.id, ext: "json" },
     ]);
     expect((await kit.repo.verifyAudit(p.id)).ok).toBe(true);
+  });
+
+  it("FR-864: the job's id is written with both files only when one is given; a destroyed file is no sign of a stored job", async () => {
+    const p = await makeProject(kit);
+    const sf = await audioSource(p);
+    await store(p, sf); // as the link capture stores: no job named
+    const plain = transcriptVersions(await kit.repo.getSource(p.id, sf.source.id));
+    expect(plain.map((v) => v.derivation?.params)).toEqual([0, 1].map(() => ({ model: "small", detectedLanguages: ["en"] })));
+    const job = randomUUID();
+    const out = await storeTranscript(kit.repo, p.id, sf.source.id, sf.assets[0]!, await output(), { model: "small" }, "tester", job);
+    const after = await kit.repo.getSource(p.id, sf.source.id);
+    const own = after.assets.filter((x) => !plain.some((v) => v.id === x.id) && x.kind === "transcript");
+    expect(own.map((v) => v.derivation?.params)).toEqual([0, 1].map(() => ({ model: "small", detectedLanguages: ["en"], job })));
+    expect(transcriptOfJob(after, job).map((x) => x.path)).toEqual(out.files);
+    expect(transcriptOfJob(after, randomUUID())).toEqual([]);
+    // Not by another operation, role or kind, and not a destroyed record.
+    const with_ = (change: (x: (typeof own)[number]) => (typeof own)[number]) => ({ ...after, assets: after.assets.map((x) => (own.includes(x) ? change(x) : x)) });
+    expect(transcriptOfJob(with_((x) => ({ ...x, status: "destroyed" })), job)).toEqual([]);
+    expect(transcriptOfJob(with_((x) => (x === own[0] ? { ...x, status: "destroyed" } : x)), job).map((x) => x.id)).toEqual([own[1]!.id]);
+    expect(transcriptOfJob(with_((x) => ({ ...x, derivation: { ...x.derivation!, operation: "edit" } })), job)).toEqual([]);
+    expect(transcriptOfJob(with_((x) => ({ ...x, role: "original" })), job)).toEqual([]);
+    expect(transcriptOfJob(with_((x) => ({ ...x, kind: "text" as never })), job)).toEqual([]);
   });
 
   it("a failure while the second file is copied leaves neither file, and no `store` entry", async () => {

@@ -11,6 +11,9 @@
  * - `transcriptionRerun` gives a pending transcription that is run again (at launch, at an unlock)
  *   the same finish step, and its input and output worked out again from the library as it is
  *   now (the recording by its asset id; after a move the old absolute paths would be wrong).
+ *   Each store writes the job's id with the transcript; a rerun whose transcript is stored
+ *   already (the app stopped between the store and the `done` line) stores nothing again (FR-864);
+ *   the rules are still asked whether it may be stored, and a refusal ends the rerun as it ends a store.
  * - `transcriptionRecords` reads a project's journal for its transcription jobs, newest last.
  */
 import { join } from "node:path";
@@ -22,7 +25,8 @@ import type { IndexDb } from "./index/db.js";
 import { NotFoundError } from "./repo/errors.js";
 import { beingDestroyed } from "./destroy-jobs.js";
 import { authorizeProcessing, projectDataKey, repoLibrary, type Repo } from "./repo/repo.js";
-import { storeTranscript, type StoredTranscript, type TranscriptionParams } from "./transcript-store.js";
+import { storeRequest } from "./repo/sources.js";
+import { storeTranscript, transcriptOfJob, type StoredTranscript, type TranscriptionParams } from "./transcript-store.js";
 import { cancelPendingJob, DestructionInProgressError, type ResumeExtras, type WorkerJob } from "./worker-client.js";
 
 export type { StoredTranscript, TranscriptionParams } from "./transcript-store.js";
@@ -78,7 +82,7 @@ export async function transcriptionJob(
     entity: { type: "asset", id: media.id },
     about: { sourceId, model: String(p.model) },
     finish: async (r) => {
-      const stored = await storeTranscript(repo, projectId, sourceId, media, r, params, triggeredBy);
+      const stored = await storeTranscript(repo, projectId, sourceId, media, r, params, triggeredBy, opts.id);
       opts.onStored?.(stored);
     },
   };
@@ -126,7 +130,17 @@ export async function transcriptionRerun(
     ...(media.linked ? { inputAsset: { sourceId, assetId: media.id } } : {}),
     output: outputFor(repo, rec.id),
     finish: async (r) => {
-      const stored = await storeTranscript(repo, rec.projectId, sourceId, media, r, params, "user");
+      // FR-864: stored already by this job, before a stop ahead of its `done` line: nothing is stored a second time.
+      const now = await repo.getSource(rec.projectId, sourceId);
+      const already = transcriptOfJob(now, rec.id);
+      let stored: StoredTranscript;
+      if (already.length === 0) stored = await storeTranscript(repo, rec.projectId, sourceId, media, r, params, "user", rec.id);
+      else {
+        // The store's own decision is made all the same, as the store asks it (`deriveAssets`, repo/assets.ts): what the
+        // rules refuse now ends the rerun as a refused store does (audited, PolicyDeniedError); an allow writes nothing.
+        await authorizeProcessing(repo, rec.projectId, storeRequest(now.source.provenance), { op: "asset.derive" });
+        stored = { files: already.map((a) => a.path), flaggedSegments: typeof already[0]!.metadata?.flaggedSegments === "number" ? already[0]!.metadata.flaggedSegments : 0 };
+      }
       onStored?.(stored);
     },
   };
