@@ -265,7 +265,8 @@ describe("FR-1198: one source's linked files are looked for under the library th
     const roots: string[] = [];
     reach.standIn = async (root) => {
       roots.push(root);
-      return false;
+      // Missing under any folder but the first library's: a mark judged elsewhere shows on the answer too.
+      return root !== first.lib.root;
     };
     const asked = call({ url: `/projects/${pid}/sources/${sf.source.id}` });
     await vi.waitFor(() => expect(entered).toBe(true));

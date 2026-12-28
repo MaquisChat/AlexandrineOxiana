@@ -5,7 +5,7 @@
  * says it closed, and the route shows the library that is open. A state of the event stream that names another library
  * has the same effect at once. Invented names throughout.
  */
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse, type RequestHandler } from "msw";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -14,7 +14,7 @@ import { LibraryRoutes } from "../routes/library";
 import { BASE, LIBRARIES, libraryHandlers, server, serviceError, SOURCE_FILE, testApi, testClient, url, useMockService } from "../test/service";
 import { clearPendingFind, hasPendingFind, setPendingFind } from "../reader/readerHandoff";
 import { Library } from "./Library";
-import { clearLostCreates } from "./lostCreates";
+import { clearLostCreates, useLostCreates } from "./lostCreates";
 
 useMockService();
 // The open library asks for the tools catalogue (the first-use question); outside the desktop app it is refused.
@@ -569,5 +569,41 @@ describe("Library page — a request names the library on screen (FR-1198)", () 
     await screen.findByRole("heading", { name: "Choose a library" });
     await waitFor(() => expect(lostNotices()).toHaveLength(1));
     expect(lostNotices()[0]!.textContent).toContain(`When “Harbour interviews” was being created in “${A.name}”`);
+  });
+
+  it("a page that stays notes a new project whose answer was lost after it was told to leave, when it is told again (FR-194)", async () => {
+    window.history.replaceState(null, "", "/");
+    let letGo!: () => void;
+    const held = new Promise<void>((r) => (letGo = r));
+    onTestFinished(() => letGo());
+    const svc = service({
+      extra: [
+        http.post(url("/projects"), async () => {
+          await held;
+          // The service stops answering just after the create: the list read to check it fails.
+          svc.ctl.projectsFail = true;
+          return HttpResponse.error();
+        }),
+      ],
+    });
+    const user = userEvent.setup();
+    const lost = renderHook(() => useLostCreates());
+    render(<Library api={testApi()} current={A as never} />);
+    await screen.findByRole("button", { name: IN_A.source });
+    await waitFor(() => expect(svc.of("GET", "/events").length).toBeGreaterThan(0));
+    await act(async () => {});
+    const dialog = await fillNewProject(user, "Harbour interviews");
+    await user.click(within(dialog).getByRole("button", { name: "Create project" }));
+    await waitFor(() => expect(svc.of("POST", "/projects")).toHaveLength(1));
+    // Told to leave while the create is still out: its outcome is not unknown yet, nothing is noted.
+    svc.say("library.state", svc.stateOf(B));
+    await act(async () => {});
+    expect(lost.result.current).toEqual([]);
+    letGo();
+    await within(dialog).findByRole("button", { name: "Check again" });
+    expect(lost.result.current).toEqual([]);
+    // The leaving was asked; the page is still there. Told again, it notes what became unknown since.
+    svc.say("library.state", svc.stateOf(B));
+    await waitFor(() => expect(lost.result.current.map((l) => [l.project, l.library])).toEqual([["Harbour interviews", A.name]]));
   });
 });
