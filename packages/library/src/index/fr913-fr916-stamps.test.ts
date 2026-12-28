@@ -9,6 +9,7 @@
  * FR-916 also: an entry in a project's `changes/` folder that is not a regular file (a folder, a symbolic link) is not a
  * change log, and a month file that cannot be read counts nothing until it can be.
  * FR-924: a restored copy gets its stamp once the last of its sources is in the index, never while only some of them are.
+ * A locked copy too: its rows first, then its stamp (L1, L2); and an error with the code ENOENT is noted like any other (L2, E1).
  * Helpers as in `fr897-outside-change.test.ts`.
  */
 import * as fs from "node:fs";
@@ -463,6 +464,117 @@ describe("FR-924: a restore whose index was written only in part does not count 
     expect(app.repo.indexErrors).toEqual([]);
     expect(app.repo.listSourceIds(copy)).toEqual([]);
     expect(await rebuildIndexIfNeeded(app.h, ring, lib)).toBeUndefined();
+  });
+
+  /** What the index holds of a project: how many source rows, and whether a stamp is recorded for it. */
+  const held = (h: IndexHandle, projectId: string) => ({
+    rows: (h.db.prepare("SELECT COUNT(*) AS n FROM main.sources WHERE project_id = ?").get(projectId) as { n: number }).n,
+    stamped: projectId in (JSON.parse(getMeta(h.db, "projectStamps") ?? "{}") as Record<string, unknown>),
+  });
+
+  /** S: encrypted, three sources, backed up and then locked, so its restored copy is locked too. Answers the backup's path. */
+  async function lockedOriginal(app: { h: IndexHandle; repo: Repo }): Promise<string> {
+    const s = (await app.repo.createProject({ name: "S", governanceYaml: OPEN_GOV, encryption: { enabled: true, passphrase: "pw" } })).project.id;
+    for (const t of ["Sealed notes", "Sealed letters", "Sealed maps"]) await app.repo.createSource(s, draft(t), files(), { provenance: prov() });
+    const b = await backupProject(app.repo, s, { locationEnv: onDisk() });
+    await app.repo.lockProject(s);
+    expect(app.repo.isUnlocked(s)).toBe(false);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false); // the baseline: current before the restore
+    return b.path;
+  }
+
+  /**
+   * Restores the locked copy while watching the index: `step` stands for each step the sink's `indexLockedProject` takes
+   * on the live index (given its number from 1, the copy's id and the real step). Answers the copy and how often and with
+   * which project the sink was asked.
+   */
+  async function restoreLocked(
+    app: { h: IndexHandle; sink: Sink; repo: Repo },
+    path: string,
+    step: (n: number, copy: string, pass: () => Promise<unknown>) => Promise<unknown>,
+  ): Promise<{ copy: string; asked: string[] }> {
+    const sink = app.sink as IndexSink & Required<Pick<IndexSink, "indexLockedProject">>;
+    const write = sink.indexLockedProject;
+    const live = app.h.withLiveDb.bind(app.h);
+    let inside: string | undefined;
+    let n = 0;
+    const asked: string[] = [];
+    const onSink = vi.spyOn(sink, "indexLockedProject").mockImplementation(async (p, sources) => {
+      asked.push(p.id);
+      inside = p.id;
+      try {
+        await write.call(sink, p, sources);
+      } finally {
+        inside = undefined;
+      }
+    });
+    const onHandle = vi.spyOn(app.h, "withLiveDb").mockImplementation((async (s: Parameters<IndexHandle["withLiveDb"]>[0]) => {
+      const copy = inside;
+      return copy === undefined ? live(s) : step(++n, copy, () => live(s));
+    }) as IndexHandle["withLiveDb"]);
+    try {
+      const copy = (await restoreBackup(app.repo, path, { passphrase: "pw", locationEnv: onDisk() })).projectId;
+      expect(app.repo.isUnlocked(copy)).toBe(false); // else the restore took the readable branch, and this holds nothing
+      return { copy, asked };
+    } finally {
+      onHandle.mockRestore();
+      onSink.mockRestore();
+    }
+  }
+
+  it("L1: a locked copy gets its stamp only after its rows: at no step of the index write is it stamped with fewer than its three sources", async () => {
+    const app = await openAsTheApp();
+    const path = await lockedOriginal(app);
+    const readings: { rows: number; stamped: boolean }[] = [];
+    let before: { rows: number; stamped: boolean } | undefined;
+    const { copy, asked } = await restoreLocked(app, path, async (_n, id, pass) => {
+      before ??= held(app.h, id);
+      const answer = await pass();
+      readings.push(held(app.h, id));
+      return answer;
+    });
+    expect(asked).toEqual([copy]); // once, and for the copy
+    expect(before).toEqual({ rows: 0, stamped: false });
+    expect(readings.length).toBeGreaterThan(1); // the row write and the stamp's steps
+    expect(readings.filter((r) => r.stamped && r.rows < 3)).toEqual([]);
+    expect(readings[0]).toEqual({ rows: 3, stamped: false }); // the rows first, in one step
+    expect(held(app.h, copy)).toEqual({ rows: 3, stamped: true });
+    expect(app.repo.indexErrors).toEqual([]);
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+  });
+
+  it("L2: a locked copy's rows cannot be written (an error with the code ENOENT): the error is noted, the copy has no stamp, the index counts as behind, and the app's next open lists all three", async () => {
+    const app = await openAsTheApp();
+    const path = await lockedOriginal(app);
+    const { copy, asked } = await restoreLocked(app, path, async (n, _id, pass) => {
+      if (n === 1) await readFile(join(tmp, "not-there")); // the file system's own ENOENT
+      return pass();
+    });
+    expect(asked).toEqual([copy]);
+    expect(app.repo.indexErrors.map((e) => ({ op: e.op, code: (e.error as NodeJS.ErrnoException).code }))).toEqual([{ op: "project.restored", code: "ENOENT" }]);
+    expect(app.repo.listSourceIds(copy)).toHaveLength(3); // the restore itself answered: the copy is there
+    expect(held(app.h, copy)).toEqual({ rows: 0, stamped: false });
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true);
+    app.h.close();
+    const again = await openAsTheApp();
+    expect(held(again.h, copy)).toEqual({ rows: 3, stamped: true });
+    expect(await rebuildIndexIfNeeded(again.h, ring, lib)).toBeUndefined(); // not rebuilt at every opening
+  });
+
+  it("E1: the second source's index write fails with the code ENOENT: the error is noted like any other, the index counts as behind, a later edit in the copy does not vouch for it, and the app's next open lists all three", async () => {
+    const app = await openAsTheApp();
+    const copy = await restoreP(app, async (n) => {
+      if (n === 2) await readFile(join(tmp, "not-there")); // the file system's own ENOENT
+    });
+    expect(app.repo.indexErrors.map((e) => ({ op: e.op, code: (e.error as NodeJS.ErrnoException).code }))).toEqual([{ op: "project.restored", code: "ENOENT" }]);
+    const { items } = search(app.h.db, { projectId: copy });
+    expect(items).toHaveLength(1);
+    const stale = await isIndexStale(lib.root, app.h.db, ring);
+    await app.repo.updateSource(copy, items[0]!.id, { publisher: "Port" });
+    const staleAfterAnEdit = await isIndexStale(lib.root, app.h.db, ring);
+    app.h.close();
+    const again = await openAsTheApp();
+    expect({ stale, staleAfterAnEdit, listed: listedIn(again.h, copy) }).toEqual({ stale: true, staleAfterAnEdit: true, listed: 3 });
   });
 
   // Guards: they passed before the repair and must still pass.
