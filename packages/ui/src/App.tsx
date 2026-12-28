@@ -31,7 +31,7 @@ import { WatchedFoldersRoute } from "./screens/WatchedFolders";
 import { ZoteroSync } from "./screens/ZoteroSync";
 import { ResearcherNameSetting } from "./screens/ResearcherName";
 import { SearchSources } from "./screens/SearchSources";
-import { YourLibrary } from "./screens/YourLibrary";
+import { onAMac, YourLibrary } from "./screens/YourLibrary";
 import type { ServiceConnection } from "./serviceConnection";
 import { AppearanceProvider } from "./theme/AppearanceProvider";
 
@@ -198,7 +198,8 @@ const servicePort = (s?: ServiceConnection): number | undefined => {
 };
 
 export function App({ service }: { service?: ServiceConnection }) {
-  const client: ApiClient | undefined = useMemo(() => (service ? withProjectKinds(createClient(service.baseUrl, service.token)) : undefined), [service]);
+  // FR-1071: on a Mac the plain requests go by XMLHttpRequest (the Mac's web view gives up a silent `fetch` after a minute).
+  const client: ApiClient | undefined = useMemo(() => (service ? withProjectKinds(createClient(service.baseUrl, service.token, onAMac() ? { plainByXhr: true } : {})) : undefined), [service]);
   const loc = useLocation();
   useDropGuard();
   return (
