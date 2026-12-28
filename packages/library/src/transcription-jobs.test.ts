@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Project } from "@ao/core";
 import { OPEN_GOV, addSource, auditEvents, makeKit, makeProject, scratchFile, type Kit } from "./export/test-kit.js";
 import { PolicyDeniedError } from "./repo/errors.js";
+import { destroyProjectAssets } from "./repo/repo.js";
 import { NoMediaError } from "./capture/link-capture.js";
 import { transcriptVersions } from "./source-actions.js";
 import { parseVtt, readTranscript } from "./transcript-segments.js";
@@ -371,6 +372,166 @@ describe("R367: an allowed transcription is audited once, where it runs", () => 
     expect(ofJob(events).map((e) => [e.action, e.decision?.result])).toEqual([["process", "allow"], ["store", "allow"]]);
     expect(events.filter(isStore)).toHaveLength(1);
     expect((await repo.verifyAudit(p.id)).ok).toBe(true);
+  });
+
+  /** The first run of job `id`, stopped after its store's commit and before its `done` line (the journal says running). */
+  async function stoppedAfterTheStore(p: Project, sourceId: string, id: string) {
+    const repo = kit.repo;
+    const original = repo.addDerivedAssets.bind(repo);
+    repo.addDerivedAssets = (async (...args: Parameters<typeof original>) => {
+      await original(...args);
+      throw new JobInterruptedError();
+    }) as typeof original;
+    try {
+      await expect((await client()).submit(p.id, await transcriptionJob(repo, p.id, sourceId, { model: "small" }, { id }))).rejects.toBeInstanceOf(JobInterruptedError);
+    } finally {
+      repo.addDerivedAssets = original;
+    }
+    const committed = transcriptVersions(await repo.getSource(p.id, sourceId));
+    expect(committed).toHaveLength(2);
+    expect((await transcriptionRecords(repo, p.id, sourceId)).map((x) => x.status)).toEqual(["running"]);
+    return committed;
+  }
+  /** A real, governed destruction of `assetIds` of one source. */
+  const destroy = (p: Project, sourceId: string, assetIds: string[]) =>
+    destroyProjectAssets(kit.repo, p.id, {
+      plan: [{ sourceId, assetIds }], includeDerived: false, strayCopies: [], certificateStem: () => "destruction-test", certificate: () => ({}), backups: { toRemove: [], unreadable: [] },
+    });
+
+  for (const when of ["before", "during"] as const) {
+    // FR-864 (review): the pass-over makes the store's own decision still. What the rules refuse is refused as the
+    // store itself refuses it: the same error, the same `store` deny entry, the job failed; nothing is told as stored.
+    it(`FR-864: a stop after the store, then the rules refuse the store ${when} the rerun's recognition: refused and audited as the store refuses it`, async () => {
+      const gov = OPEN_GOV.replace("containsIdentifiable: false", "containsIdentifiable: false\n  pseudonymizeFileNames: false");
+      const p = await makeProject(kit, gov);
+      const audio = await scratchFile(kit, "talk.mp3", Buffer.alloc(64, 1));
+      const sf = await kit.repo.createSource(
+        p.id,
+        {
+          projectIds: [p.id], type: "audio" as never, title: { variants: [{ lang: "en", kind: "original", value: "Talk" }] }, creators: [], identifiers: {},
+          caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [],
+        },
+        [{ path: audio, role: "original", handling: "copy" }],
+        { provenance: { captureMethod: "manual_upload", capturedAt: kit.clock.now.toISOString(), tool: { name: "test", version: "1" }, fileHashes: {}, legal: { status: "consented" }, identifiable: true } },
+      );
+      const id = randomUUID();
+      const committed = await stoppedAfterTheStore(p, sf.source.id, id);
+      const before = (await auditEvents(kit, p)).length;
+      const change = async () => {
+        const cur = await kit.repo.getGovernance(p.id);
+        await kit.repo.setGovernance(p.id, gov.replace("requireLegalBasis: false", "requireLegalBasis: true"), { baseSha256: cur.sha256 });
+      };
+      if (when === "before") await change();
+      const c = await client(async (j) => {
+        if (when === "during") await change();
+        return transcribe(j);
+      });
+      const stored: unknown[] = [];
+      const out = await c.resumePending(undefined, { prepare: (rec) => transcriptionRerun(kit.repo, rec, (s) => stored.push(s)) });
+      expect(out.map((x) => x.id)).toEqual([id]);
+      expect(out[0]!.error).toBeInstanceOf(PolicyDeniedError);
+      expect(stored).toEqual([]);
+      expect((await transcriptionRecords(kit.repo, p.id, sf.source.id)).map((x) => x.status)).toEqual(["failed"]);
+      expect(transcriptVersions(await kit.repo.getSource(p.id, sf.source.id)).map((v) => v.id)).toEqual(committed.map((v) => v.id));
+      const mine = ofJob((await auditEvents(kit, p)).slice(before));
+      expect(mine.map((e) => [e.action, e.decision?.result])).toEqual([["store", "deny"]]);
+      // The store itself, refused now: the same error and, but for its place in the chain, the same entry.
+      const refused = await kit.repo
+        .addDerivedAssets(p.id, sf.source.id, [{ fromPath: audio, kind: "transcript", tool: "test", ext: "vtt", derivation: committed[0]!.derivation! }])
+        .then(() => undefined, (e: unknown) => e);
+      expect(refused).toBeInstanceOf(PolicyDeniedError);
+      expect((out[0]!.error as Error).message).toBe((refused as Error).message);
+      const said = (e: object) => Object.fromEntries(Object.entries(e).filter(([k]) => !["id", "seq", "at", "ts", "time", "prev", "prevHash", "hash", "sha256"].includes(k)));
+      const theStores = ofJob((await auditEvents(kit, p)).slice(before)).at(-1)!;
+      expect(theStores).not.toBe(mine[0]);
+      expect(said(mine[0]!)).toEqual(said(theStores));
+      expect(Object.keys(said(mine[0]!))).toEqual(expect.arrayContaining(["action", "decision", "details"]));
+      expect((await kit.repo.verifyAudit(p.id)).ok).toBe(true);
+    });
+  }
+
+  it("FR-864: the record as it is at the finish step decides: a transcript destroyed while the rerun's recognition runs is no sign, the rerun stores its own", async () => {
+    const p = await makeProject(kit, OPEN_GOV, true);
+    const sf = await audioSource(p);
+    const id = randomUUID();
+    const committed = await stoppedAfterTheStore(p, sf.source.id, id);
+    const c = await client(async (j) => {
+      await destroy(p, sf.source.id, committed.map((v) => v.id));
+      return transcribe(j);
+    });
+    const stored: unknown[] = [];
+    const out = await c.resumePending(undefined, { prepare: (rec) => transcriptionRerun(kit.repo, rec, (s) => stored.push(s)) });
+    expect(out.map((x) => [x.id, x.error])).toEqual([[id, undefined]]);
+    const versions = transcriptVersions(await kit.repo.getSource(p.id, sf.source.id));
+    expect(versions).toHaveLength(2);
+    expect(versions.some((v) => committed.some((old) => old.id === v.id))).toBe(false);
+    expect(versions.map((v) => v.derivation?.params.job)).toEqual([id, id]);
+    expect(stored).toEqual([{ files: versions.map((v) => v.path), flaggedSegments: 1 }]);
+    expect((await transcriptionRecords(kit.repo, p.id, sf.source.id)).map((x) => x.status)).toEqual(["done"]);
+  });
+
+  it("FR-864: one file of the stored pair destroyed before the rerun: the other is still the sign, nothing is stored again, the one path is told", async () => {
+    const p = await makeProject(kit, OPEN_GOV, true);
+    const sf = await audioSource(p);
+    const id = randomUUID();
+    const committed = await stoppedAfterTheStore(p, sf.source.id, id);
+    const inRecordOrder = (await kit.repo.getSource(p.id, sf.source.id)).assets.filter((x) => x.kind === "transcript");
+    await destroy(p, sf.source.id, [inRecordOrder[0]!.id]);
+    const stored: unknown[] = [];
+    const out = await (await client()).resumePending(undefined, { prepare: (rec) => transcriptionRerun(kit.repo, rec, (s) => stored.push(s)) });
+    expect(out.map((x) => [x.id, x.error])).toEqual([[id, undefined]]);
+    expect(transcriptVersions(await kit.repo.getSource(p.id, sf.source.id)).map((v) => v.id)).toEqual([inRecordOrder[1]!.id]);
+    expect(committed.map((v) => v.id)).toContain(inRecordOrder[1]!.id);
+    expect(stored).toEqual([{ files: [inRecordOrder[1]!.path], flaggedSegments: 1 }]);
+    expect((await transcriptionRecords(kit.repo, p.id, sf.source.id)).map((x) => x.status)).toEqual(["done"]);
+  });
+
+  it("FR-864: a source that cannot be read at the finish step: the job ends with that error, nothing is stored on a guess", async () => {
+    const p = await makeProject(kit, OPEN_GOV, true);
+    const sf = await audioSource(p);
+    const id = randomUUID();
+    const committed = await stoppedAfterTheStore(p, sf.source.id, id);
+    const repo = kit.repo;
+    const read = repo.getSource.bind(repo);
+    const c = await client(async (j) => {
+      repo.getSource = (async () => {
+        throw new Error("disk read failed");
+      }) as typeof read;
+      return transcribe(j);
+    });
+    const stored: unknown[] = [];
+    const out = await c.resumePending(undefined, { prepare: (rec) => transcriptionRerun(repo, rec, (s) => stored.push(s)) }).finally(() => (repo.getSource = read));
+    expect(out.map((x) => [x.id, (x.error as Error | undefined)?.message])).toEqual([[id, "disk read failed"]]);
+    expect(stored).toEqual([]);
+    expect(transcriptVersions(await repo.getSource(p.id, sf.source.id)).map((v) => v.id)).toEqual(committed.map((v) => v.id));
+    expect((await transcriptionRecords(repo, p.id, sf.source.id)).map((x) => x.status)).toEqual(["failed"]);
+  });
+
+  it("FR-864: a rerun that itself stops after its store is passed over by the next rerun: one transcript, told once", async () => {
+    const p = await makeProject(kit, OPEN_GOV, true);
+    const sf = await audioSource(p);
+    const repo = kit.repo;
+    const down = await stubWorker(() => ({ status: "done" }), { closers });
+    await closers.pop()!();
+    const id = randomUUID();
+    const job = await transcriptionJob(repo, p.id, sf.source.id, { model: "small" }, { id });
+    await expect(new WorkerClient({ repo, worker: down, pollMs: 5 }).submit(p.id, job)).rejects.toBeInstanceOf(WorkerUnavailableError);
+    const original = repo.addDerivedAssets.bind(repo);
+    repo.addDerivedAssets = (async (...args: Parameters<typeof original>) => {
+      await original(...args);
+      throw new JobInterruptedError();
+    }) as typeof original;
+    const first = await (await client()).resumePending(undefined, { prepare: (rec) => transcriptionRerun(repo, rec) }).finally(() => (repo.addDerivedAssets = original));
+    expect(first.map((x) => x.error)).toEqual([expect.any(JobInterruptedError)]);
+    const committed = transcriptVersions(await repo.getSource(p.id, sf.source.id));
+    expect(committed).toHaveLength(2);
+    expect((await transcriptionRecords(repo, p.id, sf.source.id)).map((x) => x.status)).toEqual(["running"]);
+    const stored: unknown[] = [];
+    const out = await (await client()).resumePending(undefined, { prepare: (rec) => transcriptionRerun(repo, rec, (s) => stored.push(s)) });
+    expect(out.map((x) => [x.id, x.error])).toEqual([[id, undefined]]);
+    expect(stored).toHaveLength(1);
+    expect(transcriptVersions(await repo.getSource(p.id, sf.source.id)).map((v) => v.id)).toEqual(committed.map((v) => v.id));
+    expect((await transcriptionRecords(repo, p.id, sf.source.id)).map((x) => x.status)).toEqual(["done"]);
   });
 
   it("allowed, then refused at the store: the `process` entry is there, no allowed `store` entry", async () => {
