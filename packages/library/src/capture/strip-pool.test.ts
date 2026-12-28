@@ -6,7 +6,14 @@ import {
   type Body, type BoundedStripFrame, STRIP_OUTPUT_LIMIT, STRIP_SLICE_LIMIT, STRIP_STRING_LIMIT, stripOutputBody,
 } from "../helper-frames.mjs";
 import { HTML_CLEANER, ResourceMissingError } from "../resources.js";
-import { StripPool, TIMEOUT_MS } from "./strip-pool.js";
+import { PLACES, StripPool, TIMEOUT_MS, WAITING } from "./strip-pool.js";
+
+// Every test below is written for two places and eight waiting pages: its counts of processes, of pages in the
+// queue and of bytes. With another number the first tests fail and leave charges behind, and a later one, which runs
+// a script outside the test tool, then never ends, so that nothing at all is shown (FR-991).
+if (PLACES !== 2 || WAITING !== 8) {
+  throw new Error(`strip-pool.test.ts is written for 2 places and 8 waiting pages; the pool has ${PLACES} and ${WAITING}. Adapt its tests with the number.`);
+}
 
 const host = vi.hoisted(() => ({ stopped: false, launch: vi.fn<() => Child>(), available: undefined as number | undefined }));
 vi.mock("node:v8", async (orig) => {
