@@ -491,13 +491,14 @@ describe("a whole number beyond 2^53 stays as it stands in the file when another
     `a: ${BIG} # counted by hand`,
     `neg: -${BIG}`,
     "hex: 0xfffffffffffffffff",
+    "oct: 0o7777777777777777777777777",
     `list: [ ${BIG}, 5 ]`,
     `huge: ${HUGE}`,
     "  number: 12345678901234567890",
     `    value: ${BIG}`,
   ];
   const file = (key: string, comments: string) =>
-    `# Rules reviewed by the ethics office\n${VALUES.slice(0, 5).join("\n")}\n${key}protocol:\n${VALUES[5]}\nexceptions:\n  - control: audit.enabled\n${VALUES[6]}\n    reason: Approved\n    by: Ana\n    at: 2026-11-01T00:00:00Z\nconsent:\n  requireStatus: true\n${comments}  defaultLegalBasis:\n    manual-upload: Shared\ndmp:\n  repository: Zenodo\n`;
+    `# Rules reviewed by the ethics office\n${VALUES.slice(0, 6).join("\n")}\n${key}protocol:\n${VALUES[6]}\nexceptions:\n  - control: audit.enabled\n${VALUES[7]}\n    reason: Approved\n    by: Ana\n    at: 2026-11-01T00:00:00Z\nconsent:\n  requireStatus: true\n${comments}  defaultLegalBasis:\n    manual-upload: Shared\ndmp:\n  repository: Zenodo\n`;
   const KEY = `${BIG}: bigkey`;
   const TEXT = file(`${KEY}\n`, "");
   const kept = (out: string | null, lines = [...VALUES, KEY]) => {
@@ -553,6 +554,17 @@ describe("a whole number beyond 2^53 stays as it stands in the file when another
     expect(setIn(`x: ${BIG}\n`, "x", 5)).toBe("x: 5\n");
     expect(setIn("x: 5\n", "x", 2 ** 60)).toBe(`x: ${2 ** 60}\n`);
     expect(() => readConfig(setIn(TEXT, "dmp.repository", "OSF"))).not.toThrow();
+  });
+
+  it("a file that says it is YAML 1.1 is written as before where a leading nought means octal", () => {
+    const sevens = "7".repeat(400);
+    // Too long for a number, such an octal number came out as .inf before, and does so still: it is not read as
+    // decimal and written as another number, which a second save would change again.
+    const text = `%YAML 1.1\n---\noct: 0${sevens}\nneg: -0${sevens}\nfits: 0777777777777777777777\ndec: 0${"9".repeat(20)}\nplain: ${BIG}\nhex: 0xfffffffffffffffff\nx: 1\n`;
+    const after = `%YAML 1.1\n---\noct: .inf\nneg: -.inf\nfits: 01000000000000000000000\ndec: ${"9".repeat(20)}\nplain: ${BIG}\nhex: 0xfffffffffffffffff\nx: 5\n`;
+    const out = setIn(text, "x", 5);
+    expect(out).toBe(after);
+    expect(setIn(setIn(out, "x", 1), "x", 5)).toBe(after);
   });
 
   it("the document is as it was after it is written: numbers, which can be compared as before", () => {
