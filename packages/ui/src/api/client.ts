@@ -161,8 +161,23 @@ export const STREAM_LISTEN_AGAIN_MS = 2_000;
 export type NdjsonOptions = RequestOptions & { onOpen?: () => void };
 
 export interface ClientOptions {
+  /** A stand-in for `fetch` (tests). With `plainByXhr` it serves the streams and the file reads only. */
   fetch?: typeof fetch;
+  /**
+   * FR-1071: the plain requests (`request`, and so every typed method) are asked by XMLHttpRequest with a limit of
+   * their own, PLAIN_REQUEST_LIMIT_MS, in place of `fetch`. For the Mac's web view, which gives up a `fetch` that
+   * receives nothing for a minute while the service is still at work. The request the service sees and everything a
+   * caller is told are the same on either way. The streams (`ndjson`, `events`) and the file reads (`bytes`,
+   * `byteRange`) are asked by `fetch` regardless. Absent or false: everything by `fetch`.
+   */
+  plainByXhr?: boolean;
 }
+
+/**
+ * FR-1071: how long a plain request asked by XMLHttpRequest may take before it is given up as not reached: an hour.
+ * The Mac's web view cuts a request with no limit of its own after a minute; with this limit it was seen to wait.
+ */
+export const PLAIN_REQUEST_LIMIT_MS = 3_600_000;
 
 
 /** The service listens on loopback only (R96): http://127.0.0.1:<port> or http://localhost:<port>. */
@@ -197,6 +212,15 @@ const cutOff = (): ApiClientError => new ApiClientError(0, { code: "INTERNAL", m
 const unexpected = (status: number): ApiClientError =>
   new ApiClientError(status, { code: "INTERNAL", message: `The library service answered with something unexpected (HTTP ${status}).` });
 
+/** The error of an answer that is not a success, from its status and its body as parsed (undefined: it could not be read). */
+function errorOf(status: number, body: unknown): ApiClientError {
+  const e = (body as { error?: Partial<ServiceError> } | null | undefined)?.error;
+  if (e && typeof e.code === "string" && typeof e.message === "string") {
+    return new ApiClientError(status, { code: e.code, message: e.message, ...(typeof e.reason === "string" ? { reason: e.reason } : {}) });
+  }
+  return new ApiClientError(status, { code: "INTERNAL", message: `The library service answered with an unexpected error (HTTP ${status}).` });
+}
+
 async function errorFrom(res: Response): Promise<ApiClientError> {
   let body: unknown;
   try {
@@ -204,11 +228,85 @@ async function errorFrom(res: Response): Promise<ApiClientError> {
   } catch {
     body = undefined;
   }
-  const e = (body as { error?: Partial<ServiceError> } | undefined)?.error;
-  if (e && typeof e.code === "string" && typeof e.message === "string") {
-    return new ApiClientError(res.status, { code: e.code, message: e.message, ...(typeof e.reason === "string" ? { reason: e.reason } : {}) });
-  }
-  return new ApiClientError(res.status, { code: "INTERNAL", message: `The library service answered with an unexpected error (HTTP ${res.status}).` });
+  return errorOf(res.status, body);
+}
+
+/**
+ * FR-1071: one plain request asked by XMLHttpRequest, told exactly as `send` tells it by `fetch`. Settled once;
+ * whatever the request reports after that is ignored.
+ *
+ * - The caller's signal ends it at once, with the signal's own reason before the answer has begun (as `fetch` rejects)
+ *   and, once it has begun, as an answer that broke off. The signal is let go of however the request ends.
+ * - `error`, `timeout` (PLAIN_REQUEST_LIMIT_MS) or an end the browser made itself: not reached before the answer has
+ *   begun; after that, an answer that broke off: "unexpected" for a success (a 204 has nothing to break off), the
+ *   error without a readable body otherwise. The status is noted when the answer begins: at a failure it reads 0 again.
+ * - The answer's bytes are read as UTF-8 whatever it says of itself, as `Response.json()` reads them.
+ * - Nothing is registered on `upload` and `withCredentials` is left alone: either would change the request.
+ */
+function sendByXhr<T>(method: Method, url: string, headers: Record<string, string>, body: string | undefined, signal: AbortSignal | undefined): Promise<T> {
+  if (signal?.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    /** The status of the answer once it has begun; 0 before. */
+    let began = 0;
+    let xhr: XMLHttpRequest | undefined;
+    const onAbort = (): void => {
+      end(() => (began === 0 ? reject(signal!.reason) : brokeOff()));
+      xhr?.abort();
+    };
+    function end(tell: () => void): void {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      tell();
+    }
+    const ok = (status: number): boolean => status >= 200 && status <= 299;
+    /** The answer had begun and did not arrive whole. */
+    function brokeOff(): void {
+      if (began === 204) resolve(undefined as T);
+      else reject(ok(began) ? unexpected(began) : errorOf(began, undefined));
+    }
+    const failed = (): void => end(() => (began === 0 ? reject(unreachable()) : brokeOff()));
+    const parsed = (x: XMLHttpRequest): unknown => JSON.parse(new TextDecoder().decode(new Uint8Array(x.response as ArrayBuffer)));
+    signal?.addEventListener("abort", onAbort);
+    try {
+      const x = (xhr = new XMLHttpRequest());
+      x.open(method, url);
+      x.responseType = "arraybuffer";
+      x.timeout = PLAIN_REQUEST_LIMIT_MS;
+      for (const [name, value] of Object.entries(headers)) x.setRequestHeader(name, value);
+      x.addEventListener("readystatechange", () => {
+        if (!settled && began === 0 && x.readyState >= 2 && x.status !== 0) began = x.status;
+      });
+      x.addEventListener("load", () =>
+        end(() => {
+          const status = x.status || began;
+          if (status === 0) return reject(unreachable());
+          if (!ok(status)) {
+            let answer: unknown;
+            try {
+              answer = parsed(x);
+            } catch {
+              answer = undefined;
+            }
+            return reject(errorOf(status, answer));
+          }
+          if (status === 204) return resolve(undefined as T);
+          try {
+            resolve(parsed(x) as T);
+          } catch {
+            reject(unexpected(status));
+          }
+        }),
+      );
+      x.addEventListener("error", failed);
+      x.addEventListener("timeout", failed);
+      x.addEventListener("abort", failed); // not the caller's (that one has settled before): the browser's own
+      x.send(body);
+    } catch {
+      end(() => reject(unreachable()));
+    }
+  });
 }
 
 /** Largest single event the client accepts (R105); a bigger one is an error, not unbounded memory. */
@@ -343,6 +441,7 @@ export function createClient(baseUrl: string, token: string, opts: ClientOptions
       headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(o.body);
     }
+    if (opts.plainByXhr) return sendByXhr<T>(method, url, headers, init.body as string | undefined, o.signal);
     if (o.signal) init.signal = o.signal;
     let res: Response;
     try {
