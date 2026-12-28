@@ -2926,6 +2926,20 @@ function fourthDownloadHeld(): { gate: () => Promise<void>; reached: Promise<voi
   return { gate, reached, release };
 }
 
+/**
+ * An import of eight files in a project of its own, held part-way and at rest (`holdBatch`, `importsParked`): still
+ * running for the service, so a move pauses it on its way.
+ */
+async function heldImport(name: string): Promise<{ other: string; batchId: string }> {
+  const other = await newProject();
+  const dir = await pdfFolder(8, name);
+  const held = holdBatch((d) => d.done >= 2);
+  const { batchId } = (await call({ method: "POST", url: `/projects/${other}/import`, body: { adapter: { kind: "folder", path: dir } } })).json;
+  await held;
+  await importsParked(other, batchId);
+  return { other, batchId };
+}
+
 describe("review round 3: move and background work (R106)", () => {
   it("a 15-link capture queue + move: stops between links, audit verifies, every capture audited, the rest resumes", async () => {
     // The fourth link's download is held until the move has asked the queue to stop: the queue stops after that link,
@@ -3014,6 +3028,7 @@ describe("review round 3: move and background work (R106)", () => {
     const urls = Array.from({ length: 6 }, (_, i) => `https://www.youtube.com/watch?v=aoLast${String(i).padStart(5, "0")}`);
     const { queueId } = (await call({ method: "POST", url: `/projects/${pid}/capture`, body: { urls } })).json;
     await reached;
+    const { other, batchId } = await heldImport("last"); // an import the move pauses on its way
     const drain = svc.state.drainWork.bind(svc.state);
     let atTheLastWait: unknown[] = [];
     const drains = vi
@@ -3037,6 +3052,8 @@ describe("review round 3: move and background work (R106)", () => {
     expect(svc.state.stoppedWorkCount()).toBe(0);
     expect(svc.state.captureQueue(queueId)).toMatchObject({ done: 6, total: 6, finished: true });
     expect((await auditOps(pid)).filter((o) => o === "capture.link")).toHaveLength(6); // each link once
+    expect(await batchState(other, batchId)).toBe("finished"); // the import paused for the move went on as well
+    expect((await call({ url: `/projects/${other}/sources?limit=100` })).json.total).toBe(8);
     expect(svc.state.session!.lib.root).toBe(root);
   });
 
@@ -3048,6 +3065,7 @@ describe("review round 3: move and background work (R106)", () => {
     const urls = Array.from({ length: 6 }, (_, i) => `https://www.youtube.com/watch?v=aoStep${String(i).padStart(5, "0")}`);
     const { queueId } = (await call({ method: "POST", url: `/projects/${pid}/capture`, body: { urls } })).json;
     await reached;
+    const { other, batchId } = await heldImport("step"); // an import the move pauses on its way
     const drain = svc.state.drainWork.bind(svc.state);
     vi.spyOn(svc.state, "drainWork").mockImplementationOnce((ms, which) => {
       const drained = drain(ms, which); // the queue is asked to stop
@@ -3069,6 +3087,8 @@ describe("review round 3: move and background work (R106)", () => {
     expect(svc.state.stoppedWorkCount()).toBe(0);
     expect(svc.state.captureQueue(queueId)).toMatchObject({ done: 6, total: 6, finished: true });
     expect((await auditOps(pid)).filter((o) => o === "capture.link")).toHaveLength(6); // each link once
+    expect(await batchState(other, batchId)).toBe("finished"); // the import paused for the move went on as well
+    expect((await call({ url: `/projects/${other}/sources?limit=100` })).json.total).toBe(8);
     expect(svc.state.session!.lib.root).toBe(root);
   });
 
