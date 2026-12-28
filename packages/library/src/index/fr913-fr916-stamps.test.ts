@@ -9,7 +9,8 @@
  * FR-916 also: an entry in a project's `changes/` folder that is not a regular file (a folder, a symbolic link) is not a
  * change log, and a month file that cannot be read counts nothing until it can be.
  * FR-924: a restored copy gets its stamp once the last of its sources is in the index, never while only some of them are.
- * A locked copy too: its rows first, then its stamp (L1, L2); and an error with the code ENOENT is noted like any other (L2, E1).
+ * A locked copy too: its rows first, then its stamp, and the index holds it as locked (L1, L2); an error is noted
+ * whatever its code, ENOENT (L2, E1) or none (L3).
  * Helpers as in `fr897-outside-change.test.ts`.
  */
 import * as fs from "node:fs";
@@ -539,6 +540,8 @@ describe("FR-924: a restore whose index was written only in part does not count 
     expect(readings.filter((r) => r.stamped && r.rows < 3)).toEqual([]);
     expect(readings[0]).toEqual({ rows: 3, stamped: false }); // the rows first, in one step
     expect(held(app.h, copy)).toEqual({ rows: 3, stamped: true });
+    // The index holds the copy as a locked project.
+    expect(app.h.db.prepare("SELECT encrypted, locked FROM main.projects WHERE id = ?").get(copy)).toEqual({ encrypted: 1, locked: 1 });
     expect(app.repo.indexErrors).toEqual([]);
     expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
   });
@@ -559,6 +562,20 @@ describe("FR-924: a restore whose index was written only in part does not count 
     const again = await openAsTheApp();
     expect(held(again.h, copy)).toEqual({ rows: 3, stamped: true });
     expect(await rebuildIndexIfNeeded(again.h, ring, lib)).toBeUndefined(); // not rebuilt at every opening
+  });
+
+  it("L3: a locked copy's rows cannot be written (an ordinary error, with no code): the error is noted all the same, the copy has no stamp, and the index counts as behind", async () => {
+    const app = await openAsTheApp();
+    const path = await lockedOriginal(app);
+    const { copy, asked } = await restoreLocked(app, path, async (n, _id, pass) => {
+      if (n === 1) throw new Error("disk");
+      return pass();
+    });
+    expect(asked).toEqual([copy]);
+    expect(app.repo.indexErrors.map((e) => ({ op: e.op, message: (e.error as Error).message }))).toEqual([{ op: "project.restored", message: "disk" }]);
+    expect(app.repo.listSourceIds(copy)).toHaveLength(3);
+    expect(held(app.h, copy)).toEqual({ rows: 0, stamped: false });
+    expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true);
   });
 
   it("E1: the second source's index write fails with the code ENOENT: the error is noted like any other, the index counts as behind, a later edit in the copy does not vouch for it, and the app's next open lists all three", async () => {
