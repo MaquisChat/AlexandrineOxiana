@@ -733,12 +733,18 @@ async function populate(
  * completed rebuild clears it. True too when annotations that could not be read when their source was
  * indexed can be read now and hold other words than the index (FR-1005): a file that comes back alone changes no change log.
  */
-export async function isIndexStale(root: string, db: IndexDb, keyRing: KeyRing): Promise<boolean> {
+export async function isIndexStale(
+  root: string,
+  db: IndexDb,
+  keyRing: KeyRing,
+  /** Every kept stamp must be the very one read now (a rebuild's check of its own pass, `rebuildIndexIfNeeded`). */
+  strict = false,
+): Promise<boolean> {
   if (getMeta(db, NEEDS_REBUILD) !== undefined) return true;
   const recorded = getMeta(db, "projectStamps");
   if (recorded === undefined) return true;
   const current = await computeStamps(root, keyRing);
-  return !sameStamps(JSON.parse(recorded) as Stamps, current) || (await unreadAnnotationsAreBack(root, db));
+  return !sameStamps(JSON.parse(recorded) as Stamps, current, strict) || (await unreadAnnotationsAreBack(root, db));
 }
 
 /** In meta: the sources with a set-aside annotations file are marked in this index (FR-1005). */
@@ -763,11 +769,11 @@ async function unreadAnnotationsAreBack(root: string, db: IndexDb): Promise<bool
 }
 
 /** The same projects, and each kept stamp stands for the one read now (`stampStands`; FR-1108 (4)). */
-function sameStamps(recorded: Stamps, current: Stamps): boolean {
+function sameStamps(recorded: Stamps, current: Stamps, strict: boolean): boolean {
   const ka = Object.keys(recorded).sort();
   const kb = Object.keys(current).sort();
   if (ka.length !== kb.length || ka.some((k, i) => k !== kb[i])) return false;
-  return ka.every((k) => stampStands(recorded[k], current[k]));
+  return ka.every((k) => (strict ? JSON.stringify(recorded[k]) === JSON.stringify(current[k]) : stampStands(recorded[k], current[k])));
 }
 
 /**
@@ -911,7 +917,7 @@ export async function rebuildIndexIfNeeded(
   opts: RebuildIfNeededOptions = {},
 ): Promise<RebuildResult | undefined> {
   if (library.mode !== "read-write") throw new ReadOnlyLibraryError(library.readOnlyReason);
-  const stale = async () => isIndexStale(handle.root, handle.db, keyRing).catch(() => true);
+  const stale = async (strict = false) => isIndexStale(handle.root, handle.db, keyRing, strict).catch(() => true);
   const mark = (why: string) => {
     if (getMeta(handle.db, NEEDS_REBUILD) === undefined) setMeta(handle.db, NEEDS_REBUILD, why);
   };
@@ -931,7 +937,9 @@ export async function rebuildIndexIfNeeded(
     result = await runRebuild(handle, keyRing, library, opts.onProgress, rebuildOptions, destructions);
     // The pass has signalled its discard. Only the destructions it released can delay its retry.
     if (result.overtaken && pass + 1 < MAX_PASSES && destructions.length) await waitUntilSettled(Promise.all(destructions), opts.signal);
-    if (!(await stale())) break;
+    // FR-1108 (4): strictly here. A project locked while the pass ran makes another pass, as it always did: the pass
+    // read that project with a key that went away under it.
+    if (!(await stale(true))) break;
     if (pass + 1 === MAX_PASSES) mark("stale");
   }
   return result;

@@ -453,10 +453,13 @@ describe("isIndexStale", () => {
     await rebuildIndex(handle, ring, lib);
     expect(await isIndexStale(lib.root, handle.db, ring)).toBe(false);
 
-    // lock: the project's stamp mode changes, so the index is stale until rebuilt, then by mtime
+    // lock: the project's stamp mode changes; the kept stamp holds the manifest's time and stands for the locked
+    // project (FR-1108 (4)), though it is not the very stamp read now; after a rebuild, by mtime alone
     repo.lockProject(pid);
-    expect(await isIndexStale(lib.root, handle.db, ring)).toBe(true);
+    expect(await isIndexStale(lib.root, handle.db, ring)).toBe(false);
+    expect(await isIndexStale(lib.root, handle.db, ring, true)).toBe(true);
     await rebuildIndex(handle, ring, lib);
+    expect(await isIndexStale(lib.root, handle.db, ring, true)).toBe(false);
     expect(await isIndexStale(lib.root, handle.db, ring)).toBe(false);
     const manifest = join(lib.root, "Projects", "Secret", "manifest.json");
     const st = await stat(manifest);
