@@ -3600,6 +3600,11 @@ describe("review round 4: stopped work, in-flight changes, refusals, resumes (R1
     expect(rebuilt.length).toBeGreaterThan(0);
     expect(rebuilt).toEqual(rebuilt.map(() => false));
     expect(swaps).toBe(before);
+    // No rebuild waits for later (it would start from a timer that idle() does not wait for), nothing is said of one,
+    // and the stamps held for the opening's check are free again: the import's changes at the new place moved them.
+    expect(svc.state.session!.indexFollowUp).toBeUndefined();
+    expect(svc.state.libraryState().index).toBeUndefined();
+    expect(svc.state.session!.stampHold.on).toBe(false);
     expect(await batchState(pid, batchId)).toBe("finished");
     expect((await call({ url: `/imports/${batchId}/report` })).json.counts).toMatchObject({ failed: 0, duplicates: 0 });
     expect((await call({ url: `/projects/${pid}/sources?limit=100` })).json.total).toBe(20);

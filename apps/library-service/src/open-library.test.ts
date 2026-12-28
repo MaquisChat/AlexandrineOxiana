@@ -576,6 +576,8 @@ describe("C1: a rebuild stopped half-way is never taken as complete", () => {
     expect(swaps).toBe(before.swaps);
     expect(seen).toEqual([]);
     expect(svc!.state.libraryState().index).toBeUndefined();
+    // No rebuild waits for later either (it would start from a timer that idle() does not wait for).
+    expect(svc!.state.session!.indexFollowUp).toBeUndefined();
     // The index that came along holds both sources.
     expect((await call({ url: `/projects/${pid}/sources` })).json.total).toBe(2);
   });
