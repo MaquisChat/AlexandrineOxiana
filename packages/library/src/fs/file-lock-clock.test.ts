@@ -349,6 +349,23 @@ describe.each(CLOCKS)("FR-814: the lock and the probe carry one time, this compu
     expect(await probesLeft()).toEqual([]);
     onlyOursRemoved();
   });
+
+  it("a take-over file is judged against the guarded file too: one made in its probe's own tick is another waiter's at work, left alone", async () => {
+    await guardedThere();
+    const token = "a".repeat(32);
+    const takeover = `${lock}.break-${token}`;
+    // The dead lock keeps its own (old) time; the take-over file and every probe carry the one time.
+    timeOf = (p) => (p.includes(".lock") && p !== lock ? one : undefined);
+    const before = await foreignLock(lock, FILE_LOCK_STALE_MS + 1_000, token);
+    const theirs = await foreignLock(takeover);
+    const { err, ran } = await tryLock();
+    expect(err).toBeInstanceOf(FileLockBusyError);
+    expect(ran).toBe(false);
+    expect(await readFile(lock, "utf8")).toBe(before);
+    expect(await readFile(takeover, "utf8")).toBe(theirs);
+    expect(await probesLeft()).toEqual([]);
+    onlyOursRemoved();
+  });
 });
 
 describe("FR-814: where the clocks agree nothing new happens", () => {
