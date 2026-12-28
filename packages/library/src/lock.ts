@@ -1,5 +1,5 @@
-import { open, readFile, stat, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { open, readFile, realpath, stat, unlink } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { beforePlace, checkWrite, tempPathFor, writeFileAtomic } from "./fs/atomic.js";
 import type { Deps } from "./deps.js";
 
@@ -95,6 +95,21 @@ export async function readLock(root: string): Promise<LockInfo | null | "corrupt
 const isOurs = (l: LockInfo, deps: Deps) => l.deviceId === deps.deviceId && l.pid === deps.pid;
 
 /**
+ * FR-1199 (3): the removals of a lock file that this process has handed to the drive and that have not ended yet, by who
+ * removes and where (`removalKey`). The promise ends when every removal registered under the key has ended, done or
+ * failed; it never rejects. A lock taken while one is under way would be taken away by it when the drive carries it out
+ * late (a network drive that was silent and came back), and nothing in the lock file tells the two locks apart: both
+ * name this process. So `acquireLock` waits for them.
+ */
+const removals = new Map<string, Promise<void>>();
+/**
+ * Who and where: a removal by another identity is another computer's (or, in tests, plays one) and is not waited for.
+ * The folder as `library.ts` names it for its claims, so that two spellings of one folder meet.
+ */
+const removalKey = async (root: string, deps: Deps): Promise<string> =>
+  JSON.stringify([deps.deviceId, deps.pid, await realpath(root).catch(() => resolve(root))]);
+
+/**
  * Stale by this computer's clock: `heartbeatAt` (the holder's clock) unreadable or more than STALE_MS behind it, or the
  * holder a dead process of this host. A holder whose clock is AHEAD of this one's never looks stale by time until the
  * difference has passed too: one that died is kept for the difference plus STALE_MS (only a longer wait; FR-815, R817 6).
@@ -180,6 +195,12 @@ export const NOT_WRITABLE_CODES = new Set(["EACCES", "EROFS", "EPERM"]);
 /**
  * `stillMine` (FR-975): asked just before the lock is written; an opening that gave way in this process writes nothing.
  * FR-1068: `holder` is missing when the lock there is half of one, written just now: nobody can be named yet.
+ * FR-1199 (3): while a removal of this folder's lock by this process is under way (`removals`), nothing is read or
+ * written here and `acquired: true` is not said: it is waited for, before each attempt and again around the last look.
+ * The wait has no limit. Where the drive is silent to every call, the first read here waits in the same way already.
+ * Where only the old removal is late, going on after a limit would give the lock up in exactly the long case, and a
+ * refusal after a limit would be an answer the caller does not get today. It ends when the drive answers the removal
+ * or fails it.
  */
 export async function acquireLock(
   root: string,
@@ -194,7 +215,9 @@ export async function acquireLock(
   /** This opening has put its own lock in its place: half a lock there now is written over, as before FR-1068. */
   let wrote = false;
   let waited = false;
+  const key = await removalKey(root, deps);
   for (let attempt = 0; attempt < 2; attempt++) {
+    while (removals.has(key)) await removals.get(key);
     let existing = await readLock(root);
     if (existing === "corrupt" && !wrote && !(await writtenLongAgo(root))) {
       // FR-1068: half a lock, written just now: the rest may be on its way. Waited for once; still half, it stays.
@@ -244,7 +267,12 @@ export async function acquireLock(
     // Two devices may take over at once; the last writer wins. Wait, re-read,
     // and only proceed if the lock is still ours.
     await settled();
-    const after = await readLock(root);
+    // FR-1199 (3): looked at only with no removal of ours under way, and again when one began during the look.
+    let after: Found;
+    do {
+      while (removals.has(key)) await removals.get(key);
+      after = await readLock(root);
+    } while (removals.has(key));
     if (after === null || typeof after === "string") continue;
     if (!isOurs(after, deps)) return { acquired: false, holder: after };
     return { acquired: true };
@@ -494,12 +522,26 @@ export async function withinLockAnswer(release: Promise<void>, deps: Deps): Prom
   await Promise.race([release, late]).finally(() => clearTimeout(t));
 }
 
-/** Removes the lock only if it is still ours, and (FR-975) `free` says that no newer opening of this process relies on it. */
+/**
+ * Removes the lock only if it is still ours, and (FR-975) `free` says that no newer opening of this process relies on it.
+ * FR-1199 (3): the removal is entered in `removals` in the same step in which it is handed to the drive, directly after
+ * `free` was asked, and stays there until it has ended; a take by this process waits for it. The key is worked out
+ * before the lock is read, so that nothing lies between `free` and the removal. What the caller gets is as before.
+ */
 export async function releaseLock(root: string, deps: Deps, free: () => boolean = () => true): Promise<void> {
+  const key = await removalKey(root, deps);
   const l = await readLock(root);
   if (l === null || typeof l === "string" || !isOurs(l, deps) || !free()) return;
+  // Begun here and now (up to the call's own first wait); a throw of the call itself becomes its failure.
+  // No `await` may come between `free`, this call and `removals.set` below: a take could look at the map in that gap.
+  const removal = (async () => unlink(lockPath(root)))();
+  const earlier = removals.get(key);
+  const ended: Promise<void> = Promise.allSettled([earlier, removal]).then(() => {
+    if (removals.get(key) === ended) removals.delete(key);
+  });
+  removals.set(key, ended);
   try {
-    await unlink(lockPath(root));
+    await removal;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
