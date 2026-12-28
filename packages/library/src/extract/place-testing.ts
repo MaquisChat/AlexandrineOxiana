@@ -194,6 +194,11 @@ function textTrack(lines: string[], at: number): Buffer {
   );
 }
 
+/** A point of a recorded route (an NMEA line): 51 degrees 25.4903 minutes north, 13 degrees 24.1234 minutes east. */
+export const ROUTE_POINT = "$GPRMC,102030.00,A,5125.4903,N,01324.1234,E,0.0,0.0,140724,,,A*57";
+/** A point of a route written without a position fix: 0/0. */
+export const ROUTE_POINT_ZERO = "$GPRMC,102030.00,A,0000.0000,N,00000.0000,E,0.0,0.0,140724,,,A*5A";
+
 /**
  * A film (.mov) or a recording (.m4a) that states its position in one or more of the usual places: `keys`, `userData` (can hold several),
  * a `loci` box (latitude, longitude) and the points of a text `track` (NMEA lines); there is no picture and no sound in it.

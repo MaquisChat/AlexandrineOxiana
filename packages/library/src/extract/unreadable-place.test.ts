@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { locationUnread, mayHaveLocation } from "../import/resolve.js";
 import { setExifReaderForTests } from "./exif.js";
 import { extractMetadata, mediaFromTags, shutdownExtractors } from "./index.js";
-import { DAMAGES, HALF_LAT, HALF_LON, HALF_PLACE, NOTHING, asJpeg, damagedPhoto, photoWithOtherFault, placeFilm, placePhoto, type Dms, type PlaceBlock } from "./place-testing.js";
+import { DAMAGES, HALF_LAT, HALF_LON, HALF_PLACE, NOTHING, ROUTE_POINT, ROUTE_POINT_ZERO, asJpeg, damagedPhoto, photoWithOtherFault, placeFilm, placePhoto, type Dms, type PlaceBlock } from "./place-testing.js";
 
 let tmp: string;
 beforeAll(async () => {
@@ -75,8 +75,9 @@ describe("files read by the real tool", () => {
   const ZERO: Dms = [[0, 1], [0, 1], [0, 1]];
   const GOOD_LAT: Dms = [[51, 1], [30, 1], [0, 1]];
   const GOOD_LON: Dms = [[13, 1], [24, 1], [0, 1]];
-  const POINT = "$GPRMC,102030.00,A,5125.4903,N,01324.1234,E,0.0,0.0,140724,,,A*57";
-  const POINT_ZERO = "$GPRMC,102030.00,A,0000.0000,N,00000.0000,E,0.0,0.0,140724,,,A*5A";
+  // The same two route points as the export's tests use (FR-1136 (1)).
+  const POINT = ROUTE_POINT;
+  const POINT_ZERO = ROUTE_POINT_ZERO;
   // The same description in other spellings. A drone names its own fields Gps..., not GPS....
   const drone = (lat: string, lon: string): PlaceBlock => ({ xmp: { lat: "", lon: "", written: ` xmlns:drone-dji="http://www.dji.com/drone-dji/1.0/" drone-dji:GpsLatitude="${lat}" drone-dji:GpsLongitude="${lon}"/>` } });
   const numbered = (lat: string, lon: string): PlaceBlock => ({ xmp: { lat: "", lon: "", written: ` xmlns:ns1="http://ns.adobe.com/exif/1.0/"><ns1:GPSLatitude>${lat}</ns1:GPSLatitude><ns1:GPSLongitude>${lon}</ns1:GPSLongitude></rdf:Description>` } });

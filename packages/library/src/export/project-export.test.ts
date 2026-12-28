@@ -7,7 +7,7 @@ import { LOCATION_NEEDS_ENCRYPTION, newId, type Annotation, type Project, type S
 import { GOVERNANCE_NEEDS_ENCRYPTION_REASON } from "@ao/shared";
 import { buildCameraTiff } from "../../../../tests/fixtures/generate.mjs";
 import { setExifReaderForTests } from "../extract/exif.js";
-import { HALF_PLACE, NOTHING, placeFilm, placePhoto } from "../extract/place-testing.js";
+import { HALF_PLACE, NOTHING, ROUTE_POINT, ROUTE_POINT_ZERO, placeFilm, placePhoto } from "../extract/place-testing.js";
 import { shutdownExtractors } from "../extract/index.js";
 import type { ScanItem } from "../import/bulk/scan.js";
 import { ProxyQueue } from "../import/proxies.js";
@@ -370,6 +370,23 @@ captureMethods: [manual_upload]
       return addSource(kit, p, { title: "Harbour photo", files: [{ path: tif, role: "original", handling: "copy", mime: "image/tiff" }] });
     }
     const photosIn = async (path: string) => (await walk(path)).filter((n) => n.includes("/files/") && /\.tiff?$/iu.test(n));
+    const filmsIn = async (path: string) => (await walk(path)).filter((n) => n.endsWith(".mov"));
+    /** A film with a recorded route, stored like the photos above: nothing marks it as a file with a place. */
+    async function routeFilm(p: Project, name: string, place: Parameters<typeof placeFilm>[1]): Promise<SourceFile> {
+      const path = join(kit.tmp, `${name}.mov`);
+      await writeFile(path, placeFilm("mov", place));
+      return addSource(kit, p, { title: "Harbour drive", files: [{ path, role: "original", handling: "copy", mime: "video/quicktime" }] });
+    }
+    /** The good route point as the film holds it, and as the app would write it into a record (51.424838, 13.402057). */
+    const ROUTE = /5125\.4903|01324\.1234|51\.4248|13\.4020/u;
+    /** The names of the export's files that hold the route. */
+    async function holdingRoute(root: string): Promise<string[]> {
+      const out: string[] = [];
+      for (const n of await walk(root)) if ((await stat(join(root, n))).isFile() && ROUTE.test(await readFile(join(root, n), "latin1"))) out.push(n);
+      return out;
+    }
+    const UNREAD_NOTE = "1 file whose details could not be read was left out: the app treats it as if it contained location data, and this project hides locations.";
+    const LOCATED_NOTE = "1 file with a location was left out: this project hides locations and no viewing copy without the location exists yet.";
 
     for (const mode of ["coarsen", "strip"] as const)
       for (const latRef of ["N", "S"] as const)
@@ -397,6 +414,35 @@ captureMethods: [manual_upload]
             expect(r.notes).toEqual(["1 file whose details could not be read was left out: the app treats it as if it contained location data, and this project hides locations."]);
           },
         );
+
+      // FR-1136 (1): the tool gives the last point of a route; an empty one there must not make the film count as a film without a place.
+      it.each<[string, string, Parameters<typeof placeFilm>[1], string]>([
+        ["ends in an empty point", "route-end", { track: [ROUTE_POINT, ROUTE_POINT_ZERO] }, UNREAD_NOTE],
+        ["ends in an empty point, the film's own position 0/0", "route-end-own", { keys: "+00.0000+000.0000/", track: [ROUTE_POINT, ROUTE_POINT_ZERO] }, UNREAD_NOTE],
+        ["is longer and ends in an empty point", "route-long", { track: [ROUTE_POINT, ROUTE_POINT, ROUTE_POINT_ZERO] }, UNREAD_NOTE],
+        ["begins with an empty point and ends in a good one", "route-start", { track: [ROUTE_POINT_ZERO, ROUTE_POINT] }, LOCATED_NOTE],
+      ])(`${mode}, a film whose recorded route %s: left out, and no file of the export holds the route`, async (_name, file, place, note) => {
+        const p = await makeProject(kit, gov(mode), true, "Route");
+        await routeFilm(p, file, place);
+        const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+        expect(await filmsIn(r.path)).toEqual([]);
+        expect(r.omittedFiles).toBe(1);
+        expect(r.notes).toEqual([note]);
+        expect(await holdingRoute(r.path)).toEqual([]);
+        const finished = (await auditEvents(kit, p)).filter((e) => e.action === "export.project");
+        expect(finished.map((e) => e.details?.omittedFiles)).toEqual([1]);
+      });
+
+      it(`${mode}, a film whose recorded route has no position fix at any point: copied out, as before`, async () => {
+        const p = await makeProject(kit, gov(mode), true, "Route without a fix");
+        const sf = await routeFilm(p, "route-nofix", { track: [ROUTE_POINT_ZERO, ROUTE_POINT_ZERO] });
+        const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+        const out = await filmsIn(r.path);
+        expect(out).toHaveLength(1);
+        expect(out[0]).toContain("/files/");
+        expect(sha(await readFile(join(r.path, out[0]!)))).toBe(sf.assets[0]!.sha256);
+        expect(r).toMatchObject({ omittedFiles: 0, notes: [] });
+      });
 
       it(`${mode}: a photo whose XMP holds degrees and minutes beside the word undef is left out and counted the same`, async () => {
         const p = await makeProject(kit, gov(mode), true, "Half XMP");
@@ -428,6 +474,18 @@ captureMethods: [manual_upload]
       expect(out).toHaveLength(1);
       expect(sha(await readFile(join(r.path, out[0]!)))).toBe(sf.assets[0]!.sha256);
       expect(r).toMatchObject({ omittedFiles: 0, notes: [] });
+    });
+
+    it("keep: a film whose recorded route ends in an empty point is copied out as it is", async () => {
+      const p = await makeProject(kit, gov("keep"), true, "Route");
+      const sf = await routeFilm(p, "route-keep", { track: [ROUTE_POINT, ROUTE_POINT_ZERO] });
+      const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+      const out = await filmsIn(r.path);
+      expect(out).toHaveLength(1);
+      expect(sha(await readFile(join(r.path, out[0]!)))).toBe(sf.assets[0]!.sha256);
+      expect(r).toMatchObject({ omittedFiles: 0, notes: [] });
+      // The look for the route in the cases above does find it where it is: here, by right, in the film alone.
+      expect(await holdingRoute(r.path)).toEqual(out);
     });
   });
 
