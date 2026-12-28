@@ -538,10 +538,11 @@ describe("the jobs' journal", () => {
     else giveUpLock(A.lib);
     // Read-only by now, the library records no end, and the caller has its result.
     expect(await soon(o)).toBe({ locked: "ProjectLockedError:", closed: "WorkerUnavailableError:", offline: "saved", lost: "saved" }[end]);
-    process.stderr.write(`TMPDBG answer() @${Math.round(performance.now())}\n`);
     answer();
     await wait(50);
-    process.stderr.write(`TMPDBG outcomeStored returns @${Math.round(performance.now())}\n`);
+    // The job's wait for the drive goes on behind it, one check after another, each with its own limit. A step that joins
+    // a check begun in the silence is refused with it: the lock is sure again before the test goes on.
+    if (end === "locked") while (!(await holdsLibrary(A.lib))) await wait(5);
     return it;
   }
   /** The pending jobs taken up again, as the service does it. */

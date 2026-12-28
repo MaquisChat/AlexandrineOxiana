@@ -728,7 +728,7 @@ export class RepoCore {
           // (`next`): its key is wiped whatever the drive says.
           const first = next || lockSure(this.library) ? fn : async () => {
             await confirmLock(this.library);
-            if (this.library.mode === "read-write" && !isClosed(this.library) && !this.lockHeld()) { process.stderr.write(`TMPDBG throw731 ${new Error().stack}\n`); throw new ReadOnlyLibraryError(); } // no answer
+            if (this.library.mode === "read-write" && !isClosed(this.library) && !this.lockHeld()) throw new ReadOnlyLibraryError(); // no answer
             return fn();
           };
           run = Promise.resolve(inTurn.run(turn, first));

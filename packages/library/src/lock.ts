@@ -367,11 +367,8 @@ export function startHeartbeat(
    * process's few file threads, so on a silent drive only one is ever under way.
    */
   const ask = async <T>(call: () => Promise<T>, until: number): Promise<T | undefined> => {
-    const tq = performance.now(); const had = underWay !== undefined;
     if (underWay && !(await answer(underWay.then(() => true), until))) return undefined;
-    const ts = performance.now();
     const p = call();
-    void p.then(() => {}, () => {}).then(() => process.stderr.write(`TMPDBG   ask waitedPrev=${had ? Math.round(ts - tq) : "-"}ms call=${Math.round(performance.now() - ts)}ms left=${Math.round(until - performance.now())}ms\n`));
     const ended: Promise<void> = p.then(() => {}, () => {}).then(() => {
       if (underWay === ended) underWay = undefined;
     });
@@ -507,7 +504,7 @@ export function startHeartbeat(
     sure,
     async confirm() {
       // One check, with one limit, whether it joins a heartbeat that runs or begins its own.
-      if (!stopped && !sure()) { const t0 = performance.now(); const joined = inflight !== undefined; await answer(Promise.resolve(inflight ?? run()), limit()); process.stderr.write(`TMPDBG confirm ${Math.round(performance.now() - t0)}ms joined=${joined} sure=${sure()} stopped=${stopped} @${Math.round(performance.now())} ${(new Error().stack ?? '').split('\n').slice(2, 9).map((l) => l.trim().replace(/\(?file:.*\/src\//, '(')).join(' < ')}\n`); }
+      if (!stopped && !sure()) await answer(Promise.resolve(inflight ?? run()), limit());
     },
     giveUp() {
       lose(null);
