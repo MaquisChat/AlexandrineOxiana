@@ -182,9 +182,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self) -> object:
         raw_len = (self.headers.get("Content-Length") or "0").strip()
-        if not raw_len.isdigit():
+        # FR-085: isdigit() alone also takes the superscript digits, which int() refuses.
+        if not (raw_len.isascii() and raw_len.isdigit()):
             raise BadRequest("invalid Content-Length")
-        n = int(raw_len)
+        try:
+            n = int(raw_len)
+        except ValueError as e:  # more digits than int() converts
+            raise BadRequest("invalid Content-Length") from e
         if n > MAX_BODY:
             raise BadRequest("body too large")
         raw = self.rfile.read(n) if n else b""

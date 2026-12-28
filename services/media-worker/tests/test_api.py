@@ -397,18 +397,36 @@ def test_child_tools_run_with_the_voice_filter_library_s_reporting_off(worker, t
 
 def test_bad_content_length_is_400(worker):
     import http.client
+    import json
     from urllib.parse import urlsplit
 
     host = urlsplit(worker.base)
-    for value in ("-5", "abc"):
+    # FR-085: the superscript digits arrive as the single bytes 0xB2/0xB3/0xB9 and are isdigit() but
+    # no number; a digit string longer than int() converts (default limit) is no number either. Both
+    # used to leave the handler, so the connection was dropped without an answer.
+    values = ("-5", "abc", "\u00b2", "\u00b3\u00b9", "1\u00b2", "9" * 5000, "0" * 5000)
+    failures = []
+    for value in values:
+        label = ascii(value) if len(value) < 20 else f"{value[0]!r} * {len(value)}"
         c = http.client.HTTPConnection(host.hostname, host.port, timeout=10)
-        c.putrequest("POST", "/jobs")
-        c.putheader("Authorization", f"Bearer {TOKEN}")
-        c.putheader("Content-Length", value)
-        c.endheaders()
-        r = c.getresponse()
-        assert r.status == 400, value
-        c.close()
+        try:
+            c.putrequest("POST", "/jobs")
+            c.putheader("Authorization", f"Bearer {TOKEN}")
+            c.putheader("Content-Length", value)
+            c.endheaders()
+            try:
+                r = c.getresponse()
+            except (http.client.HTTPException, OSError) as e:
+                failures.append((label, f"no answer: {type(e).__name__}"))
+                continue
+            got = (r.status, json.loads(r.read()))
+            want = (400, {"error": {"code": "INVALID_REQUEST", "message": "invalid Content-Length"}})
+            if got != want:
+                failures.append((label, got))
+        finally:
+            c.close()
+    assert not failures, failures
+    assert worker.request("GET", "/health")[0] == 200  # the worker still serves
 
 
 def test_transcription_language_must_be_known(worker, tmp_path):
