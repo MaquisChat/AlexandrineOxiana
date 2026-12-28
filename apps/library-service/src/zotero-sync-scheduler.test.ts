@@ -645,6 +645,8 @@ describe("the scheduler in the service", () => {
   });
 
   afterEach(async () => {
+    // Closed before the timers are made real, on purpose: a check of the lock left waiting on a fake timer would never
+    // end once they are taken away, and this close would wait for it until the hook's limit (FR-1244).
     await svc?.close();
     offEvents?.();
     vi.useRealTimers();
