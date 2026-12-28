@@ -11,7 +11,7 @@ import { createBulkImport } from "../import/bulk/index.js";
 import { IndexHandle } from "../index/db.js";
 import { createIndexSink } from "../index/sink.js";
 import { HttpClient } from "../lookup/index.js";
-import { executeMove, finishMoveAt, moveSeams } from "../move.js";
+import { deleteOldCopy, executeMove, finishMoveAt, moveSeams } from "../move.js";
 import type { Library } from "../library.js";
 import { relinkMissing, relinkSeams } from "../reconnect.js";
 import { reasonMac } from "./audit-reasons.js";
@@ -528,6 +528,45 @@ describe("the old place's drive gives no answer from its mark on", () => {
     } finally {
       process.off("unhandledRejection", told);
     }
+  });
+  /** FR-1199 (3): from the moment the old place is marked, only the removal of its lock file is not answered (reads are). */
+  function removalHeldOnceMarked() {
+    const there = gate(), go = gate();
+    w.after = (e) => {
+      if (e.name !== "rename" || e.path !== at("MOVED.json")) return;
+      w.after = undefined;
+      w.before = (c) => {
+        if (c.name !== "unlink" || c.path !== lockFile()) return undefined;
+        w.before = undefined;
+        there.go();
+        return go.at;
+      };
+    };
+    return { there: there.at, go: go.go };
+  }
+  it.each(WAYS)("%s: only the removal of the lock is late: it answers all the same, and the lock goes once the drive answers", async (_name, way) => {
+    await start();
+    const go = await way(join(w.kit.tmp, "Moved"));
+    const h = removalHeldOnceMarked();
+    expect(await soon(go(), 4_000)).toBe(true);
+    expect([await soon(h.there.then(() => "removal under way"), 1_000), existsSync(at("MOVED.json")), holder()]).toEqual(["removal under way", true, "dev-A"]);
+    h.go();
+    await vi.waitFor(() => expect(holder()).toBe("none"));
+  });
+  it("FR-1199 (3): the deletion of the old copy asked for while that removal is late takes the lock only once it has ended", async () => {
+    await start();
+    const A = await computer("A", SOON);
+    const h = removalHeldOnceMarked();
+    expect(await move(A.lib, join(w.kit.tmp, "Moved"), A.repo)).toBe(true);
+    await h.there;
+    // The removal is held; from here on the lock's own writes are counted.
+    const wrote: string[] = [];
+    w.before = (e) => void (e.name === "open" && e.path.startsWith(`${lockFile()}.tmp-`) && wrote.push("lock"));
+    const o = deleteOldCopy(root(), { confirm: true }, { deps: deps("A", SOON) }).then((r) => ({ kept: r.kept, rootRemoved: r.rootRemoved }), (e: Error & { code?: string }) => e.code ?? e.name);
+    await wait(300);
+    const early = [...wrote];
+    h.go();
+    expect({ early, answer: await soon(o), wrote }).toEqual({ early: [], answer: { kept: [], rootRemoved: true }, wrote: ["lock"] });
   });
   it("an ordinary close waits for the drive as ever", async () => {
     await start();

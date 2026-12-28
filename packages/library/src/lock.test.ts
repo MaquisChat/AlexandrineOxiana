@@ -15,7 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("node:fs/promises", async (orig) => {
   const actual = await orig<typeof import("node:fs/promises")>();
-  return { ...actual, open: vi.fn(actual.open), stat: vi.fn(actual.stat), readFile: vi.fn(actual.readFile), rename: vi.fn(actual.rename) };
+  return { ...actual, open: vi.fn(actual.open), stat: vi.fn(actual.stat), readFile: vi.fn(actual.readFile), rename: vi.fn(actual.rename), unlink: vi.fn(actual.unlink) };
 });
 import * as fsp from "node:fs/promises";
 const real = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
@@ -24,7 +24,7 @@ import type { Deps } from "./deps.js";
 import { isTempNameOf } from "./fs/atomic.js";
 import { createLibrary, openLibrary, type Library } from "./library.js";
 import { KeyRing } from "./crypto/keys.js";
-import { LOCK_SURE_MS, LockNotWritableError, STALE_MS, _lockReadRetry, acquireLock, peekLock, readLock, startHeartbeat, withinLockAnswer, type LockInfo } from "./lock.js";
+import { LOCK_SURE_MS, LockNotWritableError, STALE_MS, _lockReadRetry, acquireLock, peekLock, readLock, releaseLock, startHeartbeat, withinLockAnswer, type LockInfo } from "./lock.js";
 import { openTestRepo } from "./repo/testing.js";
 
 const MIN = 60_000;
@@ -91,6 +91,7 @@ afterEach(async () => {
   vi.mocked(fsp.stat).mockImplementation(real.stat as typeof fsp.stat);
   vi.mocked(fsp.readFile).mockImplementation(real.readFile);
   vi.mocked(fsp.rename).mockImplementation(real.rename);
+  vi.mocked(fsp.unlink).mockImplementation(real.unlink);
   await rm(tmp, { recursive: true, force: true });
 });
 
@@ -673,5 +674,159 @@ describe("the giving back of a lock waited for within a limit (FR-1188)", () => 
     const [given, failed] = [tried(Promise.resolve()), tried(Promise.reject(new Error("i/o error")))];
     await vi.advanceTimersByTimeAsync(0);
     expect([given, failed, vi.getTimerCount()]).toEqual([["goes on"], ["i/o error"], 0]);
+  });
+});
+
+describe("FR-1199 (3): a removal of the lock file still under way, and a take of the same lock by the same process", () => {
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const gate = () => {
+    let go!: () => void;
+    const at = new Promise<void>((r) => (go = r));
+    return { at, go };
+  };
+  /** What `p` has said after `ms`: its answer, or that it waits still. */
+  const soFar = <T>(p: Promise<T>, ms = 150) => Promise.race([p, wait(ms).then(() => "waits" as const)]);
+  const onDisk = async () => readFile(lockFile(), "utf8").then((t) => (JSON.parse(t) as LockInfo).pid, () => "none");
+  /**
+   * Each removal of the lock file, in the order it was asked for, stands still until its `go`; then the real removal runs,
+   * or `fails` is thrown in its place. `there` resolves when it is reached.
+   */
+  function heldRemovals(count: number, fails?: string) {
+    const holds = Array.from({ length: count }, () => ({ there: gate(), go: gate() }));
+    let n = 0;
+    vi.mocked(fsp.unlink).mockImplementation((async (p: Parameters<typeof real.unlink>[0]) => {
+      const h = String(p) === lockFile() ? holds[n++] : undefined;
+      if (h) {
+        h.there.go();
+        await h.go.at;
+        if (fails) throw Object.assign(new Error("i/o error"), { code: fails });
+      }
+      return real.unlink(p);
+    }) as typeof real.unlink);
+    return holds.map((h) => ({ there: h.there.at, go: h.go.go }));
+  }
+  const taken = async (deps = mkDeps()) => {
+    expect(await acquireLock(root, deps)).toEqual({ acquired: true });
+    return deps;
+  };
+
+  it("the take waits until the removal has ended, and its lock is there afterwards", async () => {
+    const deps = await taken();
+    const [h] = heldRemovals(1);
+    const giving = releaseLock(root, deps);
+    await h!.there;
+    const taking = acquireLock(root, deps);
+    const early = await soFar(taking);
+    h!.go();
+    await giving;
+    expect({ early, got: await taking, lock: await onDisk() }).toEqual({ early: "waits", got: { acquired: true }, lock: 200 });
+  });
+
+  it("another computer, and another process of this one, are not held up by it", async () => {
+    const deps = await taken();
+    const [h] = heldRemovals(1);
+    const giving = releaseLock(root, deps);
+    await h!.there;
+    const mine = JSON.parse(await readFile(lockFile(), "utf8")) as LockInfo;
+    expect(await soFar(acquireLock(root, mkDeps({ deviceId: "dev-C", hostname: "host-C" })))).toEqual({ acquired: false, holder: mine });
+    expect(await soFar(acquireLock(root, mkDeps({ pid: 201 })))).toEqual({ acquired: false, holder: mine });
+    h!.go();
+    await giving;
+    expect(await onDisk()).toBe("none");
+  });
+
+  it("a removal that fails: the giving back says so as before, the take that waited answers, and nothing is thrown late", async () => {
+    const late: unknown[] = [];
+    const told = (e: unknown) => void late.push(e);
+    process.on("unhandledRejection", told);
+    try {
+      const deps = await taken();
+      const [h] = heldRemovals(1, "EIO");
+      const giving = releaseLock(root, deps).then(() => "gone", (e: NodeJS.ErrnoException) => e.code);
+      await h!.there;
+      const taking = acquireLock(root, deps);
+      const early = await soFar(taking);
+      h!.go();
+      expect({ early, gave: await giving, got: await soFar(taking), lock: await onDisk() }).toEqual({ early: "waits", gave: "EIO", got: { acquired: true }, lock: 200 });
+      expect(await soFar(acquireLock(root, deps))).toEqual({ acquired: true });
+      await wait(50);
+      expect(late).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", told);
+    }
+  });
+
+  it("a lock file gone under the removal is no error, as before, and the next take does not wait", async () => {
+    const deps = await taken();
+    vi.mocked(fsp.unlink).mockImplementation((async (p: Parameters<typeof real.unlink>[0]) => {
+      await real.unlink(p);
+      throw Object.assign(new Error("no such file"), { code: "ENOENT" });
+    }) as typeof real.unlink);
+    await expect(releaseLock(root, deps)).resolves.toBeUndefined();
+    expect(await onDisk()).toBe("none");
+    expect(await soFar(acquireLock(root, deps))).toEqual({ acquired: true });
+    expect(await onDisk()).toBe(200);
+  });
+
+  it("two removals under way at once: the take waits for both, whichever ends first", async () => {
+    const deps = await taken();
+    const [first, second] = heldRemovals(2);
+    const giving = [releaseLock(root, deps)];
+    await first!.there;
+    giving.push(releaseLock(root, deps));
+    await second!.there;
+    const taking = acquireLock(root, deps);
+    second!.go();
+    await giving[1];
+    const afterOne = [await soFar(taking), await onDisk()];
+    first!.go();
+    await giving[0];
+    expect({ afterOne, got: await soFar(taking), lock: await onDisk() }).toEqual({ afterOne: ["waits", "none"], got: { acquired: true }, lock: 200 });
+  });
+
+  it("a removal begun while the take waits out its settling time: no answer before it has ended, and the lock is laid again", async () => {
+    const deps = mkDeps({ settleMs: 300 });
+    const [h] = heldRemovals(1);
+    const taking = acquireLock(root, deps);
+    await vi.waitFor(async () => expect(await onDisk()).toBe(200), { interval: 5 });
+    const giving = releaseLock(root, deps);
+    await h!.there;
+    const early = await soFar(taking, 600);
+    h!.go();
+    await giving;
+    expect({ early, got: await soFar(taking, 2_000), lock: await onDisk() }).toEqual({ early: "waits", got: { acquired: true }, lock: 200 });
+  });
+
+  it("a removal begun during the take's last look at the lock: the look is not believed, the lock is laid again", async () => {
+    const deps = mkDeps();
+    const [h] = heldRemovals(1);
+    // The take's last look is its first reading that finds a lock: answered only when the test says so.
+    const look = { there: gate(), go: gate(), on: true };
+    vi.mocked(fsp.readFile).mockImplementation((async (...a: Parameters<typeof real.readFile>) => {
+      const answer = await real.readFile(...a);
+      if (look.on && String(a[0]) === lockFile()) {
+        look.on = false;
+        look.there.go();
+        await look.go.at;
+      }
+      return answer;
+    }) as typeof real.readFile);
+    const taking = acquireLock(root, deps);
+    await look.there.at;
+    const giving = releaseLock(root, deps);
+    await h!.there;
+    look.go.go();
+    const early = await soFar(taking);
+    h!.go();
+    await giving;
+    expect({ early, got: await soFar(taking, 2_000), lock: await onDisk() }).toEqual({ early: "waits", got: { acquired: true }, lock: 200 });
+  });
+
+  it("a lock that is not ours, or that `free` keeps, is not removed and holds no take up", async () => {
+    const deps = await taken();
+    await releaseLock(root, deps, () => false);
+    await releaseLock(root, mkDeps({ deviceId: "dev-C" }));
+    expect([vi.mocked(fsp.unlink).mock.calls.filter(([p]) => String(p) === lockFile()), await onDisk()]).toEqual([[], 200]);
+    expect(await soFar(acquireLock(root, deps))).toEqual({ acquired: true });
   });
 });

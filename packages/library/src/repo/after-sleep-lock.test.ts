@@ -46,6 +46,17 @@ describe("taking, renewing and giving back the lock", () => {
     await w.ticks.get("B")!();
     expect([holder(), B.lib.mode]).toEqual(["dev-B", "read-write"]);
   });
+  // FR-1199 (3): a removal still with the drive would take away the lock of this computer's next opening.
+  it("a close stands still in its removal of the lock while this computer opens the library again: the opening waits, and its lock stays", async () => {
+    await start(); const A = await computer("A");
+    const h = holdAt((e) => e.name === "unlink" && e.path === lockFile());
+    const c = A.lib.close(); await h.there;
+    const o = openLib("A"); const early = await Promise.race([o.then((l) => l.mode), wait(150).then(() => "waits")]);
+    h.go(); await c; const lib = await o;
+    expect([early, holder(), lib.mode]).toEqual(["waits", "dev-A", "read-write"]);
+    await w.ticks.get("A")!();
+    expect([holder(), lib.mode]).toEqual(["dev-A", "read-write"]);
+  });
   it("a check given up writes nothing later", async () => {
     const p = await start(); const A = await computer("A", SOON); await sleep10();
     const h = holdAt(lockTmp);
