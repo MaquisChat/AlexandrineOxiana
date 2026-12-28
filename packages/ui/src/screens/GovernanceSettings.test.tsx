@@ -1507,6 +1507,26 @@ describe("How Find and acquire may get works (Find and acquire Task F13; R301, R
     expect(text).toContain(vendors);
   });
 
+  it("ticking or unticking Elicit saves a whole number beyond 2^53 elsewhere in the file as it stands there (FR-1187)", async () => {
+    const exception = "exceptions:\n  - control: audit.enabled\n    value: 9007199254740993 # counted by hand\n    reason: Approved\n    by: Ana\n    at: 2026-11-01T00:00:00Z\n";
+    for (const lookups of ["", "processing:\n  metadata_lookup: [crossref, elicit]\n"]) {
+      const cap = serve({ yaml: `${YAML}${lookups}${exception}` });
+      const view = render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+      await loaded();
+      const user = userEvent.setup();
+      expect(way(ELICIT).checked).toBe(lookups !== "");
+      await user.click(way(ELICIT));
+      if (!lookups) await reason(user, "Elicit is in the protocol");
+      expect(way(ELICIT).checked).toBe(lookups === "");
+      await user.click(screen.getByRole("button", { name: "Save changes" }));
+      await screen.findByText("Saved.");
+      const text: string = cap.puts[0]!.body.yaml;
+      expect(parse(text).processing.metadata_lookup.includes("elicit")).toBe(lookups === "");
+      expect(text).toContain(exception);
+      view.unmount();
+    }
+  });
+
   it("ticking Elicit where a vendor of that name is already declared keeps its declaration as it is", async () => {
     const vendors = "vendors:\n  - id: elicit # DPA signed\n    dpa: true\n";
     const cap = serve({ yaml: `${YAML}${vendors}` });

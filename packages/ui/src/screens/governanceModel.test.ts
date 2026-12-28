@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { parseGovernance, parseGovernanceWithWarnings } from "@ao/core/governance/schema";
-import { DEFAULTS, PASTED_PAGE_NEED, addException, captureNeeds, editPictureComments, hasException, isLooser, listText, listTyped, pageBasisBorrowed, readConfig, removeIn, setIn, setManyIn, writeFilesBasis } from "./governanceModel";
+import * as model from "./governanceModel";
+import { DEFAULTS, PASTED_PAGE_NEED, addException, captureNeeds, editPictureComments, hasException, isLooser, listText, listTyped, pageBasisBorrowed, opened, readConfig, removeIn, setIn, setManyIn, writeFilesBasis } from "./governanceModel";
 
 describe("governanceModel.setManyIn (R119: one parse per profile toggle)", () => {
   it("sets several controls in one edit, keeping comments", () => {
@@ -479,5 +480,91 @@ describe("a rules file with an empty or unusual line (FR-1170)", () => {
   it("the picture-comments edit leaves a comment below an empty line where it is", () => {
     const yaml = (added: string) => `consent:\n  requireStatus: true\n  defaultLegalBasis:\n${added}# Kept\naudit: {}\n`;
     expect(editPictureComments(yaml(""), true)).toBe(yaml("  instagramPictureComments: true\n"));
+  });
+});
+
+describe("a whole number beyond 2^53 stays as it stands in the file when another line is saved (FR-1187)", () => {
+  const BIG = "9007199254740993"; // 2^53 + 1: read as a number it is 9007199254740992
+  const HUGE = `1${"0".repeat(400)}`; // too long for a number at all
+  /** The lines with the big numbers as values, which every edit below leaves alone. */
+  const VALUES = [
+    `a: ${BIG} # counted by hand`,
+    `neg: -${BIG}`,
+    "hex: 0xfffffffffffffffff",
+    `list: [ ${BIG}, 5 ]`,
+    `huge: ${HUGE}`,
+    "  number: 12345678901234567890",
+    `    value: ${BIG}`,
+  ];
+  const file = (key: string, comments: string) =>
+    `# Rules reviewed by the ethics office\n${VALUES.slice(0, 5).join("\n")}\n${key}protocol:\n${VALUES[5]}\nexceptions:\n  - control: audit.enabled\n${VALUES[6]}\n    reason: Approved\n    by: Ana\n    at: 2026-11-01T00:00:00Z\nconsent:\n  requireStatus: true\n${comments}  defaultLegalBasis:\n    manual-upload: Shared\ndmp:\n  repository: Zenodo\n`;
+  const KEY = `${BIG}: bigkey`;
+  const TEXT = file(`${KEY}\n`, "");
+  const kept = (out: string | null, lines = [...VALUES, KEY]) => {
+    expect(out).toEqual(expect.any(String));
+    for (const line of lines) expect.soft(out, line.slice(0, 40)).toContain(`${line}\n`);
+  };
+  const e = { control: "encryption.atRest", value: "optional", reason: "Approved", by: "Ana", at: "2026-11-02T00:00:00Z" };
+
+  it.each<[string, (text: string) => string, string]>([
+    ["setIn", (t) => setIn(t, "dmp.repository", "OSF"), "  repository: OSF\n"],
+    ["setManyIn", (t) => setManyIn(t, [["dmp.repository", "OSF"], ["consent.requireStatus", false]]), "  requireStatus: false\n"],
+    ["removeIn", (t) => removeIn(t, "dmp.repository"), "dmp: {}\n"],
+    ["writeFilesBasis, a text", (t) => writeFilesBasis(t, "Public task"), "    manual-upload: Public task\n"],
+    ["writeFilesBasis, taken out", (t) => writeFilesBasis(t, null), "  defaultLegalBasis: {}\n"],
+    ["addException", (t) => addException(t, e), "  - control: encryption.atRest\n    value: optional\n"],
+  ])("%s", (_, edit, changed) => {
+    const out = edit(TEXT);
+    expect(out).toContain(changed);
+    expect(out).not.toBe(TEXT);
+    kept(out);
+    expect(out).not.toContain(".inf");
+  });
+
+  // This writer gives no text back for a file with a name that is not a text at the top level or in consent
+  // (a number as a name there), so its file holds the big numbers as values only.
+  it.each<[string, string, boolean, string]>([
+    ["ticked", "", true, "  instagramPictureComments: true\n"],
+    ["unticked", "  instagramPictureComments: true\n", false, "  requireStatus: true\n  defaultLegalBasis:\n"],
+  ])("editPictureComments, %s", (_, line, enabled, changed) => {
+    const text = file("", line);
+    const out = editPictureComments(text, enabled);
+    expect(out).toContain(changed);
+    expect(out).not.toBe(text);
+    kept(out, VALUES);
+    expect(out).not.toContain(".inf");
+    expect(editPictureComments(TEXT, true)).toBeNull();
+  });
+
+  it("a big number that another line points to is exact in both when the alias is written out", () => {
+    const before = `consent: &c\n  requireStatus: true # yes\n  seen: ${BIG}\nother: *c\n`;
+    expect(setIn(before, "consent.requireStatus", false)).toBe(`consent: &c\n  requireStatus: false # yes\n  seen: ${BIG}\nother:\n  requireStatus: true # yes\n  seen: ${BIG}\n`);
+    const one = `protocol:\n  number: &n ${BIG} # ours\ndmp:\n  repository: *n # the same\n  embargo: none\n`;
+    expect(setIn(one, "dmp.embargo", "one year")).toBe(one.replace("embargo: none", "embargo: one year"));
+    expect(removeIn(one, "protocol.number")).toBe(`protocol: {}\ndmp:\n  repository: ${BIG} # the same\n  embargo: none\n`);
+  });
+
+  it("what was not rounded before is written as before", () => {
+    const text = `safe: 9007199254740991\nprice: 1.50\nquoted: "${BIG}"\nfloat: !!float ${BIG}\nx: 1\n`;
+    const out = setIn(text, "x", 5);
+    expect(out).toBe(`safe: 9007199254740991\nprice: 1.50\nquoted: "${BIG}"\nfloat: !!float "${BIG}"\nx: 5\n`);
+    expect(() => readConfig(out)).not.toThrow();
+    // A number the edit itself sets is the one that is written, whatever stood there.
+    expect(setIn(`x: ${BIG}\n`, "x", 5)).toBe("x: 5\n");
+    expect(setIn("x: 5\n", "x", 2 ** 60)).toBe(`x: ${2 ** 60}\n`);
+    expect(() => readConfig(setIn(TEXT, "dmp.repository", "OSF"))).not.toThrow();
+  });
+
+  it("the document is as it was after it is written: numbers, which can be compared as before", () => {
+    const written = (model as unknown as { written?: (doc: ReturnType<typeof opened>) => string }).written;
+    expect(written).toEqual(expect.any(Function));
+    const doc = opened(TEXT);
+    const before = JSON.stringify(doc.toJS());
+    expect(written!(doc)).toContain(`a: ${BIG} # counted by hand\n`);
+    expect((doc.toJS() as { a: unknown }).a).toBe(9007199254740992);
+    expect(JSON.stringify(doc.toJS())).toBe(before);
+    // A value changed in place since the file was read is the one that is written.
+    (doc.get("a", true) as { value: unknown }).value = 2 ** 60;
+    expect(written!(doc)).toContain(`a: ${2 ** 60} # counted by hand\n`);
   });
 });
