@@ -1164,11 +1164,11 @@ export async function publishRecorded<T>(
     } catch (error) {
       if (error instanceof SimulatedCrash) throw error; // test seam: the process died here
       // FR-990: the caller shows its one sentence and drops `error`; whoever opened the repository may log its kind.
-      // The answer does not depend on it: what it throws is dropped, and a promise it returns is neither awaited nor
-      // left to end the process with its rejection.
+      // The answer does not depend on it: what it throws is dropped, and a promise it returns (of this realm or any
+      // other thing with a `then`) is neither awaited nor left to end the process with its rejection.
       try {
         const told: unknown = core.onExportUnrecorded?.(action, error);
-        if (told instanceof Promise) told.catch(() => {});
+        if (told !== undefined && told !== null) void Promise.resolve(told).catch(() => {});
       } catch {
         // a log's failure is not the export's
       }

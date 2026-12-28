@@ -9,6 +9,7 @@ import { Writable } from "node:stream";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { deviceDeps } from "@ao/library";
 import type { Project } from "@ao/core";
+import { publishRecorded } from "../../../packages/library/src/repo/repo.js";
 import { addSource, auditEvents, makeKit, makeProject, OPEN_GOV, type Kit } from "../../../packages/library/src/export/test-kit.js";
 import { createService, type LibraryService } from "./server.js";
 
@@ -102,6 +103,22 @@ it("a saved bibliography whose finished entry fails is answered as ever, and the
   expect(told).toHaveLength(1);
   expect(told[0]).toMatchObject({ level: 40, err: "Error", errno: "ENOSPC", action: "export.bibliography" });
   expectNothingPrivate(saved[0]!);
+});
+
+it("a project export whose finished entry fails is logged under its own action (it has no route yet: the session's repository is asked directly)", async () => {
+  failEntry("export.project", fullDisk());
+  const answer = await publishRecorded(service.state.requireSession().repo, project.id, "export.project", { exported: 1 }, async (_clock, _tz, started) => {
+    await started();
+    return "put";
+  });
+  expect(answer).toMatchObject({ result: "put", finished: false });
+  expect(await exportEntries()).toEqual(["export.project-started"]);
+
+  const told = unrecorded();
+  expect(told).toHaveLength(1);
+  expect(told[0]).toMatchObject({ level: 40, err: "Error", errno: "ENOSPC", action: "export.project" });
+  expect(Object.keys(told[0]!).filter(k => !["level", "time", "pid", "hostname", "msg", "name"].includes(k)).sort()).toEqual(["action", "at", "err", "errno"]);
+  expectNothingPrivate();
 });
 
 it("whole exports write no such line", async () => {

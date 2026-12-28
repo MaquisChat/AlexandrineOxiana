@@ -7,13 +7,14 @@
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuditEvent, Project } from "@ao/core";
 import { IN_LIBRARY_TEXT } from "@ao/shared";
 import * as atomic from "../fs/atomic.js";
 import { markOffline } from "../library.js";
 import { LibraryClosedError, ProjectLockedError, ReadOnlyLibraryError } from "../repo/errors.js";
-import { openRepo } from "../repo/repo.js";
+import { openRepo, publishRecorded } from "../repo/repo.js";
 import { SimulatedCrash, seams } from "../repo/testing.js";
 import { DEIDENTIFIED_NOTE, EXPORT_FILE_IS_FOLDER, EXPORT_FILE_IS_LINK, PARTICIPANT_CODE_MISSING_NOTE, REFMAN_UNFINISHED_NOTE, exportRefman, writeRefmanExport } from "./refman-export.js";
 import { DEID_GOV, OPEN_GOV, addSource, auditEvents, makeKit, makeProject, type Kit } from "./test-kit.js";
@@ -247,6 +248,10 @@ describe("FR-990: why a reference export's finished entry could not be written",
   it.each([
     { how: "throws", listen: (): void => { throw new Error("the listener broke"); } },
     { how: "is an async function that rejects (its promise is not handed on, and does not end the process)", listen: (async () => { throw new Error("the listener rejected"); }) as unknown as () => void },
+    // FR-990 review: the write turn does not wait for what a listener returns. Awaited, this case would never end.
+    { how: "returns a promise that never settles (the write turn does not wait for it)", listen: (() => new Promise(() => {})) as unknown as () => void },
+    // A promise of another realm is no `Promise` of this one, and its rejection ends the process as well.
+    { how: "returns another realm's promise that rejects (it does not end the process either)", listen: (() => runInNewContext("Promise.reject(new Error('rejected elsewhere'))")) as unknown as () => void },
   ])("a listener that $how changes nothing: the same successful export, the same notes, the started entry alone", async ({ listen }) => {
     const { p, ids } = await projectWith();
     const out = join(dirOf("a chosen folder"), FILE);
@@ -277,6 +282,23 @@ describe("FR-990: why a reference export's finished entry could not be written",
     // The repository is whole: the next export has both entries.
     expect((await save(p, ids, out)).notes).toEqual([]);
     expect(await actions(p)).toEqual([STARTED, STARTED, FINISHED]);
+  });
+
+  it("publishRecorded itself still answers with what was published, finished false and the very error", async () => {
+    const { p } = await projectWith();
+    const { told, onExportUnrecorded } = listener();
+    await kit.reopen({ onExportUnrecorded });
+    const failure = Object.assign(new Error("The disk said no"), { code: "EIO" });
+    const spy = onEntry(FINISHED, () => Promise.reject(failure));
+    const answer = await publishRecorded(kit.repo, p.id, "export.refman", { exported: 1 }, async (_clock, _tz, started) => {
+      await started();
+      return "put";
+    });
+    spy.mockRestore();
+    expect(answer).toEqual({ result: "put", finished: false, error: failure });
+    expect((answer as { error: unknown }).error).toBe(failure);
+    expect(told).toEqual([["export.refman", failure]]);
+    expect(await actions(p)).toEqual([STARTED]);
   });
 
   it("is not told of a whole export, of a failed started entry, of a failed writing, of the program's death at the finished entry, or of the text handed out without a file", async () => {
