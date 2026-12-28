@@ -6567,6 +6567,6 @@ Written 14:40 UTC. The joined line is `wip/r1166-join` at `d71073cbf`.
 10. **Free repairs still unbuilt.** A scout found 44 repairs that need no word and no answer of the owner. The nineteen ranked high or medium were this batch. Twenty-five ranked low remain: FR-924 (two test gaps), FR-894 (L1, L3, L4), FR-994 (M6), FR-991 (1) to (3), FR-085, FR-161, FR-1108 (1) and (5), FR-1109 (4) and (6), FR-1103, FR-799, FR-864, FR-678, FR-716, FR-708, FR-485, FR-880, FR-1218 (6) with (3), FR-1187 (the left points 1 and 3), FR-1204 (2), FR-1202 (2) (the retry half), FR-1209 (6) (tests), and tests only for FR-1145, FR-1158, FR-1203, FR-1148, FR-1206 and FR-1212.
 11. **The list.** FR-1219 to FR-1228 are new (the limits the reviewers found, FR-1225, and FR-1228 from point 8); FR-1225 is marked repaired and FR-1071 joined. The owner's questions have a new heading G22 with eleven points.
 
-**Addendum.** GitHub's run of `d4c46ba6e` (52248009214) was still going when this was written; its result is added here when it ends.
+**Addendum.** GitHub's run of `657f6ef38` (the seventeen repairs, the Mac repair and both test repairs) passed as a whole ([52245181685](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/52245181685)), and so did its run of `d4c46ba6e`, which adds the sound route ([52248009214](https://github.com/MaquisChat/AlexandrineOxiana/actions/runs/52248009214)), WebKit included.
 
 Next ruling R1183. Next list number FR-1229.
