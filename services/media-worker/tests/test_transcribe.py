@@ -604,6 +604,9 @@ def test_the_broken_tokenizer_copy_holds_the_tiny_model_alone_as_plain_files(tmp
     copy = Path(transcribe.model_path("tiny"))
     assert copy == dest / toolpins.model_folder("tiny") / "snapshots" / snap.name
     assert [str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_symlink()] == []
+    # nothing else of the model's folder either: its own blobs would double the copy
+    assert sorted(p.name for p in (dest / toolpins.model_folder("tiny")).iterdir()) == ["refs", "snapshots"]
+    assert [p.name for p in (dest / toolpins.model_folder("tiny") / "snapshots").iterdir()] == [snap.name]
     files = {p.name: p.read_bytes() for p in copy.iterdir()}
     assert sorted(files) == sorted(f for f, _, _ in toolpins.MODEL_PINS["tiny"][1])
     assert files.pop("tokenizer.json") == b"x"
