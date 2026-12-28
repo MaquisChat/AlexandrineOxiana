@@ -27,7 +27,7 @@
 // an hour behind), apps/cli src/commands/zotero.test.ts, apps/library-service src/zotero-sync-routes.test.ts. Before
 // FR-814 the first two had seven red tests between them under the same shift. One case is still decided by the
 // shifted clock alone and can turn such a test red: a lock and the lock's probe stamped in one tick of the file
-// system's clock while the guarded file does not exist yet.
+// system's clock while the guarded file does not exist yet, or was itself written in that same tick.
 
 const at = process.env.AO_CLOCK_AT;
 

@@ -20,8 +20,9 @@
  *    `<lock>.probe-<random>`, removed at once) and compares the two file times, both stamped by one clock. Within
  *    FILE_LOCK_STALE_MS of each other, the lock was made just now and is left alone. Where that cannot be measured (the
  *    probe cannot be made or read), this computer's clock alone decides. No probe is made while the clock calls the lock
- *    fresh, so where the two clocks agree nothing is added; and a lock is never taken over where the clock alone would
- *    not have taken it.
+ *    fresh, so where the two clocks agree nothing is added to waiting for a live holder (a lock that is truly old gets
+ *    its probe there too: two per take-over); and a lock is never taken over where the clock alone would not have
+ *    taken it.
  *  - Taking over is done by ONE waiter only: to remove a stale lock a waiter must first create, exclusively, the
  *    take-over file `<lock>.break-<the stale lock's token>`. Two waiters that both saw the same stale lock race for that
  *    one name and only one creates it; the other goes back to waiting. The one that has it reads the lock again and
@@ -168,7 +169,7 @@ async function freshByFileSystem(path: string, held: number, guarded: string): P
  * between creating and writing it leaves, a digest of the file's identity and time) and whether it is stale: its file
  * time is more than FILE_LOCK_STALE_MS from now, either way, by this computer's clock, and the file system's own clock
  * does not say it was made just now (FR-814, `freshByFileSystem`; asked only when the clock says stale, with the file
- * time read here, so identity and age come from one look). Undefined when it is not there.
+ * time read here, once, so identity and age come from one look). Undefined when it is not there.
  */
 async function look(path: string, guarded: string): Promise<{ id: string; stale: boolean } | undefined> {
   let st;
@@ -177,10 +178,14 @@ async function look(path: string, guarded: string): Promise<{ id: string; stale:
   } catch {
     return undefined;
   }
+  const byClock = Math.abs(Date.now() - st.mtimeMs) > FILE_LOCK_STALE_MS;
+  const stale = byClock && !(await freshByFileSystem(path, st.mtimeMs, guarded));
+  // The token is read LAST, after the probe: what follows a look (the take-over's removal) is then as close behind
+  // the reading of the lock's identity as it was before FR-814, and a lock that was replaced while the probe was made
+  // is seen as the other lock it now is.
   const token = await tokenIn(path);
   const id = token ?? `x${createHash("sha256").update(`${st.ino}:${st.mtimeMs}:${st.size}`).digest("hex").slice(0, 32)}`;
-  const byClock = Math.abs(Date.now() - st.mtimeMs) > FILE_LOCK_STALE_MS;
-  return { id, stale: byClock && !(await freshByFileSystem(path, st.mtimeMs, guarded)) };
+  return { id, stale };
 }
 
 /** Removes the lock at `path` only while it still carries `token` (only its holder removes a lock). Never throws. */
