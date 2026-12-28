@@ -148,11 +148,14 @@ const REPORTED_COUNT = "ao_reported_comment_count";
 const onTikTok = (url: string) => /^(.+\.)?tiktok\.com$/.test(new URL(url).hostname);
 const onInstagram = (url: string) => /^(.+\.)?instagram\.com$/.test(new URL(url).hostname);
 
-/** The worker's `build_ytdlp_args` (`ffmpeg`: whether ffmpeg was found; the stand-in names no path). */
+/**
+ * The worker's `build_ytdlp_args` (`ffmpeg`: whether ffmpeg was found; the stand-in names no path). As there, `out` is in
+ * no argument: the tool is started in that folder and told none (FR-1184).
+ */
 export function ytdlpArgs(url: string, out: string, p: Record<string, unknown>, ffmpeg: boolean): string[] {
   const args = [
     "--ignore-config", "--newline", "--no-color",
-    "-o", join(out, "%(id)s.%(ext)s"),
+    "-o", "%(id)s.%(ext)s",
     "--write-info-json", "--write-thumbnail", "--no-overwrites",
     "--sleep-requests", "2", "--sleep-interval", "3", "--max-sleep-interval", "8",
     "--retries", "3",
@@ -211,7 +214,7 @@ function gdlDate(d: string, plusDays = 0): string {
 
 /** The worker's `build_gallerydl_args`. */
 export function gallerydlArgs(url: string, out: string, p: Record<string, unknown>): string[] {
-  const args = ["--config-ignore", "--write-metadata", "-D", out];
+  const args = ["--config-ignore", "--write-metadata", "-D", "."];
   // Before every file, also one that is not downloaded: a list downloads none (FR-1035).
   if (!p.flatList) args.push("--sleep", "3-8");
   // Nothing the tool learned about a person is kept for a later run, and it has no file of its own (FR-1033).
@@ -323,9 +326,20 @@ export function platformReason(stderr: string, code: string): string | undefined
   return code !== "EXTRACTOR_ERROR" || ABOUT_THE_VIDEO_RE.test(reason) ? reason : undefined;
 }
 
-function run(cmd: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+/** The arguments of the worker's `_fetch_captions`: the run for the captions, by the first run's details file `info`. */
+export function captionArgs(url: string, names: string[], info: string, p: Record<string, unknown>): string[] {
+  return [
+    "--ignore-config", "--newline", "--no-color", "-o", "%(id)s.%(ext)s",
+    "--ignore-errors", "--no-overwrites", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", names.join(","),
+    ...(onTikTok(url) ? [] : ["--sleep-subtitles", "2"]), "--retries", "3",
+    ...(p.cookiesFromBrowser ? ["--cookies-from-browser", String(p.cookiesFromBrowser)] : []), "--load-info-json", info,
+  ];
+}
+
+/** `cwd`: the folder a download's tool is started in, as the worker starts it (FR-1184). */
+function run(cmd: string, args: string[], cwd?: string): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const p = spawn(cmd, args, { env: process.env, stdio: ["ignore", "pipe", "pipe"] });
+    const p = spawn(cmd, args, { env: process.env, stdio: ["ignore", "pipe", "pipe"], ...(cwd ? { cwd } : {}) });
     let stdout = "";
     let stderr = "";
     p.stdout.on("data", (d: Buffer) => (stdout += d.toString("utf8")));
@@ -391,7 +405,7 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
   }
   const args = tool === "yt-dlp" ? ytdlpArgs(body.input, out, p, ffmpeg) : gallerydlArgs(body.input, out, p);
   const version = (await run(tool, ["--version"])).stdout.trim().split("\n")[0] ?? null;
-  const r = await run(tool, args);
+  const r = await run(tool, args, out);
   // An ffmpeg that is there but cannot start: picture and sound stay two files, and yt-dlp may end with 0.
   const unjoined = (f: string) => MEDIA_SUFFIXES.has(f.slice(f.lastIndexOf(".")).toLowerCase()) && UNJOINED_RE.test(f);
   if (tool === "yt-dlp" && !enumeration && (r.stderr.includes(NOT_JOINED) || (r.code === 0 && (await readdir(out)).some(unjoined)))) {
@@ -402,12 +416,7 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
     for (const n of (await readdir(out)).filter((x) => x.endsWith(".info.json"))) {
       const names = captionsToFetch(JSON.parse(await readFile(join(out, n), "utf8")) as Record<string, unknown>);
       if (!names.length) continue;
-      await run(tool, [
-        "--ignore-config", "--newline", "--no-color", "-o", join(out, "%(id)s.%(ext)s"),
-        "--ignore-errors", "--no-overwrites", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", names.join(","),
-        ...(onTikTok(body.input) ? [] : ["--sleep-subtitles", "2"]), "--retries", "3",
-        ...(p.cookiesFromBrowser ? ["--cookies-from-browser", String(p.cookiesFromBrowser)] : []), "--load-info-json", join(out, n),
-      ]);
+      await run(tool, captionArgs(body.input, names, join(out, n), p), out);
     }
   }
   const isList = tool === "yt-dlp" && !!p.flatList;

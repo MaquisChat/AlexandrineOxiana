@@ -419,9 +419,15 @@ def test_transcription_language_must_be_known(worker, tmp_path):
     assert status == 202
 
 
-def test_finished_jobs_are_forgotten_after_their_state_was_fetched(worker, tmp_path):
+def test_finished_jobs_are_kept_until_a_cancel_and_forgotten_at_the_request_after_it(worker, tmp_path):
+    # FR-863: an answer lost on its way can be asked for again; the cancel is the engine's "I have it".
     job = worker.run("capture.download", "https://www.youtube.com/watch?v=abc123", str(tmp_path / "c"), {"tool": "yt-dlp"})
     assert job["status"] == "done"
+    assert worker.request("GET", f"/jobs/{job['id']}") == (200, job)
+    status, body = worker.request("POST", f"/jobs/{job['id']}/cancel")
+    assert (status, body["status"]) == (202, "cancelled") and "result" not in body
+    status, body = worker.request("GET", f"/jobs/{job['id']}")
+    assert (status, body["status"]) == (200, "cancelled") and "result" not in body
     status, _ = worker.request("GET", f"/jobs/{job['id']}")
     assert status == 404
 
@@ -451,7 +457,7 @@ def test_transcription_return_text_must_be_a_boolean(worker, tmp_path):
     assert status == 202
 
 
-def test_return_text_travels_in_the_done_answer_and_is_forgotten_there(worker, tmp_path, monkeypatch):
+def test_return_text_travels_in_the_done_answer_and_is_dropped_at_the_cancel(worker, tmp_path, monkeypatch):
     from ao_worker import app
 
     texts = {"segments.json": '[{"text": "x"}]', "transcript.vtt": "WEBVTT\n\nx\n"}
@@ -465,6 +471,14 @@ def test_return_text_travels_in_the_done_answer_and_is_forgotten_there(worker, t
     body = worker.wait(job_id, 15)
     assert body["status"] == "done"
     assert body["result"]["texts"] == texts
+    # FR-863: kept (an answer cut on its way can be asked for again) until one cancel reaches the worker.
+    assert worker.get(job_id) == body
+    status, answer = worker.request("POST", f"/jobs/{job_id}/cancel")
+    assert status == 202 and "result" not in answer and "WEBVTT" not in str(answer)
+    record = worker.server.manager.jobs[job_id]
+    assert record.result is None and record.params == {}
+    status, after = worker.request("GET", f"/jobs/{job_id}")
+    assert (status, after["status"]) == (200, "cancelled") and "result" not in after
     status, _ = worker.request("GET", f"/jobs/{job_id}")
     assert status == 404
 

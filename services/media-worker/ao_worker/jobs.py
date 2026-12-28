@@ -27,7 +27,9 @@ JOB_TYPES = ("audio.transcribe", "capture.download", "image.proxy", "video.proxy
 # Installing, updating and removing an optional tool (tools.py); started by POST /tools/<id>/<action>, not /jobs.
 TOOL_JOB_TYPES = ("tool.install", "tool.update", "tool.remove")
 TERMINAL = ("done", "failed", "cancelled")
-# A finished job is forgotten once its terminal state was fetched, or this long after it ended.
+# A finished job is forgotten once its terminal state was fetched, or this long after it ended. FR-863: a media job
+# (`keep_until_acknowledged`) is kept, its result included, until one cancel reaches the worker: an answer lost on its
+# way can be asked for again. That cancel drops the result; the request after it, or this bound, forgets the job.
 RETAIN_FINISHED_SEC = 600.0
 
 # Environment a child tool may inherit (everything else, the API token included, is withheld).
@@ -213,11 +215,15 @@ Handler = Callable[[Job, JobContext], dict]
 
 
 class JobManager:
-    def __init__(self, handlers: dict[str, Handler], max_running: int = MAX_RUNNING, cancel_after_return: bool = True):
+    def __init__(self, handlers: dict[str, Handler], max_running: int = MAX_RUNNING, cancel_after_return: bool = True,
+                 keep_until_acknowledged: bool = False):
         # cancel_after_return: a job whose handler finished although a cancel was asked for is still
         # recorded as cancelled (media jobs: their output is discarded). False for tool installs: an
         # install that completed is installed, whatever arrived after its last cancel check.
         self.cancel_after_return = cancel_after_return
+        # keep_until_acknowledged (FR-863; the media jobs of the worker): a finished job stays, result included, until a
+        # cancel reaches it (see `get` and `cancel`). Off: it is forgotten at the request that answers its end.
+        self.keep_until_acknowledged = keep_until_acknowledged
         self.handlers = handlers
         self.max_running = max_running
         self.jobs: dict[str, Job] = {}
@@ -237,11 +243,15 @@ class JobManager:
         return job
 
     def get(self, job_id: str) -> Job | None:
-        """The job; a finished job is forgotten once it has been fetched (and RETAIN_FINISHED_SEC after it ended)."""
+        """The job; a finished job is forgotten once it has been fetched (and RETAIN_FINISHED_SEC after it ended).
+
+        FR-863: a manager that keeps forgets it at the fetch only when a cancel was asked for it; otherwise the job
+        stays, result included, and every later fetch answers the same.
+        """
         with self.cond:
             self._evict_old()
             job = self.jobs.get(job_id)
-            if job is not None and job.status in TERMINAL:
+            if job is not None and job.status in TERMINAL and (not self.keep_until_acknowledged or job.cancel_event.is_set()):
                 del self.jobs[job_id]
             return job
 
@@ -252,6 +262,7 @@ class JobManager:
 
     def cancel(self, job_id: str) -> Job | None:
         with self.cond:
+            self._evict_old()
             job = self.jobs.get(job_id)
             if job is None:
                 return None
@@ -263,9 +274,23 @@ class JobManager:
                 log.info("job %s cancelled while queued", job.id)
                 return job
             if job.status != "running":
-                return job
-        with job.lock:
+                if not self.keep_until_acknowledged:
+                    return job
+                # FR-863: the job had ended and was kept: this cancel is where its result goes. A bare record takes
+                # its place (nothing of the job's content: no result, no paths, no parameters), which the next fetch
+                # forgets, as it forgets any cancelled job. The old object is left as it is: a request that fetched
+                # it a moment ago may still be writing its answer.
+                bare = Job(id=job.id, type=job.type, input="", output="", params={},
+                           status="cancelled" if job.status == "done" else job.status, progress=job.progress,
+                           error=job.error, created=job.created, finished=job.finished)
+                bare.cancel_event.set()
+                self.jobs[job_id] = bare
+                log.info("job %s acknowledged", job.id)
+                return bare
+            # Set under the manager's lock, as `_run` writes the job's end under it: a cancel finds the job either
+            # running (then `_run` sees it and sets no result) or ended (above).
             job.cancel_event.set()
+        with job.lock:
             procs = list(job.procs)
         for p in procs:
             kill_tree(p)
@@ -307,14 +332,19 @@ class JobManager:
                     kill_tree(p)
             # Scratch files go before the terminal state is visible.
             _remove_workdir(job, delayed=job.spawned and status != "done")
-            if status == "done":
-                job.result = result
-                job.progress = 1.0
-            elif status == "failed":
-                job.error = error
-            job.finished = time.time()
-            job.status = status
             with self.cond:
+                # FR-863: a cancel that came after the handler's last look (see `execute`) still ends a media job
+                # cancelled, without its result: the job's end is written under the lock a cancel is registered under.
+                if status == "done" and self.cancel_after_return and job.cancel_event.is_set():
+                    status = "cancelled"
+                    log.info("job %s cancelled", job.id)
+                if status == "done":
+                    job.result = result
+                    job.progress = 1.0
+                elif status == "failed":
+                    job.error = error
+                job.finished = time.time()
+                job.status = status
                 self.running -= 1
                 self._dispatch()
                 self.cond.notify_all()

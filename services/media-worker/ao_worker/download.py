@@ -533,10 +533,26 @@ def _on_tiktok(url: str) -> bool:
     return _on("tiktok.com", url)
 
 
+# Both tools make the folder of every file they are about to write, with every folder above it. Given a whole path into
+# the library, a download still under way would make the library's old place anew after the library was moved or renamed.
+# So they are started in the job's folder (`run`, `_fetch_captions`) and are told no folder at all: `out` is in no argument
+# (FR-1184). The folder a tool is started in must then not be a place Python loads code from: the files there come from the
+# internet, and `python -m` would look there first.
+_STARTED_IN_THE_FOLDER = {"PYTHONSAFEPATH": "1"}
+
+
+def _from_any_folder(program: str | None) -> str | None:
+    """A program found on PATH has a relative path when PATH names a relative folder. Started in the job's folder, the
+    tool would be looked for from there, and so would the programs it is told of (FR-1184). A bare name is left to PATH."""
+    return os.path.abspath(program) if program and os.path.dirname(program) else program
+
+
 def build_ytdlp_args(url: str, out: str, params: dict, js_runtime: str | None = None, ffmpeg: str | None = None) -> list[str]:
+    """`out` is in no argument: whoever starts the tool with these starts it in that folder (`cwd=out`), or the files
+    land in the folder the caller itself runs in (FR-1184)."""
     args = [
         "--ignore-config", "--newline", "--no-color",
-        "-o", os.path.join(out, "%(id)s.%(ext)s"),
+        "-o", "%(id)s.%(ext)s",  # no folder: see _STARTED_IN_THE_FOLDER
         "--write-info-json", "--write-thumbnail", "--no-overwrites",
         "--sleep-requests", "2", "--sleep-interval", "3", "--max-sleep-interval", "8",
         "--retries", "3",
@@ -638,12 +654,12 @@ def _fetch_captions(ctx: JobContext, cmd: list[str], out: Path, url: str, browse
             if not names:
                 continue
             proc = ctx.popen([
-                *cmd, "--ignore-config", "--newline", "--no-color", "-o", os.path.join(out, "%(id)s.%(ext)s"),
+                *cmd, "--ignore-config", "--newline", "--no-color", "-o", "%(id)s.%(ext)s",  # no folder (FR-1184)
                 "--ignore-errors", "--no-overwrites", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", ",".join(names),
                 # TikTok's lie on its file servers, often dozens: no pause between them.
                 *([] if _on_tiktok(url) else ["--sleep-subtitles", "2"]), "--retries", "3",
                 *(["--cookies-from-browser", browser] if browser else []), "--load-info-json", str(info),
-            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, cwd=out, extra_env=_STARTED_IN_THE_FOLDER)
             late = threading.Timer(min(start + each * len(names), most), kill_tree, [proc])
             late.start()
             try:
@@ -671,7 +687,8 @@ def _browser_for_site(url: str, browser: str) -> str:
 
 
 def build_gallerydl_args(url: str, out: str, params: dict) -> list[str]:
-    args = ["--config-ignore", "--write-metadata", "-D", out]
+    """`out` is in no argument: as for `build_ytdlp_args`, the tool is to be started in that folder (FR-1184)."""
+    args = ["--config-ignore", "--write-metadata", "-D", "."]  # the folder it is started in: see _STARTED_IN_THE_FOLDER
     if not params.get("flatList"):
         # Before every file, also one that is not downloaded: a list downloads none (FR-1035). The tool's own pause
         # between its requests to the platform (6 to 12 seconds for Instagram) stays as it is, for a list too.
@@ -917,24 +934,26 @@ def run(job: Job, ctx: JobContext) -> dict:
         resolved = resolve_ytdlp(download=False)
         if resolved is None:
             raise not_installed("video-downloader")
-        ffmpeg = tools.which("ffmpeg")
+        ffmpeg = _from_any_folder(tools.which("ffmpeg"))
         downloads = not (params.get("flatList") or params.get("metadataOnly"))
         if ffmpeg is None and downloads and params.get("quality") not in (None, *QUALITY_WITHOUT_FFMPEG):
             raise not_installed("ffmpeg")
-        cmd = [resolved[0]]
+        cmd = [_from_any_folder(resolved[0])]
         version = tool_version(cmd)
-        argv = [*cmd, *build_ytdlp_args(job.input, str(out), params, js_runtime=deno_path(), ffmpeg=ffmpeg)]
+        argv = [*cmd, *build_ytdlp_args(job.input, str(out), params, js_runtime=_from_any_folder(deno_path()), ffmpeg=ffmpeg)]
     else:
         g = gallerydl_cmd()
         if g is None:
             raise not_installed("image-downloader")
         cmd, extra_env = g
+        cmd = [_from_any_folder(cmd[0]), *cmd[1:]]
         version = gallerydl_version()
         argv = [*cmd, *build_gallerydl_args(job.input, str(out), params)]
 
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace", dir=ctx.workdir) as errf:
         proc = ctx.popen(argv, stdout=subprocess.PIPE, stderr=errf, stdin=subprocess.DEVNULL,
-                         text=True, encoding="utf-8", errors="replace", bufsize=1, extra_env=extra_env)
+                         text=True, encoding="utf-8", errors="replace", bufsize=1, cwd=out,
+                         extra_env={**extra_env, **_STARTED_IN_THE_FOLDER})
         assert proc.stdout is not None
         item, items = 1, 1
         no_cookies = False
@@ -964,6 +983,9 @@ def run(job: Job, ctx: JobContext) -> dict:
     if tool == "yt-dlp":
         _take_out_comments(out, comments_wanted)
         _name_thumbnails(out)
+    # A folder that went away while the tool ran (the library was moved, renamed or removed) is the error of a folder that
+    # is not there, as in every other job (FR-1165), whatever the tool made of it: not a download that is done with no files.
+    out.stat()
     files, infos, comments = _list_outputs(out, tool, params.get("archiveFile"))
     meta = {"files": files, "infoJson": infos, "comments": comments, "tool": tool, "toolVersion": version, "partial": False}
     if comments_wanted and tool != "yt-dlp":

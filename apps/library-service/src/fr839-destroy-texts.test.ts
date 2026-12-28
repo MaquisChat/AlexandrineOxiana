@@ -97,6 +97,8 @@ async function standInWorker(): Promise<{ baseUrl: string; token: string }> {
       res.writeHead(status, { "Content-Type": "application/json" });
       res.end(JSON.stringify(body));
     };
+    // FR-863: the engine acknowledges a job's end with a cancel; this stand-in has nothing more to drop.
+    if (req.method === "POST" && (req.url ?? "").endsWith("/cancel")) return send(202, { id: (req.url ?? "").split("/")[2], status: "cancelled" });
     if (req.method === "POST") {
       const job = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Job;
       const ended = await run(job).then(

@@ -106,7 +106,7 @@ def test_the_captions_come_by_the_details_file_in_a_run_of_their_own(worker, tmp
     job = worker.run("capture.download", URL, str(out), {"tool": "yt-dlp", "cookiesFromBrowser": "firefox", "includeComments": True, "quality": "ready"})
     assert job["status"] == "done", job
     assert json.loads(Path(f"{argv_file}.caption").read_text()) == [
-        "--ignore-config", "--newline", "--no-color", "-o", os.path.join(out, "%(id)s.%(ext)s"),
+        "--ignore-config", "--newline", "--no-color", "-o", "%(id)s.%(ext)s",
         "--ignore-errors", "--no-overwrites", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", "de,en,en-orig",
         "--sleep-subtitles", "2", "--retries", "3", "--cookies-from-browser", "firefox", "--load-info-json", os.path.join(out, "abc123.info.json"),
     ]
@@ -624,7 +624,7 @@ def test_no_quality_with_ffmpeg_asks_for_720p_and_without_ffmpeg_for_the_ready_m
         assert flag not in bare
     # byte for byte, beside the fragments rule
     before = [
-        "--ignore-config", "--newline", "--no-color", "-o", os.path.join("/out", "%(id)s.%(ext)s"),
+        "--ignore-config", "--newline", "--no-color", "-o", "%(id)s.%(ext)s",
         "--write-info-json", "--write-thumbnail", "--no-overwrites",
         "--sleep-requests", "2", "--sleep-interval", "3", "--max-sleep-interval", "8",
         "--retries", "3", "--no-playlist", "-f", "b", "--write-subs", "--sub-langs", "-all", "--abort-on-error", "--match-filters", "!is_live",
@@ -916,6 +916,16 @@ def test_a_browser_without_any_cookie_is_told_by_the_video_tool_on_its_output(wo
     monkeypatch.setenv("FAKE_YTDLP_STDOUT", "Extracting cookies from firefox\nExtracted 0 cookies from firefox")
     job = worker.run("capture.download", URL, str(tmp_path / "c"), {"tool": "yt-dlp", "cookiesFromBrowser": "firefox"})
     assert job["status"] == "done" and job["result"]["meta"]["signInNotUsed"] is True
+
+
+def test_the_picture_tools_whole_list():
+    """Byte for byte; the library's stand-in for the helper pins the same list (packages/library/src/capture/testing.test.ts)."""
+    from ao_worker.download import build_gallerydl_args
+
+    assert build_gallerydl_args("https://www.instagram.com/x/", "/out", {}) == [
+        "--config-ignore", "--write-metadata", "-D", ".", "--sleep", "3-8", "-o", "user-cache=memory", "-o", "cache.file=:memory:",
+        "--", "https://www.instagram.com/x/",
+    ]
 
 
 def test_a_list_of_the_picture_tool_says_more_and_only_its_error_lines_are_kept(worker, tmp_path, monkeypatch, caplog):

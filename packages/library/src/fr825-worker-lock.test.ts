@@ -92,6 +92,8 @@ interface HeldJob {
   body: { type: string; input: string; output: string; params: Record<string, unknown> };
   polls: number;
   cancelAsks: number;
+  /** FR-863: cancels that came after this stand-in had answered the job's end (the engine's acknowledgement). */
+  acks: number;
   cancelled: boolean;
   released: boolean;
   /** FR-825 point 4: what the stand-in's done answer carries as `texts` (absent when undefined). */
@@ -111,6 +113,10 @@ type CancelMode = "ok" | "never" | "writeAfter" | "slow";
 /** A media worker stand-in that holds each job (status "running") until released; a cancel ends it "cancelled". */
 async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: CancelMode = "ok", opts: { dropPolls?: boolean; dropPost?: boolean; cancelAnswerMs?: number } = {}) {
   const jobs: HeldJob[] = [];
+  /** FR-863: the jobs whose end this stand-in has answered. */
+  const ended = new Set<string>();
+  /** FR-863: which of `requests` (by index) were acknowledgements: a cancel sent after the job's end was answered. */
+  const acknowledgements = new Set<number>();
   /** Ids are given as each send arrives (a job is listed only once `onPost` has played it, so several sends at once would
    * otherwise get the same id). */
   let lastId = 0;
@@ -126,13 +132,15 @@ async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: C
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
     const send = (status: number, body: unknown) => {
+      const end = body as { id?: string; status?: string };
+      if (status === 200 && end.id !== undefined && (end.status === "done" || end.status === "failed")) ended.add(end.id);
       res.writeHead(status, { "Content-Type": "application/json" });
       res.end(JSON.stringify(body));
     };
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { error: { code: "UNAUTHORIZED", message: "no" } });
     requests.push(`${req.method} ${req.url}`);
     if (req.method === "POST" && req.url === "/jobs") {
-      const job: HeldJob = { id: `h${++lastId}`, body: JSON.parse(Buffer.concat(chunks).toString("utf8")), polls: 0, cancelAsks: 0, cancelled: false, released: false };
+      const job: HeldJob = { id: `h${++lastId}`, body: JSON.parse(Buffer.concat(chunks).toString("utf8")), polls: 0, cancelAsks: 0, acks: 0, cancelled: false, released: false };
       await onPost(job).catch(() => {}); // a place taken away: the real worker's tool would fail the same way
       jobs.push(job);
       // `dropPost`: the worker cuts the send instead of answering it (no id reaches the client), as a worker gone away.
@@ -143,6 +151,12 @@ async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: C
     const job = jobs.find((j) => j.id === m?.[1]);
     if (!job) return send(404, { error: { code: "NOT_FOUND", message: "no" } });
     if (m![2]) {
+      // FR-863: a cancel after the job's end was answered is the engine's acknowledgement of that answer, not a cancel of the work.
+      if (ended.has(job.id)) {
+        job.acks++;
+        acknowledgements.add(requests.length - 1);
+        return send(202, { id: job.id, status: "cancelled" });
+      }
       job.cancelAsks++;
       if (opts.cancelAnswerMs !== undefined) {
         // The cancel is answered slowly; whether the client let it complete is recorded.
@@ -204,6 +218,7 @@ async function heldWorker(onPost: (job: HeldJob) => Promise<void>, cancelMode: C
     jobs,
     lateWrites,
     requests,
+    acknowledgements,
     cancelOutcomes,
     /** The worker goes away: every connection is cut, a hanging answer included. */
     close,
@@ -1343,7 +1358,8 @@ describe("FR-825 second fix round (R866): the place stays held when nobody confi
     ...(signal ? { signal } : {}),
     finish: async () => {},
   });
-  const cancels = (w: { requests: string[] }) => w.requests.filter((r) => r.startsWith("POST ") && r.endsWith("/cancel"));
+  /** The cancels of a job's work (FR-863: not the acknowledgement of an end the stand-in had answered). */
+  const cancels = (w: { requests: string[]; acknowledgements: Set<number> }) => w.requests.filter((r, i) => r.startsWith("POST ") && r.endsWith("/cancel") && !w.acknowledgements.has(i));
   const statusAsks = (w: { requests: string[] }) => w.requests.filter((r) => r.startsWith("GET "));
   /** Nothing rejected unhandled, nothing thrown uncaught, nothing logged, while the test runs. */
   function watchQuiet() {
