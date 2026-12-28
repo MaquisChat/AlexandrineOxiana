@@ -38,8 +38,17 @@ const lastChanged = (a: Annotation): number => Date.parse(a.modifiedAt ?? a.crea
  * change (which may be taken back later), so that an undo of that import does not remove what an earlier one had brought,
  * and the places that only the file's has, each in another file of the source. One in the file that a person changed also stays though
  * its key is among `deletedKeys`: the one deleted from the new list was another, which did not show that change.
+ * `went` (FR-1180) is told each version that was stored, in the file or in the record, and in whose place another version
+ * of the same one now stands, with that one; it changes nothing of what is returned.
  */
-export function joinAnnotations(held: Annotation[], given: Annotation[], inside: Annotation[], deletedKeys: string[], anew: boolean): Annotation[] {
+export function joinAnnotations(
+  held: Annotation[],
+  given: Annotation[],
+  inside: Annotation[],
+  deletedKeys: string[],
+  anew: boolean,
+  went?: (went: Annotation, stands: Annotation) => void,
+): Annotation[] {
   const mine = new Map(given.map((a) => [a.id, a]));
   const was = new Map(inside.map((a) => [a.id, a]));
   const ids = new Set(held.map((a) => a.id));
@@ -57,14 +66,38 @@ export function joinAnnotations(held: Annotation[], given: Annotation[], inside:
     if (edited(m) !== edited(a)) return edited(a) ? a : m;
     return anew && lastChanged(a) > lastChanged(m) ? a : m;
   };
+  const partners = new Set<Annotation>();
   const now = (a: Annotation): Annotation => {
     const m = mine.get(a.id) ?? (a.externalKey !== undefined ? sameKey.get(a.externalKey) : undefined);
     if (!m) return a;
+    partners.add(m);
     const one = stands(a, m);
-    if (!anew || one !== m || m.id === a.id) return one;
-    const places = a.anchors.filter((x) => !m.anchors.some((y) => y.assetId === x.assetId));
-    const both = { ...m, id: a.id, anchors: [...m.anchors, ...places] };
-    return places.length && m.externalHash && unedited(m) ? { ...both, externalHash: annotationHash(both) } : both;
+    let r = one;
+    if (anew && one === m && m.id !== a.id) {
+      const places = a.anchors.filter((x) => !m.anchors.some((y) => y.assetId === x.assetId));
+      const both = { ...m, id: a.id, anchors: [...m.anchors, ...places] };
+      r = places.length && m.externalHash && unedited(m) ? { ...both, externalHash: annotationHash(both) } : both;
+    }
+    if (went) {
+      // The file's version, unless the record stored the very same: then the step from it is the caller's own change.
+      const same = was.get(a.id);
+      if (!deepEqual(a, r) && !(same !== undefined && deepEqual(a, same))) went(a, r);
+      // The record's version: as stored where the file's stands, else only what the join itself changed of it.
+      const s = was.get(m.id);
+      if (s !== undefined && one === m && r !== m) went(m, r);
+      else if (s !== undefined && one === a && !deepEqual(s, r)) went(s, r);
+    }
+    return r;
   };
-  return [...stay.map(now), ...given.filter((a) => !ids.has(a.id) && (a.externalKey === undefined || !keys.has(a.externalKey)))];
+  const out = stay.map(now);
+  const rest = given.filter((g) => {
+    if (ids.has(g.id)) return false;
+    if (g.externalKey === undefined || !keys.has(g.externalKey)) return true;
+    // Dropped for the file's one under its key: told, where the record stored it and it was not that one's partner.
+    const s = was.get(g.id);
+    const r = out[stay.findIndex((a) => a.externalKey === g.externalKey)];
+    if (went && s !== undefined && r !== undefined && !partners.has(g) && !deepEqual(s, r)) went(s, r);
+    return false;
+  });
+  return [...out, ...rest];
 }

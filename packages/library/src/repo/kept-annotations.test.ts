@@ -184,6 +184,20 @@ async function changeLog(f: Fx): Promise<Change[]> {
   const lines = (await Promise.all((await readdir(dir)).map((n) => readFile(join(dir, n), "utf8")))).flatMap((t) => t.split("\n")).filter(Boolean);
   return lines.map((l) => JSON.parse(k ? openLine(k.key, f.pid, l) : l) as Change);
 }
+/** FR-1180: the lines the change log gained since `before`, and of those the ones that say what a highlight was. */
+async function gained(f: Fx, before: Change[]): Promise<{ lines: Change[]; ann: Change[] }> {
+  const had = new Set(before.map((c) => c.id));
+  const lines = (await changeLog(f)).filter((c) => !had.has(c.id));
+  return { lines, ann: lines.filter((c) => c.entity.type === "annotation") };
+}
+/** Of those, the ones for one field of one highlight: what it was and what it is. */
+const stepsOf = (ann: Change[], id: string, field: string) => ann.filter((c) => c.entity.id === id && c.field === field).map((c) => [c.prev, c.value]);
+/** How many change-log lines the project's last audit entry says its change wrote. */
+async function auditedChanges(f: Fx): Promise<unknown> {
+  const dir = join(lib.root, repo.getProject(f.pid).folder, "audit");
+  const lines = (await Promise.all((await readdir(dir)).sort().map((n) => readFile(join(dir, n), "utf8")))).flatMap((t) => t.split("\n")).filter((l) => l.trim());
+  return (JSON.parse(lines.at(-1)!) as { details?: { changes?: unknown } }).details?.changes;
+}
 
 const EDITS: Array<[string, (f: Fx) => Promise<unknown>]> = [
   ["a new title", (f) => retitle(f, "Renamed")],
@@ -685,6 +699,129 @@ describe.each([["a plain project", false], ["an encrypted project", true]] as co
       expect(await inFile(f)).toEqual(want.map((w) => w[0]));
     });
 
+    describe("FR-1180: the change log says what each highlight was before the two lists were joined", () => {
+      /** Both lists hold the same imported highlights, each in its own version; the good copy of the file is back. */
+      const twoLists = async () => {
+        const f = await fixture(encrypted, []);
+        const older = { modifiedAt: "2026-11-01T10:00:00.000Z", modifiedBy: "tester" };
+        const newer = { modifiedAt: "2026-11-12T10:00:00.000Z", modifiedBy: "tester" };
+        const both = (key: string, inOld: Partial<Annotation>, inNew: Partial<Annotation>) => [
+          fromZotero(f, `${key} old`, `zotero:${key}`, inOld), fromZotero(f, `${key} new`, `zotero:${key}`, inNew),
+        ] as const;
+        const pairs = [
+          both("GONE0001", {}, {}),
+          both("OLDNOTE1", { body: "mine, before", ...older }, {}),
+          both("NEWNOTE1", {}, { body: "mine, after", ...older }),
+          both("TWONOTE1", { body: "first", ...older }, { body: "second", ...newer }),
+          both("TWONOTE2", { body: "second", ...newer }, { body: "first", ...older }),
+          both("NOBODY01", {}, { createdAt: "2026-11-13T11:00:00.000Z" }),
+        ];
+        await bring(f, ...pairs.map((p) => p[0]));
+        const bytes = await readFile(f.file);
+        await writeFile(f.file, BAD);
+        await bring(f, ...pairs.map((p) => p[1]));
+        await repo.deleteAnnotation(f.pid, f.sid, pairs[0]![1].id);
+        await writeFile(f.file, bytes);
+        return { f, pairs };
+      };
+      /** The lines the join of `twoLists` must write: under the id the file has, what went and what stands. */
+      const expectJoined = (ann: Change[], pairs: Awaited<ReturnType<typeof twoLists>>["pairs"]) => {
+        const [, oldNote, newNote, two1, two2, nobody] = pairs.map((p) => ({ old: p[0].id, fresh: p[1].id }));
+        expect(ann.map((c) => c.op).filter((op) => op !== "update")).toEqual([]);
+        expect([...new Set(ann.map((c) => c.entity.id))].sort()).toEqual([oldNote!, newNote!, two1!, two2!, nobody!].map((x) => x.old).sort());
+        // The file's stands: the new list's version went.
+        expect(stepsOf(ann, oldNote!.old, "/quote")).toEqual([["OLDNOTE1 new", "OLDNOTE1 old"]]);
+        expect(stepsOf(ann, oldNote!.old, "/body")).toEqual([[undefined, "mine, before"]]);
+        expect(stepsOf(ann, oldNote!.old, "/id")).toEqual([[oldNote!.fresh, oldNote!.old]]);
+        expect(stepsOf(ann, two2!.old, "/body")).toEqual([["first", "second"]]);
+        expect(stepsOf(ann, two2!.old, "/quote")).toEqual([["TWONOTE2 new", "TWONOTE2 old"]]);
+        // The new list's stands, under the id the file has for it: the file's version went, and the new list's id.
+        expect(stepsOf(ann, newNote!.old, "/quote")).toEqual([["NEWNOTE1 old", "NEWNOTE1 new"]]);
+        expect(stepsOf(ann, newNote!.old, "/body")).toEqual([[undefined, "mine, after"]]);
+        expect(stepsOf(ann, newNote!.old, "/id")).toEqual([[newNote!.fresh, newNote!.old]]);
+        expect(stepsOf(ann, two1!.old, "/body")).toEqual([["first", "second"]]);
+        expect(stepsOf(ann, two1!.old, "/quote")).toEqual([["TWONOTE1 old", "TWONOTE1 new"]]);
+        expect(stepsOf(ann, nobody!.old, "/quote")).toEqual([["NOBODY01 old", "NOBODY01 new"]]);
+      };
+
+      it("reading writes nothing; the edit that stores the join writes a line for each version that went, counted in its audit entry, and the next edit writes none", async () => {
+        const { f, pairs } = await twoLists();
+        const [was, before] = [await files(f), await changeLog(f)];
+        await all(f);
+        await repo.getSource(f.pid, f.sid);
+        expect(await files(f)).toEqual(was);
+        expect((await gained(f, before)).lines).toEqual([]);
+        await retitle(f, "Renamed");
+        const { lines, ann } = await gained(f, before);
+        expectJoined(ann, pairs);
+        expect(lines.length).toBeGreaterThan(ann.length); // the title's own line
+        expect(await auditedChanges(f)).toBe(lines.length);
+        const then = await changeLog(f);
+        await retitle(f, "Renamed again");
+        expect((await gained(f, then)).ann).toEqual([]);
+      });
+
+      it("a change that fails after its write leaves the change log as it was; the next good write writes the lines, once", async () => {
+        const { f, pairs } = await twoLists();
+        const [was, before] = [await files(f), await changeLog(f)];
+        await expect(change(f, async (ops) => {
+          const cur = await ops.readSource(f.sid);
+          await ops.writeSource(cur, { ...cur, source: { ...cur.source, publisher: "Somebody" } });
+          throw new Error("stopped here");
+        })).rejects.toThrow("stopped here");
+        expect(await files(f)).toEqual(was);
+        expect((await gained(f, before)).lines).toEqual([]);
+        await change(f, async (ops) => {
+          const cur = await ops.readSource(f.sid);
+          await ops.writeSource(cur, { ...cur, source: { ...cur.source, publisher: "Somebody" } });
+        });
+        expectJoined((await gained(f, before)).ann, pairs);
+        const then = await changeLog(f);
+        await retitle(f, "Renamed");
+        expect((await gained(f, then)).ann).toEqual([]);
+      });
+
+      it("a person's own change of a joined highlight is the write that stores the join: first what the file's version was, then the person's own step", async () => {
+        const { f, pairs } = await twoLists();
+        const before = await changeLog(f);
+        const two1 = pairs[3]![0].id;
+        expect((await all(f)).find((a) => a.id === two1)?.body).toBe("second");
+        await repo.updateAnnotation(f.pid, f.sid, two1, { body: "third" });
+        const { lines, ann } = await gained(f, before);
+        expect(ann.map((c) => c.op).filter((op) => op !== "update")).toEqual([]);
+        expect(stepsOf(ann, two1, "/body")).toEqual([["first", "second"], ["second", "third"]]);
+        expect(stepsOf(ann, two1, "/quote")).toEqual([["TWONOTE1 old", "TWONOTE1 new"]]);
+        // The person's own lines come last; before them, the join's lines as for any other storing write.
+        const own = ann.filter((c) => c.entity.id === two1 && (c.prev === "second" || c.prev === "2026-11-12T10:00:00.000Z"));
+        expect(own.map((c) => c.field).sort()).toEqual(["/body", "/modifiedAt"]);
+        expect(ann.slice(-2)).toEqual(own);
+        expectJoined(ann.slice(0, -2), pairs);
+        expect(await auditedChanges(f)).toBe(lines.length);
+        const then = await changeLog(f);
+        await retitle(f, "Renamed");
+        expect((await gained(f, then)).ann).toEqual([]);
+      });
+
+      it("the deletion of a joined, imported highlight is the write that stores the join: what the file's version was, then one line for the deletion, with the wording that stood", async () => {
+        const { f, pairs } = await twoLists();
+        const before = await changeLog(f);
+        const note = { old: pairs[2]![0].id, fresh: pairs[2]![1].id };
+        await repo.deleteAnnotation(f.pid, f.sid, note.old);
+        expect((await all(f)).map((a) => a.quote)).toEqual(["OLDNOTE1 old", "TWONOTE1 new", "TWONOTE2 old", "NOBODY01 new"]);
+        const { lines, ann } = await gained(f, before);
+        const gone = ann.filter((c) => c.op !== "update");
+        expect(gone.map((c) => [c.op, c.entity.id])).toEqual([["delete", note.old]]);
+        expect(ann.at(-1)).toBe(gone[0]);
+        expect(gone[0]!.prev).toMatchObject({ id: note.old, quote: "NEWNOTE1 new", body: "mine, after" });
+        // Before it, the join's lines as for any other storing write: the file's version of that one among them.
+        expectJoined(ann.slice(0, -1), pairs);
+        expect(await auditedChanges(f)).toBe(lines.length);
+        const then = await changeLog(f);
+        await retitle(f, "Renamed");
+        expect((await gained(f, then)).ann).toEqual([]);
+      });
+    });
+
     it("a change that fails half way leaves the damaged file under its own name, and so does a crash there; the next highlight works", async () => {
       const f = await fixture(encrypted, ["quokka"]);
       await writeFile(f.file, BAD);
@@ -893,6 +1030,21 @@ describe.each([["a plain project", false], ["an encrypted project", true]] as co
     const log = await changeLog(f);
     expect(log.some((c) => c.entity.id === fresh.id)).toBe(true);
     expect(log.some((c) => c.entity.id === again.id)).toBe(false);
+    // FR-1180: no version of a stored one was replaced, so no line says one was.
+    expect(log.filter((c) => c.entity.type === "annotation" && c.op === "update")).toEqual([]);
+  });
+
+  it("FR-1180: an edit of a source whose highlights lie in their file as usual writes no line about them", async () => {
+    const f = await fixture(encrypted, ["quokka", "wombat"]);
+    const before = await changeLog(f);
+    await retitle(f, "Renamed");
+    await change(f, async (ops) => {
+      const cur = await ops.readSource(f.sid);
+      await ops.writeSource(cur, { ...cur, source: { ...cur.source, publisher: "Somebody" } });
+    });
+    const { lines, ann } = await gained(f, before);
+    expect(ann).toEqual([]);
+    expect(lines.length).toBeGreaterThan(0);
   });
 
   describe("a record from before, with its highlights inside, beside a highlights' file that came first from another computer", () => {
@@ -936,6 +1088,25 @@ describe.each([["a plain project", false], ["an encrypted project", true]] as co
       await writeFile(recordFile(f), inside);
       await repo.deleteAnnotation(f.pid, f.sid, a!.id);
       expect(await shown(f)).toEqual(["wombat"]);
+    });
+
+    it.each([["holds what the file holds", false], ["lacks one the file holds", true]] as const)("FR-1180: the record %s, and a note is made here: the change log has that change once, and nothing for the others", async (_what, more) => {
+      const f = await fixture(encrypted, ["quokka", "wombat"]);
+      const earlier = await readFile(recordFile(f));
+      const [a] = await holdInside(f);
+      if (more) {
+        const inside = await readFile(recordFile(f));
+        await writeFile(recordFile(f), earlier);
+        await mark(f, "numbat"); // made on the other computer
+        await writeFile(recordFile(f), inside);
+      }
+      const before = await changeLog(f);
+      await repo.updateAnnotation(f.pid, f.sid, a!.id, { body: "made here" });
+      expect(await shown(f)).toEqual(more ? ["quokka", "wombat", "numbat"] : ["quokka", "wombat"]);
+      const { lines, ann } = await gained(f, before);
+      expect(ann.map((c) => [c.entity.id, c.op, c.field]).sort()).toEqual([[a!.id, "update", "/body"], [a!.id, "update", "/modifiedAt"], [a!.id, "update", "/modifiedBy"]]);
+      expect(stepsOf(ann, a!.id, "/body")).toEqual([[undefined, "made here"]]);
+      expect(await auditedChanges(f)).toBe(lines.length);
     });
 
     it("an edit of the source leaves the file as it is, with its newer note; a note changed here is kept as changed here", async () => {
@@ -995,6 +1166,34 @@ describe.each([["a plain project", false], ["an encrypted project", true]] as co
       expect((await repo.getSource(f.pid, f.sid)).annotations.map((x) => [x.id, x.body])).toEqual([[mine.id, "made here"]]);
     });
 
+    it("FR-1180: both computers imported the same highlight on their own: the edit that leaves the file's as it is writes what the record's was, once", async () => {
+      const f = await fixture(encrypted, []);
+      const put = (a: Annotation) => change(f, async (ops) => {
+        const cur = await ops.readSource(f.sid);
+        await ops.writeSource(cur, { ...cur, annotations: [a] });
+      });
+      const mine = imported(f, "wombat", "zotero:WOMBAT01");
+      await put(mine);
+      const earlier = await readFile(recordFile(f));
+      await holdInside(f);
+      const inside = await readFile(recordFile(f));
+      await writeFile(recordFile(f), earlier);
+      const theirs = { ...imported(f, "wombat", "zotero:WOMBAT01"), body: "from the other computer" };
+      await put(theirs);
+      await writeFile(recordFile(f), inside);
+      const before = await changeLog(f);
+      await retitle(f, "Renamed");
+      const { lines, ann } = await gained(f, before);
+      expect(ann.map((c) => [c.entity.id, c.op, c.field, c.prev, c.value]).sort()).toEqual([
+        [theirs.id, "update", "/body", undefined, "from the other computer"],
+        [theirs.id, "update", "/id", mine.id, theirs.id],
+      ]);
+      expect(await auditedChanges(f)).toBe(lines.length);
+      const then = await changeLog(f);
+      await retitle(f, "Renamed again");
+      expect((await gained(f, then)).ann).toEqual([]);
+    });
+
     describe.each([["the same id", true], ["another id", false]] as const)("the file has a person's note on an imported highlight, under %s", (_ids, same) => {
       /** The record holds the highlight as imported; the file holds it with a note made on the other computer. */
       const setup = async () => {
@@ -1030,6 +1229,35 @@ describe.each([["a plain project", false], ["an encrypted project", true]] as co
         await store(second.f, recordFile(second.f), JSON.stringify({ ...rec, annotations: [had] }));
         await repo.updateAnnotation(second.f.pid, second.f.sid, had.id, { body: null });
         expect(await now1(second.f)).toEqual([[had.id, "wombat", undefined]]);
+      });
+
+      it("FR-1180: an import's change that does not take its place: the change log says what the record held, under the id that stands", async () => {
+        const { f, put, mine, other } = await setup();
+        const before = await changeLog(f);
+        const next = { ...mine, quote: "wombat, changed in Zotero" };
+        await put({ ...next, externalHash: annotationHash(next) });
+        const { lines, ann } = await gained(f, before);
+        expect(ann.map((c) => c.op).filter((op) => op !== "update")).toEqual([]);
+        expect([...new Set(ann.map((c) => c.entity.id))]).toEqual([other.id]);
+        expect(stepsOf(ann, other.id, "/body")).toEqual([[undefined, "from the other computer"]]);
+        expect(stepsOf(ann, other.id, "/modifiedBy")).toEqual([[undefined, "someone"]]);
+        expect(stepsOf(ann, other.id, "/id")).toEqual(same ? [] : [[mine.id, other.id]]);
+        expect(stepsOf(ann, other.id, "/quote")).toEqual([]); // the import's wording was never stored
+        expect(await auditedChanges(f)).toBe(lines.length);
+      });
+
+      it("FR-1180: a person's own change here: the file's wording that went is in the change log, and the person's own change is there once", async () => {
+        const { f, mine, other } = await setup();
+        const before = await changeLog(f);
+        await repo.updateAnnotation(f.pid, f.sid, mine.id, { body: "made here" });
+        const { lines, ann } = await gained(f, before);
+        expect(ann.map((c) => c.op).filter((op) => op !== "update")).toEqual([]);
+        expect([...new Set(ann.map((c) => c.entity.id))]).toEqual([mine.id]);
+        // First the join's line (the file's version went), then the person's own (from what the record held).
+        expect(stepsOf(ann, mine.id, "/body")).toEqual([["from the other computer", "made here"], [undefined, "made here"]]);
+        expect(stepsOf(ann, mine.id, "/modifiedBy")).toEqual([["someone", "tester"], [undefined, "tester"]]);
+        expect(stepsOf(ann, mine.id, "/id")).toEqual(same ? [] : [[other.id, mine.id]]);
+        expect(await auditedChanges(f)).toBe(lines.length);
       });
     });
 
