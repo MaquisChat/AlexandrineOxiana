@@ -105,8 +105,11 @@ it("repairs the addition even after a stamp refresh of every project", async () 
   // FR-1109 (1): a real refresh. A sink write outside a governed change that names its project records that
   // project's stamp; a write that names none records no stamp since FR-897, so it would refresh nothing here.
   let atRefresh: unknown;
+  let current: unknown;
   const passes = await run(() => add("Refreshword"), async () => {
     await sink.indexProject(project);
+    // Read here, not after the run: a later pass or a later change may write to a change log.
+    current = await changes.computeStamps(kit.lib.root, kit.ring);
     atRefresh = {
       mark: getMeta(handle.db, "needsRebuild"),
       kept: JSON.parse(getMeta(handle.db, "projectStamps") ?? "{}"),
@@ -114,7 +117,8 @@ it("repairs the addition even after a stamp refresh of every project", async () 
     };
   });
   // Every kept stamp is current and the source is missing: only the mark can make the second pass.
-  expect(atRefresh).toEqual({ mark: "stale", kept: await changes.computeStamps(kit.lib.root, kit.ring), found: 0 });
+  expect(current).toBeDefined();
+  expect(atRefresh).toEqual({ mark: "stale", kept: current, found: 0 });
   expect(found("Refreshword")).toHaveLength(1);
   expect(indexedIds()).toEqual(diskIds());
   expect(passes).toBe(2);
