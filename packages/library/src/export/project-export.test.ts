@@ -379,7 +379,10 @@ captureMethods: [manual_upload]
     }
     /** The good route point as the film holds it, and as the app would write it into a record (51.424838, 13.402057). */
     const ROUTE = /5125\.4903|01324\.1234|51\.4248|13\.4020/u;
-    /** The names of the export's files that hold the route. */
+    /**
+     * The names of the export's files that hold the route. Where the place of a film is unread the extraction gives no coordinates, so
+     * there only the film itself could carry the route; the film whose route ends in a good point and the keep test carry this check.
+     */
     async function holdingRoute(root: string): Promise<string[]> {
       const out: string[] = [];
       for (const n of await walk(root)) if ((await stat(join(root, n))).isFile() && ROUTE.test(await readFile(join(root, n), "latin1"))) out.push(n);
