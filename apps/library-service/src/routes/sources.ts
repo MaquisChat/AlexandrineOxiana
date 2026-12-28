@@ -43,6 +43,7 @@ import type {
   TranscriptSavedResponse,
   TranscriptSaveRequest,
 } from "@ao/shared";
+import type { Session } from "../state.js";
 import { ApiError, badRequest, notFound } from "../errors.js";
 import { bodyAs, bodyOf, intParam, optStr, paramsOf, projectParam, queryOf, str, strArray, type Ctx, type Obj } from "./util.js";
 import { isLocalAbsolutePath } from "./local-path.js";
@@ -411,15 +412,19 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
    * FR-717: the project rechecks running now (by job id), with their progress as of their last event. An entry lives
    * from the start until the job's last event, or until the job ends without one (the library closed). A job stopped
    * for a move gives up its entry, so a library whose copy is never opened is not left showing it (R508 M5); its
-   * continuation, when it runs on the moved library, takes the entry up again.
+   * continuation, when it runs on the moved library, takes the entry up again. An entry belongs to the library it was
+   * started in (its id and its folder: a copy elsewhere has the same id); a job that finds another library open ends
+   * as one that finds none (FR-1209 (4)).
    */
-  const rechecks = new Map<string, { projectId: string; done: number; total: number }>();
+  const rechecks = new Map<string, { projectId: string; done: number; total: number; libraryId: string; root: string }>();
+  const ofLibrary = (r: { libraryId: string; root: string }, s: Session) => s.lib.id === r.libraryId && s.lib.root === r.root;
 
   app.get("/projects/:id/recheck", async (req): Promise<ProjectRecheckState> => {
     const projectId = projectParam(ctx, req);
     // A locked project is answered as every other read of a locked project (R508 M4): 423, nothing told.
-    if (!state.requireSession().repo.isUnlocked(projectId)) throw new ApiError(423, "PROJECT_LOCKED", "This project is locked. Its passphrase is needed.");
-    for (const [jobId, r] of rechecks) if (r.projectId === projectId) return { running: { jobId, done: r.done, total: r.total } };
+    const s = state.requireSession();
+    if (!s.repo.isUnlocked(projectId)) throw new ApiError(423, "PROJECT_LOCKED", "This project is locked. Its passphrase is needed.");
+    for (const [jobId, r] of rechecks) if (r.projectId === projectId && ofLibrary(r, s)) return { running: { jobId, done: r.done, total: r.total } };
     return { running: null };
   });
 
@@ -432,7 +437,7 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
     const total = ids.length;
     const tally = { changed: 0, failed: 0 };
     // In the work registry: a move stops it between sources; it continues on the moved library (R106).
-    const entry = { projectId, done: 0, total };
+    const entry = { projectId, done: 0, total, libraryId: s.lib.id, root: s.lib.root };
     rechecks.set(jobId, entry);
     const run = (from: number) =>
       state.startWork("recheck", async (ctl) => {
@@ -440,13 +445,15 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
         for (const id of ids.slice(from)) {
           if (ctl.stopping) {
             rechecks.delete(jobId);
-            return () => {
+            return (moved) => {
+              entry.libraryId = moved.lib.id;
+              entry.root = moved.lib.root;
               rechecks.set(jobId, entry);
               void run(done);
             };
           }
           const cur = state.session;
-          if (!cur) {
+          if (!cur || !ofLibrary(entry, cur)) {
             rechecks.delete(jobId);
             return;
           }
@@ -456,6 +463,12 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
             if (after.source.modifiedAt !== before.source.modifiedAt) tally.changed++;
           } catch {
             tally.failed++;
+          }
+          // Another library was opened while this source was read: nothing more of this job is said or done there.
+          const now = state.session;
+          if (now && !ofLibrary(entry, now)) {
+            rechecks.delete(jobId);
+            return;
           }
           done++;
           entry.done = done;
