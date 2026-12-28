@@ -261,6 +261,47 @@ describe("FR-1209 (4): a project's recheck belongs to the library it was started
     expect(w.get.mock.calls.filter((c) => c[0] === m.pid)).toEqual([]);
     expect(w.recheck.mock.calls.filter((c) => c[0] === m.pid)).toEqual([]);
     expect(m.events.filter(recheckEvent).map((e) => e.data)).toEqual([]);
+    // The job that ended this way left nothing behind: the first library, opened again, shows none and takes a new one.
+    expect((await call("POST", "/libraries/close")).status).toBe(200);
+    expect((await call("POST", "/libraries/open", { path: m.root })).json).toMatchObject({ mode: "read-write" });
+    expect(await call("GET", `/projects/${m.pid}/recheck`)).toMatchObject({ status: 200, json: { running: null } });
+    const finished = nextEvent((e) => recheckEvent(e) && e.data.finished === true);
+    const again = await call("POST", `/projects/${m.pid}/recheck`);
+    expect(again.status, again.body).toBe(200);
+    expect((await finished).data).toEqual({ kind: "recheck", jobId: again.json.jobId, projectId: m.pid, done: 3, total: 3, changed: 0, failed: 0, finished: true });
+    expect(await call("GET", `/projects/${m.pid}/recheck`)).toMatchObject({ status: 200, json: { running: null } });
+  }, 60_000);
+
+  it("no library open when the held source's read ends: its one progress event goes out, and no last one, as before", async () => {
+    const m = await heldAtTheSecond();
+    expect((await call("POST", "/libraries/close")).status).toBe(200);
+    expect(svc.state.session).toBeUndefined();
+    expect(svc.state.workKinds()).toContain("recheck");
+    m.events.length = 0;
+    m.release();
+    await settled();
+    expect(m.events.filter(recheckEvent).map((e) => e.data)).toEqual([{ kind: "recheck", jobId: m.jobId, projectId: m.pid, done: 2, total: 3, finished: false }]);
+    expect((await call("POST", "/libraries/open", { path: m.root })).json).toMatchObject({ mode: "read-write" });
+    expect(await call("GET", `/projects/${m.pid}/recheck`)).toMatchObject({ status: 200, json: { running: null } });
+  }, 60_000);
+
+  it("the first library's folder taken away and another library made at the very same place: the recheck does not go on in it", async () => {
+    const m = await heldAtTheSecond();
+    expect((await call("POST", "/libraries/close")).status).toBe(200);
+    await rename(m.root, join(tmp, "Away"));
+    const other = await call("POST", "/libraries", { path: m.root, name: "Other" });
+    expect(other.status, other.body).toBe(200);
+    expect(other.json.libraryId).not.toBe(m.libraryId);
+    expect(svc.state.session!.lib.root).toBe(m.root);
+    await opened();
+    expect(svc.state.workKinds()).toContain("recheck");
+    const w = watched();
+    m.events.length = 0;
+    m.release();
+    await settled();
+    expect(w.get.mock.calls).toEqual([]);
+    expect(w.recheck.mock.calls).toEqual([]);
+    expect(m.events.filter(recheckEvent).map((e) => e.data)).toEqual([]);
   }, 60_000);
 
   it("the other library holds a project of the same id: it is not shown as rechecking, none of its sources is rechecked, nothing of it changes", async () => {
@@ -366,6 +407,35 @@ describe("FR-1209 (4): a project's recheck belongs to the library it was started
     const finished = nextEvent((e) => recheckEvent(e) && e.data.finished === true);
     gate(2).release();
     expect((await finished).data).toEqual({ kind: "recheck", jobId: started.json.jobId, projectId: pid, done: 2, total: 2, changed: 0, failed: 0, finished: true });
+    expect(await call("GET", `/projects/${pid}/recheck`)).toMatchObject({ status: 200, json: { running: null } });
+  }, 60_000);
+
+  it("the move itself (POST /libraries/move) with a recheck at its first source: stopped there, it goes on in the moved library to its last event", async () => {
+    const pid = await projectWithTwoSources(3);
+    const s = svc.state.requireWritable();
+    const gate = holdRechecks([1], Object.getPrototypeOf(s.repo)); // also the rechecks of the moved library
+    const started = await call("POST", `/projects/${pid}/recheck`);
+    expect(started.status).toBe(200);
+    await gate(1).entered;
+    // The held source ends once the move has asked the work to stop.
+    const drain = svc.state.drainWork.bind(svc.state);
+    const spy = vi.spyOn(svc.state, "drainWork").mockImplementation((...a: Parameters<typeof drain>) => {
+      const drained = drain(...a);
+      gate(1).release();
+      return drained;
+    });
+    onTestFinished(() => spy.mockRestore());
+    const events: Array<{ type: string; data: any }> = [];
+    onTestFinished(svc.state.events.subscribe((e: { type: string; data: any }) => void events.push(e)));
+    const dest = join(tmp, "Moved");
+    // The move answers with a stream of lines, not one JSON value.
+    const moved = await svc.app.inject({ method: "POST", url: "/libraries/move", headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" }, payload: JSON.stringify({ dest }) });
+    expect(moved.body).toContain('"done":true');
+    expect(svc.state.session!.lib.root).toBe(dest);
+    await settled();
+    const mine = events.filter(recheckEvent).map((e) => e.data);
+    expect(mine.map((d) => d.done)).toEqual([1, 2, 3, 3]);
+    expect(mine.at(-1)).toEqual({ kind: "recheck", jobId: started.json.jobId, projectId: pid, done: 3, total: 3, changed: 0, failed: 0, finished: true });
     expect(await call("GET", `/projects/${pid}/recheck`)).toMatchObject({ status: 200, json: { running: null } });
   }, 60_000);
 });

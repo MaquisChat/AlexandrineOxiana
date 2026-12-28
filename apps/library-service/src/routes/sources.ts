@@ -452,6 +452,8 @@ export function registerSources(app: FastifyInstance, ctx: Ctx): void {
               void run(done);
             };
           }
+          // The check of the library here is a guard only: a job reaches this place without a wait, from its start, its
+          // continuation or the check after a source, so another library is never met here today (no test covers it).
           const cur = state.session;
           if (!cur || !ofLibrary(entry, cur)) {
             rechecks.delete(jobId);
