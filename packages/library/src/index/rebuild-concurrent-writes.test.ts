@@ -102,7 +102,23 @@ it("replaces the title changed after the walk", async () => {
 });
 
 it("repairs the addition even after a stamp refresh of every project", async () => {
-  const passes = await run(() => add("Refreshword"), async () => { await sink.removeSource("unknown-id"); });
+  // FR-1109 (1): a real refresh. A sink write outside a governed change that names its project records that
+  // project's stamp; a write that names none records no stamp since FR-897, so it would refresh nothing here.
+  let atRefresh: unknown;
+  let current: unknown;
+  const passes = await run(() => add("Refreshword"), async () => {
+    await sink.indexProject(project);
+    // Read here, not after the run: a later pass or a later change may write to a change log.
+    current = await changes.computeStamps(kit.lib.root, kit.ring);
+    atRefresh = {
+      mark: getMeta(handle.db, "needsRebuild"),
+      kept: JSON.parse(getMeta(handle.db, "projectStamps") ?? "{}"),
+      found: found("Refreshword").length,
+    };
+  });
+  // Every kept stamp is current and the source is missing: only the mark can make the second pass.
+  expect(current).toBeDefined();
+  expect(atRefresh).toEqual({ mark: "stale", kept: current, found: 0 });
   expect(found("Refreshword")).toHaveLength(1);
   expect(indexedIds()).toEqual(diskIds());
   expect(passes).toBe(2);
@@ -115,7 +131,9 @@ it("leaves the third dirty pass marked until the next clean rebuild", async () =
   expect(passes).toBe(3);
   expect(getMeta(handle.db, "needsRebuild")).toBe("stale");
   await stampEdit();
-  await sink.removeSource("unknown-id");
+  await sink.indexProject(project);
+  // FR-1109 (1): the kept stamps are current, so what follows holds by the mark alone.
+  expect(JSON.parse(getMeta(handle.db, "projectStamps") ?? "{}")).toEqual(await changes.computeStamps(kit.lib.root, kit.ring));
   expect(getMeta(handle.db, "needsRebuild")).toBe("stale");
   expect(await isIndexStale(kit.lib.root, handle.db, kit.ring)).toBe(true);
   handle.close();
@@ -142,6 +160,19 @@ it.each([
   ["projectUnlocked", () => sink.projectUnlocked!(project.id, async () => {})],
 ] as const)("%s makes a single CLI pass dirty", async (_name, write) => {
   const result = await pass({ beforeRename: async () => { await write(); } });
+  expect(result.dirty).toBe(true);
+  expect(getMeta(handle.db, "needsRebuild")).toBe("stale");
+});
+
+// FR-1109 (1): making a collection calls no sink method, so the one counted write is the stamp move at the change's
+// end. The count is strict on purpose: if this change one day writes an index row, take another change here.
+it("a change that writes no index row makes a single CLI pass dirty by its stamp move", async () => {
+  const begun = handle.writesBegun;
+  const result = await pass({ beforeRename: async () => {
+    await kit.repo.createCollection(project.id, "Box");
+    expect(handle.writesBegun).toBe(begun + 1);
+  } });
+  expect(kit.repo.indexErrors).toEqual([]);
   expect(result.dirty).toBe(true);
   expect(getMeta(handle.db, "needsRebuild")).toBe("stale");
 });
@@ -228,6 +259,21 @@ it("marks a last pass whose stamp is stale even when no counted write dirtied it
   } } });
   expect(passes).toBe(3);
   expect(result?.dirty).toBe(false);
+  expect(getMeta(handle.db, "needsRebuild")).toBe("stale");
+});
+
+// FR-1109 (1): pass 1 is clean by count (its mark is deleted) and behind by stamp, pass 2 fails at its rename.
+it("marks the old index again before a second pass, and it stays marked when that pass fails", async () => {
+  let swaps = 0;
+  await expect(rebuildIndexIfNeeded(handle, kit.ring, kit.lib, { force: true, rebuild: {
+    beforeRename: () => { if (swaps === 1) rebuildSeams.renameFails = () => true; },
+    afterSwap: () => {
+      swaps++;
+      setMeta(handle.db, "projectStamps", "{}");
+      expect(getMeta(handle.db, "needsRebuild")).toBeUndefined();
+    },
+  } })).rejects.toThrow("simulated rename failure");
+  expect(swaps).toBe(1);
   expect(getMeta(handle.db, "needsRebuild")).toBe("stale");
 });
 

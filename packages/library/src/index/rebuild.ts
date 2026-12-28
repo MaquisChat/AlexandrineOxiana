@@ -11,7 +11,7 @@ import { maySourceFolder, readMaybe } from "../repo/io.js";
 import { REVIEW_FILE, parseReviewFile, reviewRow, type ReviewItemRow } from "../repo/review.js";
 import { setAsideFiles } from "../repo/joined-annotations.js";
 import { projectsAsOpened, type Manifest, type ProjectsAsOpened } from "../repo/state.js";
-import { computeStamps, listProjectEntries, newestChangeId, projectKey, type Stamps } from "./changes.js";
+import { computeStamps, listProjectEntries, newestChangeId, projectKey, stampStands, type Stamps } from "./changes.js";
 import {
   ANNOTATIONS_UNREAD, INDEX_FILE, IndexHandle, deleteMeta, getMeta, holdsAnnotationsOf, indexLockedSource, indexProject, indexProjectEntities, indexSource, openIndexAt, setMeta, upsertReviewItem,
   type IndexDb,
@@ -250,7 +250,8 @@ export function indexIsPartial(db: IndexDb): boolean {
 
 /**
  * Opens an index file for an overwrite through the handle once something else has unlinked it (R874): the live index
- * before the swap's rename replaces it, or a pass's -wal/-shm before SQLite's close of its connection removes them.
+ * before the swap's rename replaces it, a pass's -wal/-shm before SQLite's close of its connection removes them, or
+ * the live index's -wal before `openIndexChecked` opens the index (FR-866).
  * Undefined when it is absent or not a regular file, when it has a second name (FR-833 round 28: a hard link a person
  * made is never zeroed), on Windows (a rename over, or a removal of, an open file fails there, so that step is as
  * before), or when the open fails (never an error of the rebuild; not logged: the library has no log, and no sentence
@@ -616,6 +617,8 @@ async function populate(
   const stamps: Stamps = await computeStamps(root, keyRing);
 
   const jobs: Array<() => Promise<void>> = [];
+  /** FR-1108 (4): the encrypted projects walked with their key, each checked against its manifest once the rows are written. */
+  const walkedWithKey: Array<{ id: string; rel: string }> = [];
   const reviewRows: ReviewItemRow[] = [];
   const jobRecords: JobRecord[] = [];
   for (const e of await listProjectEntries(root)) {
@@ -673,6 +676,7 @@ async function populate(
     // Plain projects are indexed fully here. An unlocked encrypted project gets manifest-level rows
     // only; its content is loaded into memory after the new file is in place (R30).
     const prot = k !== null;
+    if (prot) walkedWithKey.push({ id: project.id, rel: e.rel });
     if (!prot) indexProjectEntities(db, data, false);
     let names: string[] = [];
     try {
@@ -721,23 +725,72 @@ async function populate(
   for (const r of jobRecords) upsertJobRow(db, r);
   setMeta(db, "projectStamps", JSON.stringify(stamps));
   setMeta(db, "lastChangeId", newestChangeId(stamps) ?? "");
+  const apart: string[] = [];
+  for (const p of walkedWithKey) if (!(await rowsAreTheManifests(db, root, p.rel, p.id))) apart.push(p.id);
+  if (apart.length) setMeta(db, ROWS_APART, JSON.stringify(apart));
   return result;
+}
+
+/**
+ * In meta (FR-1108 (4)): the ids of the encrypted projects that this index's rebuild walked with their key and whose
+ * rows it could not write as their manifest names them (a source folder that has not arrived or cannot be read, an
+ * entry the manifest lacks). The stamp kept of such a project holds the manifest's time like any other, and it is the
+ * very stamp read while the project stays unlocked; but it does not stand for the project locked (`sameStamps`), so the
+ * next opening with the project locked rebuilds and writes the rows from the manifest. Only a rebuild writes or drops it
+ * (each builds a new file): a later change or unlock moves the stamp and leaves the mark.
+ */
+const ROWS_APART = "rowsApartFromManifest";
+
+function rowsApart(db: IndexDb): Set<string> {
+  try {
+    const raw = getMeta(db, ROWS_APART);
+    return new Set(raw ? (JSON.parse(raw) as string[]) : []);
+  } catch {
+    return new Set(); // not ours to read: as no mark (the stamps decide)
+  }
+}
+
+/**
+ * FR-1108 (4): whether the rows on disk of an encrypted project, as a walk of its source folders with the key wrote
+ * them, are the rows a rebuild with the project locked writes from `manifest.json` (id, type, year and folder of every
+ * source, and no other source). A manifest that is missing or cannot be read answers no.
+ */
+async function rowsAreTheManifests(db: IndexDb, root: string, rel: string, projectId: string): Promise<boolean> {
+  let named: string[];
+  try {
+    const raw = await readMaybe(join(root, rel, "manifest.json"));
+    if (!raw) return false;
+    const manifest = JSON.parse(raw.toString("utf8")) as Manifest;
+    named = (manifest.sources ?? []).map((m) => JSON.stringify([m.id, m.type, m.issuedYear ?? null, m.folder]));
+  } catch {
+    return false;
+  }
+  const rows = (db.prepare("SELECT id, type, issued_year, folder FROM main.sources WHERE project_id = ?").all(projectId) as Array<{ id: string; type: string; issued_year: string | null; folder: string }>)
+    .map((r) => JSON.stringify([r.id, r.type, r.issued_year || null, r.folder]));
+  return JSON.stringify(named.sort()) === JSON.stringify(rows.sort());
 }
 
 /**
  * True when the index no longer matches the files: its recorded change state differs from the
  * library's. Per project, readable change logs (unencrypted, or key in the ring — sealed lines are
- * opened) are compared by newest change id and count of lines (FR-916); locked projects by
- * manifest mtime. Always true while a migration's "rebuild needed" mark is set (R161 a): only a
+ * opened) are compared by newest change id and count of lines (FR-916), an encrypted one's also by
+ * manifest mtime; locked projects by manifest mtime alone, also against the stamp kept while the
+ * project was unlocked (FR-1108 (4), `stampStands`). Always true while a migration's "rebuild needed" mark is set (R161 a): only a
  * completed rebuild clears it. True too when annotations that could not be read when their source was
  * indexed can be read now and hold other words than the index (FR-1005): a file that comes back alone changes no change log.
  */
-export async function isIndexStale(root: string, db: IndexDb, keyRing: KeyRing): Promise<boolean> {
+export async function isIndexStale(
+  root: string,
+  db: IndexDb,
+  keyRing: KeyRing,
+  /** Every kept stamp must be the very one read now (a rebuild's check of its own pass, `rebuildIndexIfNeeded`). */
+  strict = false,
+): Promise<boolean> {
   if (getMeta(db, NEEDS_REBUILD) !== undefined) return true;
   const recorded = getMeta(db, "projectStamps");
   if (recorded === undefined) return true;
   const current = await computeStamps(root, keyRing);
-  return !sameStamps(JSON.parse(recorded) as Stamps, current) || (await unreadAnnotationsAreBack(root, db));
+  return !sameStamps(JSON.parse(recorded) as Stamps, current, strict, rowsApart(db)) || (await unreadAnnotationsAreBack(root, db));
 }
 
 /** In meta: the sources with a set-aside annotations file are marked in this index (FR-1005). */
@@ -761,11 +814,15 @@ async function unreadAnnotationsAreBack(root: string, db: IndexDb): Promise<bool
   return false;
 }
 
-function sameStamps(a: Stamps, b: Stamps): boolean {
-  const ka = Object.keys(a).sort();
-  const kb = Object.keys(b).sort();
+/**
+ * The same projects, and each kept stamp stands for the one read now (`stampStands`; FR-1108 (4)). Only as the very same
+ * stamp for a project in `apart` (`ROWS_APART`): its rows were not its manifest's when the rebuild stamped it.
+ */
+function sameStamps(recorded: Stamps, current: Stamps, strict: boolean, apart: Set<string>): boolean {
+  const ka = Object.keys(recorded).sort();
+  const kb = Object.keys(current).sort();
   if (ka.length !== kb.length || ka.some((k, i) => k !== kb[i])) return false;
-  return ka.every((k) => JSON.stringify(a[k]) === JSON.stringify(b[k]));
+  return ka.every((k) => (strict || apart.has(k) ? JSON.stringify(recorded[k]) === JSON.stringify(current[k]) : stampStands(recorded[k], current[k])));
 }
 
 /**
@@ -792,6 +849,11 @@ export interface CheckedIndex {
  * ("missing" / "unreadable"), so that what is written into it before a rebuild completes is never
  * taken for the library's content, even after a crash (C1). Staleness is checked separately
  * (`rebuildIndexIfNeeded`), since it reads every project's change log.
+ *
+ * FR-866: a log found beside the index is held (`openToOverwrite`: the -wal only, never the database or its -shm)
+ * before the index is opened, and zeroed through that handle once no name reaches it: SQLite unlinks it when the
+ * failed open is closed, deletes it at the open beside an empty database, or leaves its name, which the set-aside
+ * then removes. A log that keeps its name (an ordinary open) is closed with nothing written.
  */
 export async function openIndexChecked(
   root: string,
@@ -810,22 +872,34 @@ export async function openIndexChecked(
     for (const s of ["-wal", "-shm"]) await shredIndexFile(dbPath + s);
   }
   let handle: IndexHandle | undefined;
+  let heldLog = await openToOverwrite(`${dbPath}-wal`);
+  /** Zeroes the held log when no name reaches it any more, and closes it; once, and never an error. */
+  const letLogGo = async (): Promise<void> => {
+    const fh = heldLog;
+    heldLog = undefined;
+    if (fh) await overwriteAndClose(fh);
+  };
   try {
-    handle = new IndexHandle(root);
-    // A file that is not a database can open lazily; read from it to be sure.
-    handle.db.prepare("SELECT COUNT(*) FROM meta").get();
-  } catch {
     try {
-      handle?.close();
+      handle = new IndexHandle(root);
+      // A file that is not a database can open lazily; read from it to be sure.
+      handle.db.prepare("SELECT COUNT(*) FROM meta").get();
     } catch {
-      // not open
+      try {
+        handle?.close();
+      } catch {
+        // not open
+      }
+      const stamp = now().toISOString().replace(/[-:.]/g, "");
+      await renameWithRetry(dbPath, `${dbPath}.corrupt-${stamp}`);
+      for (const s of ["-wal", "-shm"]) await fsp.rm(dbPath + s, { force: true });
+      warnings.push("library.sqlite could not be opened; it was kept as library.sqlite.corrupt-<time> and rebuilt");
+      await letLogGo(); // before the new index is opened: a failing second open still leaves zeros
+      handle = new IndexHandle(root);
+      started = "unreadable";
     }
-    const stamp = now().toISOString().replace(/[-:.]/g, "");
-    await renameWithRetry(dbPath, `${dbPath}.corrupt-${stamp}`);
-    for (const s of ["-wal", "-shm"]) await fsp.rm(dbPath + s, { force: true });
-    warnings.push("library.sqlite could not be opened; it was kept as library.sqlite.corrupt-<time> and rebuilt");
-    handle = new IndexHandle(root);
-    started = "unreadable";
+  } finally {
+    await letLogGo();
   }
   if (started === "unreadable" || (started === "missing" && !opts.newLibrary)) setMeta(handle.db, NEEDS_REBUILD, started);
   if (started === "missing" && opts.newLibrary) started = undefined;
@@ -875,7 +949,8 @@ const MAX_PASSES = 3;
  * A source that the rebuild could not index either is no reason, or it would be one at every opening: each missing one
  * is read here as the rebuild reads it (so a complete index costs no read at all). That leaves out a record that is
  * damaged and a folder without a record. Never asked for: a project the opening left out (its record damaged), a
- * locked encrypted project (its rows come from its manifest, whose time is its stamp) and an unlocked one (each unlock
+ * locked encrypted project (its rows are what its manifest holds, and the manifest's time is its stamp, or is in the
+ * stamp kept while it was unlocked, FR-1108 (4)) and an unlocked one (each unlock
  * reads all of its folders, `indexUnlockedProject`).
  */
 async function lacksSourceRead(handle: IndexHandle, opened: ProjectsAsOpened | undefined): Promise<boolean> {
@@ -908,7 +983,7 @@ export async function rebuildIndexIfNeeded(
   opts: RebuildIfNeededOptions = {},
 ): Promise<RebuildResult | undefined> {
   if (library.mode !== "read-write") throw new ReadOnlyLibraryError(library.readOnlyReason);
-  const stale = async () => isIndexStale(handle.root, handle.db, keyRing).catch(() => true);
+  const stale = async (strict = false) => isIndexStale(handle.root, handle.db, keyRing, strict).catch(() => true);
   const mark = (why: string) => {
     if (getMeta(handle.db, NEEDS_REBUILD) === undefined) setMeta(handle.db, NEEDS_REBUILD, why);
   };
@@ -928,7 +1003,9 @@ export async function rebuildIndexIfNeeded(
     result = await runRebuild(handle, keyRing, library, opts.onProgress, rebuildOptions, destructions);
     // The pass has signalled its discard. Only the destructions it released can delay its retry.
     if (result.overtaken && pass + 1 < MAX_PASSES && destructions.length) await waitUntilSettled(Promise.all(destructions), opts.signal);
-    if (!(await stale())) break;
+    // FR-1108 (4): strictly here. A project locked while the pass ran makes another pass, as it always did: the pass
+    // read that project with a key that went away under it.
+    if (!(await stale(true))) break;
     if (pass + 1 === MAX_PASSES) mark("stale");
   }
   return result;

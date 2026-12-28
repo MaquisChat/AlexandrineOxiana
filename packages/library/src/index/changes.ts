@@ -13,8 +13,12 @@ import { KeyNotAvailableError } from "../crypto/format.js";
  * project's change-log files, so that a line whose id is not the newest, or that is filed under an older month, changes
  * the stamp too. Stamps recorded before `lines` was added no longer match: every library with a plain project (or a
  * project unlocked at the check) rebuilds its index once, at its first open after the update.
+ * FR-1108 (4): `mtimeMs` in the changes kind is the time of `manifest.json`, kept for an encrypted project whose key was
+ * in the ring and for no other project (a plain project's stamp is `mode`, `id`, `lines` and nothing more), so that the
+ * stamp can stand for the same project when it is locked (`stampStands`). A stamp of an unlocked encrypted project
+ * recorded before that has none: one rebuild at the first opening with the project locked, as there was at every one.
  */
-export type Stamp = { mode: "changes"; id: string; lines: number } | { mode: "manifest"; mtimeMs: number };
+export type Stamp = { mode: "changes"; id: string; lines: number; mtimeMs?: number } | { mode: "manifest"; mtimeMs: number };
 export type Stamps = Record<string, Stamp>;
 
 /** FR-897: a governed change's own reading of its project's stamp, from the files. */
@@ -272,7 +276,8 @@ export async function changeLogLines(root: string, rel: string): Promise<number>
 
 /**
  * Per-project stamps: the newest change id and the count of change-log lines where the change log is readable
- * (unencrypted, or the key is in the ring), else the manifest's mtime (locked projects: their logs are sealed).
+ * (unencrypted, or the key is in the ring), else the manifest's mtime (locked projects: their logs are sealed). An
+ * encrypted project whose key is in the ring has the manifest's mtime beside the two (FR-1108 (4)).
  */
 export async function computeStamps(root: string, keyRing: KeyRing): Promise<Stamps> {
   const stamps: Stamps = {};
@@ -283,16 +288,49 @@ export async function computeStamps(root: string, keyRing: KeyRing): Promise<Sta
   return stamps;
 }
 
-/** The stamp of one project (reads only that project's change log, or manifest mtime when locked). */
+/** The time of a project's `manifest.json`, -1 when there is none. */
+export async function manifestTime(root: string, rel: string): Promise<number> {
+  const st = await fsp.stat(join(root, rel, "manifest.json")).catch(() => null);
+  return st ? st.mtimeMs : -1;
+}
+
+/**
+ * The stamp of one project (reads only that project's change log, or manifest mtime when locked; both for an encrypted
+ * project whose key is in the ring, the manifest's time first).
+ */
 export async function stampFor(root: string, rel: string, data: ProjectJson, keyRing: KeyRing): Promise<Stamp> {
   const k = projectKey(data, keyRing);
-  if (k === undefined) {
-    const st = await fsp.stat(join(root, rel, "manifest.json")).catch(() => null);
-    return { mode: "manifest", mtimeMs: st ? st.mtimeMs : -1 };
-  }
+  if (k === undefined) return { mode: "manifest", mtimeMs: await manifestTime(root, rel) };
+  // FR-1108 (4): read before the log, so a manifest rewritten between the readings shows as a difference later.
+  const mtimeMs = k ? await manifestTime(root, rel) : undefined;
   // FR-916: counted before the id is read, so a line appended between the two reads shows as a difference later.
   const lines = await changeLogLines(root, rel);
-  return { mode: "changes", id: await newestProjectChangeId(root, rel, data.project.id, k ? k.key : null, k ? k.keyId : undefined), lines };
+  const id = await newestProjectChangeId(root, rel, data.project.id, k ? k.key : null, k ? k.keyId : undefined);
+  // A plain project's stamp stays `mode`, `id`, `lines`: another key in it would rebuild every library once.
+  return mtimeMs === undefined ? { mode: "changes", id, lines } : { mode: "changes", id, lines, mtimeMs };
+}
+
+/**
+ * FR-1108 (4): whether the stamp the index kept of a project (`recorded`) stands for the stamp read now (`current`). As
+ * ever when the two are the same. Also when the kept one is of the encrypted project unlocked and the one read now of
+ * the same project locked, and the manifest's time is the same: all the index keeps on disk of an encrypted project is
+ * what its manifest holds, locked or not (ADR 0007, R30), and every change of that rewrites `manifest.json`. So a session
+ * in which the project was unlocked does not make the next opening rebuild the whole library. What this leaves unseen: a
+ * line the locked project's log gained outside the app while the manifest kept its time; the index keeps nothing such a
+ * line could change, and the next unlock reads the project whole.
+ * Not the other way round: a stamp kept of the locked project never stands for the project unlocked at the check (a key
+ * carried over a reopen). The rebuild there loads the project's content anew, the net under an unlock whose load failed.
+ * A change that moves a stamp does not ask here: it moves only the very stamp it read (`moveStamp` in sink.ts).
+ * The ground holds only while the rows on disk are the manifest's. A rebuild with the project locked writes them from
+ * it and a governed change keeps them so; an unlock only passes a kept stamp's word on (`inherits` in sink.ts); a rebuild
+ * with the key walks the source folders, and marks the project when its rows came out otherwise (`ROWS_APART` in
+ * rebuild.ts), which the staleness check reads before it asks here.
+ */
+export function stampStands(recorded: Stamp | undefined, current: Stamp | undefined): boolean {
+  if (JSON.stringify(recorded) === JSON.stringify(current)) return true;
+  if (recorded?.mode !== "changes" || current?.mode !== "manifest") return false;
+  // No manifest file (-1) is no time to stand on.
+  return typeof recorded.mtimeMs === "number" && recorded.mtimeMs >= 0 && recorded.mtimeMs === current.mtimeMs;
 }
 
 /** The newest change id across readable projects. */
