@@ -1401,6 +1401,23 @@ For each one I recommend yes, except where I say otherwise.
 
 Each small. Since 27 December. (FR-1216, FR-1217, FR-1218)
 
+### G22. Short questions from the repairs of 28 December
+
+For each one I recommend yes, except where I say otherwise.
+
+1. **An audit entry after a library was split twice.** In one rare order (the first split cut short, a second split made, the first finished while the old place was away) the entry of a project that stayed through both was filed under the wrong library and written off there. The repair keeps it on this computer and can record it late in the library that really holds the project. Then two existing notices appear in a case where nothing showed before: that an entry was recorded late, at the next opening, and that an entry is waiting, at a read-only opening. May they? Until you answer, the entry is kept, nothing is shown, and the repair is not joined.
+2. **Long waits on a Mac with macOS 15.** The repair lets the page's plain requests wait up to an hour. One side of it: where the service never answers and the screen has no limit of its own, the app now waits up to an hour where it said "The library service could not be reached." after a minute. Windows, Linux and macOS 26 behave so today. Keep the hour (recommended; it is the only value proven), or a shorter limit? And once a build exists: can you try a long move or export on a Mac with macOS 15, or the list before "Start" for a large channel? Nobody has tried the repair in the app on a Mac.
+3. **A lock that waits for its own removal.** Opening a library, "Delete the old copy" and the end of a split now wait while the drive still has an earlier removal of the same lock in hand. If a drive answers reads but never that removal, the app waits without end and without a word. Keep it so (recommended), or give the wait a limit and a sentence?
+4. **Zotero sync settings in a network folder whose clock is wrong.** No sentence changed, but "The Zotero sync settings are in use by another program. Try again." shows in two new cases there: once after a program that died in the last 30 seconds, as on every computer with a right clock; and, on a file system that gives its files one fixed time, after any program that died while it held the lock, until someone removes the `.lock` file. Nobody has seen such a file system with this app. May it? The repair is built and waits for your answer; it is not joined. I recommend no: today's fault (a settings change lost on such a folder) has not been seen either, and the second new case needs a person to remove a file.
+5. **An export from the command line whose "finished" entry cannot be written.** The service now notes the cause in its log. The command line tool has no log; saying the cause there needs a new sentence on the terminal. Leave it (recommended), or shall I propose one?
+6. **The "rebuilding" notice.** After a session in which an encrypted project was unlocked, the next opening rebuilt the whole search index. That rebuild was the fault and is gone, and with it the notice at that opening. Nothing to answer unless you want it otherwise; it is listed so you know.
+7. **Capture queues after a change of library.** The queue lists are kept by project, so another library with a project of the same number shows them. Taking them off removes lines a person can read today. May they go?
+8. **After an import from Zotero is undone,** a later import still counts the item as known, so what the undone import brought stays away until the item changes in Zotero. The repair lets existing sentences (that removals were kept; that an item was deleted here) show where "unchanged" shows today. May they?
+9. **A decision on picture comments answered as a conflict although it was saved.** When the library is changed in the instant after the decision was written, it is saved, approved and audited in its own library, and the person still reads the conflict sentence, which says to reload and make the change again. It needs a sentence of its own. Leave it until you meet it (recommended), or shall I propose one?
+10. **A dropped file behind a very long chain of links** now reads "The file could not be found or read." where it read "The file could not be attached."; nothing is stored either way, and nobody reaches it by an ordinary drop. Both are existing sentences. May it?
+
+Each small. Since 28 December. (FR-1200, FR-1071, FR-1199, FR-814, FR-990, FR-1108, FR-1209, FR-1211, FR-1109, FR-623, FR-1219, FR-1220, FR-1221, FR-1222, FR-1223, FR-1224, FR-1225, FR-1226, FR-1227)
+
 ---
 
 *Where each question comes from, with the places in the code: [sources of the open decisions](../handoff/briefs/open-decisions-sources-r1170.md). That page is for the coordinating agent.*
