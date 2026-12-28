@@ -192,6 +192,13 @@ async function until(fn: () => Promise<boolean> | boolean, ms = 20_000): Promise
     await new Promise((r) => setTimeout(r, 10));
   }
 }
+/**
+ * How long a move in these tests gives each of its waits (FR-991). The run is held until `worker.release()`, which
+ * comes after the move has answered, so a move that goes through has not waited for the run, whatever this number
+ * is. It only bounds how long a move that wrongly waits takes to be refused: well under the 60 s a test has, and
+ * far above what a loaded machine needs for a wait that is right (0.3 s was measured on one processor with six workers).
+ */
+const MOVE_WAIT_MS = 15_000;
 const journal = (folder: string) => readFile(join(tmp, "Lib", ...folder.split("/"), "jobs", "journal.jsonl")).catch(() => Buffer.alloc(0));
 
 /** The test's own temporary place: its helper jobs' working copies lie there (decision 38 b). */
@@ -889,7 +896,7 @@ describe("fix round 1", () => {
 
   it("FR-385: a move during a running transcription stops it at once, moves the library, and carries the run on there: stored once", async () => {
     worker = await stubWorker();
-    await start({ worker: provider(worker), autoStartWorker: true, suspendTimeoutMs: 2_000 });
+    await start({ worker: provider(worker), autoStartWorker: true, suspendTimeoutMs: MOVE_WAIT_MS });
     const { pid } = await library();
     const sid = await audioSource(pid);
     await until(() => !!svc!.state.session?.workerClient);
@@ -909,7 +916,7 @@ describe("fix round 1", () => {
 
   it("R466 I1: a second move while the run the first move carried on is going stops it too, at once: the move goes through, and the run is carried on again: stored once", async () => {
     worker = await stubWorker();
-    await start({ worker: provider(worker), autoStartWorker: true, suspendTimeoutMs: 1_500 });
+    await start({ worker: provider(worker), autoStartWorker: true, suspendTimeoutMs: MOVE_WAIT_MS });
     const { pid } = await library();
     const sid = await audioSource(pid);
     await until(() => !!svc!.state.session?.workerClient);
@@ -961,7 +968,7 @@ describe("fix round 1", () => {
 
   it("R503 l (FR-733): a move refused at its own plan (a destination that is not empty) does not stop the transcription: the move's usual answer, one run, stored once", async () => {
     worker = await stubWorker();
-    await start({ worker: provider(worker), autoStartWorker: true, suspendTimeoutMs: 2_000 });
+    await start({ worker: provider(worker), autoStartWorker: true, suspendTimeoutMs: MOVE_WAIT_MS });
     const { pid } = await library();
     const sid = await audioSource(pid);
     await until(() => !!svc!.state.session?.workerClient);
@@ -998,7 +1005,7 @@ describe("fix round 1", () => {
     await start({
       worker: provider(worker),
       autoStartWorker: true,
-      suspendTimeoutMs: 2_000,
+      suspendTimeoutMs: MOVE_WAIT_MS,
       beforeExecuteMove: async () => {
         atCopy = { cancelled: worker!.runs[0]!.cancelled, destThere: await readdir(dest()).then(() => true, () => false) };
       },
@@ -1021,7 +1028,7 @@ describe("fix round 1", () => {
     await start({
       worker: provider(worker),
       autoStartWorker: true,
-      suspendTimeoutMs: 2_000,
+      suspendTimeoutMs: MOVE_WAIT_MS,
       // Between the plan's acceptance and the stop: the run finishes and its transcript is stored in the library.
       afterMovePlan: async () => {
         between = true;
@@ -1106,7 +1113,7 @@ describe("fix round 1", () => {
     await start({
       worker: provider(worker),
       autoStartWorker: true,
-      suspendTimeoutMs: 2_000,
+      suspendTimeoutMs: MOVE_WAIT_MS,
       beforeExecuteMove: async () => {
         throw new Error("the copy could not start");
       },
