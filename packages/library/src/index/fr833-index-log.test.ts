@@ -9,7 +9,7 @@
 import Database from "better-sqlite3";
 import { closeSync, fstatSync, linkSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
-import { readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { join } from "node:path";
@@ -835,6 +835,108 @@ describe("FR-833 round 28 (Ruling Q4): the plain removals beside this path overw
     handle = checked.handle;
     expect(checked.needsRebuild).toBe("missing");
     readsZeros(fd, "the log without its database");
+  });
+});
+
+describe("FR-866: the log of an index set aside as unreadable is zeroed, not only let go (openIndexChecked)", () => {
+  const WARNING = "library.sqlite could not be opened; it was kept as library.sqlite.corrupt-<time> and rebuilt";
+  const logText = (word: string) => Buffer.from(`${word} `.repeat(200));
+  const allClosed = () => spy.opened.every((o) => o.fh.fd === -1);
+  const writesUnderAName = () => spy.writes.filter((w) => w.nlink > 0n);
+  const keptAside = () => names().filter((n) => n.startsWith(`${INDEX_FILE}.corrupt-`));
+
+  /** The index removed; `database` put in its place (text, nothing, or a folder) beside a text log holding `word`. */
+  async function leave(database: string | "folder", word: string): Promise<void> {
+    handle.close();
+    for (const s of ["", "-wal", "-shm"]) await rm(dbPath() + s, { force: true });
+    if (database === "folder") await mkdir(dbPath());
+    else await writeFile(dbPath(), database);
+    await writeFile(walPath(), logText(word));
+  }
+  function setAside(checked: Awaited<ReturnType<typeof openIndexChecked>>): void {
+    expect(checked.needsRebuild).toBe("unreadable");
+    expect(checked.warnings).toEqual([WARNING]);
+    expect(keptAside()).toHaveLength(1);
+    expect(handle.db.prepare("SELECT COUNT(*) AS n FROM sources").get()).toEqual({ n: 0 });
+  }
+
+  it("T1: a file that is not a database: the log SQLite unlinks at the failed open reads zeros", async () => {
+    await leave("this is not a database ".repeat(50), "fonewalwordqz");
+    const fd = hold(walPath());
+    expect(heldHolds(fd, "fonewalwordqz")).toBe(true);
+    const checked = await openIndexChecked(kit.lib.root);
+    handle = checked.handle;
+    setAside(checked);
+    readsZeros(fd, "the log of the index set aside");
+    expect(spy.opened.map((o) => o.path)).toContain(walPath());
+    expect(allClosed()).toBe(true);
+    expect(writesUnderAName()).toEqual([]);
+  });
+
+  it("T2: a folder of the index's name: the log whose name SQLite leaves is removed and reads zeros", async () => {
+    await leave("folder", "ftwowalwordqz");
+    const fd = hold(walPath());
+    const checked = await openIndexChecked(kit.lib.root);
+    handle = checked.handle;
+    setAside(checked);
+    expect(fstatSync(fd).nlink).toBe(0);
+    readsZeros(fd, "the log beside a folder");
+    expect(allClosed()).toBe(true);
+    expect(writesUnderAName()).toEqual([]);
+  });
+
+  it("T3: a failure after the failed open's close still zeroes the log, and the failure is the one thrown", async () => {
+    await leave("this is not a database ".repeat(50), "fthreewalwordqz");
+    const fd = hold(walPath());
+    const boom = new Error("synthetic clock failure");
+    await expect(openIndexChecked(kit.lib.root, () => { throw boom; })).rejects.toBe(boom);
+    readsZeros(fd, "the log when the set-aside failed");
+    expect(spy.opened.map((o) => o.path)).toContain(walPath());
+    expect(allClosed()).toBe(true);
+    expect(keptAside()).toEqual([]);
+  });
+
+  it("T4: an ordinary open writes nothing into a log that keeps its name, and closes what it opened", async () => {
+    const { sf } = await setUp("ffourlivewordqz");
+    outsideReader();
+    handle.close();
+    expect(names()).toContain(`${INDEX_FILE}-wal`);
+    const checked = await openIndexChecked(kit.lib.root);
+    handle = checked.handle;
+    expect(checked.needsRebuild).toBeUndefined();
+    expect(checked.warnings).toEqual([]);
+    expect(spy.opened.map((o) => o.path)).toContain(walPath());
+    expect(allClosed()).toBe(true);
+    expect(writesUnderAName()).toEqual([]);
+    expect(found("ffourlivewordqz")).toEqual([sf.source.id]);
+  });
+
+  it("T5: a log with a second name is never written; only this name goes", async () => {
+    await leave("this is not a database ".repeat(50), "ffivewalwordqz");
+    const other = join(kit.lib.root, "a-persons-own-name.txt");
+    linkSync(walPath(), other);
+    const checked = await openIndexChecked(kit.lib.root);
+    handle = checked.handle;
+    setAside(checked);
+    expect(readFileSync(other).equals(logText("ffivewalwordqz"))).toBe(true);
+    expect(statSync(other).nlink).toBe(1);
+    expect(spy.writes).toEqual([]);
+    expect(writesUnderAName()).toEqual([]);
+    expect(allClosed()).toBe(true);
+  });
+
+  it("T6: an empty file of the index's name: the log SQLite deletes at the open reads zeros while the index is open", async () => {
+    await leave("", "fsixwalwordqz");
+    const fd = hold(walPath());
+    const checked = await openIndexChecked(kit.lib.root);
+    handle = checked.handle;
+    expect(checked.warnings).toEqual([]);
+    expect(keptAside()).toEqual([]);
+    expect(handle.isOpen).toBe(true);
+    expect(fstatSync(fd).nlink).toBe(0);
+    readsZeros(fd, "the log beside an empty database");
+    expect(allClosed()).toBe(true);
+    expect(writesUnderAName()).toEqual([]);
   });
 });
 

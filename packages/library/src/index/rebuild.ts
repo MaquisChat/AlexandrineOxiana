@@ -250,7 +250,8 @@ export function indexIsPartial(db: IndexDb): boolean {
 
 /**
  * Opens an index file for an overwrite through the handle once something else has unlinked it (R874): the live index
- * before the swap's rename replaces it, or a pass's -wal/-shm before SQLite's close of its connection removes them.
+ * before the swap's rename replaces it, a pass's -wal/-shm before SQLite's close of its connection removes them, or
+ * the live index's -wal before `openIndexChecked` opens the index (FR-866).
  * Undefined when it is absent or not a regular file, when it has a second name (FR-833 round 28: a hard link a person
  * made is never zeroed), on Windows (a rename over, or a removal of, an open file fails there, so that step is as
  * before), or when the open fails (never an error of the rebuild; not logged: the library has no log, and no sentence
@@ -848,6 +849,11 @@ export interface CheckedIndex {
  * ("missing" / "unreadable"), so that what is written into it before a rebuild completes is never
  * taken for the library's content, even after a crash (C1). Staleness is checked separately
  * (`rebuildIndexIfNeeded`), since it reads every project's change log.
+ *
+ * FR-866: a log found beside the index is held (`openToOverwrite`: the -wal only, never the database or its -shm)
+ * before the index is opened, and zeroed through that handle once no name reaches it: SQLite unlinks it when the
+ * failed open is closed, deletes it at the open beside an empty database, or leaves its name, which the set-aside
+ * then removes. A log that keeps its name (an ordinary open) is closed with nothing written.
  */
 export async function openIndexChecked(
   root: string,
@@ -866,22 +872,34 @@ export async function openIndexChecked(
     for (const s of ["-wal", "-shm"]) await shredIndexFile(dbPath + s);
   }
   let handle: IndexHandle | undefined;
+  let heldLog = await openToOverwrite(`${dbPath}-wal`);
+  /** Zeroes the held log when no name reaches it any more, and closes it; once, and never an error. */
+  const letLogGo = async (): Promise<void> => {
+    const fh = heldLog;
+    heldLog = undefined;
+    if (fh) await overwriteAndClose(fh);
+  };
   try {
-    handle = new IndexHandle(root);
-    // A file that is not a database can open lazily; read from it to be sure.
-    handle.db.prepare("SELECT COUNT(*) FROM meta").get();
-  } catch {
     try {
-      handle?.close();
+      handle = new IndexHandle(root);
+      // A file that is not a database can open lazily; read from it to be sure.
+      handle.db.prepare("SELECT COUNT(*) FROM meta").get();
     } catch {
-      // not open
+      try {
+        handle?.close();
+      } catch {
+        // not open
+      }
+      const stamp = now().toISOString().replace(/[-:.]/g, "");
+      await renameWithRetry(dbPath, `${dbPath}.corrupt-${stamp}`);
+      for (const s of ["-wal", "-shm"]) await fsp.rm(dbPath + s, { force: true });
+      warnings.push("library.sqlite could not be opened; it was kept as library.sqlite.corrupt-<time> and rebuilt");
+      await letLogGo(); // before the new index is opened: a failing second open still leaves zeros
+      handle = new IndexHandle(root);
+      started = "unreadable";
     }
-    const stamp = now().toISOString().replace(/[-:.]/g, "");
-    await renameWithRetry(dbPath, `${dbPath}.corrupt-${stamp}`);
-    for (const s of ["-wal", "-shm"]) await fsp.rm(dbPath + s, { force: true });
-    warnings.push("library.sqlite could not be opened; it was kept as library.sqlite.corrupt-<time> and rebuilt");
-    handle = new IndexHandle(root);
-    started = "unreadable";
+  } finally {
+    await letLogGo();
   }
   if (started === "unreadable" || (started === "missing" && !opts.newLibrary)) setMeta(handle.db, NEEDS_REBUILD, started);
   if (started === "missing" && opts.newLibrary) started = undefined;
