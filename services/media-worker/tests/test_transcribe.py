@@ -527,15 +527,17 @@ def test_a_job_ends_as_the_loader_s_own_answer_says(tmp_path, monkeypatch, kind)
 
 
 def _tiny_copy_with_tokenizer(tiny_path: str, dest, content: bytes) -> None:
-    """A copy of the models folder holding tiny, with the copy's tokenizer.json replaced by a plain file holding
-    `content`. The fixture's own folder is never written: the copy's link is removed, not written through."""
+    """A models folder `dest` holding a copy of the tiny model alone (its refs and its snapshot, every link followed:
+    plain files, FR-894), with the copy's tokenizer.json replaced by a plain file holding `content`. Nothing else of
+    the fixture's folder is copied, and that folder is never written: the copy's file is removed and written anew."""
     import shutil
     from pathlib import Path
 
     snapshot = Path(tiny_path)
-    cache = snapshot.parents[2]  # <cache>/models--Systran--faster-whisper-tiny/snapshots/<rev>
-    shutil.copytree(cache, dest, symlinks=True)
-    tok = dest / snapshot.relative_to(cache) / "tokenizer.json"
+    repo = snapshot.parents[1]  # <models folder>/models--Systran--faster-whisper-tiny/snapshots/<rev>
+    shutil.copytree(repo / "refs", dest / repo.name / "refs")
+    shutil.copytree(snapshot, dest / repo.name / "snapshots" / snapshot.name)  # follows links
+    tok = dest / repo.name / "snapshots" / snapshot.name / "tokenizer.json"
     tok.unlink()
     tok.write_bytes(content)
 
