@@ -1070,6 +1070,57 @@ describe("a library move during a scheduled check (Ruling R837 (3))", () => {
   });
 });
 
+describe("a scheduled check whose run the product itself paused (FR-1203)", () => {
+  const holderGoing = () => svc.state.profileChecks.memory().going;
+  /** Runs the test with the stand-in download tool in `mode`, and puts the variable back. */
+  async function inToolMode(mode: string | undefined, fn: () => Promise<void>): Promise<void> {
+    const before = process.env.FAKE_TOOL_MODE;
+    try {
+      if (mode !== undefined) process.env.FAKE_TOOL_MODE = mode;
+      await fn();
+    } finally {
+      if (before === undefined) delete process.env.FAKE_TOOL_MODE;
+      else process.env.FAKE_TOOL_MODE = before;
+    }
+  }
+
+  // Each state is reached by the run itself: no journal is written by the test. Without its means (the option, or the
+  // tool's mode) the same check finishes and its outcome is `completed`.
+  it.each([
+    // The disk the library lies on has too little room before the first video.
+    ["paused-disk", { downloadFreeBytes: async () => 0 }, undefined],
+    // The platform slows every video down; the waits (no real time: `downloadSleep`) are used up.
+    ["paused-rate-limited", {}, "ratelimit"],
+    // The tool that joins picture and sound cannot start: every later video would fail alike.
+    ["paused-tool", {}, "unjoined"],
+  ] as const)("the run ends %s: the check's outcome is a pause naming that run, and the guard is free", async (state, options, mode) => {
+    await start(options);
+    await openLibrary();
+    const pid = await project();
+    // The slow-down starts at the first video.
+    profiles[HANDLES[0]!] = { ...profile(HANDLES[0]!, idOf(1)), rateLimitAfter: 0 } as ReturnType<typeof profile>;
+    await schedule(pid, HANDLES[0]);
+    await inToolMode(mode, async () => {
+      shift += 2 * DAY;
+      await afterEnds(1);
+      await svc.state.idle();
+    });
+    expect(starts).toEqual([{ projectId: pid, url: urlOf(HANDLES[0]!), startedBy: "schedule" }]);
+    const [run] = await runs(pid);
+    expect(run).toMatchObject({ state });
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({ runId: run!.runId, state, cut: false });
+    const [sch] = await listSchedules(repo(), pid);
+    expect(sch!.lastAttempt).toMatchObject({ trigger: "scheduled", runId: run!.runId });
+    expect(sch!.lastOutcome).toMatchObject({ kind: "paused", runId: run!.runId });
+    expect(holderGoing()).toBe(0);
+    // Held as a run that waits: no pass starts it again.
+    expect(await svc.state.profileChecks.holdOf(svc.state.session!, pid)).toBe("run-waiting");
+    await afterPasses(2);
+    expect(starts).toHaveLength(1);
+  }, 60_000);
+});
+
 describe("a Stop asked during a scheduled check's listing (Ruling R837 (4))", () => {
   it("a listing that hangs: Stop from the downloads list (after a Pause) ends the run stopped, frees the guard, and the next project's check starts", async () => {
     await start();
