@@ -8,7 +8,8 @@
  *    src/main.ts`), with a fresh random token written on its standard input as one line (R98: never
  *    in its environment or command line; standard input is left open), port 0, NODE_ENV=test,
  *    AO_CONFIG_DIR in the temporary folder, the recorded lookup answers (AO_LOOKUP_FIXTURES, honoured only in test mode), 500 GB
- *    of free space for the download runs (AO_TEST_FREE_BYTES, honoured only in test mode) and the
+ *    of free space for the download runs (AO_TEST_FREE_BYTES, honoured only in test mode), keys kept in
+ *    the service's memory and never in this machine's password store (AO_SECRETS=memory, honoured only in test mode) and the
  *    fake yt-dlp / gallery-dl named in AO_YTDLP_BIN / AO_GALLERYDL_BIN (the worker would otherwise
  *    run the real gallery-dl from its venv) and first on PATH; it waits for
  *    `AO_SERVICE_READY port=<n>`. The service starts the real media worker itself when a library
@@ -478,6 +479,8 @@ export async function startService(root: string, opts: StartOptions = {}): Promi
   const token = randomBytes(32).toString("hex");
   const env = serviceEnv({
     NODE_ENV: "test",
+    // Test-only (honoured only under NODE_ENV=test): keys are kept in the service's memory, so no service a test starts reaches this machine's password store (FR-523, R304 d).
+    AO_SECRETS: "memory",
     // Test-only (honoured only under NODE_ENV=test): the download runs see 500 GB free, so no scenario depends on this machine's disk (R687 D).
     AO_TEST_FREE_BYTES: "500000000000",
     AO_SERVICE_PORT: "0",
@@ -561,8 +564,9 @@ export const test = base.extend<{ app: AppHarness; blocked: Blocked; fakeControl
   shellStub: [false, { option: true }],
   /**
    * Task Z11: more environment for every service this test starts (a restart included), on top of the harness's own,
-   * e.g. the test-only switches AO_SECRETS and AO_ZOTERO_API_ORIGIN (honoured only under
-   * NODE_ENV=test, which the harness sets). A spec may override it with a fixture that depends on its own (a stand-in's port).
+   * e.g. the test-only switch AO_ZOTERO_API_ORIGIN (honoured only under NODE_ENV=test, which the harness sets).
+   * AO_SECRETS=memory is not for a spec to pass: the harness sets it for every service (startService, FR-523).
+   * A spec may override this fixture with one that depends on its own (a stand-in's port).
    */
   serviceEnv: [{}, { option: true }],
 

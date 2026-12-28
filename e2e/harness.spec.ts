@@ -56,6 +56,47 @@ test.describe("service start-up that fails", () => {
   });
 });
 
+test.describe("the environment every service starts with", () => {
+  let root: string;
+  test.beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "ao-e2e-env-"));
+  });
+  test.afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  // Stands in for the service: prints the two values it was started with, then the ready line, and stays.
+  const standIn = "console.log('ENV ' + process.env.NODE_ENV + ' ' + process.env.AO_SECRETS + ' ' + process.env.AO_ZOTERO_API_ORIGIN); console.log('AO_SERVICE_READY port=1'); setInterval(() => {}, 1000);";
+
+  /** Starts the stand-in with what a spec passes and returns the line it printed; the stand-in is gone on return. */
+  async function envLine(env?: Record<string, string>): Promise<string | undefined> {
+    const spawned = new SpawnedServices();
+    try {
+      const svc = await startService(root, { command: [process.execPath, "-e", standIn], readyTimeoutMs: 20_000, onSpawn: (c) => spawned.track(c), ...(env ? { env } : {}) });
+      const pid = svc.child.pid!;
+      await spawned.close();
+      await expect.poll(() => running(pid), { timeout: 10_000 }).toBe(false);
+      return svc.log.find((l) => l.startsWith("ENV "));
+    } finally {
+      await spawned.close();
+    }
+  }
+
+  test("keys are kept in memory: no service a test starts reaches this computer's password store (FR-523)", async () => {
+    // The runner's own environment decides nothing: its AO_ variables do not reach the service.
+    const before = process.env.AO_SECRETS;
+    process.env.AO_SECRETS = "keyring";
+    try {
+      expect(await envLine()).toBe("ENV test memory undefined");
+      // What a spec adds for its service (the `serviceEnv` fixture) comes on top and does not drop it.
+      expect(await envLine({ AO_ZOTERO_API_ORIGIN: "http://127.0.0.1:9" })).toBe("ENV test memory http://127.0.0.1:9");
+    } finally {
+      if (before === undefined) delete process.env.AO_SECRETS;
+      else process.env.AO_SECRETS = before;
+    }
+  });
+});
+
 test("app paths load the app; a missing asset or a path outside the build is not found", async ({ page }) => {
   await page.goto(`${APP_ORIGIN}/library`);
   await expect(page.getByRole("heading", { level: 1, name: "Choose a library" })).toBeVisible();
