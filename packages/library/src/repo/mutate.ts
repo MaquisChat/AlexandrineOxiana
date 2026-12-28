@@ -57,7 +57,7 @@ import { TxnLog, copyKeptOf, identityOf, markerPaths } from "./txn.js";
 import { incompleteDetail, stateOf } from "./pending-writes.js";
 import { pendingReason, type IndexSink, type ProjectState, type RepoCore } from "./state.js";
 import type { LegalChoice } from "../capture/legal-basis.js";
-import { stampFor, type ChangeStamps, type Stamp } from "../index/changes.js";
+import { manifestTime, stampFor, type ChangeStamps, type Stamp } from "../index/changes.js";
 
 /** A policy request without the fields the repository fills in (projectId; actor, now and tz by default). */
 export type MutateRequest = Omit<PolicyRequest, "projectId" | "actor" | "now" | "tz"> &
@@ -608,6 +608,10 @@ export async function runMutation<T>(
     let stampBefore: Stamp | undefined;
     let pictureComments: PictureCommentUpdate | undefined = op === "project.governance" ? "clear" : undefined;
     try {
+      // FR-1108 (4): an encrypted project's stamp holds its manifest's time, and the change may write the manifest itself
+      // (`putManifest`) before the stamp is read below: the time is read here, before any write of the change, so that
+      // the stamp moves only when the manifest was the recorded one until the change began.
+      const manifestBefore = core.index.forChange && core.encrypted(st) ? await manifestTime(core.root, st.rel) : undefined;
       result = await fn(tx);
       const seal = core.encrypted(st)
         ? (() => {
@@ -622,6 +626,7 @@ export async function runMutation<T>(
       await tx.guard(join(st.audit.dir, "x"));
       if (core.index.forChange && (tx.changes.length || tx.indexHooks.length)) {
         stampBefore = await stampFor(core.root, st.rel, st.data, core.keyRing).catch(() => undefined);
+        if (stampBefore?.mode === "changes" && stampBefore.mtimeMs !== undefined && manifestBefore !== undefined) stampBefore = { ...stampBefore, mtimeMs: manifestBefore };
       }
       await appendChanges(core.abs(`${st.rel}/changes`), tx.changes, seal, seal ? undefined : CHANGE_LOG_MODE, onPlan, () => core.keepsLock());
       maybeCrash("before-audit");

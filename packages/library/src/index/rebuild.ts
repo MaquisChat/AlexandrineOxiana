@@ -11,7 +11,7 @@ import { maySourceFolder, readMaybe } from "../repo/io.js";
 import { REVIEW_FILE, parseReviewFile, reviewRow, type ReviewItemRow } from "../repo/review.js";
 import { setAsideFiles } from "../repo/joined-annotations.js";
 import { projectsAsOpened, type Manifest, type ProjectsAsOpened } from "../repo/state.js";
-import { computeStamps, listProjectEntries, newestChangeId, projectKey, type Stamps } from "./changes.js";
+import { computeStamps, listProjectEntries, newestChangeId, projectKey, stampStands, type Stamps } from "./changes.js";
 import {
   ANNOTATIONS_UNREAD, INDEX_FILE, IndexHandle, deleteMeta, getMeta, holdsAnnotationsOf, indexLockedSource, indexProject, indexProjectEntities, indexSource, openIndexAt, setMeta, upsertReviewItem,
   type IndexDb,
@@ -727,8 +727,9 @@ async function populate(
 /**
  * True when the index no longer matches the files: its recorded change state differs from the
  * library's. Per project, readable change logs (unencrypted, or key in the ring — sealed lines are
- * opened) are compared by newest change id and count of lines (FR-916); locked projects by
- * manifest mtime. Always true while a migration's "rebuild needed" mark is set (R161 a): only a
+ * opened) are compared by newest change id and count of lines (FR-916), an encrypted one's also by
+ * manifest mtime; locked projects by manifest mtime alone, also against the stamp kept while the
+ * project was unlocked (FR-1108 (4), `stampStands`). Always true while a migration's "rebuild needed" mark is set (R161 a): only a
  * completed rebuild clears it. True too when annotations that could not be read when their source was
  * indexed can be read now and hold other words than the index (FR-1005): a file that comes back alone changes no change log.
  */
@@ -761,11 +762,12 @@ async function unreadAnnotationsAreBack(root: string, db: IndexDb): Promise<bool
   return false;
 }
 
-function sameStamps(a: Stamps, b: Stamps): boolean {
-  const ka = Object.keys(a).sort();
-  const kb = Object.keys(b).sort();
+/** The same projects, and each kept stamp stands for the one read now (`stampStands`; FR-1108 (4)). */
+function sameStamps(recorded: Stamps, current: Stamps): boolean {
+  const ka = Object.keys(recorded).sort();
+  const kb = Object.keys(current).sort();
   if (ka.length !== kb.length || ka.some((k, i) => k !== kb[i])) return false;
-  return ka.every((k) => JSON.stringify(a[k]) === JSON.stringify(b[k]));
+  return ka.every((k) => stampStands(recorded[k], current[k]));
 }
 
 /**
@@ -875,7 +877,8 @@ const MAX_PASSES = 3;
  * A source that the rebuild could not index either is no reason, or it would be one at every opening: each missing one
  * is read here as the rebuild reads it (so a complete index costs no read at all). That leaves out a record that is
  * damaged and a folder without a record. Never asked for: a project the opening left out (its record damaged), a
- * locked encrypted project (its rows come from its manifest, whose time is its stamp) and an unlocked one (each unlock
+ * locked encrypted project (its rows are what its manifest holds, and the manifest's time is its stamp, or is in the
+ * stamp kept while it was unlocked, FR-1108 (4)) and an unlocked one (each unlock
  * reads all of its folders, `indexUnlockedProject`).
  */
 async function lacksSourceRead(handle: IndexHandle, opened: ProjectsAsOpened | undefined): Promise<boolean> {

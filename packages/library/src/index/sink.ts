@@ -5,7 +5,7 @@ import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import type { KeyRing } from "../crypto/keys.js";
 import type { IndexSink, ProjectJson } from "../repo/state.js";
-import { computeStamps, listProjectEntries, newestChangeId, projectKey, stampFor, type ChangeStamps, type Stamp, type Stamps } from "./changes.js";
+import { computeStamps, listProjectEntries, newestChangeId, projectKey, stampFor, stampStands, type ChangeStamps, type Stamp, type Stamps } from "./changes.js";
 import {
   getMeta, indexLockedSource, indexProject, indexProjectEntities, indexSource, purgeProject, removeSource, setMeta, upsertReviewItem, type IndexDb, type IndexHandle,
 } from "./db.js";
@@ -142,16 +142,36 @@ function holdsAnotherProject(db: IndexDb, projectId: string): boolean {
   ).get({ id: projectId }) !== undefined;
 }
 
-/** Updates the stamp of one project (reads only that project's change log, and nothing when it may not be kept). */
-async function recordProjectStamp(handle: IndexHandle, root: string, keyRing: KeyRing, rel: string, data: ProjectJson, beganEmpty: boolean): Promise<void> {
+/**
+ * Updates the stamp of one project (reads only that project's change log, and nothing when it may not be kept).
+ * `unlock`: the write is an unlock's (`projectUnlocked`), which may only pass on what the kept stamp said of the
+ * project's manifest (`inherits`).
+ */
+async function recordProjectStamp(handle: IndexHandle, root: string, keyRing: KeyRing, rel: string, data: ProjectJson, beganEmpty: boolean, unlock: boolean): Promise<void> {
   const id = data.project.id;
   if (!(await handle.withLiveDb((db) => mayStamp(db, id, beganEmpty)))) return;
   const stamp = await stampFor(root, rel, data, keyRing);
   await handle.withLiveDb((db) => {
     if (!mayStamp(db, id, beganEmpty)) return; // asked again: the index may have changed while the files were read
     const prev = getMeta(db, "projectStamps");
-    writeStamps(db, { ...(prev ? (JSON.parse(prev) as Stamps) : {}), [id]: stamp });
+    const kept = prev ? (JSON.parse(prev) as Stamps) : {};
+    if (unlock && stamp.mode === "changes" && stamp.mtimeMs !== undefined && !inherits(db, id, kept[id], stamp.mtimeMs)) return;
+    writeStamps(db, { ...kept, [id]: stamp });
   });
+}
+
+/**
+ * FR-1108 (4): whether an unlock may record a stamp that holds the manifest's time `mtimeMs`. Such a stamp stands for the
+ * project when it is locked again (`stampStands`), so it says that the rows the index keeps on disk are the manifest's.
+ * An unlock cannot say that by itself: it writes a row for each source folder it could read, removes none of a source
+ * that is gone and adds none for a record it could not read. It may only pass the claim on: when the kept stamp stood for
+ * the manifest as it is now (a rebuild's, or one moved by the project's own changes since), or when nothing is kept of
+ * the project at all, neither a stamp nor a row (a project that is new to the index). Otherwise it records nothing: the
+ * kept stamp stays, no later change moves it, and the next opening rebuilds.
+ */
+function inherits(db: IndexDb, projectId: string, kept: Stamp | undefined, mtimeMs: number): boolean {
+  if (kept) return stampStands(kept, { mode: "manifest", mtimeMs });
+  return db.prepare("SELECT 1 FROM main.sources WHERE project_id = ? LIMIT 1").get(projectId) === undefined;
 }
 
 /** FR-913: no folder in `Projects/` that could be a project (dot names and plain files are not, R778 M5). */
@@ -163,7 +183,11 @@ function noProjectFolder(root: string): boolean {
   }
 }
 
-const sameStamp = (a: Stamp | undefined, b: Stamp | undefined) => JSON.stringify(a) === JSON.stringify(b); // as sameStamps in rebuild.ts
+/**
+ * The very same stamp. Stricter on purpose than the staleness check (`stampStands` in changes.ts, FR-1108 (4)): a change
+ * moves only the stamp it read itself.
+ */
+const sameStamp = (a: Stamp | undefined, b: Stamp | undefined) => JSON.stringify(a) === JSON.stringify(b);
 
 /** FR-897, FR-916: `after` when the change vouches for it (every line the project's change logs gained is its own). */
 function vouched(s: ChangeStamps): Stamp | undefined {
@@ -240,13 +264,13 @@ export function createIndexSink(
   const beganEmpty = ctx ? noProjectFolder(ctx.root) : false;
   /** FR-897: set while a governed change's index hooks run through its view (`forChange`). */
   const inChange = new AsyncLocalStorage<{ projectId: string }>();
-  async function stamp(i: { rel?: string | undefined; data?: ProjectJson | undefined }) {
+  async function stamp(i: { rel?: string | undefined; data?: ProjectJson | undefined }, unlock = false) {
     if (!ctx || opts.holdStamps?.()) return;
     // FR-897: inside a governed change the stamp moves once, at its end (`finish`), for no other project either.
     if (inChange.getStore()) return;
     // FR-897: a write the sink cannot place in a project vouches for no project's stamp.
     if (!i.rel || !i.data) return;
-    await recordProjectStamp(handle, ctx.root, ctx.keyRing, i.rel, i.data, beganEmpty);
+    await recordProjectStamp(handle, ctx.root, ctx.keyRing, i.rel, i.data, beganEmpty, unlock);
   }
   async function counted(work: () => Promise<void>) {
     handle.beginWrite();
@@ -340,7 +364,7 @@ export function createIndexSink(
       return counted(async () => {
         if (!ctx) return;
         await handle.loadOnLiveDb((db) => indexUnlockedProject(db, ctx.root, ctx.keyRing, projectId, hold));
-        await stamp(await info(projectId));
+        await stamp(await info(projectId), true);
       });
     },
     forChange(projectId, seen) {
