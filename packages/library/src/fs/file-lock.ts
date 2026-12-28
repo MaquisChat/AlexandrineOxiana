@@ -14,15 +14,6 @@
  *    FILE_LOCK_STALE_MS, either way, was left by a process that died, and is taken over (R306 c: dated in the future, it
  *    was left before the clock was set back, and would otherwise hold the file until the clock caught up). The time written inside is for a person looking at the file
  *    and is not trusted: a file that died half-written has none, and the file's own time cannot be malformed.
- *  - FR-814: "now" is this computer's clock, and the file's time is stamped by whoever keeps the file system's (a file
- *    server, the host of a shared folder). So a lock this computer's clock calls stale is taken over only when the file
- *    system's own clock does not contradict it: the waiter makes an empty file beside the lock (the probe,
- *    `<lock>.probe-<random>`, removed at once) and compares the two file times, both stamped by one clock. Within
- *    FILE_LOCK_STALE_MS of each other, the lock was made just now and is left alone. Where that cannot be measured (the
- *    probe cannot be made or read), this computer's clock alone decides. No probe is made while the clock calls the lock
- *    fresh, so where the two clocks agree nothing is added to waiting for a live holder (a lock that is truly old gets
- *    its probe there too: two per take-over); and a lock is never taken over where the clock alone would not have
- *    taken it.
  *  - Taking over is done by ONE waiter only: to remove a stale lock a waiter must first create, exclusively, the
  *    take-over file `<lock>.break-<the stale lock's token>`. Two waiters that both saw the same stale lock race for that
  *    one name and only one creates it; the other goes back to waiting. The one that has it reads the lock again and
@@ -49,10 +40,7 @@ import * as fsp from "node:fs/promises";
 
 /** How long a caller waits for a lock that is taken before it gives up (R299 c: 5 seconds). */
 export const FILE_LOCK_WAIT_MS = 5_000;
-/**
- * How far (by the lock file's own time, before or after now) a lock must be to count as left by a process that died
- * (R299 c, R306 c: 30 seconds): from this computer's clock, and also (FR-814) from a file made just now beside it.
- */
+/** How far (by the lock file's own time, before or after now) a lock must be to count as left by a process that died (R299 c, R306 c: 30 seconds). */
 export const FILE_LOCK_STALE_MS = 30_000;
 /** How often a waiting caller tries again. */
 export const FILE_LOCK_RETRY_MS = 25;
@@ -126,66 +114,20 @@ async function tokenIn(path: string): Promise<string | undefined> {
 }
 
 /**
- * FR-814: whether the file system's own clock says the lock at `path`, whose file time is `held`, was made just now:
- * a probe made exclusively beside it (empty, 0600, a random name) carries that clock's "now", so a difference between
- * it and this computer's clock cancels out. Within FILE_LOCK_STALE_MS of the probe, either way, the lock is fresh;
- * further, it is stale as this computer's clock said (R306 c holds by the file system's clock too). At EXACTLY the
- * probe's time, the time of `guarded` (a file this waiter did not just make) tells a file system that keeps real times
- * (it differs: the lock was made in the probe's own tick, fresh) from one that gives every file one time (the same, or
- * no guarded file, or no answer: not measured). Not measured is "no": the clock alone decides, as before FR-814. So is
- * a probe that cannot be made, for any reason, or read. Never throws. The probe is removed on every path once it was
- * made; a name whose exclusive create failed is not this waiter's and is left alone.
- */
-async function freshByFileSystem(path: string, held: number, guarded: string): Promise<boolean> {
-  let probe: string;
-  let fh: fsp.FileHandle;
-  try {
-    probe = `${path}.probe-${randomBytes(8).toString("hex")}`;
-    fh = await fsp.open(probe, "wx", 0o600);
-  } catch {
-    return false;
-  }
-  try {
-    await fh.close();
-    const made = (await fsp.lstat(probe)).mtimeMs;
-    if (!Number.isFinite(made) || !Number.isFinite(held)) return false;
-    if (made === held) {
-      const other = await fsp.stat(guarded).then(
-        (s) => s.mtimeMs,
-        () => Number.NaN,
-      );
-      return Number.isFinite(other) && other !== made;
-    }
-    return Math.abs(made - held) <= FILE_LOCK_STALE_MS;
-  } catch {
-    return false;
-  } finally {
-    await fsp.unlink(probe).catch(() => undefined);
-  }
-}
-
-/**
  * What a lock file there now is: its identity (its token; for one with no readable token, which a process that died
- * between creating and writing it leaves, a digest of the file's identity and time) and whether it is stale: its file
- * time is more than FILE_LOCK_STALE_MS from now, either way, by this computer's clock, and the file system's own clock
- * does not say it was made just now (FR-814, `freshByFileSystem`; asked only when the clock says stale, with the file
- * time read here, once, so identity and age come from one look). Undefined when it is not there.
+ * between creating and writing it leaves, a digest of the file's identity and time) and whether it is stale by its
+ * file time (more than FILE_LOCK_STALE_MS from now, either way). Undefined when it is not there.
  */
-async function look(path: string, guarded: string): Promise<{ id: string; stale: boolean } | undefined> {
+async function look(path: string): Promise<{ id: string; stale: boolean } | undefined> {
   let st;
   try {
     st = await fsp.lstat(path);
   } catch {
     return undefined;
   }
-  const byClock = Math.abs(Date.now() - st.mtimeMs) > FILE_LOCK_STALE_MS;
-  const stale = byClock && !(await freshByFileSystem(path, st.mtimeMs, guarded));
-  // The token is read LAST, after the probe: what follows a look (the take-over's removal) is then as close behind
-  // the reading of the lock's identity as it was before FR-814, and a lock that was replaced while the probe was made
-  // is seen as the other lock it now is.
   const token = await tokenIn(path);
   const id = token ?? `x${createHash("sha256").update(`${st.ino}:${st.mtimeMs}:${st.size}`).digest("hex").slice(0, 32)}`;
-  return { id, stale };
+  return { id, stale: Math.abs(Date.now() - st.mtimeMs) > FILE_LOCK_STALE_MS };
 }
 
 /** Removes the lock at `path` only while it still carries `token` (only its holder removes a lock). Never throws. */
@@ -200,21 +142,18 @@ async function release(path: string, token: string): Promise<void> {
 /** Whether the lock at `path` still carries `token` (the holder's own). Never throws: unreadable or gone is "no". */
 const holds = async (path: string, token: string): Promise<boolean> => (await tokenIn(path)) === token;
 
-/**
- * One attempt to take the lock at `path` (no waiting); a stale lock is taken over first, by one waiter only. `guarded`
- * is the file the lock is for, at every depth (FR-814: the third time a lock or a take-over file is judged against).
- */
-async function attempt(path: string, guarded: string, depth: number, o: FileLockOptions): Promise<string | undefined> {
+/** One attempt to take the lock at `path` (no waiting); a stale lock is taken over first, by one waiter only. */
+async function attempt(path: string, depth: number, o: FileLockOptions): Promise<string | undefined> {
   const mine = await create(path);
   if (mine !== undefined) return mine;
-  const seen = await look(path, guarded);
+  const seen = await look(path);
   if (!seen?.stale || depth >= FILE_LOCK_TAKEOVER_DEPTH) return undefined;
   await o.seenStale?.();
   const takeover = `${path}.break-${seen.id}`;
-  const held = await attempt(takeover, guarded, depth + 1, o);
+  const held = await attempt(takeover, depth + 1, o);
   if (held === undefined) return undefined; // another waiter is taking it over
   try {
-    const now = await look(path, guarded);
+    const now = await look(path);
     if (now && now.id === seen.id && now.stale) await fsp.unlink(path).catch(() => undefined);
   } finally {
     await release(takeover, held);
@@ -234,7 +173,7 @@ export async function withFileLock<T>(guarded: string, step: (stillMine: () => P
   const every = o.retryMs ?? FILE_LOCK_RETRY_MS;
   let token: string | undefined;
   for (;;) {
-    token = await attempt(path, guarded, 0, o);
+    token = await attempt(path, 0, o);
     if (token !== undefined) break;
     const left = until - Date.now();
     if (left <= 0) throw new FileLockBusyError();
