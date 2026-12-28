@@ -2247,7 +2247,7 @@ export async function deleteOldCopy(
     const { isBackupFileName, recordMovedAwayBackups } = await import("./export/backup.js");
     const movedBackup = (rel: string) => rel.startsWith("Backups/") && isBackupFileName(rel.slice("Backups/".length).replace(TEMP_FILE, "")) && rel in hashes.files;
     const inScope = (rel: string) => !rec.split || rec.movedFolders.some((f) => rel === f || rel.startsWith(`${f}/`)) || movedBackup(rel);
-    // FR-799: before any moved backup is removed, the library that stayed is left a record of their names, for its next
+    // FR-799: before any moved backup is removed, the library that stayed is left a record of their names and of the moved projects' ids, for its next
     // writable opening to forget them through its own writers. Without the record (R799 1: it cannot be written), they are
     // removed all the same, as before the record existed: the person asked for the old copy to be deleted, and that
     // library's list then keeps their names, which nothing shows and a later backup of the same name replaces.
@@ -2256,7 +2256,8 @@ export async function deleteOldCopy(
       if (toRemove.length > 0) {
         await (async () => {
           failSeam("moved-away-record");
-          await recordMovedAwayBackups(root, toRemove, stillHeld);
+          // A record of the move that has lost its list of moved projects (damaged) still leaves the names; no notes are forgotten by it.
+          await recordMovedAwayBackups(root, toRemove, Array.isArray(rec.movedProjectIds) ? rec.movedProjectIds : [], stillHeld);
         })().catch(() => {});
       }
     }

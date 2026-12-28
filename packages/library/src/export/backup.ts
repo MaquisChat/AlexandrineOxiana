@@ -2258,9 +2258,10 @@ async function forgetNotesOfProjectsAway(repo: Repo, projectIds: string[]): Prom
 
 /**
  * FR-799: the record a split move's "Delete the old copy" leaves in the Backups folder of the library that stayed, of the
- * moved backups it removes there: their file names only (already in the manifest; never a path). Written before any of
- * them is removed; the library's next writable opening forgets those of them that are gone, through its own writers,
- * then removes the record (forgetRecordedMovedAwayBackups).
+ * moved backups it removes there: their file names (already in the manifest; never a path) and the moved projects' ids
+ * (already in the state file beside it; never a project's name). Written before any of them is removed; the library's
+ * next writable opening forgets those of them that are gone, through its own writers, then removes the record
+ * (forgetRecordedMovedAwayBackups).
  */
 export const MOVED_AWAY_RECORD = "backups-moved-away.json";
 
@@ -2269,7 +2270,7 @@ type MovedAwayRecord =
   | { state: "unreadable" }
   | { state: "not-a-file" }
   | { state: "invalid" }
-  | { state: "valid"; names: string[]; raw: string };
+  | { state: "valid"; names: string[]; projects: string[]; raw: string };
 
 /** R799 3: a record larger than this is not one the app wrote (invalid). */
 const MOVED_AWAY_RECORD_MAX_BYTES = 1024 * 1024;
@@ -2277,8 +2278,10 @@ const MOVED_AWAY_RECORD_MAX_BYTES = 1024 * 1024;
 const CONTROL_CHARACTER = /\p{Cc}/u;
 
 /**
- * The record in `dir`: valid (format 1, every name a backup's file name, names with a control character skipped),
- * invalid (torn, foreign or larger than 1 MB), absent, unreadable (cannot tell), or not a file.
+ * The record in `dir`: valid (format 1, every name a backup's file name, names with a control character skipped; the
+ * moved projects' ids, none for a record in the old form, which has no such field), invalid (torn, foreign, larger than
+ * 1 MB, or with ids that are not a list of non-empty strings without control characters), absent, unreadable (cannot
+ * tell), or not a file.
  * R799 3: something by that name that is not a file (a folder, a link) is not the app's: it is ignored and LEFT
  * (never read, never removed: the app never removes a folder it did not make), and nothing is forgotten.
  */
@@ -2298,11 +2301,13 @@ async function readMovedAwayRecord(dir: string): Promise<MovedAwayRecord> {
   if (raw.length > MOVED_AWAY_RECORD_MAX_BYTES) return { state: "invalid" };
   const text = raw.toString("utf8");
   try {
-    const r = JSON.parse(text) as { formatVersion?: unknown; forget?: unknown };
+    const r = JSON.parse(text) as { formatVersion?: unknown; forget?: unknown; projects?: unknown };
     if (!isObject(r) || r.formatVersion !== 1 || !Array.isArray(r.forget)) return { state: "invalid" };
+    const projects: unknown = Object.hasOwn(r, "projects") ? r.projects : [];
+    if (!Array.isArray(projects) || !projects.every((id) => typeof id === "string" && id !== "" && !CONTROL_CHARACTER.test(id))) return { state: "invalid" };
     const names = r.forget.filter((f) => !(typeof f === "string" && CONTROL_CHARACTER.test(f)));
     if (!names.every((f) => typeof f === "string" && isBackupFileName(f))) return { state: "invalid" };
-    return { state: "valid", names: names as string[], raw: text };
+    return { state: "valid", names: names as string[], projects: projects as string[], raw: text };
   } catch {
     return { state: "invalid" };
   }
@@ -2310,21 +2315,24 @@ async function readMovedAwayRecord(dir: string): Promise<MovedAwayRecord> {
 
 /**
  * Package-internal (move, FR-799): records, in the Backups folder of the library at `root` (the one that stayed after a
- * split), the names of the moved backups about to be removed there, beside those of a record not yet acted on.
+ * split), the names of the moved backups about to be removed there and the ids of the projects that moved (R803: the
+ * only projects whose notes the record lets be forgotten), beside those of a record not yet acted on.
  * Atomic (written whole or not at all); throws when it cannot be written. `hold` (FR-1188) is asked before it goes to its place.
  */
-export async function recordMovedAwayBackups(root: string, files: string[], hold: () => Promise<void>): Promise<void> {
+export async function recordMovedAwayBackups(root: string, files: string[], projectIds: readonly string[], hold: () => Promise<void>): Promise<void> {
   const dir = join(root, "Backups");
   const earlier = await readMovedAwayRecord(dir);
   const names = [...new Set([...(earlier.state === "valid" ? earlier.names : []), ...files.filter(isBackupFileName)])].sort();
   if (!names.length) return;
-  await writeFileAtomic(join(dir, MOVED_AWAY_RECORD), `${JSON.stringify({ formatVersion: 1, forget: names }, null, 2)}\n`, { mode: 0o600, [beforePlace]: hold });
+  const projects = [...new Set([...(earlier.state === "valid" ? earlier.projects : []), ...projectIds])].sort();
+  await writeFileAtomic(join(dir, MOVED_AWAY_RECORD), `${JSON.stringify({ formatVersion: 1, forget: names, projects }, null, 2)}\n`, { mode: 0o600, [beforePlace]: hold });
 }
 
 /**
  * Package-internal (FR-799): in a library this computer holds for writing, acts on the record of moved-away backups:
  * of the backups it names, those that are gone are forgotten (their manifest entries, and the notes of the projects they
- * belonged to, where this library does not hold that project); those still there are kept. Then the record is removed.
+ * belonged to, where the record names that project as moved and this library does not hold it; R803: a record in the old
+ * form names none, so it forgets no notes); those still there are kept. Then the record is removed.
  * A torn or foreign record is removed and nothing is forgotten. Killed at any point, the next opening does it again.
  */
 export async function forgetRecordedMovedAwayBackups(repo: Repo): Promise<void> {
@@ -2346,7 +2354,7 @@ export async function forgetRecordedMovedAwayBackups(repo: Repo): Promise<void> 
       const ids = new Set<string>();
       for (const n of gone) {
         const owner = ownerOf(n);
-        if (typeof owner === "string" && !stillThere.has(owner)) ids.add(owner);
+        if (typeof owner === "string" && !stillThere.has(owner) && rec.projects.includes(owner)) ids.add(owner);
       }
       await forgetNotesOfProjectsAway(repo, [...ids]);
       await forgetMissingBackups(repo, gone);

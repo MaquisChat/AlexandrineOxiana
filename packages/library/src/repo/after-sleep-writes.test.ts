@@ -208,7 +208,7 @@ describe("the backups' own files", () => {
   it("the record of moved backups to forget: not put there without the lock", async () => {
     const { A, made } = await backedUp();
     const name = made.path.split("/").pop()!;
-    const r = await asleepIn("Backups", (e) => e.name === "open" && e.path.includes(".tmp-"), () => recordMovedAwayBackups(root(), [name], () => holdLibrary(A.lib)));
+    const r = await asleepIn("Backups", (e) => e.name === "open" && e.path.includes(".tmp-"), () => recordMovedAwayBackups(root(), [name], [], () => holdLibrary(A.lib)));
     expect(r).toEqual(UNTOUCHED);
   });
 });
