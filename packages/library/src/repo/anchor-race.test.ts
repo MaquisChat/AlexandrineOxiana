@@ -242,6 +242,27 @@ describe("FR-056: two writers of the anchors file", () => {
     expect(Object.keys(onDisk()).sort()).toEqual([K1, K2, K3, "lib-four/p"].sort());
   });
 
+  it("9: a carrying over and a save of a record wait for each other, whichever comes first", async () => {
+    await otherSaves({ "old/p": rec(3, "a") });
+    /** Starts `later` just after `earlier` has read the file and says whether it was done a moment after. */
+    const overtook = async (earlier: () => Promise<void>, later: () => Promise<void>) => {
+      let done = false;
+      let started: Promise<void> | undefined;
+      let seen: boolean | undefined;
+      once(async () => {
+        started = later().then(() => void (done = true));
+        await new Promise((r) => setTimeout(r, 100));
+        seen = done;
+      });
+      await earlier();
+      await started;
+      return seen;
+    };
+    expect(await overtook(() => store().carryOver("old", "new", ["p"]), () => store().set(K2, head(1, "b"), LATER))).toBe(false);
+    expect(await overtook(() => store().set(K3, head(2, "c"), LATER), () => store().carryOver("old", "newer", ["p"]))).toBe(false);
+    expect(onDisk()).toEqual({ "old/p": rec(3, "a"), "new/p": rec(3, "a"), "newer/p": rec(3, "a"), [K2]: rec(1, "b", undefined, LATER), [K3]: rec(2, "c", undefined, LATER) });
+  });
+
   it("carrying over with nothing to carry, or from a damaged file, makes no folder and writes nothing", async () => {
     const config = join(dir, "not-made");
     const s = AnchorStore.forConfigDir(config);
