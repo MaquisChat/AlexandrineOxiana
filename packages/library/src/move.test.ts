@@ -3910,6 +3910,7 @@ describe("FR-682: a split move takes the moved projects' backups with them", () 
       () => JSON.stringify({ formatVersion: 2, forget: [] }),
       () => JSON.stringify({ formatVersion: 1, forget: ["../Projects/x - backup - modified 2026-11-09 1200.zip"] }),
       (names) => JSON.stringify({ formatVersion: 1, forget: names, projects: "x" }),
+      (names) => JSON.stringify({ formatVersion: 1, forget: names, projects: null }),
       (names) => JSON.stringify({ formatVersion: 1, forget: names, projects: [1] }),
       (names) => JSON.stringify({ formatVersion: 1, forget: names, projects: [""] }),
       (names) => JSON.stringify({ formatVersion: 1, forget: names, projects: ["a\u0000b"] }),
@@ -4004,6 +4005,21 @@ describe("FR-682: a split move takes the moved projects' backups with them", () 
     const st = await stateOf(f.lib.root);
     expect(ofProject(st, f.a.id)).toEqual(FORGOTTEN);
     expect(ofProject(st, f.b.id)).toEqual(ofProject(stateBefore, f.b.id));
+  });
+
+  it("FR-799 (R803): this computer's record of the split has lost its list of moved projects (damaged): the record of moved backups is still left, with their names and no project's id", async () => {
+    const f = await fixture();
+    const made = await withBackups(f);
+    const res = await executeMove(f.lib, join(tmp, "Dest"), { deps: mkDeps(), env, excludeProjectIds: [f.b.id] });
+    const list = join(tmp, "config", "pending-old-copies.json");
+    const j = JSON.parse(await readFile(list, "utf8")) as { records: Array<Record<string, unknown>> };
+    expect(j.records).toHaveLength(1);
+    expect(j.records[0]!.movedProjectIds).toEqual([f.a.id]);
+    const { movedProjectIds: _lost, ...damaged } = j.records[0]!;
+    await writeFile(list, JSON.stringify({ ...j, records: [damaged] }));
+    // What the deletion itself does with such a record is not this test's matter.
+    await deleteOldCopy(f.lib.root, res.confirmToken).catch(() => undefined);
+    expect(JSON.parse(await readFile(recordAt(f.lib.root), "utf8"))).toEqual({ formatVersion: 1, forget: [...made.a!].sort(), projects: [] });
   });
 
   it("FR-799 (R803): a record written beside one not yet acted on joins the names and the projects' ids; an earlier record in the old form brings names only; no names, no record", async () => {

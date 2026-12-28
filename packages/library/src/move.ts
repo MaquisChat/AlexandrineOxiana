@@ -2256,7 +2256,8 @@ export async function deleteOldCopy(
       if (toRemove.length > 0) {
         await (async () => {
           failSeam("moved-away-record");
-          await recordMovedAwayBackups(root, toRemove, rec.movedProjectIds, stillHeld);
+          // A record of the move that has lost its list of moved projects (damaged) still leaves the names; no notes are forgotten by it.
+          await recordMovedAwayBackups(root, toRemove, Array.isArray(rec.movedProjectIds) ? rec.movedProjectIds : [], stillHeld);
         })().catch(() => {});
       }
     }
