@@ -1507,6 +1507,26 @@ describe("How Find and acquire may get works (Find and acquire Task F13; R301, R
     expect(text).toContain(vendors);
   });
 
+  it("ticking or unticking Elicit saves a whole number beyond 2^53 elsewhere in the file as it stands there (FR-1187)", async () => {
+    const exception = "exceptions:\n  - control: audit.enabled\n    value: 9007199254740993 # counted by hand\n    reason: Approved\n    by: Ana\n    at: 2026-11-01T00:00:00Z\n";
+    for (const lookups of ["", "processing:\n  metadata_lookup: [crossref, elicit]\n"]) {
+      const cap = serve({ yaml: `${YAML}${lookups}${exception}` });
+      const view = render(<GovernanceSettings api={makeApi()} projectId={PID} />);
+      await loaded();
+      const user = userEvent.setup();
+      expect(way(ELICIT).checked).toBe(lookups !== "");
+      await user.click(way(ELICIT));
+      if (!lookups) await reason(user, "Elicit is in the protocol");
+      expect(way(ELICIT).checked).toBe(lookups === "");
+      await user.click(screen.getByRole("button", { name: "Save changes" }));
+      await screen.findByText("Saved.");
+      const text: string = cap.puts[0]!.body.yaml;
+      expect(parse(text).processing.metadata_lookup.includes("elicit")).toBe(lookups === "");
+      expect(text).toContain(exception);
+      view.unmount();
+    }
+  });
+
   it("ticking Elicit where a vendor of that name is already declared keeps its declaration as it is", async () => {
     const vendors = "vendors:\n  - id: elicit # DPA signed\n    dpa: true\n";
     const cap = serve({ yaml: `${YAML}${vendors}` });
@@ -2677,6 +2697,87 @@ describe("a rules file with an empty or unusual line: the screen stays (FR-1170)
     fireEvent.click(box(profile));
     expect(raw().value.startsWith(`${section}:\n  ${key}: true # soon\n`)).toBe(true);
     expect(getPath(parseGovernanceWithWarnings(raw().value).config, path)).toBe(true);
+  });
+
+  const level = (name: string) => (screen.getByRole("combobox", { name }) as HTMLSelectElement).value;
+  const quiet = () => expect([screen.queryAllByRole("dialog").length, screen.queryByText("The rules could not be saved.")]).toEqual([0, null]);
+
+  it.each([
+    ["University IRB", "audit:\n", "audit:\n  enabled: true\n", "audit.enabled", true],
+    ["University IRB", "identifiability:\n", "identifiability:\n  pseudonymizeFileNames: true\n", "identifiability.pseudonymizeFileNames", true],
+    ["GDPR", "consent:\n", "consent:\n  requireLegalBasis: true\n", "consent.requireLegalBasis", true],
+    ["GDPR", "audit:\n", "audit:\n  enabled: true\n", "audit.enabled", true],
+    ["HIPAA", "audit:\n", "audit:\n  enabled: true\n", "audit.enabled", true],
+    ["HIPAA", "audit: # soon\n", "audit:\n  enabled: true\n  # soon\n", "audit.enabled", true],
+    ["HIPAA", "audit: ~\n", "audit:\n  enabled: true\n", "audit.enabled", true],
+    ["HIPAA", "encryption:\n", "encryption:\n  atRest: required\n", "encryption.atRest", "required"],
+    ["HIPAA", "encryption:\n  atRest: # soon\n", "encryption:\n  atRest: required # soon\n", "encryption.atRest", "required"],
+    ["HIPAA", "sharing:\n  locationMetadata: # soon\n", "sharing:\n  locationMetadata: strip # soon\n", "sharing.locationMetadata", "strip"],
+  ] as const)("a profile turned on fills in an empty section or level it requires: %s, %j", async (profile, yaml, written, path, value) => {
+    await open(yaml);
+    fireEvent.click(box(profile));
+    quiet();
+    expect(raw().value.startsWith(written)).toBe(true);
+    expect(getPath(parseGovernanceWithWarnings(raw().value).config, path)).toBe(value);
+  });
+
+  it("HIPAA turned on over empty level lines shows what it wrote", async () => {
+    await open("encryption:\n  atRest:\nsharing:\n  locationMetadata:\n");
+    expect([level("Encryption at rest"), level("Location metadata in shared copies")]).toEqual(["required", "coarsen"]);
+    fireEvent.click(box("HIPAA"));
+    quiet();
+    expect(raw().value).toBe("encryption:\n  atRest: required\nsharing:\n  locationMetadata: strip\nprofiles:\n  - hipaa\n");
+    await waitFor(() => expect([level("Encryption at rest"), level("Location metadata in shared copies")]).toEqual(["required", "strip"]));
+  });
+
+  it("empty sections on one line are filled in too, and the service can read the file", async () => {
+    await open("{ encryption: , audit: }\n");
+    fireEvent.click(box("HIPAA"));
+    quiet();
+    const { config } = parseGovernanceWithWarnings(raw().value);
+    expect([config.encryption.atRest, config.audit.enabled, config.sharing.locationMetadata]).toEqual(["required", true, "strip"]);
+  });
+
+  it("sections that point to one empty line are filled in where the profile requires something of them", async () => {
+    await open("audit: &n\nencryption: *n\nretention: *n\n");
+    fireEvent.click(box("HIPAA"));
+    quiet();
+    const now = parse(raw().value) as Record<string, unknown>;
+    expect([now["audit"], now["encryption"], now["retention"]]).toEqual([{ enabled: true }, { atRest: "required" }, null]);
+  });
+
+  it.each(["audit: text\n", "audit: [ a ]\n", "encryption: text\n"])("a section that holds a text or a list is not taken for an empty one: %j", async (yaml) => {
+    await open(yaml);
+    fireEvent.click(box("HIPAA"));
+    quiet();
+    expect(raw().value).toBe(`${yaml}profiles:\n  - hipaa\nsharing:\n  locationMetadata: strip\n`);
+  });
+
+  it.each([
+    ["HIPAA", "residency:\n", "residency:\nprofiles:\n  - hipaa\nsharing:\n  locationMetadata: strip\n"],
+    ["HIPAA", "residency:\n  allowed:\n", "residency:\n  allowed:\nprofiles:\n  - hipaa\nsharing:\n  locationMetadata: strip\n"],
+    ["Funder DMP", "dmp:\n", "dmp:\nprofiles:\n  - dmp\n"],
+    ["Funder DMP", "dmp:\n  repository:\nretention:\n", "dmp:\n  repository:\nretention:\nprofiles:\n  - dmp\n"],
+  ])("an empty line the profile names no value for stays for the person: %s, %j", async (profile, yaml, after) => {
+    await open(yaml);
+    fireEvent.click(box(profile));
+    quiet();
+    expect(raw().value).toBe(after);
+  });
+
+  it("a value that stands is raised only where it asks for less", async () => {
+    await open("encryption: { atRest: off } # ours\nsharing: { locationMetadata: strip } # ours\naudit: { enabled: true } # ours\n");
+    fireEvent.click(box("HIPAA"));
+    quiet();
+    expect(raw().value).toBe("encryption: { atRest: required } # ours\nsharing: { locationMetadata: strip } # ours\naudit: { enabled: true } # ours\nprofiles:\n  - hipaa\n");
+  });
+
+  it.each(["audit:\n", "encryption:\n  atRest:\n", "sharing:\n  locationMetadata:\n"])("an empty section or level opened and left alone stays as it is, shown at its default: %j", async (yaml) => {
+    await open(yaml);
+    expect([box(/append-only/).checked, level("Encryption at rest"), level("Location metadata in shared copies")]).toEqual([true, "required", "coarsen"]);
+    await act(() => new Promise((done) => setTimeout(done, 400)));
+    expect(raw().value).toBe(yaml);
+    quiet();
   });
 
   // FR-1187 4

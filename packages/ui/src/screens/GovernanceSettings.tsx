@@ -113,6 +113,7 @@ import {
   setLine,
   setManyIn,
   writeFilesBasis,
+  written,
   type Config,
 } from "./governanceModel";
 import "./GovernanceScreens.css";
@@ -1386,7 +1387,7 @@ const ELICIT_PROFILE_NOTE: Partial<Record<Profile, string>> = {
 function editYaml(text: string, fn: (doc: Document) => void): string {
   const doc = opened(text);
   fn(doc);
-  return String(doc);
+  return written(doc);
 }
 
 /**

@@ -223,7 +223,8 @@ export function readConfig(text: string): Config {
  * a list belongs) is for the service to refuse and for the person to correct here, so it must not stop the screen: a
  * section that is none counts as not written, a list that is none as empty, a legal basis that is no text as not there,
  * a value that cannot be made into a text as empty. An empty yes/no rule counts as not written, as an empty section does
- * (FR-1187); with `emptyStays` it stays empty.
+ * (FR-1187); with `emptyStays` it stays empty, and so does a section with nothing after its name: it holds each of its
+ * lines empty. A section that is a text or a list counts as not written either way.
  */
 function shaped(cfg: Config, emptyStays = false): Config {
   const out: Record<string, unknown> = { ...cfg };
@@ -231,7 +232,9 @@ function shaped(cfg: Config, emptyStays = false): Config {
     if (Array.isArray(preset)) {
       if (!Array.isArray(out[name])) out[name] = [];
     } else {
-      const section: Record<string, unknown> = { ...(isObj(out[name]) ? (out[name] as Record<string, unknown>) : (preset as Record<string, unknown>)) };
+      // Each line named and set to null: one left out would read as no text at all below, not as an empty line.
+      const empty = emptyStays && out[name] === null ? Object.fromEntries(Object.keys(preset).map((key) => [key, null])) : (preset as Record<string, unknown>);
+      const section: Record<string, unknown> = { ...(isObj(out[name]) ? (out[name] as Record<string, unknown>) : empty) };
       for (const [key, value] of Object.entries(preset as Record<string, unknown>)) {
         if (Array.isArray(value)) {
           if (!Array.isArray(section[key])) section[key] = [];
@@ -311,7 +314,7 @@ export const forProfile = <T>(table: Partial<Record<Profile, T>>, profile: unkno
 /** `readConfig`, as the screen can show it (`shaped`). */
 export const readRules = (text: string): Config => shaped(readConfig(text));
 
-/** `readRules` to turn a profile on from: an empty yes/no rule is not taken for its default, so the profile fills it in (FR-1187). */
+/** `readRules` to turn a profile on from: an empty section, yes/no rule or level is not taken for its default, so the profile fills it in (FR-1187). */
 export const readForProfile = (text: string): Config => shaped(readConfig(text), true);
 
 /** Profiles (selected) that require something of `control`. */
@@ -371,11 +374,11 @@ export function belowProfile(cfg: Config, control: string, value: unknown): Prof
   return null;
 }
 
-/** The value a profile requirement forces when a profile is turned on (null: leave as is). */
+/** The value a profile requirement forces when a profile is turned on: the requirement where `current` asks for less or is an empty line (FR-1187), else `current`. */
 export function tightened(control: string, current: unknown, req: Requirement): unknown {
   if (req.kind === "not-public-cloud") return Array.isArray(current) ? current.filter((x) => x !== "cloud") : current;
   if (req.kind === "present") return current;
-  return isLooser(control, req.value, current) ? req.value : current;
+  return current === null || isLooser(control, req.value, current) ? req.value : current;
 }
 
 /**
@@ -443,6 +446,39 @@ export function opened(text: string): Document {
   if (!isMap(doc.contents)) doc.contents = doc.createNode({}) as never;
   placeComments(doc, text);
   return doc;
+}
+
+/** A whole number as YAML 1.2 writes it: decimal, hexadecimal or octal. */
+const WHOLE = /^(?:[-+]?[0-9]+|0x[0-9a-fA-F]+|0o[0-7]+)$/;
+
+/**
+ * The document as text. A whole number beyond 2^53 is written as it stands in the file, not rounded (FR-1187): for the
+ * time of writing it has its exact value, and the document is left as it was, so that what reads it compares numbers.
+ */
+export function written(doc: Document): string {
+  const exact: Array<[Scalar, unknown]> = [];
+  // A file that says it is YAML 1.1 reads a leading nought as octal, which the exact reading below does not.
+  const octal = doc.schema.name === "yaml-1.1" ? /^[-+]?0[0-7]+$/ : null;
+  visit(doc, {
+    Scalar(_, part) {
+      const { value, source } = part;
+      if (typeof value !== "number" || Number.isSafeInteger(value) || typeof source !== "string" || !WHOLE.test(source) || octal?.test(source)) return;
+      let whole: bigint;
+      try {
+        whole = BigInt(source);
+      } catch {
+        return;
+      }
+      if (Number(whole) !== value) return; // changed since it was read: the new value is written
+      exact.push([part, value]);
+      part.value = whole;
+    },
+  });
+  try {
+    return String(doc);
+  } finally {
+    for (const [part, was] of exact) part.value = was;
+  }
 }
 
 /** `node`, with the comments of what it takes the place of. */
@@ -609,7 +645,7 @@ export function setLine(doc: Document, path: string[], value: unknown): void {
 export function setManyIn(text: string, entries: Array<[string, unknown]>): string {
   const doc = opened(text);
   for (const [path, value] of entries) setLine(doc, path.split("."), value);
-  return String(doc);
+  return written(doc);
 }
 
 /** Evaluate just the basis rule. Other fields in the raw editor may still be incomplete. */
@@ -656,7 +692,7 @@ export function removeIn(text: string, path: string): string {
   ownLine(doc, path.split("."), "remove");
   if (!doc.hasIn(path.split("."))) return text;
   doc.deleteIn(path.split("."));
-  return String(doc);
+  return written(doc);
 }
 
 /** Sets `path` to `value` in the YAML text, keeping comments and layout elsewhere. */
@@ -685,13 +721,13 @@ export function writeFilesBasis(text: string, basis: string | null): string {
   if (basis === null) {
     if (!now && !old) return text;
     for (const name of [FILES_LEGAL_CATEGORY, OLD_FILES_LEGAL_CATEGORY]) doc.deleteIn([...section, name]);
-    return String(doc);
+    return written(doc);
   }
   if (now && old) doc.deleteIn([...section, OLD_FILES_LEGAL_CATEGORY]);
   else if (old) (old.key as Scalar).value = FILES_LEGAL_CATEGORY;
   else if (isScalar(bases) && bases.value === null) doc.setIn(section, instead(bases, doc.createNode({}) as Node)); // "defaultLegalBasis:" not filled in
   doc.setIn(path, instead((now ?? old)?.value, doc.createNode(basis) as Node));
-  return String(doc);
+  return written(doc);
 }
 
 /** Off means absent for older readers. Return null if the permission cannot be edited independently. */
@@ -723,7 +759,7 @@ export function editPictureComments(text: string, enabled: boolean): string | nu
     } else if (enabled) doc.setIn(["consent", field], true);
     else return text;
 
-    const result = String(doc);
+    const result = written(doc);
     return readConfig(result).consent.instagramPictureComments === (enabled ? true : undefined) ? result : null;
   } catch {
     return null;
@@ -739,7 +775,7 @@ export function addException(text: string, e: Config["exceptions"][number]): str
     list.add(doc.createNode(e));
   } else if (list === undefined || (isScalar(list) && list.value === null)) doc.setIn(["exceptions"], instead(list, doc.createNode([e]) as Node));
   else throw new Error("exceptions is not a list");
-  return String(doc);
+  return written(doc);
 }
 
 /** Now, in the form governance.yaml wants for exceptions (UTC, seconds). */

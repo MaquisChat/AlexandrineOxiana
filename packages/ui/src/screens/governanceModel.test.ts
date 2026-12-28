@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { parseGovernance, parseGovernanceWithWarnings } from "@ao/core/governance/schema";
-import { DEFAULTS, PASTED_PAGE_NEED, addException, captureNeeds, editPictureComments, hasException, isLooser, listText, listTyped, pageBasisBorrowed, readConfig, removeIn, setIn, setManyIn, writeFilesBasis } from "./governanceModel";
+import * as model from "./governanceModel";
+import { DEFAULTS, PASTED_PAGE_NEED, addException, belowProfile, captureNeeds, editPictureComments, hasException, isLooser, listText, listTyped, pageBasisBorrowed, opened, profileOnEntries, readConfig, readForProfile, readRules, removeIn, setIn, setManyIn, writeFilesBasis } from "./governanceModel";
 
 describe("governanceModel.setManyIn (R119: one parse per profile toggle)", () => {
   it("sets several controls in one edit, keeping comments", () => {
@@ -278,6 +279,41 @@ describe("a rules file with an empty or unusual line (FR-1170)", () => {
     expect(captureNeeds(readConfig(yaml), "2026-11-01")).toEqual(captureNeeds(readConfig(""), "2026-11-01"));
   });
 
+  // FR-1187 3: a profile fills in an empty section or level, and nothing else reads an empty line differently for it.
+  it("an empty level is not looser than any level, and is not below a profile", () => {
+    expect([isLooser("encryption.atRest", "required", null), isLooser("sharing.locationMetadata", "strip", null)]).toEqual([false, false]);
+    const cfg = readRules("profiles: [hipaa]\nencryption:\n  atRest:\nsharing:\n  locationMetadata:\n");
+    expect([cfg.encryption.atRest, cfg.sharing.locationMetadata]).toEqual([null, null]);
+    expect([belowProfile(cfg, "encryption.atRest", null), belowProfile(cfg, "sharing.locationMetadata", null)]).toEqual([null, null]);
+  });
+
+  it.each(["audit:\n", "encryption:\n", "audit: ~\n", "audit: text\n", "encryption: [ a ]\n"])("a section that is none is shown as the defaults: %j", (yaml) => {
+    expect(readRules(yaml)).toEqual(readRules(""));
+  });
+
+  it.each([
+    ["audit:\n", "audit", { enabled: null }],
+    ["encryption: ~\n", "encryption", { atRest: null }],
+    ["residency:\n", "residency", { allowed: [] }],
+    ["sharing:\n", "sharing", { locationMetadata: null }],
+    ["audit: text\n", "audit", DEFAULTS.audit],
+    ["audit: [ a ]\n", "audit", DEFAULTS.audit],
+    ["audit: {}\n", "audit", DEFAULTS.audit],
+    ["", "audit", DEFAULTS.audit],
+  ] as const)("read to turn a profile on, an empty section holds nothing, and any other is as the screen shows it: %j", (yaml, name, section) => {
+    expect(readForProfile(yaml)[name]).toEqual(section);
+  });
+
+  it.each([
+    ["hipaa", "encryption:\n  atRest:\nsharing:\n  locationMetadata:\n", [["encryption.atRest", "required"], ["sharing.locationMetadata", "strip"]]],
+    ["hipaa", "encryption:\naudit:\nsharing:\nresidency:\n", [["encryption.atRest", "required"], ["audit.enabled", true], ["sharing.locationMetadata", "strip"]]],
+    ["hipaa", "encryption: { atRest: banana }\nsharing: { locationMetadata: '' }\n", []],
+    ["irb", "audit:\nidentifiability:\nprotocol:\n", [["protocol.requireBeforeCapture", true], ["identifiability.pseudonymizeFileNames", true], ["audit.enabled", true]]],
+    ["dmp", "dmp:\nretention:\n", []],
+  ] as const)("a profile turned on writes what it requires over an empty line, and only that: %s, %j", (profile, yaml, entries) => {
+    expect(profileOnEntries(readForProfile(yaml), profile).slice(1)).toEqual(entries);
+  });
+
   it("an empty section asks for what the defaults ask for", () => {
     const needs = (consent: string) => captureNeeds(readConfig(`captureMethods: [page_fetch]\n${consent}`), "2026-11-01");
     expect(needs("consent:\n")).toEqual(needs(""));
@@ -479,5 +515,103 @@ describe("a rules file with an empty or unusual line (FR-1170)", () => {
   it("the picture-comments edit leaves a comment below an empty line where it is", () => {
     const yaml = (added: string) => `consent:\n  requireStatus: true\n  defaultLegalBasis:\n${added}# Kept\naudit: {}\n`;
     expect(editPictureComments(yaml(""), true)).toBe(yaml("  instagramPictureComments: true\n"));
+  });
+});
+
+describe("a whole number beyond 2^53 stays as it stands in the file when another line is saved (FR-1187)", () => {
+  const BIG = "9007199254740993"; // 2^53 + 1: read as a number it is 9007199254740992
+  const HUGE = `1${"0".repeat(400)}`; // too long for a number at all
+  /** The lines with the big numbers as values, which every edit below leaves alone. */
+  const VALUES = [
+    `a: ${BIG} # counted by hand`,
+    `neg: -${BIG}`,
+    "hex: 0xfffffffffffffffff",
+    "oct: 0o7777777777777777777777777",
+    `list: [ ${BIG}, 5 ]`,
+    `huge: ${HUGE}`,
+    "  number: 12345678901234567890",
+    `    value: ${BIG}`,
+  ];
+  const file = (key: string, comments: string) =>
+    `# Rules reviewed by the ethics office\n${VALUES.slice(0, 6).join("\n")}\n${key}protocol:\n${VALUES[6]}\nexceptions:\n  - control: audit.enabled\n${VALUES[7]}\n    reason: Approved\n    by: Ana\n    at: 2026-11-01T00:00:00Z\nconsent:\n  requireStatus: true\n${comments}  defaultLegalBasis:\n    manual-upload: Shared\ndmp:\n  repository: Zenodo\n`;
+  const KEY = `${BIG}: bigkey`;
+  const TEXT = file(`${KEY}\n`, "");
+  const kept = (out: string | null, lines = [...VALUES, KEY]) => {
+    expect(out).toEqual(expect.any(String));
+    for (const line of lines) expect.soft(out, line.slice(0, 40)).toContain(`${line}\n`);
+  };
+  const e = { control: "encryption.atRest", value: "optional", reason: "Approved", by: "Ana", at: "2026-11-02T00:00:00Z" };
+
+  it.each<[string, (text: string) => string, string]>([
+    ["setIn", (t) => setIn(t, "dmp.repository", "OSF"), "  repository: OSF\n"],
+    ["setManyIn", (t) => setManyIn(t, [["dmp.repository", "OSF"], ["consent.requireStatus", false]]), "  requireStatus: false\n"],
+    ["removeIn", (t) => removeIn(t, "dmp.repository"), "dmp: {}\n"],
+    ["writeFilesBasis, a text", (t) => writeFilesBasis(t, "Public task"), "    manual-upload: Public task\n"],
+    ["writeFilesBasis, taken out", (t) => writeFilesBasis(t, null), "  defaultLegalBasis: {}\n"],
+    ["addException", (t) => addException(t, e), "  - control: encryption.atRest\n    value: optional\n"],
+  ])("%s", (_, edit, changed) => {
+    const out = edit(TEXT);
+    expect(out).toContain(changed);
+    expect(out).not.toBe(TEXT);
+    kept(out);
+    expect(out).not.toContain(".inf");
+  });
+
+  // This writer gives no text back for a file with a name that is not a text at the top level or in consent
+  // (a number as a name there), so its file holds the big numbers as values only.
+  it.each<[string, string, boolean, string]>([
+    ["ticked", "", true, "  instagramPictureComments: true\n"],
+    ["unticked", "  instagramPictureComments: true\n", false, "  requireStatus: true\n  defaultLegalBasis:\n"],
+  ])("editPictureComments, %s", (_, line, enabled, changed) => {
+    const text = file("", line);
+    const out = editPictureComments(text, enabled);
+    expect(out).toContain(changed);
+    expect(out).not.toBe(text);
+    kept(out, VALUES);
+    expect(out).not.toContain(".inf");
+    expect(editPictureComments(TEXT, true)).toBeNull();
+  });
+
+  it("a big number that another line points to is exact in both when the alias is written out", () => {
+    const before = `consent: &c\n  requireStatus: true # yes\n  seen: ${BIG}\nother: *c\n`;
+    expect(setIn(before, "consent.requireStatus", false)).toBe(`consent: &c\n  requireStatus: false # yes\n  seen: ${BIG}\nother:\n  requireStatus: true # yes\n  seen: ${BIG}\n`);
+    const one = `protocol:\n  number: &n ${BIG} # ours\ndmp:\n  repository: *n # the same\n  embargo: none\n`;
+    expect(setIn(one, "dmp.embargo", "one year")).toBe(one.replace("embargo: none", "embargo: one year"));
+    expect(removeIn(one, "protocol.number")).toBe(`protocol: {}\ndmp:\n  repository: ${BIG} # the same\n  embargo: none\n`);
+  });
+
+  it("what was not rounded before is written as before", () => {
+    const text = `safe: 9007199254740991\nprice: 1.50\nquoted: "${BIG}"\nfloat: !!float ${BIG}\nx: 1\n`;
+    const out = setIn(text, "x", 5);
+    expect(out).toBe(`safe: 9007199254740991\nprice: 1.50\nquoted: "${BIG}"\nfloat: !!float "${BIG}"\nx: 5\n`);
+    expect(() => readConfig(out)).not.toThrow();
+    // A number the edit itself sets is the one that is written, whatever stood there.
+    expect(setIn(`x: ${BIG}\n`, "x", 5)).toBe("x: 5\n");
+    expect(setIn("x: 5\n", "x", 2 ** 60)).toBe(`x: ${2 ** 60}\n`);
+    expect(() => readConfig(setIn(TEXT, "dmp.repository", "OSF"))).not.toThrow();
+  });
+
+  it("a file that says it is YAML 1.1 is written as before where a leading nought means octal", () => {
+    const sevens = "7".repeat(400);
+    // Too long for a number, such an octal number came out as .inf before, and does so still: it is not read as
+    // decimal and written as another number, which a second save would change again.
+    const text = `%YAML 1.1\n---\noct: 0${sevens}\nneg: -0${sevens}\nfits: 0777777777777777777777\ndec: 0${"9".repeat(20)}\nplain: ${BIG}\nhex: 0xfffffffffffffffff\nx: 1\n`;
+    const after = `%YAML 1.1\n---\noct: .inf\nneg: -.inf\nfits: 01000000000000000000000\ndec: ${"9".repeat(20)}\nplain: ${BIG}\nhex: 0xfffffffffffffffff\nx: 5\n`;
+    const out = setIn(text, "x", 5);
+    expect(out).toBe(after);
+    expect(setIn(setIn(out, "x", 1), "x", 5)).toBe(after);
+  });
+
+  it("the document is as it was after it is written: numbers, which can be compared as before", () => {
+    const written = (model as unknown as { written?: (doc: ReturnType<typeof opened>) => string }).written;
+    expect(written).toEqual(expect.any(Function));
+    const doc = opened(TEXT);
+    const before = JSON.stringify(doc.toJS());
+    expect(written!(doc)).toContain(`a: ${BIG} # counted by hand\n`);
+    expect((doc.toJS() as { a: unknown }).a).toBe(9007199254740992);
+    expect(JSON.stringify(doc.toJS())).toBe(before);
+    // A value changed in place since the file was read is the one that is written.
+    (doc.get("a", true) as { value: unknown }).value = 2 ** 60;
+    expect(written!(doc)).toContain(`a: ${2 ** 60} # counted by hand\n`);
   });
 });
