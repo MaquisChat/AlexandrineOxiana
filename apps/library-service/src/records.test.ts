@@ -8,7 +8,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { CONFIRMABLE_IDENTIFIERS, deviceDeps, type Deps } from "@ao/library";
 import { CONFIRMABLE_IDENTIFIER_KEYS, type FieldConfirmRequest, type FieldReview, type SourceRecordExtras, type TranscriptListResponse, type TranscriptResponse } from "@ao/shared";
 import { buildPdf } from "../../../tests/fixtures/generate.mjs";
@@ -231,6 +231,55 @@ describe("R480 e: the source record the reader reads says which linked file cann
     expect(b.linked).toEqual({ libraryRelativePath: sf.assets[1]!.linked!.libraryRelativePath });
     expect(c.linked).toBeUndefined();
     expect(c.missing).toBeUndefined();
+  });
+});
+
+describe("FR-1198: one source's linked files are looked for under the library the record was read from", () => {
+  it("GET of one source while another library takes the open one's place during the read: its linked file is asked about under its own library's folder only", async () => {
+    const pid = await project();
+    const there = await file("there.pdf", await buildPdf({ title: "There", author: "A B", lines: ["y"] }));
+    const first = svc.state.requireSession();
+    const repo = first.repo;
+    const sf = await repo.createSource(
+      pid,
+      { projectIds: [pid], type: "report", title: { variants: [{ lang: "en", kind: "original", value: "Linked" }] }, creators: [], identifiers: {}, caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [] },
+      [{ path: there, role: "original", handling: "link" }],
+      { provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: "public" }, identifiable: false } },
+    );
+    await svc.state.idle();
+    // The read is held after the record was read.
+    let entered = false;
+    let letGo!: () => void;
+    const held = new Promise<void>((r) => (letGo = r));
+    const read = repo.getSource.bind(repo);
+    const spy = vi.spyOn(repo, "getSource").mockImplementation(async (...a) => {
+      const got = await read(...a);
+      entered = true;
+      await held;
+      return got;
+    });
+    onTestFinished(() => {
+      letGo();
+      spy.mockRestore();
+    });
+    const roots: string[] = [];
+    reach.standIn = async (root) => {
+      roots.push(root);
+      // Missing under any folder but the first library's: a mark judged elsewhere shows on the answer too.
+      return root !== first.lib.root;
+    };
+    const asked = call({ url: `/projects/${pid}/sources/${sf.source.id}` });
+    await vi.waitFor(() => expect(entered).toBe(true));
+    // Another library, at another depth, becomes the open one meanwhile.
+    const other = await call({ method: "POST", url: "/libraries", body: { path: join(tmp, "deep", "Other"), name: "Other" } });
+    expect(other.status, other.body).toBe(200);
+    expect(svc.state.requireSession().lib.root).not.toBe(first.lib.root);
+    letGo();
+    const r = await asked;
+    expect(r.status, r.body).toBe(200);
+    expect(r.json.assets).toHaveLength(1);
+    expect(r.json.assets[0].linked).toEqual({ libraryRelativePath: sf.assets[0]!.linked!.libraryRelativePath });
+    expect(roots).toEqual([first.lib.root]);
   });
 });
 
