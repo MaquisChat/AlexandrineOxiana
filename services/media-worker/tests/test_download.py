@@ -106,7 +106,7 @@ def test_the_captions_come_by_the_details_file_in_a_run_of_their_own(worker, tmp
     job = worker.run("capture.download", URL, str(out), {"tool": "yt-dlp", "cookiesFromBrowser": "firefox", "includeComments": True, "quality": "ready"})
     assert job["status"] == "done", job
     assert json.loads(Path(f"{argv_file}.caption").read_text()) == [
-        "--ignore-config", "--newline", "--no-color", "-o", os.path.join(out, "%(id)s.%(ext)s"),
+        "--ignore-config", "--newline", "--no-color", "-o", "%(id)s.%(ext)s",
         "--ignore-errors", "--no-overwrites", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", "de,en,en-orig",
         "--sleep-subtitles", "2", "--retries", "3", "--cookies-from-browser", "firefox", "--load-info-json", os.path.join(out, "abc123.info.json"),
     ]
@@ -624,7 +624,7 @@ def test_no_quality_with_ffmpeg_asks_for_720p_and_without_ffmpeg_for_the_ready_m
         assert flag not in bare
     # byte for byte, beside the fragments rule
     before = [
-        "--ignore-config", "--newline", "--no-color", "-o", os.path.join("/out", "%(id)s.%(ext)s"),
+        "--ignore-config", "--newline", "--no-color", "-o", "%(id)s.%(ext)s",
         "--write-info-json", "--write-thumbnail", "--no-overwrites",
         "--sleep-requests", "2", "--sleep-interval", "3", "--max-sleep-interval", "8",
         "--retries", "3", "--no-playlist", "-f", "b", "--write-subs", "--sub-langs", "-all", "--abort-on-error", "--match-filters", "!is_live",

@@ -6,7 +6,9 @@ broken-ffmpeg (an ffmpeg that is there and cannot start: picture and sound stay 
 no-ready-made (the platform offers picture and sound apart, and no file ready-made),
 no-video (made up, no such answer is known: everything but the video is written, and the run ends well);
 FAKE_YTDLP_STDERR (end with that stderr and FAKE_YTDLP_EXIT, default 1); FAKE_YTDLP_STDOUT (lines before anything else); FAKE_ENV_FILE dumps the env; FAKE_ARGV_FILE receives the arguments (those of a
-run by an info JSON go to `<that file>.caption`). With --write-comments the info JSON carries `comments` (as yt-dlp's does);
+run by an info JSON go to `<that file>.caption`), and `<either>.cwd` the folder the run was started in. FAKE_MOVE_FIRST (a folder):
+before its first write the run renames it to `<folder>.moved`, or with FAKE_MOVE_HOW=remove removes it; FAKE_MOVE_RUN=caption: the run by an
+info JSON does so, not the first run (FR-1184). With --write-comments the info JSON carries `comments` (as yt-dlp's does);
 FAKE_YTDLP_COMMENTS (JSON) names the site and them: {"extractor_key", "reported" (null: the site gives no number), "rows" (null: no comments at all)}.
 
 A post is written in the real tool's order (yt-dlp 2026.11.23, YoutubeDL.process_info): the captions asked for, the
@@ -21,7 +23,7 @@ is (the ending of its address); FAKE_YTDLP_THUMBNAIL: its bytes, in hex (default
 With --flat-playlist it writes a list: two posts as `entries`, and what the real tool puts beside them (seen offline,
 2026.11.23). FAKE_YTDLP_INFO (JSON) is laid over every info JSON; FAKE_YTDLP_WARNING is a warning told on the way.
 test_real_ytdlp.py holds this stand-in to the real tool."""
-import json, os, re, subprocess, sys, time
+import json, os, re, shutil, subprocess, sys, time
 from pathlib import Path
 
 me = Path(__file__)
@@ -37,9 +39,21 @@ if "--update-to" in args:
 by_info = args[args.index("--load-info-json") + 1] if "--load-info-json" in args else None
 if os.environ.get("FAKE_ARGV_FILE"):
     Path(os.environ["FAKE_ARGV_FILE"] + (".caption" if by_info else "")).write_text(json.dumps(args))
+if os.environ.get("FAKE_ARGV_FILE"):
+    Path(os.environ["FAKE_ARGV_FILE"] + (".caption" if by_info else "") + ".cwd").write_text(os.getcwd())
+loaded = json.loads(Path(by_info).read_text()) if by_info else None  # read at its start, as the real tool does
+if os.environ.get("FAKE_MOVE_FIRST") and (os.environ.get("FAKE_MOVE_RUN", "first") == "caption") == bool(by_info):
+    moved = os.environ["FAKE_MOVE_FIRST"]
+    if os.environ.get("FAKE_MOVE_HOW") == "remove":
+        shutil.rmtree(moved)
+    else:
+        os.rename(moved, moved + ".moved")
 template = args[args.index("-o") + 1]
+# As the real tool (make_parent_dirs, 2026.11.23): before a file it makes the folder its name gives, with every folder
+# above it; a name without a folder makes none.
+if os.path.dirname(template):
+    os.makedirs(os.path.dirname(template), exist_ok=True)
 out = Path(template).parent
-out.mkdir(parents=True, exist_ok=True)
 url = args[-1]
 mode = os.environ.get("FAKE_YTDLP_MODE", "ok")
 if os.environ.get("FAKE_ENV_FILE"):
@@ -196,7 +210,7 @@ def write_post(info, refused=False, picture=False):
 
 
 if by_info:  # what an earlier run wrote down, without asking the platform for the post again
-    write_post(json.loads(Path(by_info).read_text()))
+    write_post(loaded)
 elif "--flat-playlist" in args:  # a list: its info JSON, no entry of its own
     info = {"id": "abc123", "webpage_url": url}
     posts = [{"_type": "url", "id": f"post{n}", "url": f"https://www.youtube.com/watch?v=post{n}", "title": f"Post {n}", "duration": 42.0, "timestamp": None,

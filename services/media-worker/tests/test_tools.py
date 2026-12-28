@@ -663,6 +663,10 @@ def fake_gallerydl_wheel() -> bytes:
         "if '--version' in args:\n"
         "    print('1.32.19')\n"
         "    sys.exit(0)\n"
+        "try:\n"  # as the real tool: some of what it uses is loaded late, and only when it is there
+        "    import brotli\n"
+        "except ImportError:\n"
+        "    pass\n"
         "out = Path(args[args.index('-D') + 1])\n"
         "out.mkdir(parents=True, exist_ok=True)\n"
         "(out / 'post.jpg').write_bytes(b'\\xff\\xd8fake')\n"
@@ -690,6 +694,24 @@ def test_image_downloader_installs_and_captures_run_it_as_its_own_program(worker
     assert meta["toolVersion"] == "1.32.19"
     info = json.loads(Path(meta["infoJson"][0]).read_text())
     assert info["from"] == str(worker_env["tools"] / "gallery-dl" / "lib")  # the app's copy, not the worker's
+
+
+def test_the_image_downloader_loads_no_code_from_the_folder_it_downloads_into(worker, worker_env, files, monkeypatch, tmp_path):
+    """FR-1184: the tool is started in the job's folder, where files from the internet lie; `python -m` would look for its
+    modules there first."""
+    w = fake_gallerydl_wheel()
+    monkeypatch.setitem(toolpins.COMPONENTS, "gallery-dl", Component(
+        id="gallery-dl", name="Image downloader (gallery-dl)", version="1.32.19", licence="GPL-2.0-only", kind="pinned", root="tools",
+        folder="gallery-dl", hosts=("127.0.0.1",),
+        downloads={"any": (Download(files.add("/gallery_dl.whl", w), sha(w), len(w), extract_all_under="lib", unpacked=1_000_000),)}))
+    job = worker.wait(worker.request("POST", "/tools/image-downloader/install")[1]["id"])
+    assert job["status"] == "done", job
+    out, loaded = tmp_path / "g", tmp_path / "loaded"
+    out.mkdir()
+    (out / "brotli.py").write_text(f"open({str(loaded)!r}, 'w').close()\n")
+    job = worker.run("capture.download", "https://www.instagram.com/p/XYZ/", str(out), {"tool": "gallery-dl"})
+    assert job["status"] == "done", job
+    assert (out / "post.jpg").exists() and not loaded.exists()
 
 
 # ---------- slow hosts: cancel, stall limit and deadline (fix round 1, I3) ----------

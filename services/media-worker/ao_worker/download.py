@@ -533,10 +533,18 @@ def _on_tiktok(url: str) -> bool:
     return _on("tiktok.com", url)
 
 
+# Both tools make the folder of every file they are about to write, with every folder above it. Given a whole path into
+# the library, a download still under way would make the library's old place anew after the library was moved or renamed.
+# So they are started in the job's folder (`run`, `_fetch_captions`) and are told no folder at all: `out` is in no argument
+# (FR-1184). The folder a tool is started in must then not be a place Python loads code from: the files there come from the
+# internet, and `python -m` would look there first.
+_STARTED_IN_THE_FOLDER = {"PYTHONSAFEPATH": "1"}
+
+
 def build_ytdlp_args(url: str, out: str, params: dict, js_runtime: str | None = None, ffmpeg: str | None = None) -> list[str]:
     args = [
         "--ignore-config", "--newline", "--no-color",
-        "-o", os.path.join(out, "%(id)s.%(ext)s"),
+        "-o", "%(id)s.%(ext)s",  # no folder: see _STARTED_IN_THE_FOLDER
         "--write-info-json", "--write-thumbnail", "--no-overwrites",
         "--sleep-requests", "2", "--sleep-interval", "3", "--max-sleep-interval", "8",
         "--retries", "3",
@@ -638,12 +646,12 @@ def _fetch_captions(ctx: JobContext, cmd: list[str], out: Path, url: str, browse
             if not names:
                 continue
             proc = ctx.popen([
-                *cmd, "--ignore-config", "--newline", "--no-color", "-o", os.path.join(out, "%(id)s.%(ext)s"),
+                *cmd, "--ignore-config", "--newline", "--no-color", "-o", "%(id)s.%(ext)s",  # no folder (FR-1184)
                 "--ignore-errors", "--no-overwrites", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", ",".join(names),
                 # TikTok's lie on its file servers, often dozens: no pause between them.
                 *([] if _on_tiktok(url) else ["--sleep-subtitles", "2"]), "--retries", "3",
                 *(["--cookies-from-browser", browser] if browser else []), "--load-info-json", str(info),
-            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, cwd=out, extra_env=_STARTED_IN_THE_FOLDER)
             late = threading.Timer(min(start + each * len(names), most), kill_tree, [proc])
             late.start()
             try:
@@ -671,7 +679,7 @@ def _browser_for_site(url: str, browser: str) -> str:
 
 
 def build_gallerydl_args(url: str, out: str, params: dict) -> list[str]:
-    args = ["--config-ignore", "--write-metadata", "-D", out]
+    args = ["--config-ignore", "--write-metadata", "-D", "."]  # the folder it is started in: see _STARTED_IN_THE_FOLDER
     if not params.get("flatList"):
         # Before every file, also one that is not downloaded: a list downloads none (FR-1035). The tool's own pause
         # between its requests to the platform (6 to 12 seconds for Instagram) stays as it is, for a list too.
@@ -934,7 +942,8 @@ def run(job: Job, ctx: JobContext) -> dict:
 
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace", dir=ctx.workdir) as errf:
         proc = ctx.popen(argv, stdout=subprocess.PIPE, stderr=errf, stdin=subprocess.DEVNULL,
-                         text=True, encoding="utf-8", errors="replace", bufsize=1, extra_env=extra_env)
+                         text=True, encoding="utf-8", errors="replace", bufsize=1, cwd=out,
+                         extra_env={**extra_env, **_STARTED_IN_THE_FOLDER})
         assert proc.stdout is not None
         item, items = 1, 1
         no_cookies = False
@@ -964,6 +973,9 @@ def run(job: Job, ctx: JobContext) -> dict:
     if tool == "yt-dlp":
         _take_out_comments(out, comments_wanted)
         _name_thumbnails(out)
+    # A folder that went away while the tool ran (the library was moved, renamed or removed) is the error of a folder that
+    # is not there, as in every other job (FR-1165), whatever the tool made of it: not a download that is done with no files.
+    out.stat()
     files, infos, comments = _list_outputs(out, tool, params.get("archiveFile"))
     meta = {"files": files, "infoJson": infos, "comments": comments, "tool": tool, "toolVersion": version, "partial": False}
     if comments_wanted and tool != "yt-dlp":
