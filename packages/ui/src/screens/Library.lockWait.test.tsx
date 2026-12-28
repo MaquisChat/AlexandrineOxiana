@@ -747,3 +747,53 @@ describe("FR-1204: a project unlocked on this screen and locked in another windo
     expect(screen.queryByRole("region", { name: "Source details" }), "the source that was open stays closed").toBeNull();
   });
 });
+
+/**
+ * FR-1204 (2), not repaired. Every line below marked "the fault" is what the screen does today and is NOT wanted: a list
+ * asked for before the one last shown should not be drawn at all, since the newer list told of everything (as FR-1149 (3)
+ * has it for single answers). The repair turns each of these lines round. It is left out here because, in this order of
+ * answers only, it changes at which moments words of the app are on screen (a badge, "Locked", "No projects yet.", the
+ * notice of a project the address names and the library lacks), which nobody has approved yet.
+ */
+describe("FR-1204 (2), open: a list asked for before the one last shown, answered after it, is still drawn", () => {
+  /** A project made in another window after the older list was asked for: only the newer list names it. */
+  const tide: ListedProject = { id: "p4", name: "Tide-line interviews", folder: "Tide-line interviews", encrypted: true, unlocked: true, profiles: ["gdpr"] };
+
+  it("the older list's names and badges come back, the project only it names is added, and the projects only the newer list named are dropped", async () => {
+    const svc = serve();
+    const user = userEvent.setup();
+    render(<Library api={testApi()} current={CURRENT_RW as never} />);
+    await unlockClinic(user);
+    // The newer list: every read but the held one. It is put in first, so the held one (added last, once) is taken first.
+    let newer = 0;
+    server.use(
+      http.get(url("/projects"), () => {
+        newer++;
+        return HttpResponse.json({ projects: [...projectsNow(svc), tide] });
+      }),
+    );
+    // The older list: "Dissertation" under an earlier name and without its GDPR profile, no "Clinic interviews".
+    const older = (): ListedProject[] => [{ ...PROJECTS.projects[0]!, name: "Dissertation draft", profiles: ["irb"] }];
+    const list = await listOut(user, older);
+    expect(newer, "the older list is the held one").toBe(0);
+    await user.click(screen.getByRole("button", { name: "New project" }));
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(listed(/Tide-line interviews/), "the newer list is drawn").not.toBeNull());
+    await flush();
+    expect(newer).toBe(1);
+    expect(list.asked, "no third list").toBe(1);
+    // The newer list, as drawn: this is what should stay.
+    expect(within(listed(/^Dissertation/)!).queryByText("Dissertation")).not.toBeNull();
+    expect(listed(/^Dissertation/)?.textContent).toMatch(/GDPR/);
+    expect(listed(/Clinic interviews/)).not.toBeNull();
+    expect(listed(/Harbour survey/)).toBeNull();
+
+    await list.arrive();
+    expect(newer, "nothing read since").toBe(1);
+    expect(listed(/Harbour survey/), "the fault: the project only the older list names is added").not.toBeNull();
+    expect(within(listed(/^Dissertation/)!).queryByText("Dissertation draft"), "the fault: the older name is back").not.toBeNull();
+    expect(listed(/^Dissertation/)?.textContent, "the fault: the badge the newer list gave is gone").not.toMatch(/GDPR/);
+    expect(listed(/Tide-line interviews/), "the fault: a project the newer list named is dropped").toBeNull();
+    expect(listed(/Clinic interviews/), "the fault: the selected project, which the newer list named, is dropped").toBeNull();
+  });
+});
