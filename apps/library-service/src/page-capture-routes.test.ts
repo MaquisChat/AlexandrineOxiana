@@ -44,6 +44,9 @@ let events: Record<string, unknown>[];
 const startWorker = vi.fn<() => Promise<void>>();
 const install = vi.fn<WorkerToolsClient["run"]>();
 let duringUpload: (() => Promise<void>) | undefined;
+// Every wait here ends as soon as the thing has happened. The bound is for a busy machine only, and it is below the
+// 60 s of a test, so that a wait that runs out can still show its own assertion.
+const WAIT = { timeout: 30_000 };
 
 function post(route: string, payload?: Record<string, unknown>) {
   return service.app.inject({ method: "POST", url: route, headers, payload });
@@ -73,6 +76,8 @@ async function start(payload = { url }) {
   expect(res.json()).toEqual({ captureId: expect.any(String) });
   return res.json().captureId as string;
 }
+// What this waits for is a real save through the library. Run alone, it can be the first save of the process, and on
+// a busy machine that takes longer than the one second for which a wait without a bound lasts.
 async function last(captureId: string) {
   return vi.waitFor(async () => {
     const status = await get();
@@ -81,7 +86,7 @@ async function last(captureId: string) {
     expect(status.json().last?.captureId).toBe(captureId);
     expect(status.json().running).toBeUndefined();
     return status.json().last;
-  });
+  }, WAIT);
 }
 
 beforeEach(async () => {
@@ -274,14 +279,14 @@ it("excludes duplicate starts and browser changes throughout verification and ca
   }
   const request = start();
   try {
-    await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(1), WAIT);
     await checkReserved();
   } finally {
     release();
   }
   const captureId = await request;
   try {
-    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1), WAIT);
     await checkReserved();
   } finally {
     finish();
@@ -294,7 +299,7 @@ it("aborts a running browser on shutdown", async () => {
     stop.addEventListener("abort", () => reject(new PageFetchEnded("stopped")));
   }));
   await start();
-  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1), WAIT);
   const signal = fetch.mock.calls[0]![1].stop;
   expect(signal.aborted).toBe(false);
   await service.close();
@@ -325,7 +330,7 @@ it("only the matching stop aborts the browser and reports stopped without a sour
     stop.addEventListener("abort", () => reject(new PageFetchEnded("stopped")));
   }));
   const captureId = await start();
-  await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalled(), WAIT);
   const signal = fetch.mock.calls[0]![1].stop;
   expect((await get()).json()).toEqual({ running: { captureId, phase: "opening" } });
   expect((await post(path + "/old/stop")).statusCode).toBe(204);
@@ -356,7 +361,7 @@ it("ends the cleaning of a page that the person stops, and takes the next page (
   fetch.mockImplementationOnce(async () => ({ ...page(), html: "<p>fixture</p>" }));
   try {
     const captureId = await start();
-    await vi.waitFor(() => expect(launch).toHaveBeenCalledWith(expect.anything(), "strip"));
+    await vi.waitFor(() => expect(launch).toHaveBeenCalledWith(expect.anything(), "strip"), WAIT);
     expect((await get()).json()).toEqual({ running: { captureId, phase: "saving" } });
     expect(kill).not.toHaveBeenCalled();
     expect((await post(path + "/" + captureId + "/stop", {})).statusCode).toBe(204);
@@ -364,10 +369,8 @@ it("ends the cleaning of a page that the person stops, and takes the next page (
     expect(await last(captureId)).toEqual({ captureId, end: "stopped" });
     expect(events.at(-1)).toMatchObject({ finished: true, captureId, end: "stopped" });
     expect(service.state.requireSession().repo.listSourceIds(id)).toEqual([]);
-    // The one page slot is free again: the next page is taken, and saved. Run alone, this is the first save of the
-    // process, and on a busy machine it takes longer than the one second for which the status helper waits.
+    // The one page slot is free again: the next page is taken, and saved.
     const next = await start();
-    await vi.waitFor(async () => expect((await get()).json().last?.captureId).toBe(next), { timeout: 30_000 });
     expect(await last(next)).toMatchObject({ sourceId: expect.any(String) });
   } finally {
     exit(); // Ends a run that failed before the kill.
@@ -464,7 +467,7 @@ it("checks again after the installer starts, before it can change a reserved bro
   let resume!: () => void;
   startWorker.mockImplementationOnce(() => new Promise(resolve => { resume = resolve; }));
   const pending = post("/tools/page-browser/remove").then(res => res);
-  await vi.waitFor(() => expect(startWorker).toHaveBeenCalled());
+  await vi.waitFor(() => expect(startWorker).toHaveBeenCalled(), WAIT);
   fetch.mockImplementationOnce((_url, { stop }) => new Promise((_resolve, reject) => {
     stop.addEventListener("abort", () => reject(new PageFetchEnded("stopped")));
   }));
@@ -486,7 +489,7 @@ it("does not launch during a browser change or after the installer loses confirm
   expect(busy.json().error).toEqual({ code: "CONFLICT", message: "This tool is being changed already. Wait until that has finished." });
   const job = "/tools/jobs/" + change.json().job.jobId;
   expect((await post(job + "/cancel")).statusCode).toBe(200);
-  await vi.waitFor(async () => expect((await get(job)).json().job.error?.code).toBe("CANCEL_UNCONFIRMED"));
+  await vi.waitFor(async () => expect((await get(job)).json().job.error?.code).toBe("CANCEL_UNCONFIRMED"), WAIT);
   expect((await post(path, { url })).statusCode).toBe(409);
   for (const action of ["install", "update", "remove"]) {
     const response = await post("/tools/page-browser/" + action);
