@@ -326,6 +326,16 @@ export function platformReason(stderr: string, code: string): string | undefined
   return code !== "EXTRACTOR_ERROR" || ABOUT_THE_VIDEO_RE.test(reason) ? reason : undefined;
 }
 
+/** The arguments of the worker's `_fetch_captions`: the run for the captions, by the first run's details file `info`. */
+export function captionArgs(url: string, names: string[], info: string, p: Record<string, unknown>): string[] {
+  return [
+    "--ignore-config", "--newline", "--no-color", "-o", "%(id)s.%(ext)s",
+    "--ignore-errors", "--no-overwrites", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", names.join(","),
+    ...(onTikTok(url) ? [] : ["--sleep-subtitles", "2"]), "--retries", "3",
+    ...(p.cookiesFromBrowser ? ["--cookies-from-browser", String(p.cookiesFromBrowser)] : []), "--load-info-json", info,
+  ];
+}
+
 /** `cwd`: the folder a download's tool is started in, as the worker starts it (FR-1184). */
 function run(cmd: string, args: string[], cwd?: string): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
@@ -406,12 +416,7 @@ async function runCapture(body: SubmittedJob, ffmpeg: boolean): Promise<Record<s
     for (const n of (await readdir(out)).filter((x) => x.endsWith(".info.json"))) {
       const names = captionsToFetch(JSON.parse(await readFile(join(out, n), "utf8")) as Record<string, unknown>);
       if (!names.length) continue;
-      await run(tool, [
-        "--ignore-config", "--newline", "--no-color", "-o", "%(id)s.%(ext)s",
-        "--ignore-errors", "--no-overwrites", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", names.join(","),
-        ...(onTikTok(body.input) ? [] : ["--sleep-subtitles", "2"]), "--retries", "3",
-        ...(p.cookiesFromBrowser ? ["--cookies-from-browser", String(p.cookiesFromBrowser)] : []), "--load-info-json", join(out, n),
-      ], out);
+      await run(tool, captionArgs(body.input, names, join(out, n), p), out);
     }
   }
   const isList = tool === "yt-dlp" && !!p.flatList;

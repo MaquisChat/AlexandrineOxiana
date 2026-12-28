@@ -7,7 +7,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { FAKE_TOOLS_DIR, STUB_TOKEN, downloadKept, gallerydlArgs, platformReason, startToolWorker, ytdlpArgs, type ToolWorker } from "./testing.js";
+import { FAKE_TOOLS_DIR, STUB_TOKEN, captionArgs, downloadKept, gallerydlArgs, platformReason, startToolWorker, ytdlpArgs, type ToolWorker } from "./testing.js";
 
 // The worker's error cases (test_download.py's test_map_error and the rest, R674 B) are in the shared
 // file services/media-worker/tests/fixtures/download-error-cases.json, run against the stand-in by
@@ -55,6 +55,9 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
     expect(limits({ dateAfter: "20260101", maxItems: 3 }, "https://www.instagram.com/x/highlights/")).toEqual([]);
     expect(limits({ maxItems: 3 }, "https://www.instagram.com/x/highlights/")).toEqual(["--post-range 1-3"]);
     const g = gallerydlArgs("https://www.instagram.com/x/", "/out", {});
+    // The worker's list byte for byte (test_download.py, test_the_picture_tools_whole_list): the folder the tool is
+    // started in, and no other (FR-1184).
+    expect(g).toEqual(["--config-ignore", "--write-metadata", "-D", ".", "--sleep", "3-8", "-o", "user-cache=memory", "-o", "cache.file=:memory:", "--", "https://www.instagram.com/x/"]);
     // a wait before every file that is downloaded, none for a list (FR-1035); the tool's own pause between requests is not touched
     expect(after(g, "--sleep")).toBe("3-8");
     const list = gallerydlArgs("https://www.instagram.com/x/", "/out", { flatList: true, metadataOnly: true });
@@ -75,6 +78,13 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
       "--sleep-requests", "2", "--sleep-interval", "3", "--max-sleep-interval", "8",
       "--retries", "3", "--no-playlist", "-f", "b", "--write-subs", "--sub-langs", "-all", "--abort-on-error", "--match-filters", "!is_live",
       "--abort-on-unavailable-fragments", "--", "https://x.test/p",
+    ]);
+    // The run for the captions, by the details file: the worker's list byte for byte
+    // (test_download.py, test_the_captions_come_by_the_details_file_in_a_run_of_their_own). It names no folder to write to (FR-1184).
+    expect(captionArgs("https://x.test/p", ["de", "en", "en-orig"], "/out/abc123.info.json", { cookiesFromBrowser: "firefox" })).toEqual([
+      "--ignore-config", "--newline", "--no-color", "-o", "%(id)s.%(ext)s",
+      "--ignore-errors", "--no-overwrites", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", "de,en,en-orig",
+      "--sleep-subtitles", "2", "--retries", "3", "--cookies-from-browser", "firefox", "--load-info-json", "/out/abc123.info.json",
     ]);
     // Instagram's posts have parts: one that fails does not end the run.
     expect(ytdlpArgs("https://www.instagram.com/reel/post9/", "/out", {}, false)).not.toContain("--abort-on-error");
