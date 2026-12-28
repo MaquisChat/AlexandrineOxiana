@@ -668,6 +668,13 @@ describe("the Mac workflow (.github/workflows/desktop-macos.yml)", () => {
       assert.deepEqual(runners, ["ubuntu-24.04", "${{ matrix.runner }}", "ubuntu-24.04"]);
     });
 
+    it("keeps the job's label on GitHub's run page word for word, whatever image it runs on (FR-716)", () => {
+      // A label a person reads, and a branch rule may ask for the check by it: it changes only when the owner
+      // approves the new one, and this line with it. The image is held by the tests above, not by the label.
+      assert.match(ext(), /^ {4}name: Browser extension \(ubuntu-latest\)$/m);
+      assert.equal(ext().split("\n").filter((l) => /^ {4}name:/.test(l)).length, 1, "one label on the job");
+    });
+
     it("installs from the lock file, runs the packaging script and uploads the zip and its SHA-256 for 30 days", () => {
       const e = ext();
       assert.match(e, /run: pnpm install --frozen-lockfile$/m);
