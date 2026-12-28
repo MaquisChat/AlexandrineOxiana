@@ -400,11 +400,20 @@ def test_model_path_refuses_a_folder_without_tokenizer_json(tmp_path, loader):
 COULD_NOT_LOAD_TINY = "the tiny model on disk could not be loaded; remove it and install it again from the Optional tools screen"
 
 
-@pytest.mark.parametrize(("raised", "code", "message"), [
-    (Exception("the tokenizer could not be read"), "MODEL_UNAVAILABLE", COULD_NOT_LOAD_TINY),
-    (ValueError("float16 is not supported"), "INVALID_PARAMS", "compute type int8 is not supported on this device"),
-], ids=["plain-exception", "value-error-still-first"])
-def test_any_other_loader_failure_is_could_not_be_loaded(tmp_path, monkeypatch, raised, code, message):
+class _OddLoaderFailure(Exception):
+    """A failure type the worker has never heard of: its name, and no fixed word, must be the error's detail."""
+
+
+# FR-894 (L3): the detail is the failure's type name in both "could not be loaded" branches, and absent for a
+# compute type the device does not support.
+@pytest.mark.parametrize(("raised", "code", "message", "detail"), [
+    (Exception("the tokenizer could not be read"), "MODEL_UNAVAILABLE", COULD_NOT_LOAD_TINY, "Exception"),
+    (ValueError("float16 is not supported"), "INVALID_PARAMS", "compute type int8 is not supported on this device", None),
+    (_OddLoaderFailure("something else"), "MODEL_UNAVAILABLE", COULD_NOT_LOAD_TINY, "_OddLoaderFailure"),
+    (RuntimeError("the engine gave up"), "MODEL_UNAVAILABLE", COULD_NOT_LOAD_TINY, "RuntimeError"),
+    (OSError("bad weights"), "MODEL_UNAVAILABLE", COULD_NOT_LOAD_TINY, "OSError"),
+], ids=["plain-exception", "value-error-still-first", "odd-exception", "runtime-error", "os-error"])
+def test_any_other_loader_failure_is_could_not_be_loaded(tmp_path, monkeypatch, raised, code, message, detail):
     import faster_whisper
 
     from ao_worker import transcribe
@@ -423,21 +432,188 @@ def test_any_other_loader_failure_is_could_not_be_loaded(tmp_path, monkeypatch, 
         err = e
     assert isinstance(err, JobError), f"{type(raised).__name__} from the loader was answered with {err!r}, not a JobError"
     assert (err.code, err.message) == (code, message)
+    assert err.detail == detail
     assert transcribe._model_cache == {}
 
 
+# ---------- FR-894: what the loader's catch-all must let through ----------
+# L3: a KeyboardInterrupt or a SystemExit during a load is not a failed job; it leaves the loader as itself.
+# L1: a JobError or a JobCancelled raised inside the loader's `try` is already an answer of the worker's own and
+# leaves unchanged (nothing raises one there today; this holds the day something does).
+
+
+def _loader_that_raises(monkeypatch, tmp_path, raised):
+    import faster_whisper
+
+    from ao_worker import transcribe
+
+    def failing(*_a, **_k):
+        raise raised
+
+    monkeypatch.setattr(transcribe, "model_path", lambda name: str(tmp_path))
+    monkeypatch.setattr(transcribe, "_model_cache", {})
+    monkeypatch.setattr(faster_whisper, "WhisperModel", failing)
+    return transcribe
+
+
+@pytest.mark.parametrize("raised", [KeyboardInterrupt(), SystemExit(3)], ids=["keyboard-interrupt", "system-exit"])
+def test_an_interrupt_or_an_exit_during_a_load_leaves_the_loader_as_itself(tmp_path, monkeypatch, raised):
+    transcribe = _loader_that_raises(monkeypatch, tmp_path, raised)
+    with pytest.raises(type(raised)) as e:
+        transcribe._load_model("tiny", "int8")
+    assert e.value is raised
+    assert transcribe._model_cache == {}
+
+
+def test_a_job_error_from_inside_the_load_leaves_unchanged(tmp_path, monkeypatch):
+    from ao_worker.jobs import JobError
+
+    raised = JobError("TOOL_NOT_INSTALLED", "a text of its own", "a detail of its own", tool="speech-tiny")
+    transcribe = _loader_that_raises(monkeypatch, tmp_path, raised)
+    with pytest.raises(JobError) as e:
+        transcribe._load_model("tiny", "int8")
+    assert e.value is raised
+    assert (e.value.code, e.value.message, e.value.detail, e.value.tool) == (
+        "TOOL_NOT_INSTALLED", "a text of its own", "a detail of its own", "speech-tiny")
+    assert transcribe._model_cache == {}
+
+
+def test_a_cancel_from_inside_the_load_leaves_as_a_cancel(tmp_path, monkeypatch):
+    from ao_worker.jobs import JobCancelled
+
+    raised = JobCancelled()
+    transcribe = _loader_that_raises(monkeypatch, tmp_path, raised)
+    err = None
+    try:
+        transcribe._load_model("tiny", "int8")
+    except Exception as e:  # noqa: BLE001 - whatever escapes is the answer under test
+        err = e
+    assert err is raised, f"a JobCancelled from inside the load was answered with {err!r}"
+    assert transcribe._model_cache == {}
+
+
+@pytest.mark.parametrize("kind", ["job-error", "cancel"])
+def test_a_job_ends_as_the_loader_s_own_answer_says(tmp_path, monkeypatch, kind):
+    """The same two through the worker's own JobManager: the job fails with the JobError's own code, text, detail and
+    tool, and a JobCancelled ends it as cancelled, not failed."""
+    import time
+
+    import numpy as np
+
+    from ao_worker import sound
+    from ao_worker.jobs import JobCancelled, JobError, JobManager
+
+    raised = (JobError("TOOL_NOT_INSTALLED", "a text of its own", "a detail of its own", tool="speech-tiny")
+              if kind == "job-error" else JobCancelled())
+    transcribe = _loader_that_raises(monkeypatch, tmp_path, raised)
+    audio = np.zeros(transcribe.WINDOW_SEC * transcribe.SAMPLE_RATE, dtype=np.int16)
+    monkeypatch.setattr(sound, "read_sound", lambda _path, _check_cancelled: audio)
+    monkeypatch.setattr(transcribe, "speech_regions", lambda a: [(0.0, len(a) / transcribe.SAMPLE_RATE)])
+    src = tmp_path / "in.wav"
+    src.write_bytes(b"RIFF")
+    mgr = JobManager({"audio.transcribe": transcribe.run})
+    job = mgr.submit("audio.transcribe", str(src), str(tmp_path / "out"), {"model": "tiny", "language": "auto"})
+    deadline = time.monotonic() + 30
+    while job.status not in ("done", "failed", "cancelled"):
+        assert time.monotonic() < deadline, job.status
+        time.sleep(0.01)
+    mgr.shutdown()
+    if kind == "job-error":
+        assert (job.status, job.error) == ("failed", {"code": "TOOL_NOT_INSTALLED", "message": "a text of its own",
+                                                      "detail": "a detail of its own", "tool": "speech-tiny"})
+    else:
+        assert (job.status, job.error) == ("cancelled", None)
+    assert not (tmp_path / "out").exists()
+
+
 def _tiny_copy_with_tokenizer(tiny_path: str, dest, content: bytes) -> None:
-    """A copy of the models folder holding tiny, with the copy's tokenizer.json replaced by a plain file holding
-    `content`. The fixture's own folder is never written: the copy's link is removed, not written through."""
+    """A models folder `dest` holding a copy of the tiny model alone (its refs and its snapshot, every link followed:
+    plain files, FR-894), with the copy's tokenizer.json replaced by a plain file holding `content`. Nothing else of
+    the fixture's folder is copied, and that folder is never written: the copy's file is removed and written anew."""
     import shutil
     from pathlib import Path
 
     snapshot = Path(tiny_path)
-    cache = snapshot.parents[2]  # <cache>/models--Systran--faster-whisper-tiny/snapshots/<rev>
-    shutil.copytree(cache, dest, symlinks=True)
-    tok = dest / snapshot.relative_to(cache) / "tokenizer.json"
+    repo = snapshot.parents[1]  # <models folder>/models--Systran--faster-whisper-tiny/snapshots/<rev>
+    shutil.copytree(repo / "refs", dest / repo.name / "refs")
+    shutil.copytree(snapshot, dest / repo.name / "snapshots" / snapshot.name)  # follows links
+    tok = dest / repo.name / "snapshots" / snapshot.name / "tokenizer.json"
     tok.unlink()
     tok.write_bytes(content)
+
+
+# FR-894 (L4): the copy is the tiny model alone, as plain files, whatever else the models folder holds and however
+# the speech library's hub laid the model out. Planted folders: no real model is needed.
+
+
+def _models_folder_with_neighbours(models, layout: str):
+    """A models folder holding tiny, medium and a store at its top. Returns tiny's snapshot and the file that holds
+    tiny's tokenizer.json. `plain`: files in the snapshot, as the app's install writes them. `hub-links`: each
+    snapshot file is a link to the model's own blobs. `shared-store`: those blobs are links again, into the store."""
+    from ao_worker import toolpins
+
+    _plant_model(models, "medium")
+    (models / "blobs" / "95").mkdir(parents=True)
+    (models / "blobs" / "95" / "another-model-s-weights").write_bytes(b"not tiny's")
+    if layout == "plain":
+        snap = _plant_model(models, "tiny")
+        return snap, snap / "tokenizer.json"
+    rev, files = toolpins.MODEL_PINS["tiny"]
+    repo = models / toolpins.model_folder("tiny")
+    snap = repo / "snapshots" / rev
+    snap.mkdir(parents=True)
+    (repo / "refs").mkdir()
+    (repo / "refs" / "main").write_text(rev)
+    (repo / "blobs").mkdir()
+    held = None
+    for i, (f, _, _) in enumerate(files):
+        blob = repo / "blobs" / f"etag{i}"
+        if layout == "shared-store":
+            store = models / "blobs" / "95" / f"hash{i}"
+            store.write_bytes(b"planted model file")
+            blob.symlink_to(os.path.join("..", "..", "blobs", "95", f"hash{i}"))
+        else:
+            store = blob
+            blob.write_bytes(b"planted model file")
+        (snap / f).symlink_to(os.path.join("..", "..", "blobs", f"etag{i}"))
+        if f == "tokenizer.json":
+            held = store
+    assert held is not None
+    return snap, held
+
+
+@pytest.mark.parametrize("layout", ["plain", "hub-links", "shared-store"])
+def test_the_broken_tokenizer_copy_holds_the_tiny_model_alone_as_plain_files(tmp_path, monkeypatch, layout):
+    from pathlib import Path
+
+    from ao_worker import toolpins, transcribe
+
+    source = tmp_path / "source"
+    snap, held = _models_folder_with_neighbours(source, layout)
+    monkeypatch.setenv("AO_MODELS_DIR", str(source))
+    found = transcribe.model_path("tiny")  # the source is a model the worker would use
+    assert Path(found) == snap
+    source_before = sorted((str(p.relative_to(source)), p.is_symlink(), None if p.is_dir() else p.read_bytes())
+                           for p in source.rglob("*"))
+
+    dest = tmp_path / "models"
+    _tiny_copy_with_tokenizer(found, dest, b"x")
+
+    assert sorted(p.name for p in dest.iterdir()) == [toolpins.model_folder("tiny")]
+    monkeypatch.setenv("AO_MODELS_DIR", str(dest))
+    copy = Path(transcribe.model_path("tiny"))
+    assert copy == dest / toolpins.model_folder("tiny") / "snapshots" / snap.name
+    assert [str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_symlink()] == []
+    # nothing else of the model's folder either: its own blobs would double the copy
+    assert sorted(p.name for p in (dest / toolpins.model_folder("tiny")).iterdir()) == ["refs", "snapshots"]
+    assert [p.name for p in (dest / toolpins.model_folder("tiny") / "snapshots").iterdir()] == [snap.name]
+    files = {p.name: p.read_bytes() for p in copy.iterdir()}
+    assert sorted(files) == sorted(f for f, _, _ in toolpins.MODEL_PINS["tiny"][1])
+    assert files.pop("tokenizer.json") == b"x"
+    assert set(files.values()) == {b"planted model file"}
+    assert held.read_bytes() == b"planted model file" and not held.is_symlink()
+    assert sorted((str(p.relative_to(source)), p.is_symlink(), None if p.is_dir() else p.read_bytes())
+                  for p in source.rglob("*")) == source_before
 
 
 @pytest.mark.parametrize("content", [b"", b"this is not json"], ids=["empty", "not-json"])
