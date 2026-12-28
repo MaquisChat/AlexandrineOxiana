@@ -3499,6 +3499,7 @@ describe("review round 4: stopped work, in-flight changes, refusals, resumes (R1
       const { rebuildIndexIfNeeded: real } = await import("@ao/library");
       let resumed: Promise<unknown> = Promise.resolve();
       let swaps = 0;
+      let held = 0; // how often a caller really waited on the closed index
       await start({
         rebuildIndexIfNeeded: (h, k, l, o) =>
           real(h, k, l, {
@@ -3511,6 +3512,7 @@ describe("review round 4: stopped work, in-flight changes, refusals, resumes (R1
                   const live = h.withLiveDb.bind(h);
                   h.withLiveDb = (step) => {
                     h.withLiveDb = live;
+                    held++;
                     asked();
                     return live(step);
                   };
@@ -3532,6 +3534,8 @@ describe("review round 4: stopped work, in-flight changes, refusals, resumes (R1
       expect((await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } })).body).toContain('"done":true');
       await svc.state.idle();
       expect(swaps).toBeGreaterThan(0);
+      // FR-1109 (4): the closed case did hold the index closed, at least once, until somebody asked for it.
+      expect(held > 0).toBe(closed);
       expect(await batchState(pid, batchId)).toBe("finished");
       expect((await call({ url: `/imports/${batchId}/report` })).json.counts).toMatchObject({ failed: 0, duplicates: 0 });
       expect((await call({ url: `/projects/${pid}/sources?limit=100` })).json.total).toBe(20);
