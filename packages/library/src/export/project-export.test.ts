@@ -388,6 +388,13 @@ captureMethods: [manual_upload]
       for (const n of await walk(root)) if ((await stat(join(root, n))).isFile() && ROUTE.test(await readFile(join(root, n), "latin1"))) out.push(n);
       return out;
     }
+    const recordingsIn = async (path: string) => (await walk(path)).filter((n) => n.endsWith(".m4a"));
+    /** A recording with a recorded route (FR-1225), stored like the film: nothing marks it as a file with a place. */
+    async function routeRecording(p: Project, name: string, place: Parameters<typeof placeFilm>[1], bytes: "m4a" | "mov" = "m4a"): Promise<SourceFile> {
+      const path = join(kit.tmp, `${name}.m4a`);
+      await writeFile(path, placeFilm(bytes, place));
+      return addSource(kit, p, { title: "Harbour walk", files: [{ path, role: "original", handling: "copy", mime: "audio/mp4" }] });
+    }
     const UNREAD_NOTE = "1 file whose details could not be read was left out: the app treats it as if it contained location data, and this project hides locations.";
     const LOCATED_NOTE = "1 file with a location was left out: this project hides locations and no viewing copy without the location exists yet.";
 
@@ -447,6 +454,43 @@ captureMethods: [manual_upload]
         expect(r).toMatchObject({ omittedFiles: 0, notes: [] });
       });
 
+      // FR-1225: a recording's route is looked at as a film's is.
+      it.each<[string, string, Parameters<typeof placeFilm>[1], string]>([
+        ["is of two good points", "sound-route", { track: [ROUTE_POINT, ROUTE_POINT] }, LOCATED_NOTE],
+        ["ends in an empty point", "sound-route-end", { track: [ROUTE_POINT, ROUTE_POINT_ZERO] }, UNREAD_NOTE],
+      ])(`${mode}, a recording whose recorded route %s: left out, and no file of the export holds the route`, async (_name, file, place, note) => {
+        const p = await makeProject(kit, gov(mode), true, "Sound route");
+        await routeRecording(p, file, place);
+        const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+        expect(await recordingsIn(r.path)).toEqual([]);
+        expect(r.omittedFiles).toBe(1);
+        expect(r.notes).toEqual([note]);
+        expect(await holdingRoute(r.path)).toEqual([]);
+        const finished = (await auditEvents(kit, p)).filter((e) => e.action === "export.project");
+        expect(finished.map((e) => e.details?.omittedFiles)).toEqual([1]);
+      });
+
+      it(`${mode}, a recording whose recorded route has no position fix at any point: copied out, as before`, async () => {
+        const p = await makeProject(kit, gov(mode), true, "Sound route without a fix");
+        const sf = await routeRecording(p, "sound-route-nofix", { track: [ROUTE_POINT_ZERO, ROUTE_POINT_ZERO] });
+        const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+        const out = await recordingsIn(r.path);
+        expect(out).toHaveLength(1);
+        expect(out[0]).toContain("/files/");
+        expect(sha(await readFile(join(r.path, out[0]!)))).toBe(sf.assets[0]!.sha256);
+        expect(r).toMatchObject({ omittedFiles: 0, notes: [] });
+      });
+
+      // The note for a located recording is not new with FR-1225: one with a position of its own gets it already.
+      it(`${mode}, a recording with a good position of its own: left out with the note for a located file`, async () => {
+        const p = await makeProject(kit, gov(mode), true, "Sound position");
+        await routeRecording(p, "sound-position", { keys: "+40.6892-074.0445/" });
+        const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+        expect(await recordingsIn(r.path)).toEqual([]);
+        expect(r.omittedFiles).toBe(1);
+        expect(r.notes).toEqual([LOCATED_NOTE]);
+      });
+
       it(`${mode}: a photo whose XMP holds degrees and minutes beside the word undef is left out and counted the same`, async () => {
         const p = await makeProject(kit, gov(mode), true, "Half XMP");
         const tif = join(kit.tmp, "half-xmp.tif");
@@ -488,6 +532,27 @@ captureMethods: [manual_upload]
       expect(sha(await readFile(join(r.path, out[0]!)))).toBe(sf.assets[0]!.sha256);
       expect(r).toMatchObject({ omittedFiles: 0, notes: [] });
       // The look for the route in the cases above does find it where it is: here, by right, in the film alone.
+      expect(await holdingRoute(r.path)).toEqual(out);
+    });
+
+    it("strip, a film's bytes stored as a recording, with a recorded route: left out, and no file of the export holds the route", async () => {
+      const p = await makeProject(kit, gov("strip"), true, "Film as sound");
+      await routeRecording(p, "film-as-sound", { track: [ROUTE_POINT, ROUTE_POINT] }, "mov");
+      const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+      expect(await recordingsIn(r.path)).toEqual([]);
+      expect(r.omittedFiles).toBe(1);
+      expect(r.notes).toEqual([LOCATED_NOTE]);
+      expect(await holdingRoute(r.path)).toEqual([]);
+    });
+
+    it("keep: a recording with a recorded route is copied out as it is", async () => {
+      const p = await makeProject(kit, gov("keep"), true, "Sound route");
+      const sf = await routeRecording(p, "sound-route-keep", { track: [ROUTE_POINT, ROUTE_POINT] });
+      const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
+      const out = await recordingsIn(r.path);
+      expect(out).toHaveLength(1);
+      expect(sha(await readFile(join(r.path, out[0]!)))).toBe(sf.assets[0]!.sha256);
+      expect(r).toMatchObject({ omittedFiles: 0, notes: [] });
       expect(await holdingRoute(r.path)).toEqual(out);
     });
   });

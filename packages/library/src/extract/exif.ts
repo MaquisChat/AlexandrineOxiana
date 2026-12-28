@@ -359,7 +359,7 @@ async function readCoordinates(path: string, names: readonly string[]): Promise<
 }
 
 /**
- * Every warning of the tool about a file, or null when it cannot be read. Without -ee, also for a film, whose first reading
+ * Every warning of the tool about a file, or null when it cannot be read. Without -ee, also for a film or a recording, whose first reading
  * has it: a long film's timed samples took most of a minute, and the place block of the file itself gives its warning without them.
  */
 async function readWarnings(path: string): Promise<string[] | null> {
