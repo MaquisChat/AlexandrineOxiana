@@ -4,6 +4,7 @@
  * arriving) nor, of a file being taken, in the sign-in window's; no more of a body is taken; a file of another project in
  * the same inbox stays. No request leaves the service.
  */
+import { readdirSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -207,15 +208,20 @@ describe("a file from the browser that is still arriving", () => {
     const ticket = await browserWaits(pid, eid);
     let locks = 0;
     let whole: Buffer | undefined;
+    let leftAtLock: string[] | undefined;
     inboxFs.closed = async (path) => {
       if (locks++ > 0) return;
       // The body was read whole: the file in the inbox is complete.
       whole = await readFile(path);
       await lock(pid);
+      // Before the route itself has done anything more with the file.
+      leftAtLock = await browserInbox();
     };
     const answer = await send(ticket, pdf);
     inboxFs.closed = undefined;
     expect(whole).toEqual(pdf);
+    // When the lock has answered, the whole file is gone from the inbox.
+    expect(leftAtLock).toEqual([]);
     expect(locks).toBe(1);
     // The body was read to its end, so the connection is not closed with the answer.
     expect({ ...answer, connection: undefined }).toEqual({ ...NOT_WAITING, connection: undefined });
@@ -302,7 +308,11 @@ describe("a file from the sign-in window for a project locked on the repository,
     inboxFs.before = async (path) => {
       if (basename(path) === `${ONE}.pdf`) opened++;
     };
-    await libraryFileHandler(svc.state)({ id: ONE, ticket, path: join(inbox, `${ONE}.pdf`) });
+    const handled = libraryFileHandler(svc.state)({ id: ONE, ticket, path: join(inbox, `${ONE}.pdf`) });
+    // In the handler's first step, before it waits for anything: the file is gone as soon as the ticket has ended.
+    const leftAtOnce = readdirSync(inbox);
+    await handled;
+    expect(leftAtOnce).toEqual([`${TWO}.pdf`]);
     expect(await readdir(inbox)).toEqual([`${TWO}.pdf`]);
     expect(await readFile(join(inbox, `${TWO}.pdf`))).toEqual(pdf);
     // Nothing of the file was read.

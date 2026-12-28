@@ -575,16 +575,22 @@ describe("a lock: when lockProject has returned nothing readable is left, and no
     const { p, r, eid } = await handedOver();
     const h = handed();
     let reads = 0;
+    // What was seen where the type is read. Kept and compared after the work has ended: the runner does not hear of
+    // what is thrown while the type is read.
+    const seen: { path?: string; before?: string[]; atLock?: unknown } = {};
     typeSeam.before = async (path) => {
       reads++;
       // The take has ended and answered ok: the whole file is there. The lock takes it away before its type is read.
-      expect(h.at()).toBe(path);
-      expect([...inPrivate(), ...inLibrary()]).toHaveLength(1);
-      expect(lockNow(p)).toEqual([[], []]);
+      seen.path = path;
+      seen.before = [...inPrivate(), ...inLibrary()];
+      seen.atLock = lockNow(p);
       await repo.unlockProject(p.id, PASS); // nobody called the runner
     };
     const end = await accept(r, p, eid, h.file).finally(() => { typeSeam.before = undefined; });
     expect(reads).toBe(1);
+    expect(seen.path).toBe(h.at());
+    expect(seen.before).toHaveLength(1);
+    expect(seen.atLock).toEqual([[], []]);
     expect(end).toEqual({ outcome: "not-kept", why: "unreadable" });
     await nothingLeft(p, eid);
     const back = await entryOf(p, eid);
