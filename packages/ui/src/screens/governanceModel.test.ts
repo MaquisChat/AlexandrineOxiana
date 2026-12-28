@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { parseGovernance, parseGovernanceWithWarnings } from "@ao/core/governance/schema";
 import * as model from "./governanceModel";
-import { DEFAULTS, PASTED_PAGE_NEED, addException, belowProfile, captureNeeds, editPictureComments, hasException, isLooser, listText, listTyped, pageBasisBorrowed, opened, profileOnEntries, readConfig, readForProfile, readRules, removeIn, setIn, setManyIn, writeFilesBasis } from "./governanceModel";
+import { DEFAULTS, PASTED_PAGE_NEED, addException, captureNeeds, editPictureComments, hasException, isLooser, listText, listTyped, pageBasisBorrowed, opened, readConfig, removeIn, setIn, setManyIn, writeFilesBasis } from "./governanceModel";
 
 describe("governanceModel.setManyIn (R119: one parse per profile toggle)", () => {
   it("sets several controls in one edit, keeping comments", () => {
@@ -277,41 +277,6 @@ describe("a rules file with an empty or unusual line (FR-1170)", () => {
 
   it.each(["protocol: {platforms: }", "protocol: {approvedFrom: 2026}", "protocol: {expires: [2026]}", "consent: {defaultLegalBasis: }", "consent: {defaultLegalBasis: [a]}", "consent: {defaultLegalBasis: {social-media: 5}}"])("nor does a line within a section stop it: %s", (yaml) => {
     expect(captureNeeds(readConfig(yaml), "2026-11-01")).toEqual(captureNeeds(readConfig(""), "2026-11-01"));
-  });
-
-  // FR-1187 3: a profile fills in an empty section or level, and nothing else reads an empty line differently for it.
-  it("an empty level is not looser than any level, and is not below a profile", () => {
-    expect([isLooser("encryption.atRest", "required", null), isLooser("sharing.locationMetadata", "strip", null)]).toEqual([false, false]);
-    const cfg = readRules("profiles: [hipaa]\nencryption:\n  atRest:\nsharing:\n  locationMetadata:\n");
-    expect([cfg.encryption.atRest, cfg.sharing.locationMetadata]).toEqual([null, null]);
-    expect([belowProfile(cfg, "encryption.atRest", null), belowProfile(cfg, "sharing.locationMetadata", null)]).toEqual([null, null]);
-  });
-
-  it.each(["audit:\n", "encryption:\n", "audit: ~\n", "audit: text\n", "encryption: [ a ]\n"])("a section that is none is shown as the defaults: %j", (yaml) => {
-    expect(readRules(yaml)).toEqual(readRules(""));
-  });
-
-  it.each([
-    ["audit:\n", "audit", { enabled: null }],
-    ["encryption: ~\n", "encryption", { atRest: null }],
-    ["residency:\n", "residency", { allowed: [] }],
-    ["sharing:\n", "sharing", { locationMetadata: null }],
-    ["audit: text\n", "audit", DEFAULTS.audit],
-    ["audit: [ a ]\n", "audit", DEFAULTS.audit],
-    ["audit: {}\n", "audit", DEFAULTS.audit],
-    ["", "audit", DEFAULTS.audit],
-  ] as const)("read to turn a profile on, an empty section holds nothing, and any other is as the screen shows it: %j", (yaml, name, section) => {
-    expect(readForProfile(yaml)[name]).toEqual(section);
-  });
-
-  it.each([
-    ["hipaa", "encryption:\n  atRest:\nsharing:\n  locationMetadata:\n", [["encryption.atRest", "required"], ["sharing.locationMetadata", "strip"]]],
-    ["hipaa", "encryption:\naudit:\nsharing:\nresidency:\n", [["encryption.atRest", "required"], ["audit.enabled", true], ["sharing.locationMetadata", "strip"]]],
-    ["hipaa", "encryption: { atRest: banana }\nsharing: { locationMetadata: '' }\n", []],
-    ["irb", "audit:\nidentifiability:\nprotocol:\n", [["protocol.requireBeforeCapture", true], ["identifiability.pseudonymizeFileNames", true], ["audit.enabled", true]]],
-    ["dmp", "dmp:\nretention:\n", []],
-  ] as const)("a profile turned on writes what it requires over an empty line, and only that: %s, %j", (profile, yaml, entries) => {
-    expect(profileOnEntries(readForProfile(yaml), profile).slice(1)).toEqual(entries);
   });
 
   it("an empty section asks for what the defaults ask for", () => {

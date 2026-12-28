@@ -256,7 +256,7 @@ export interface Session {
   indexRebuild?: { ac: AbortController; done: Promise<unknown> };
   /**
    * FR-898: a rebuild that waits until the work has stopped (`followUpIndexLater`). `writes`: the index writes begun when
-   * the wait began. FR-1202: also the next try of such a rebuild that failed before it changed anything.
+   * the wait began.
    */
   indexFollowUp?: { timer: ReturnType<typeof setTimeout>; writes: number };
   /** While on, index writes record no change stamps: from the open until the staleness check has run (M6). */
@@ -443,8 +443,6 @@ const isTranscribing = (w: { kind: string; ctl: WorkControl }): boolean => w.kin
 export const INDEX_QUIET_MS = 30_000;
 /** The longest such quiet time. */
 const INDEX_QUIET_MAX_MS = 15 * 60_000;
-/** FR-1202: how many follow-ups that failed before they changed anything are tried again, in one chain of follow-ups. */
-const INDEX_FOLLOW_UP_RETRIES = 2;
 
 /** How long a close waits for registered work before abandoning what can be (default; Task 62). */
 export const CLOSE_GRACE_MS = 30_000;
@@ -1234,12 +1232,8 @@ export class ServiceState {
    * That, and a rebuild a move stopped although the library then stays open, is made up for by a further rebuild once the
    * work has stopped (`followUpIndexLater`). This one's result does not wait for it. `followUp`: this is such a rebuild,
    * the one of that round.
-   *
-   * FR-1202: a failure is not tried again, but for a follow-up that failed before it replaced the index where nothing was
-   * said: that one is tried again by the same wait, `INDEX_FOLLOW_UP_RETRIES` times at most in one chain of follow-ups.
-   * `failed`: how many follow-ups of this chain failed so far in that way.
    */
-  async rebuildIndex(s: Session, force: boolean, how: { atOpen?: boolean; followUp?: number; failed?: number } = {}): Promise<RebuildResult | undefined> {
+  async rebuildIndex(s: Session, force: boolean, how: { atOpen?: boolean; followUp?: number } = {}): Promise<RebuildResult | undefined> {
     const index = s.index;
     if (!index || s.lib.mode !== "read-write") throw new ApiError(409, "READ_ONLY", "This library is open read-only, so its index cannot be rebuilt.", s.lib.readOnlyReason ?? "read-only");
     if (s.indexRebuild) throw new ApiError(409, "CONFLICT", "The library's index is already being rebuilt.");
@@ -1279,27 +1273,20 @@ export class ServiceState {
           s.findIndexErrors = this.findIndexErrorCount(s);
         }
         // `dirty` is not enumerable: read here, never from a copy. A follow-up that nothing disturbed is not repeated:
-        // a mark that no rebuild can clear would have the whole library read again for ever. A follow-up hands its
-        // chain's count of failures on; a rebuild that is none begins a new chain.
+        // a mark that no rebuild can clear would have the whole library read again for ever.
         const disturbed = r?.dirty === true || index.writesBegun !== writes;
-        if (this.indexMarked(index) && how.followUp === undefined) this.followUpIndexLater(s, 0);
-        else if (this.indexMarked(index) && disturbed) this.followUpIndexLater(s, how.followUp! + 1, false, how.failed ?? 0);
+        if (this.indexMarked(index) && (how.followUp === undefined || disturbed)) this.followUpIndexLater(s, how.followUp === undefined ? 0 : how.followUp + 1);
         else this.dropIndexFollowUp(s);
         return r;
       } catch (err) {
-        // FR-898: nobody asked for a follow-up. One that fails before it replaced the index leaves it as it was, so where
-        // nothing was said before it, nothing is said after it, and Find goes on. (A swap opens a new connection.)
-        const untouched = how.followUp !== undefined && before.status === undefined && index.isOpen && index.db === before.db;
-        const failed = how.failed ?? 0;
-        // Stopped by a move (after a close or a stop of the session's work, none is waited for). A failure is not
-        // retried, but that of an untouched follow-up (FR-1202): nothing rebuilds the index otherwise before the next
-        // open, and nothing was said. The mark the failed run left stands; the bound keeps a cause that lasts from
-        // having the whole library read again for ever.
-        if (ac.signal.aborted) this.followUpIndexLater(s, how.followUp ?? 0, true, failed);
-        else if (untouched && failed < INDEX_FOLLOW_UP_RETRIES) this.followUpIndexLater(s, how.followUp! + 1, false, failed + 1);
+        // Stopped by a move (after a close or a stop of the session's work, none is waited for); a failure is not retried.
+        if (ac.signal.aborted) this.followUpIndexLater(s, how.followUp ?? 0, true);
         else this.dropIndexFollowUp(s);
         // FR-833 (R868 4): the rebuild an open makes for the "destroyed-text" mark alone fails silently: that index is
         // complete and searchable as it is; the mark stays, so the next open tries again. So does a follow-up of it.
+        // FR-898: nobody asked for a follow-up. One that fails before it replaced the index leaves it as it was, so where
+        // nothing was said before it, nothing is said after it, and Find goes on. (A swap opens a new connection.)
+        const untouched = how.followUp !== undefined && before.status === undefined && index.isOpen && index.db === before.db;
         const quiet = untouched || ((how.atOpen === true || how.followUp !== undefined) && index.isOpen && getMeta(index.db, "needsRebuild") === "destroyed-text");
         if (live() && quiet) {
           const wasShown = s.indexStatus !== undefined;
@@ -1324,7 +1311,7 @@ export class ServiceState {
     return run;
   }
 
-  /** `rebuildIndex` in the background (work registry); a failure is in the state, never thrown (nor, where it is said, tried again by itself). */
+  /** `rebuildIndex` in the background (work registry); a failure is in the state, never thrown (nor tried again by itself). */
   startIndexRebuild(s: Session, force: boolean, how: { atOpen?: boolean } = {}): void {
     if (s.indexRebuild) {
       // One already runs: a forced one follows it.
@@ -1371,10 +1358,8 @@ export class ServiceState {
    * did. One wait per session; it is not registered work (nothing waits for it), only the rebuild itself is. `stopped`: a
    * move stopped the rebuild; it is then made up for whatever the mark says, since between two passes the mark is away.
    * A move keeps the wait: nothing starts while it holds the library, and a completed one closes this session.
-   * `failed` (FR-1202): how many follow-ups of this chain failed before they changed anything; the rebuild is told, and
-   * tries no more than `INDEX_FOLLOW_UP_RETRIES` of them again.
    */
-  private followUpIndexLater(s: Session, round: number, stopped = false, failed = 0): void {
+  private followUpIndexLater(s: Session, round: number, stopped = false): void {
     this.dropIndexFollowUp(s);
     const index = s.index;
     if (!index || !this.mayFollowUpIndex(s)) return;
@@ -1384,11 +1369,11 @@ export class ServiceState {
       if (f?.timer !== timer) return;
       s.indexFollowUp = undefined;
       if (!this.mayFollowUpIndex(s)) return;
-      if (this.startsHeld || s.indexRebuild || !index.isOpen || index.writesActive || index.writesBegun !== f.writes) return this.followUpIndexLater(s, round, stopped, failed);
+      if (this.startsHeld || s.indexRebuild || !index.isOpen || index.writesActive || index.writesBegun !== f.writes) return this.followUpIndexLater(s, round, stopped);
       if (!stopped && !this.indexMarked(index)) return;
       // Nothing is waited for between the look above and the start.
       void this.startWork("index", async () => {
-        await this.rebuildIndex(s, true, { followUp: round, failed }).catch(() => {});
+        await this.rebuildIndex(s, true, { followUp: round }).catch(() => {});
       });
     }, Math.min(quiet * 2 ** round, INDEX_QUIET_MAX_MS));
     timer.unref();

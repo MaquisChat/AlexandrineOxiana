@@ -394,12 +394,11 @@ describe("it never loops", () => {
     await nothingMore(session(), 1);
   });
 
-  /** A library whose rebuild by hand was disturbed in all three passes, a follow-up waiting; every later run fails before it replaced the index, but those of `through`. */
-  async function failing(through: number[] = []): Promise<{ s: Session; failures: unknown[] }> {
+  it("a follow-up that fails before it changed anything: nothing is said, the library goes on as it was, and none follows", async () => {
     await begin();
     during = async (run, pass) => {
       if (run === 1) await add(`Cove${pass}`);
-      else if (!through.includes(run)) throw new Error("disk trouble");
+      else throw new Error("disk trouble");
     };
     expect((await rebuildNow()).status).toBe(200);
     const s = session();
@@ -408,228 +407,15 @@ describe("it never loops", () => {
     svc.state.events.subscribe((e) => {
       if (e.type === "job.progress" && e.data.ok === false) failures.push(e.data);
     });
-    return { s, failures };
-  }
-  /** Nothing was said, and the library goes on as it was: found, and incomplete until a rebuild completes. */
-  async function asItWas(s: Session, failures: unknown[]): Promise<void> {
+    fire();
+    await svc.state.idle();
     expect(failures).toEqual([]);
     expect(svc.state.libraryState().index).toBeUndefined();
     expect(svc.state.findIndexState(s)).toBe("ready");
+    // The search goes on saying what it said: found, and incomplete until a rebuild completes.
     expect(await find("Cove2")).toMatchObject({ total: 1, incomplete: true });
     expect(mark()).toBe("stale");
-  }
-
-  it("a follow-up that fails before it changed anything: nothing is said, the library goes on as it was, and it is tried again twice, then no more (FR-1202)", async () => {
-    const { s, failures } = await failing();
-    fire();
-    await svc.state.idle();
-    await asItWas(s, failures);
-    expect(runs).toHaveLength(2);
-    expect(waits()).toBe(2 * NEVER);
-    fire();
-    await svc.state.idle();
-    await asItWas(s, failures);
-    expect(runs).toHaveLength(3);
-    expect(waits()).toBe(4 * NEVER);
-    fire();
-    await svc.state.idle();
-    await asItWas(s, failures);
-    await nothingMore(s, 4);
-  });
-
-  it("a follow-up that failed quietly and whose next try goes through: the index is whole, nothing was said, none follows (FR-1202)", async () => {
-    const { s, failures } = await failing([3]);
-    fire();
-    await svc.state.idle();
-    await asItWas(s, failures);
-    fire();
-    await svc.state.idle();
-    expect(failures).toEqual([]);
-    expect(mark()).toBeUndefined();
-    expect(svc.state.libraryState().index).toBeUndefined();
-    const found = await find("Cove2");
-    expect(found.total).toBe(1);
-    expect(found).not.toHaveProperty("incomplete");
-    await nothingMore(s, 3);
-  });
-
-  it("two quiet failures are tried again in one chain of follow-ups, however many disturbed ones lie between; a person's rebuild begins anew (FR-1202)", async () => {
-    await begin();
-    const fails: typeof instead = async (_n, _h, _r, _l, opts) => {
-      opts?.onStart?.();
-      throw new Error("disk trouble");
-    };
-    instead = endsMarked(true);
-    expect((await rebuildNow()).status).toBe(200);
-    const s = session();
-    const next = async (how: typeof instead) => {
-      instead = how;
-      fire();
-      await svc.state.idle();
-    };
-    await next(fails);
-    expect(waits()).toBe(2 * NEVER);
-    await next(endsMarked(true));
-    expect(waits()).toBe(4 * NEVER);
-    await next(fails);
-    expect(waits()).toBe(900_000);
-    await next(fails);
-    expect(svc.state.libraryState().index).toBeUndefined();
-    await nothingMore(s, 5);
-    instead = endsMarked(true);
-    expect((await rebuildNow()).status).toBe(200);
-    expect(waits()).toBe(NEVER);
-    await next(fails);
-    expect(runs).toHaveLength(7);
-    expect(waits()).toBe(2 * NEVER);
-  });
-
-  it("a close while a failed follow-up waits for its next try: no rebuild afterwards (FR-1202)", async () => {
-    const { s } = await failing();
-    fire();
-    await svc.state.idle();
-    expect(waits()).toBe(2 * NEVER);
-    const { timer } = waiting(s)!;
-    expect((await call("POST", "/libraries/close")).status).toBe(200);
-    await soon(() => expect(waiting(s)).toBeUndefined());
-    // Even a timer that had come due already does nothing.
-    timers.get(timer)!.fn();
-    expect(waiting(s)).toBeUndefined();
-    await svc.state.idle();
-    expect(runs.filter((r) => r.handle === s.index)).toHaveLength(2);
-  });
-
-  it("a failed follow-up's wait that began again because a change was written keeps its count (FR-1202)", async () => {
-    const { s, failures } = await failing();
-    fire();
-    await svc.state.idle();
-    expect(waits()).toBe(2 * NEVER);
-    await add("Later");
-    fire();
-    expect(waits()).toBe(2 * NEVER);
-    expect(s.indexRebuild).toBeUndefined();
-    expect(runs).toHaveLength(2);
-    fire();
-    await svc.state.idle();
-    expect(runs).toHaveLength(3);
-    expect(waits()).toBe(4 * NEVER);
-    fire();
-    await svc.state.idle();
-    expect(failures).toEqual([]);
-    await nothingMore(s, 4);
-  });
-
-  it("a next try that fails once it had replaced the index is said as every failed rebuild, and not tried again (FR-1202)", async () => {
-    await begin();
-    during = async (run, pass) => {
-      if (run === 1) await add(`Cove${pass}`);
-      else if (run === 2) throw new Error("disk trouble");
-      else if (pass === 1) await add(`Late${run}`);
-      else throw new Error("disk trouble");
-    };
-    expect((await rebuildNow()).status).toBe(200);
-    const s = session();
-    const failures: unknown[] = [];
-    svc.state.events.subscribe((e) => {
-      if (e.type === "job.progress" && e.data.ok === false) failures.push(e.data);
-    });
-    fire();
-    await svc.state.idle();
-    await asItWas(s, failures);
-    expect(waits()).toBe(2 * NEVER);
-    fire();
-    await svc.state.idle();
-    expect(failures).toHaveLength(1);
-    expect(svc.state.libraryState().index).toMatchObject({ state: "failed", message: NOT_REBUILT });
-    expect(svc.state.findIndexState(s)).toBe("needs-rebuild");
-    await nothingMore(s, 3);
-  });
-
-  it("a person's rebuild that goes through while a failed follow-up waits for its next try: the index is whole and the wait is gone (FR-1202)", async () => {
-    const { s, failures } = await failing([3]);
-    fire();
-    await svc.state.idle();
-    expect(waits()).toBe(2 * NEVER);
-    const { timer } = waiting(s)!;
-    expect((await rebuildNow()).status).toBe(200);
-    expect(failures).toEqual([]);
-    expect(mark()).toBeUndefined();
-    expect(svc.state.libraryState().index).toBeUndefined();
-    expect(await find("Cove2")).toMatchObject({ total: 1 });
-    expect((await find("Cove2")).incomplete).toBeUndefined();
-    expect(waiting(s)).toBeUndefined();
-    // Even a timer that had come due already does nothing.
-    timers.get(timer)!.fn();
-    await nothingMore(s, 3);
-  });
-
-  it("a person's rebuild that fails while a failed follow-up waits for its next try: said, the wait is gone, and nothing is tried again (FR-1202)", async () => {
-    const { s, failures } = await failing();
-    fire();
-    await svc.state.idle();
-    expect(waits()).toBe(2 * NEVER);
-    const { timer } = waiting(s)!;
-    expect((await rebuildNow()).status).toBe(500);
-    expect(failures).toHaveLength(1);
-    expect(svc.state.libraryState().index).toMatchObject({ state: "failed", message: NOT_REBUILT });
-    expect(waiting(s)).toBeUndefined();
-    timers.get(timer)!.fn();
-    await nothingMore(s, 3);
-  });
-
-  it("the next try comes due while a person's rebuild runs: it waits again, and that rebuild's failure ends the chain (FR-1202)", async () => {
-    const g = gate();
-    await begin();
-    let entered = false;
-    during = async (run, pass) => {
-      if (run === 1) await add(`Cove${pass}`);
-      else if (run === 2) throw new Error("disk trouble");
-      else {
-        entered = true;
-        await g.passed;
-        throw new Error("disk trouble");
-      }
-    };
-    expect((await rebuildNow()).status).toBe(200);
-    const s = session();
-    fire();
-    await svc.state.idle();
-    expect(waits()).toBe(2 * NEVER);
-    const asked = rebuildNow();
-    await soon(() => expect(entered).toBe(true));
-    fire();
-    expect(waits()).toBe(2 * NEVER);
-    expect(runs).toHaveLength(3);
-    g.open();
-    expect((await asked).status).toBe(500);
-    expect(svc.state.libraryState().index).toMatchObject({ state: "failed", message: NOT_REBUILT });
-    await nothingMore(s, 3);
-  });
-
-  it("a mark that went while a failed follow-up waited for its next try: nothing is rebuilt (FR-1202)", async () => {
-    const { s, failures } = await failing();
-    fire();
-    await svc.state.idle();
-    expect(waits()).toBe(2 * NEVER);
-    s.index!.db.prepare("DELETE FROM meta WHERE key = 'needsRebuild'").run();
-    fire();
-    expect(failures).toEqual([]);
     await nothingMore(s, 2);
-  });
-
-  it("another library opened while a failed follow-up waits for its next try: no rebuild of the old one afterwards (FR-1202)", async () => {
-    const { s } = await failing();
-    fire();
-    await svc.state.idle();
-    expect(waits()).toBe(2 * NEVER);
-    const { timer } = waiting(s)!;
-    expect((await call("POST", "/libraries", { path: join(tmp, "Other"), name: "Other" })).status).toBe(200);
-    expect(session()).not.toBe(s);
-    await soon(() => expect(waiting(s)).toBeUndefined());
-    timers.get(timer)!.fn();
-    expect(waiting(s)).toBeUndefined();
-    await svc.state.idle();
-    expect(runs.filter((r) => r.handle === s.index)).toHaveLength(2);
   });
 
   it("a follow-up that fails once it had replaced the index is said as every failed rebuild", async () => {
@@ -883,70 +669,6 @@ describe("a move", () => {
     expect(mark()).toBeUndefined();
     expect(svc.state.libraryState().index).toBeUndefined();
     await nothingMore(session(), 4);
-  });
-
-  /** A follow-up failed quietly; its next try (run 3) shows its banner and a move that then fails stops it. `then`: the runs after it. */
-  async function retryStopped(then: NonNullable<typeof instead>): Promise<Session> {
-    await begin({ beforeExecuteMove: () => Promise.reject(new Error("the destination went away")) });
-    let entered = false;
-    instead = async (n, ...a) => {
-      if (n === 1) return endsMarked(true)!(n, ...a);
-      if (n > 3) return then(n, ...a);
-      a[3]?.onStart?.();
-      if (n === 2) throw new Error("disk trouble");
-      entered = true;
-      await untilStopped(a[3]!.signal!);
-      return undefined;
-    };
-    expect((await rebuildNow()).status).toBe(200);
-    fire();
-    await svc.state.idle();
-    expect(svc.state.libraryState().index).toBeUndefined();
-    expect(waits()).toBe(2 * NEVER);
-    fire();
-    await soon(() => expect(entered).toBe(true));
-    expect((await move()).body).toContain('"error"');
-    await svc.state.idle();
-    expect(runs).toHaveLength(3);
-    // As after any stopped run: the library still says that it is being rebuilt, and the wait is as long as it was.
-    expect(svc.state.libraryState().index).toMatchObject({ state: "rebuilding" });
-    expect(waits()).toBe(2 * NEVER);
-    return session();
-  }
-  const fails: NonNullable<typeof instead> = async (_n, _h, _r, _l, opts) => {
-    opts?.onStart?.();
-    throw new Error("disk trouble");
-  };
-
-  it("stopped the next try of a follow-up that had failed quietly: when making up for it fails, that is said and not tried again (FR-1202)", async () => {
-    const s = await retryStopped(fails);
-    const said: unknown[] = [];
-    svc.state.events.subscribe((e) => {
-      if (e.type === "job.progress" && e.data.kind === "index" && e.data.ok === false) said.push(e.data);
-    });
-    fire();
-    await svc.state.idle();
-    expect(svc.state.libraryState().index).toMatchObject({ state: "failed", message: NOT_REBUILT });
-    expect(said).toEqual([{ kind: "index", ok: false, error: NOT_REBUILT }]);
-    await nothingMore(s, 4);
-  });
-
-  it("...and when the run that makes up for it ends disturbed, the count of quiet failures is still the chain's (FR-1202)", async () => {
-    const s = await retryStopped((n, ...a) => (n === 4 ? endsMarked(true)!(n, ...a) : fails(n, ...a)));
-    fire();
-    await svc.state.idle();
-    expect(runs).toHaveLength(4);
-    expect(svc.state.libraryState().index).toBeUndefined();
-    expect(waits()).toBe(4 * NEVER);
-    // The second quiet failure of the chain: one more try.
-    fire();
-    await svc.state.idle();
-    expect(svc.state.libraryState().index).toBeUndefined();
-    expect(waits()).toBe(900_000);
-    fire();
-    await svc.state.idle();
-    expect(svc.state.libraryState().index).toBeUndefined();
-    await nothingMore(s, 6);
   });
 
   it("asked for the rebuild's end when it had just completed: the index counts as ready, and nothing follows", async () => {
