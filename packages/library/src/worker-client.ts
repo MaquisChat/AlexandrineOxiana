@@ -37,7 +37,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { close as closeFd, existsSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
@@ -58,7 +58,7 @@ import { activeTemp, heldTemp, holdPlace, isStaleWorkDir, releasePlace } from ".
 import { holdRemoveAndOwn } from "./lock-overwrites.js";
 import { closingSignal, holdLibrary, holdsLibraryOnceAnswered, isClosed, onClose, type Library } from "./library.js";
 import { beingDestroyed, enterJob, removeStaleEntry, setAsideAndHold, type JobHandle } from "./destroy-jobs.js";
-import { shredPath } from "./fs/shred.js";
+import { openForOverwriteSync, overwriteDetached, shredPath } from "./fs/shred.js";
 import { encryptBytes, makeInside } from "./repo/io.js";
 import { authorizeProcessing, copiesInPrivateFolder, downloadsInPrivateFolder, projectDataKey, projectEncrypted, repoLibrary, type Repo } from "./repo/repo.js";
 import { clearWorkingCopies, leaveOutPlaces, privateFolder, withoutPrivatePlaces } from "./working-copies.js";
@@ -335,6 +335,20 @@ const overwritesDrained = new WeakSet<Library>();
 export const LOCK_TAIL_POLL_MS = 1_000;
 
 /** FR-825: what a job of an encrypted project knows of its project's lock (one per run of a job). No key, no content. */
+/** FR-828 point 4, FR-1210 (2): what a job that runs in a process of its own shares with that process's run. */
+interface OwnRef {
+  /** The job's own process, once started (killed by the lock and a destruction). */
+  proc?: JobProcess;
+  /** Its transcription slot, when a lock's bound passed before its exit (given back by the exit tail, at the exit). */
+  release?: () => void;
+  /** The unencrypted copy of its input, when one was made (never the input itself). */
+  copy?: string;
+  /** A descriptor on that copy, opened as its name went; closed, or zeroed and closed, by the job. */
+  held?: number;
+  /** Settles (never rejects) once the copy's name has gone. */
+  unnamed?: Promise<void>;
+}
+
 interface LockCut {
   /** When the lock cut the job (Date.now()); 0 while it has not. */
   at: number;
@@ -858,7 +872,38 @@ export class WorkerClient {
     let sealedDir: string | undefined;
     // FR-828 point 4: the job's own process, once started (killed by the lock and a destruction, below); `release`: its
     // transcription slot, when a lock's bound passed before its exit (given back by the exit tail, at the exit).
-    const ownRef: { proc?: JobProcess; release?: () => void } = {};
+    // FR-1210 (2): `copy`: the unencrypted copy of its input, when one was made for it; `held`: a descriptor on that copy,
+    // opened as its name went (`runOwnProcess`), until the job's last step; `unnamed`: settles once the name has gone.
+    const ownRef: OwnRef = {};
+    // FR-1210 (2): a destruction of the input that comes after the process's exit, while the job's last steps run, no
+    // longer finds the copy in the work folder (FR-879: its name goes at the exit). What the job still holds of it is
+    // zeroed then, once (`overwriteDetached`: only when no name reaches it); every error is swallowed, and the
+    // descriptor is closed afterwards. Each close is started and never awaited: the last close of a removed file frees
+    // its blocks, which must hold up neither a lock nor the service's one thread.
+    let zeroing: Promise<void> | undefined;
+    let zeroingAt = 0;
+    const zeroHeld = () => {
+      const fd = ownRef.held;
+      if (fd === undefined) return;
+      ownRef.held = undefined;
+      zeroingAt = Date.now();
+      zeroing = (ownRef.unnamed ?? Promise.resolve())
+        .then(() => overwriteDetached(fd))
+        .then(
+          () => {},
+          () => {},
+        )
+        .then(() => closeFd(fd, () => {}));
+    };
+    // A descriptor whose zeroing has not begun is let go, with nothing written: at the project's lock, at once (after a
+    // lock the app keeps no descriptor on an unencrypted recording; a lock's zeroing is its own registry's), and at the
+    // job's end when no destruction came (at a normal end the copy is removed, not overwritten).
+    const letGo = () => {
+      const fd = ownRef.held;
+      if (fd === undefined) return;
+      ownRef.held = undefined;
+      closeFd(fd, () => {});
+    };
     // FR-879: a job that runs in a process of its own takes its turn (one transcription at a time) BEFORE its input is
     // decrypted: `turn` is its release, from the grant until the turn is handed to `runOwnProcess` (`turnHandedOver`),
     // which gives it back, or leaves it to the exit tail. On every other way out it is given back below (finally).
@@ -879,6 +924,7 @@ export class WorkerClient {
     // R891 2: when it could not be moved aside, the folder is the destruction's to overwrite in place (`leftInPlace`).
     let leftInPlace = false;
     const onDestroy = () => {
+      zeroHeld(); // FR-1210 (2): nothing reads the removed copy any more
       if (cut.at) return;
       cut.at = Date.now();
       cut.by = "destroy";
@@ -909,6 +955,7 @@ export class WorkerClient {
       await fsp.rm(tmp, { recursive: true, force: true });
       await privateDir(tmp);
       // FR-825: from here on the lock removes the folder itself, at once (a lock before this is seen just below).
+      lockStop?.addEventListener("abort", letGo); // FR-1210 (2): listening until the job's very last step
       lockStop?.addEventListener("abort", onLock, { once: true });
       destroyStop.addEventListener("abort", onDestroy, { once: true });
       // R142: a job whose project is locked before it starts does not start (and decrypts nothing);
@@ -953,11 +1000,24 @@ export class WorkerClient {
         const getKey = (keyId: string) => (keyId === inputKey.keyId ? inputKey.key : undefined);
         // FR-825 (R852 4): the decryption ends at the lock (the copy's own stop, FR-780, lets go only of a source that
         // stopped answering; a large file read without pause would run on, holding the key): its stream is destroyed.
-        await copyFileAtomic(job.input, input, {
-          [checkWrite]: checkCapture,
-          transform: (r) => endsAtLock(r.pipe(decryptStream(getKey)), stop),
-          mode: 0o600,
-        });
+        // FR-1210 (3): and at the caller's stop (a person's Stop, an interrupt), so that the turn is not held, and every
+        // waiting transcription with it, until a long recording is decrypted to its end.
+        const copyStop = job.signal ? AbortSignal.any([stop, job.signal]) : stop;
+        try {
+          await copyFileAtomic(job.input, input, {
+            [checkWrite]: checkCapture,
+            transform: (r) => endsAtLock(r.pipe(decryptStream(getKey)), copyStop),
+            mode: 0o600,
+          });
+        } catch (err) {
+          // A copy that was cut (told by its error's class, never by its text), with the caller's stop come: the job ends
+          // as the check after a complete copy ends it (the caller's stop first, when a lock or a destruction came too:
+          // they take the work folder away, so the copy may also fail on that before any of it is read).
+          // A copy that failed by itself fails as before, also when the stop arrives a moment later.
+          if (job.signal?.aborted && (err instanceof CopyCut || cut.at)) throw isInterrupt(job.signal) ? (job.signal.reason as JobInterruptedError) : new WorkerJobError("CANCELLED", "the job was cancelled");
+          throw err;
+        }
+        if (ownProcess) ownRef.copy = input;
       }
       const outDir = join(tmp, "out");
       await privateDir(outDir);
@@ -1184,6 +1244,15 @@ export class WorkerClient {
         }
         activeTemp.delete(basename(sealedDir));
       }
+      // FR-1210 (2), the job's last step. A destruction came (also after the listener above was removed): what is still
+      // held is zeroed, and the job's end waits for it at most one bound from the zeroing's start, so that the
+      // destruction, which waits for this end within its own bounds, usually reports with the zeros written. A lock or
+      // the client's close ends the wait at once (the lock's answer waits for this `finally`, and never for a zeroing);
+      // a zeroing not finished then goes on by itself and closes its descriptor. No destruction: closed, nothing written.
+      if (destroyStop.aborted) zeroHeld();
+      if (zeroing !== undefined) await settledOrStopped(zeroing, zeroingAt + LOCK_CANCEL_BOUND_MS, [lockStop, this.ending.signal]);
+      letGo();
+      lockStop?.removeEventListener("abort", letGo);
     }
   }
 
@@ -1257,7 +1326,7 @@ export class WorkerClient {
     stop: AbortSignal,
     lockStop: AbortSignal | undefined,
     cut: LockCut,
-    ownRef: { proc?: JobProcess; release?: () => void },
+    ownRef: OwnRef,
     endedBy: () => "lock" | "destroy" | undefined,
     checkCapture?: () => void,
   ): Promise<WorkerJobState | undefined> {
@@ -1402,7 +1471,17 @@ export class WorkerClient {
         // FR-879: the process is gone (or was never started), so nothing reads the unencrypted copy of the input any
         // more: it goes before the turn does, so that the next job's copy does not begin beside it. A folder a lock or a
         // destruction cut is theirs (the lock has removed it already).
-        if (!cut.at) await fsp.rm(join(tmp, "in"), { recursive: true, force: true }).catch(() => {});
+        if (!cut.at) {
+          // FR-1210 (2): the copy is opened (the guarded open: that regular file, one name only) in the same step in which
+          // its removal begins, so that a destruction that comes before the job's last step can still zero it. The name
+          // goes, and the turn goes back, at the same moments as before. On Windows nothing is opened (as at a lock).
+          if (ownRef.copy !== undefined && process.platform !== "win32") ownRef.held = openForOverwriteSync(ownRef.copy);
+          ownRef.unnamed = fsp.rm(join(tmp, "in"), { recursive: true, force: true }).then(
+            () => {},
+            () => {},
+          );
+          await ownRef.unnamed;
+        }
         release();
       }
     }
@@ -1799,13 +1878,36 @@ export async function cancelPendingJob(repo: Repo, projectId: string, id: string
  */
 function endsAtLock<S extends Readable>(stream: S, lockStop: AbortSignal | undefined): S {
   if (!lockStop) return stream;
-  const end = () => stream.destroy(new Error("the project was locked"));
+  const end = () => stream.destroy(new CopyCut("the project was locked"));
   if (lockStop.aborted) end();
   else {
     lockStop.addEventListener("abort", end, { once: true });
     stream.once("close", () => lockStop.removeEventListener("abort", end));
   }
   return stream;
+}
+
+/** FR-1210 (3): the error a job's input copy is cut with (its text is never shown); told from a copy's own failure by its class. */
+class CopyCut extends Error {}
+
+/**
+ * FR-1210 (2): resolves once `p` has settled, at `untilMs` (a Date.now() time), or when one of `stops` aborts (at once
+ * when one already has), whichever comes first. Never rejects.
+ */
+function settledOrStopped(p: Promise<unknown>, untilMs: number, stops: Array<AbortSignal | undefined>): Promise<void> {
+  const live = stops.filter((s): s is AbortSignal => s !== undefined);
+  if (live.some((s) => s.aborted)) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const done = () => {
+      clearTimeout(timer);
+      for (const s of live) s.removeEventListener("abort", done);
+      resolve();
+    };
+    for (const s of live) s.addEventListener("abort", done, { once: true });
+    timer = setTimeout(done, Math.max(0, untilMs - Date.now()));
+    void p.then(done, done);
+  });
 }
 
 async function privateDir(path: string): Promise<void> {
