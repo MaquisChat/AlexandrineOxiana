@@ -640,6 +640,8 @@ describe("the service says when the library's own folder stops answering (FR-786
     const lib = await svc!.state.openLibrary(root);
     // At each look a microtask is queued. It runs as soon as the code after the look first waits (or returns): if that
     // is before the session is set, something waited in between, and an opening could be superseded there unseen.
+    // Held for an opening with no session open before it (a library open before is closed early in the adoption, so
+    // by the last look there is none): a wait that happens only when one is still open there is not seen by this.
     const sessionAtFirstWait: boolean[] = [];
     const stillWanted = () => {
       const at = sessionAtFirstWait.push(false) - 1;
