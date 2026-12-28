@@ -77,6 +77,11 @@ const WRONG: Array<[string, string]> = [
   ["the token and one character more", `${CONFIRM}0`],
   ["one character", "0"],
   ["a lone surrogate and 63 hex characters", `\ud800${CONFIRM.slice(1)}`],
+  // Variants a loosened comparison (case folded, trimmed, normalised) would take for the token itself.
+  ["the token in upper case", CONFIRM.toUpperCase()],
+  ["the token and a space after it", `${CONFIRM} `],
+  ["a space and the token", ` ${CONFIRM}`],
+  ["the token with a full-width first digit", `\uff10${CONFIRM.slice(1)}`],
 ];
 
 describe("FR-994 M6: the token of deleting the old copy", () => {
@@ -101,6 +106,18 @@ describe("FR-994 M6: the token of deleting the old copy", () => {
     // A wrong try does not use the move up, and writes nothing.
     expect(await pending()).toEqual(m);
     expect(await auditPage()).toBe(before);
+  });
+
+  it("tells the screens nothing on a wrong token, and tells them once the token is past the route's check", async () => {
+    fabricateMove();
+    const published = vi.spyOn(svc.state, "publishState");
+    for (const [, token] of WRONG) {
+      expect((await deleteOld(token)).json.error.message).toBe(ROUTE_SAYS);
+      expect(published).not.toHaveBeenCalled();
+    }
+    // The watch does see the route's call: the right token reaches the library, and the route then publishes.
+    expect((await deleteOld(CONFIRM)).json.error.message).toBe(LIBRARY_SAYS);
+    expect(published).toHaveBeenCalledTimes(1);
   });
 
   it("keeps the move through all the wrong tries one after another", async () => {
