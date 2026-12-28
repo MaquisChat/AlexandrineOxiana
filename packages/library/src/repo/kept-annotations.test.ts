@@ -780,6 +780,46 @@ describe.each([["a plain project", false], ["an encrypted project", true]] as co
         await retitle(f, "Renamed");
         expect((await gained(f, then)).ann).toEqual([]);
       });
+
+      it("a person's own change of a joined highlight is the write that stores the join: first what the file's version was, then the person's own step", async () => {
+        const { f, pairs } = await twoLists();
+        const before = await changeLog(f);
+        const two1 = pairs[3]![0].id;
+        expect((await all(f)).find((a) => a.id === two1)?.body).toBe("second");
+        await repo.updateAnnotation(f.pid, f.sid, two1, { body: "third" });
+        const { lines, ann } = await gained(f, before);
+        expect(ann.map((c) => c.op).filter((op) => op !== "update")).toEqual([]);
+        expect(stepsOf(ann, two1, "/body")).toEqual([["first", "second"], ["second", "third"]]);
+        expect(stepsOf(ann, two1, "/quote")).toEqual([["TWONOTE1 old", "TWONOTE1 new"]]);
+        // The person's own lines come last; before them, the join's lines as for any other storing write.
+        const own = ann.filter((c) => c.entity.id === two1 && (c.prev === "second" || c.prev === "2026-11-12T10:00:00.000Z"));
+        expect(own.map((c) => c.field).sort()).toEqual(["/body", "/modifiedAt"]);
+        expect(ann.slice(-2)).toEqual(own);
+        expectJoined(ann.slice(0, -2), pairs);
+        expect(await auditedChanges(f)).toBe(lines.length);
+        const then = await changeLog(f);
+        await retitle(f, "Renamed");
+        expect((await gained(f, then)).ann).toEqual([]);
+      });
+
+      it("the deletion of a joined, imported highlight is the write that stores the join: what the file's version was, then one line for the deletion, with the wording that stood", async () => {
+        const { f, pairs } = await twoLists();
+        const before = await changeLog(f);
+        const note = { old: pairs[2]![0].id, fresh: pairs[2]![1].id };
+        await repo.deleteAnnotation(f.pid, f.sid, note.old);
+        expect((await all(f)).map((a) => a.quote)).toEqual(["OLDNOTE1 old", "TWONOTE1 new", "TWONOTE2 old", "NOBODY01 new"]);
+        const { lines, ann } = await gained(f, before);
+        const gone = ann.filter((c) => c.op !== "update");
+        expect(gone.map((c) => [c.op, c.entity.id])).toEqual([["delete", note.old]]);
+        expect(ann.at(-1)).toBe(gone[0]);
+        expect(gone[0]!.prev).toMatchObject({ id: note.old, quote: "NEWNOTE1 new", body: "mine, after" });
+        // Before it, the join's lines as for any other storing write: the file's version of that one among them.
+        expectJoined(ann.slice(0, -1), pairs);
+        expect(await auditedChanges(f)).toBe(lines.length);
+        const then = await changeLog(f);
+        await retitle(f, "Renamed");
+        expect((await gained(f, then)).ann).toEqual([]);
+      });
     });
 
     it("a change that fails half way leaves the damaged file under its own name, and so does a crash there; the next highlight works", async () => {

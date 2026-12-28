@@ -80,6 +80,14 @@ describe("FR-1180: joinAnnotations tells which stored version went", () => {
     expect(joined([first, a], [s], [], [], false)).toEqual({ out: [first, a], pairs: [] });
   });
 
+  it("a dropped one is told with the file's one in whose place it stood, also where an earlier one now carries its key", () => {
+    const [a1, a2] = [brought("quokka", "zotero:K1"), brought("wombat", "zotero:K2", { body: "from the other computer" })];
+    // Changed here, and now under the second one's key; the record stored it as the file has it.
+    const m = { ...noted(a1, "made here"), externalKey: "zotero:K2" };
+    const g = brought("wombat", "zotero:K2");
+    expect(joined([a1, a2], [m, g], [a1, g], [], false)).toEqual({ out: [m, a2], pairs: [[g, a2]] });
+  });
+
   it("a list begun anew, the file's stands: the new list's went", () => {
     const a = brought("old", "zotero:K1", { body: "mine", modifiedAt: "2026-11-01T10:00:00.000Z", modifiedBy: "tester" });
     const m = brought("new", "zotero:K1");
