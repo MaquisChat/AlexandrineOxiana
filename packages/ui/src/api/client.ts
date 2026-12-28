@@ -501,6 +501,7 @@ export function createClient(baseUrl: string, token: string, opts: ClientOptions
       }
     };
     let buf = "";
+    let bufBytes = 0; // the UTF-8 size of buf
     // A read the body never answers still ends promptly on abort.
     // The listener is removed when the generator ends, so a long-lived signal does not collect one per call (41b1 M13).
     let onAbort: (() => void) | undefined;
@@ -520,17 +521,27 @@ export function createClient(baseUrl: string, token: string, opts: ClientOptions
         }
         if (chunk === "aborted" || o.signal?.aborted) return;
         if (chunk.done) break;
-        buf += decoder.decode(chunk.value, { stream: true });
-        let nl = buf.indexOf("\n");
-        while (nl >= 0) {
-          const line = buf.slice(0, nl).replace(/\r$/, "");
-          buf = buf.slice(nl + 1);
-          if (line.trim()) yield parse(line);
-          if (o.signal?.aborted) return;
-          nl = buf.indexOf("\n");
+        const text = decoder.decode(chunk.value, { stream: true });
+        buf += text;
+        // Between chunks the buffer holds no newline (the loop below takes every one out), so only the
+        // new text is searched: the unfinished line is not scanned again on every chunk (FR-161).
+        if (text.indexOf("\n") < 0) {
+          bufBytes += encoder.encode(text).length;
+        } else {
+          let nl = buf.indexOf("\n");
+          while (nl >= 0) {
+            const line = buf.slice(0, nl).replace(/\r$/, "");
+            buf = buf.slice(nl + 1);
+            if (line.trim()) yield parse(line);
+            if (o.signal?.aborted) return;
+            nl = buf.indexOf("\n");
+          }
+          bufBytes = encoder.encode(buf).length; // what is left lies wholly in this chunk's text
         }
-        // An unfinished line: characters are at least one byte each, so measure only when it could be over.
-        if (buf.length > MAX_NDJSON_LINE_BYTES / 4 && encoder.encode(buf).length > MAX_NDJSON_LINE_BYTES) throw tooLarge();
+        // An unfinished line: its size is kept as a running count, not measured anew (FR-161). The count is of
+        // the text as decoded, not of the bytes as sent: a malformed byte is read as three, a byte-order mark
+        // as none. The decoder gives out whole characters only, so the parts add up to the byte.
+        if (bufBytes > MAX_NDJSON_LINE_BYTES) throw tooLarge();
       }
       buf += decoder.decode();
       if (buf.trim()) {
