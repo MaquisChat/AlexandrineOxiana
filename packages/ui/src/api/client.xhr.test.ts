@@ -150,7 +150,20 @@ function byFetch(respond: (init: RequestInit) => Response | Promise<Response>) {
     calls.push({ url: String(input), init });
     return respond(init);
   }) as unknown as typeof fetch;
-  return { api: createClient(BASE, TOKEN, { fetch: fetchFn }), calls, fetchFn };
+  return { api: onlyByFetch(createClient(BASE, TOKEN, { fetch: fetchFn })), calls, fetchFn };
+}
+/** A client that is to ask by `fetch`: a request of it that makes an XMLHttpRequest fails there and then. */
+function onlyByFetch(api: ReturnType<typeof createClient>): ReturnType<typeof createClient> {
+  const request: typeof api.request = (method, path, o) => {
+    const before = FakeXhr.made.length;
+    const p = api.request(method, path, o);
+    if (FakeXhr.made.length !== before) {
+      void p.catch(() => undefined);
+      throw new Error("a client without the option made an XMLHttpRequest");
+    }
+    return p as never;
+  };
+  return { ...api, request };
 }
 /** The statuses whose answer has no body at all (a `Response` cannot be made with one). */
 const NO_BODY = [204, 205, 304];
@@ -336,6 +349,38 @@ describe("FR-1071: a plain request asked by XMLHttpRequest", () => {
       expect(x.aborts).toBe(1);
     });
 
+    it.each(["error", "timeout"] as const)("the answer began with 204, then %s: undefined, as by fetch (a 204 has no body to break off)", async (how) => {
+      const viaFetch = await told(byFetch(() => jsonAnswer("", 204)).api.request("DELETE", "/x"));
+      const p = told(byXhr().request("DELETE", "/x"));
+      const x = theOne();
+      x.begins(204);
+      x.breaks(how);
+      const viaXhr = await p;
+      expect(viaXhr).toEqual(viaFetch);
+      expect(viaXhr).toEqual({ value: undefined });
+    });
+
+    it("the answer began with 204, then the caller gives up: undefined, as by fetch", async () => {
+      const fc = new AbortController();
+      const viaFetch = await told(
+        byFetch(() => {
+          queueMicrotask(() => queueMicrotask(() => fc.abort()));
+          return jsonAnswer("", 204);
+        }).api.request("DELETE", "/x", { signal: fc.signal }),
+      );
+      const c = new AbortController();
+      const remove = vi.spyOn(c.signal, "removeEventListener");
+      const p = told(byXhr().request("DELETE", "/x", { signal: c.signal }));
+      const x = theOne();
+      x.begins(204);
+      c.abort();
+      const viaXhr = await p;
+      expect(viaXhr).toEqual(viaFetch);
+      expect(viaXhr).toEqual({ value: undefined });
+      expect(x.aborts).toBe(1);
+      expect(remove.mock.calls.filter(([t]) => t === "abort")).toHaveLength(1);
+    });
+
     it("a load with status 0 is told as could not be reached, never as HTTP 0", async () => {
       const viaFetch = await told(
         byFetch(() => {
@@ -358,7 +403,7 @@ describe("FR-1071: a plain request asked by XMLHttpRequest", () => {
     it("before the request: the signal's own reason, as by fetch, and no XMLHttpRequest is made", async () => {
       const c = new AbortController();
       c.abort();
-      const realFetch = await told(createClient(BASE, TOKEN).request("GET", "/x", { signal: c.signal }));
+      const realFetch = await told(onlyByFetch(createClient(BASE, TOKEN)).request("GET", "/x", { signal: c.signal }));
       const viaXhr = await told(byXhr().request("GET", "/x", { signal: c.signal }));
       expect(FakeXhr.made).toHaveLength(0);
       expect(viaXhr).toEqual({ thrown: c.signal.reason });
@@ -483,10 +528,38 @@ describe("FR-1071: a plain request asked by XMLHttpRequest", () => {
     await f.api.request("GET", "/libraries");
     await f.api.request("PUT", "/settings/appearance", { body: { theme: "dark" } });
     expect(f.calls).toHaveLength(2);
-    const off = createClient(BASE, TOKEN, { fetch: f.fetchFn, plainByXhr: false });
+    const off = onlyByFetch(createClient(BASE, TOKEN, { fetch: f.fetchFn, plainByXhr: false }));
     await off.request("GET", "/libraries");
     expect(f.calls).toHaveLength(3);
     expect(FakeXhr.made).toHaveLength(0);
+  });
+
+  it.each([
+    ["the web view's platform", "MacIntel", undefined],
+    ["a browser's userAgentData", "", { platform: "macOS" }],
+  ] as const)("without the option a Mac changes nothing in the client itself (%s): the browser's own fetch is asked", async (_name, platform, userAgentData) => {
+    vi.spyOn(window.navigator, "platform", "get").mockReturnValue(platform);
+    if (userAgentData) Object.defineProperty(window.navigator, "userAgentData", { value: userAgentData, configurable: true });
+    try {
+      const asked: string[] = [];
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+        asked.push(String(input));
+        return jsonAnswer("[]", 200);
+      });
+      // No stand-in handed in and no option: the client as every caller but the page's own makes it.
+      for (const api of [createClient(BASE, TOKEN), createClient(BASE, TOKEN, {}), createClient(BASE, TOKEN, { plainByXhr: false })]) {
+        const p = api.request("GET", "/libraries");
+        expect(FakeXhr.made).toHaveLength(0);
+        await expect(p).resolves.toEqual([]);
+        const q = api.request("PUT", "/settings/appearance", { body: { theme: "dark" } });
+        expect(FakeXhr.made).toHaveLength(0);
+        await q;
+      }
+      expect(asked).toHaveLength(6);
+    } finally {
+      vi.restoreAllMocks();
+      delete (window.navigator as { userAgentData?: unknown }).userAgentData;
+    }
   });
 
   it("with the option the streams and the file reads are still asked by fetch, the plain request not", async () => {
