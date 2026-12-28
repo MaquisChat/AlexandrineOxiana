@@ -46,6 +46,7 @@ const install = vi.fn<WorkerToolsClient["run"]>();
 let duringUpload: (() => Promise<void>) | undefined;
 // Every wait here ends as soon as the thing has happened. The bound is for a busy machine only, and it is below the
 // 60 s of a test, so that a wait that runs out can still show its own assertion.
+// The accepted cost: a real failure inside one of these waits takes 30 s to show, where it took one second.
 const WAIT = { timeout: 30_000 };
 
 function post(route: string, payload?: Record<string, unknown>) {
