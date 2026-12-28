@@ -634,6 +634,25 @@ describe("the service says when the library's own folder stops answering (FR-786
     expect(svc!.state.libraryFolderSilent()).toBe(false);
   }, 60_000);
 
+  it("nothing waits between the last look at whether an opening is still wanted and its session (FR-1148)", async () => {
+    const root = await newLibrary();
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+    const lib = await svc!.state.openLibrary(root);
+    // At each look a microtask is queued. It runs as soon as the code after the look first waits (or returns): if that
+    // is before the session is set, something waited in between, and an opening could be superseded there unseen.
+    const sessionAtFirstWait: boolean[] = [];
+    const stillWanted = () => {
+      const at = sessionAtFirstWait.push(false) - 1;
+      queueMicrotask(() => { sessionAtFirstWait[at] = svc!.state.session?.lib === lib; });
+      return true;
+    };
+    const s = await svc!.state.adopt(lib, { stillWanted });
+    expect(s.lib).toBe(lib);
+    // Two looks: one before anything is opened (no session then), one at the end.
+    expect(sessionAtFirstWait).toEqual([false, true]);
+    expect((await call({ method: "POST", url: "/libraries/close" })).status).toBe(200);
+  }, 60_000);
+
   it("a publish that throws does not throw into the probe; the watch goes on and the state still says it", async () => {
     await newLibrary();
     const strays: unknown[] = [];
