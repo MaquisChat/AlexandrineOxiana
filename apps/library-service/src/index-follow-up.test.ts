@@ -519,6 +519,119 @@ describe("it never loops", () => {
     await nothingMore(s, 4);
   });
 
+  it("a next try that fails once it had replaced the index is said as every failed rebuild, and not tried again (FR-1202)", async () => {
+    await begin();
+    during = async (run, pass) => {
+      if (run === 1) await add(`Cove${pass}`);
+      else if (run === 2) throw new Error("disk trouble");
+      else if (pass === 1) await add(`Late${run}`);
+      else throw new Error("disk trouble");
+    };
+    expect((await rebuildNow()).status).toBe(200);
+    const s = session();
+    const failures: unknown[] = [];
+    svc.state.events.subscribe((e) => {
+      if (e.type === "job.progress" && e.data.ok === false) failures.push(e.data);
+    });
+    fire();
+    await svc.state.idle();
+    await asItWas(s, failures);
+    expect(waits()).toBe(2 * NEVER);
+    fire();
+    await svc.state.idle();
+    expect(failures).toHaveLength(1);
+    expect(svc.state.libraryState().index).toMatchObject({ state: "failed", message: NOT_REBUILT });
+    expect(svc.state.findIndexState(s)).toBe("needs-rebuild");
+    await nothingMore(s, 3);
+  });
+
+  it("a person's rebuild that goes through while a failed follow-up waits for its next try: the index is whole and the wait is gone (FR-1202)", async () => {
+    const { s, failures } = await failing([3]);
+    fire();
+    await svc.state.idle();
+    expect(waits()).toBe(2 * NEVER);
+    const { timer } = waiting(s)!;
+    expect((await rebuildNow()).status).toBe(200);
+    expect(failures).toEqual([]);
+    expect(mark()).toBeUndefined();
+    expect(svc.state.libraryState().index).toBeUndefined();
+    expect(await find("Cove2")).toMatchObject({ total: 1 });
+    expect((await find("Cove2")).incomplete).toBeUndefined();
+    expect(waiting(s)).toBeUndefined();
+    // Even a timer that had come due already does nothing.
+    timers.get(timer)!.fn();
+    await nothingMore(s, 3);
+  });
+
+  it("a person's rebuild that fails while a failed follow-up waits for its next try: said, the wait is gone, and nothing is tried again (FR-1202)", async () => {
+    const { s, failures } = await failing();
+    fire();
+    await svc.state.idle();
+    expect(waits()).toBe(2 * NEVER);
+    const { timer } = waiting(s)!;
+    expect((await rebuildNow()).status).toBe(500);
+    expect(failures).toHaveLength(1);
+    expect(svc.state.libraryState().index).toMatchObject({ state: "failed", message: NOT_REBUILT });
+    expect(waiting(s)).toBeUndefined();
+    timers.get(timer)!.fn();
+    await nothingMore(s, 3);
+  });
+
+  it("the next try comes due while a person's rebuild runs: it waits again, and that rebuild's failure ends the chain (FR-1202)", async () => {
+    const g = gate();
+    await begin();
+    let entered = false;
+    during = async (run, pass) => {
+      if (run === 1) await add(`Cove${pass}`);
+      else if (run === 2) throw new Error("disk trouble");
+      else {
+        entered = true;
+        await g.passed;
+        throw new Error("disk trouble");
+      }
+    };
+    expect((await rebuildNow()).status).toBe(200);
+    const s = session();
+    fire();
+    await svc.state.idle();
+    expect(waits()).toBe(2 * NEVER);
+    const asked = rebuildNow();
+    await soon(() => expect(entered).toBe(true));
+    fire();
+    expect(waits()).toBe(2 * NEVER);
+    expect(runs).toHaveLength(3);
+    g.open();
+    expect((await asked).status).toBe(500);
+    expect(svc.state.libraryState().index).toMatchObject({ state: "failed", message: NOT_REBUILT });
+    await nothingMore(s, 3);
+  });
+
+  it("a mark that went while a failed follow-up waited for its next try: nothing is rebuilt (FR-1202)", async () => {
+    const { s, failures } = await failing();
+    fire();
+    await svc.state.idle();
+    expect(waits()).toBe(2 * NEVER);
+    s.index!.db.prepare("DELETE FROM meta WHERE key = 'needsRebuild'").run();
+    fire();
+    expect(failures).toEqual([]);
+    await nothingMore(s, 2);
+  });
+
+  it("another library opened while a failed follow-up waits for its next try: no rebuild of the old one afterwards (FR-1202)", async () => {
+    const { s } = await failing();
+    fire();
+    await svc.state.idle();
+    expect(waits()).toBe(2 * NEVER);
+    const { timer } = waiting(s)!;
+    expect((await call("POST", "/libraries", { path: join(tmp, "Other"), name: "Other" })).status).toBe(200);
+    expect(session()).not.toBe(s);
+    await soon(() => expect(waiting(s)).toBeUndefined());
+    timers.get(timer)!.fn();
+    expect(waiting(s)).toBeUndefined();
+    await svc.state.idle();
+    expect(runs.filter((r) => r.handle === s.index)).toHaveLength(2);
+  });
+
   it("a follow-up that fails once it had replaced the index is said as every failed rebuild", async () => {
     await begin();
     during = async (run, pass) => {
