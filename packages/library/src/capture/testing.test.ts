@@ -70,7 +70,7 @@ describe("the stand-in worker mirrors the real one (R674 B)", () => {
   it("a download only lists the captions, for a run of their own; none in a listing or for the details alone (FR-1025)", () => {
     // Without ffmpeg and a quality: the worker's list byte for byte (test_download.py, `before`).
     expect(ytdlpArgs("https://x.test/p", "/out", {}, false)).toEqual([
-      "--ignore-config", "--newline", "--no-color", "-o", join("/out", "%(id)s.%(ext)s"),
+      "--ignore-config", "--newline", "--no-color", "-o", "%(id)s.%(ext)s",
       "--write-info-json", "--write-thumbnail", "--no-overwrites",
       "--sleep-requests", "2", "--sleep-interval", "3", "--max-sleep-interval", "8",
       "--retries", "3", "--no-playlist", "-f", "b", "--write-subs", "--sub-langs", "-all", "--abort-on-error", "--match-filters", "!is_live",
