@@ -125,6 +125,45 @@ def test_the_smoke_test_checks_the_workers_own_list(st):
     assert tuple(st.tiny_model_files()) == pinned
 
 
+
+def _worker_folder(tmp_path, monkeypatch, st, toolpins_source):
+    """Points the smoke test at a stand-in checkout: `HERE.parent / "ao_worker" / "toolpins.py"` under tmp_path."""
+    here = tmp_path / "checkout" / "packaging"
+    here.mkdir(parents=True)
+    (here.parent / "ao_worker").mkdir()
+    if toolpins_source is not None:
+        (here.parent / "ao_worker" / "toolpins.py").write_text(toolpins_source, encoding="utf-8")
+    monkeypatch.setattr(st, "HERE", here)
+
+
+def test_the_list_is_read_from_the_workers_file_not_written_down_twice(st, hub, tmp_path, monkeypatch):
+    # A different list in the worker's file is the list the smoke test asks for.
+    _worker_folder(tmp_path, monkeypatch, st,
+                   'MODEL_PINS = {"tiny": ("rev", (("other.bin", "", 0), ("other.json", "", 0)))}\n')
+    models, folder, calls = hub
+    assert tuple(st.tiny_model_files()) == ("other.bin", "other.json")
+    _put(folder, FILES)
+    assert st.ensure_model(models, False) == (False, "tiny model not on disk and --no-model-download given")
+    _put(folder, ["other.bin", "other.json"])
+    assert st.ensure_model(models, False) == (True, f"tiny model already on disk ({SNAPSHOT})")
+
+
+@pytest.mark.parametrize("source", [None, "MODEL_PINS = {}\nraise RuntimeError('half loaded')\n"])
+@pytest.mark.parametrize("allow_download", [True, False])
+def test_a_list_that_cannot_be_read_is_an_error_and_leaves_nothing_behind(st, hub, tmp_path, monkeypatch, source,
+                                                                         allow_download):
+    # Not "not cached": no answer, no call to the hub, and no half-loaded module left for the next call.
+    _worker_folder(tmp_path, monkeypatch, st, source)
+    models, folder, calls = hub
+    _put(folder, FILES)
+    with pytest.raises(FileNotFoundError if source is None else RuntimeError):
+        st.ensure_model(models, allow_download)
+    assert calls == []
+    assert PRIVATE not in sys.modules
+    with pytest.raises(FileNotFoundError if source is None else RuntimeError):
+        st.tiny_model_files()
+
+
 CHILD = r"""
 import importlib.util, os, sys, types
 from pathlib import Path
