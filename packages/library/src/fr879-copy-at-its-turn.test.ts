@@ -1703,4 +1703,65 @@ describe("FR-1210, after its review: lines that no test held", () => {
     expect(workPaths()).toEqual([]);
     expect(heldTemp.size).toBe(0);
   });
+
+  // The throw of 37 and 38 stands just before the last step. This one stands near the beginning of the job's end, so
+  // that the guard cannot be narrowed to the end's tail unseen. What the throw skips (the work folder's removal, its
+  // names) is not guarded, and is tidied here by the test. Like 38, it fails without the guard only on Linux.
+  it("39. FR-1222 (7): one of the first steps of the job's end throws and no destruction came: the job's last step still runs, after the job's end the app holds no descriptor on the copy", async () => {
+    const h = await heldInFinish();
+    const [dir] = workPaths();
+    const name = basename(dir!);
+    const id = name.slice("worker-".length);
+    const active = (h.c as unknown as { active: Set<string> }).active;
+    expect(active.has(id)).toBe(true);
+    const planted = new Error("planted: an early step of the job's end threw");
+    let thrown = 0;
+    const spy = vi.spyOn(active, "delete").mockImplementation((n: string) => {
+      const had = Set.prototype.delete.call(active, n);
+      if (n === id && thrown++ === 0) throw planted;
+      return had;
+    });
+    cleanups.push(() => spy.mockRestore());
+    h.letFinish();
+    expect(await within(h.t.run, 5_000)).toBe(planted);
+    expect(thrown).toBe(1);
+    spy.mockRestore();
+    expect(existsSync(dir!)).toBe(true); // the throw came before the work folder's removal: the steps after it were skipped
+    await until(() => onlyTheTests(h.ino, h.fd), 2_000).catch(() => {});
+    expect(onlyTheTests(h.ino, h.fd)).toBe(true);
+    expect(detachedOn(h.ino)).toBe(0);
+    expect(readAll(h.fd).toString("utf8")).toBe(`audio bytes ${IN_MARK} of E`);
+    // What the planted throw skipped, done by hand, so that the tests after this one find nothing of the job.
+    rmSync(dir!, { recursive: true, force: true });
+    heldTemp.delete(name);
+    activeTemp.delete(name);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    expect(workPaths()).toEqual([]);
+  });
+
+  it("40. FR-1210 (2), from the review of FR-1222 (7): when a job has ended, nothing it put on the project's lock signal is left there", async () => {
+    const { p, input } = await encrypted();
+    const signal = kit.repo.lockStopOf(p.id);
+    const left = new Map<unknown, number>();
+    const add = vi.spyOn(signal, "addEventListener").mockImplementation(function (this: AbortSignal, ...a: unknown[]) {
+      if (a[0] === "abort") left.set(a[1], (left.get(a[1]) ?? 0) + 1);
+      return (EventTarget.prototype.addEventListener as (...x: unknown[]) => void).apply(this, a);
+    });
+    const remove = vi.spyOn(signal, "removeEventListener").mockImplementation(function (this: AbortSignal, ...a: unknown[]) {
+      if (a[0] === "abort" && left.has(a[1])) left.delete(a[1]);
+      return (EventTarget.prototype.removeEventListener as (...x: unknown[]) => void).apply(this, a);
+    });
+    cleanups.push(() => (add.mockRestore(), remove.mockRestore()));
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    const t = track(c.submit(p.id, tjob(input, true)));
+    await until(() => launcher.procs.length === 1);
+    expect(left.size).toBeGreaterThan(0); // the job listens for a lock while it runs
+    launcher.procs[0]!.finish();
+    expect(await within(t.run, 5_000)).toMatchObject({ type: "audio.transcribe", encrypted: true });
+    expect(signal.aborted).toBe(false);
+    expect([...left.keys()].map((l) => (l as { name?: string }).name)).toEqual([]);
+    expect(await slotFree()).toBe(true);
+  });
 });
