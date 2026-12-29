@@ -7,6 +7,9 @@ import { hitsBy, nameForms, scrubNames, type Hit, type NameForm, type NameSet, t
  * (1) the cost: many names that share a first unit no longer cost each place of the text their number, and
  * (2) the result: the tree finds, for every text, exactly the hits of the old way (every name of the first unit
  *     tried), which stays in the file as the reference (`hitsBy(…, "scan")`).
+ * Which of two names that tie gives the code (FR-1236 (4)) is held in two places: the cases made by hand say the
+ * rule (the first of the map), and the seeded comparison of ties ("FR-1236", below the random comparison) holds that
+ * the tree and the reference agree on thousands of them; the random comparison of seed 678 does not hold it.
  */
 
 /**
@@ -364,6 +367,119 @@ describe("FR-678: the tree finds exactly what trying every name of the first uni
     for (const n of byOpt.values()) expect(n).toBeGreaterThanOrEqual(part(0.1));
     expect(byKind.size).toBe(6);
     for (const n of byKind.values()) expect(n).toBeGreaterThanOrEqual(part(0.12));
+  }, 600_000);
+});
+
+// FR-1236 (4): the order among ties. Where two names of one first unit read the same letters with the same end and
+// the same number of units, the order in which they are tried gives the code. The comparison above hardly ever draws
+// such a tie with two different codes (the tree's sort back into the list's order can be turned round or removed
+// and it stays green), so this generator makes them on purpose: one run of letters joined by soft characters, cut
+// into words in several ways, each cut another participant. Every case is compared with the map in its order and
+// with its entries in reverse order. A seed of its own: the cases of seed 678 above are not moved.
+const TIE_SEED = 1236;
+const TIE_CASES = 12_000;
+const TIE_ALPHABETS: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ["latin", ["a", "b", "c", "d", "e"]],
+  ["hangul", HANGUL],
+  ["latin and digits", ["a", "b", "1", "2"]],
+  // A last word of Hangul alone is also tried by the Hangul prefix rule, a mixed one is not: ties between the two.
+  ["hangul and latin", ["김", "민", "a", "b"]],
+];
+
+/** `letters` cut into `k` words at random places. */
+function cutInto(d: Draw, letters: readonly string[], k: number): string[] {
+  const places = new Set<number>();
+  while (places.size < k - 1) places.add(d.int(1, letters.length - 1));
+  const out: string[] = [];
+  let w = "";
+  letters.forEach((c, i) => {
+    if (places.has(i)) {
+      out.push(w);
+      w = "";
+    }
+    w += c;
+  });
+  out.push(w);
+  return out;
+}
+
+describe("FR-1236: among names that tie, the tree gives the code the reference gives, in both orders of the map", () => {
+  it(`${TIE_CASES} cases of names cut from the same soft-joined letters, from seed ${TIE_SEED}`, () => {
+    const d = draw(TIE_SEED);
+    const own = new Set([code(1)]);
+    const optSets: Array<[string, ScrubOptions]> = [
+      ["plain", {}],
+      ["splitDigits", { splitDigits: true }],
+      ["floor", { bareMinLength: 4 }],
+      ["own", { own }],
+      ["runSpan none", { runSpan: () => false }],
+    ];
+    const same = (a: Hit[], b: Hit[]): boolean => JSON.stringify(a) === JSON.stringify(b);
+    const count = (m: Map<string, number>, key: string): void => void m.set(key, (m.get(key) ?? 0) + 1);
+    const cases = new Map<string, number>(); // by alphabet, by option set, by shape of the text
+    const deciding = new Map<string, number>();
+    let all = 0;
+    let decides = 0; // the two orders of the map give different hits by the reference: a tie that gives the code
+    let draws = 0;
+    const spent = threadCpu();
+    while (all < TIE_CASES) {
+      draws++;
+      const [alphabet, letters] = d.of(TIE_ALPHABETS);
+      const run = Array.from({ length: d.int(3, 7) }, () => d.of(letters));
+      const first = run.slice(0, d.int(1, 2));
+      const rest = run.slice(first.length);
+      if (rest.length < 3) continue; // too few letters for two different cuts
+      const k = d.int(2, Math.min(4, rest.length - 1));
+      const written: string[] = [];
+      const cuts = d.int(2, 4);
+      for (let m = 0; m < cuts; m++) written.push([first.join(""), ...cutInto(d, rest, k)].join(" "));
+      // Now and then a name of another number of words, which no tie is with.
+      if (d.chance(0.3)) written.push([first.join(""), ...cutInto(d, rest, d.int(1, rest.length))].join(" "));
+      const entries = [...new Set(written)].map((n, i): [string, string] => [n, code(i + 1)]);
+      const joined = d.chance(0.3) ? `${first.join("")} ${rest.join(d.of(SOFT))}` : run.join(d.of(SOFT));
+      const shape = d.next();
+      let body = joined;
+      let shapeKind = "plain text";
+      if (shape < 0.1) {
+        body = RLO + [...joined].reverse().join("") + PDF;
+        shapeKind = "bidi override";
+      } else if (shape < 0.2 && alphabet === "hangul") {
+        body = `${joined}의`;
+        shapeKind = "hangul ending";
+      }
+      const text = `${d.chance(0.5) ? "x " : ""}${body}${d.chance(0.5) ? " y" : ""}`;
+      const [optKind, opts] = d.of(optSets);
+      const hits: Hit[][] = [];
+      for (const order of [entries, [...entries].reverse()]) {
+        const names: NameSet = { map: new Map(order) };
+        const tree = hitsBy(text, names, opts, "tree");
+        const scan = hitsBy(text, names, opts, "scan");
+        if (!same(tree, scan)) {
+          // Said with the case, so that a difference can be read.
+          expect({ text, names: order, opts: optKind, hits: tree }).toEqual({ text, names: order, opts: optKind, hits: scan });
+        }
+        hits.push(scan);
+      }
+      all++;
+      const keys = [alphabet, optKind, shapeKind];
+      for (const key of keys) count(cases, key);
+      if (!same(hits[0]!, hits[1]!)) {
+        decides++;
+        for (const key of keys) count(deciding, key);
+      }
+    }
+    const ms = spent();
+    console.log(
+      `[fr1236] ${JSON.stringify({ cases: all, draws, decides, ms: Math.round(ms), byKind: Object.fromEntries(cases), deciding: Object.fromEntries(deciding) })}`,
+    );
+    // Not empty-handed: floors far below what the seed gives (printed above), in proportion.
+    expect(all).toBe(TIE_CASES);
+    expect(decides).toBeGreaterThanOrEqual(Math.floor(all * 0.4));
+    expect(cases.size).toBe(TIE_ALPHABETS.length + optSets.length + 3);
+    for (const [key, n] of cases) {
+      expect(n, key).toBeGreaterThanOrEqual(key === "hangul ending" ? 200 : key === "bidi override" ? 600 : 1_500);
+      expect(deciding.get(key) ?? 0, key).toBeGreaterThanOrEqual(Math.floor(n * 0.3));
+    }
   }, 600_000);
 });
 

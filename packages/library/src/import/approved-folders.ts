@@ -129,11 +129,12 @@ export function rememberApprovedFolders(lib: Pick<Library, "id" | "appConfigDir"
  * (`from`) are approved for that half too. The stored paths are copied as they are: none is resolved again (a link
  * changed since would approve another place) and nothing on a drive is asked. `from` keeps its list, so what is
  * approved for either half afterwards stays with that half. Nothing stored for `from`: nothing is written. Not part of
- * the package's interface: the move calls it once, before the old place has the new id.
+ * the package's interface: the move calls it once, before the old place has the new id. Resolves to the list it wrote
+ * under `to`, or to nothing when it wrote nothing.
  */
-export function carryApprovedFolders(appConfigDir: string, from: string, to: string): Promise<void> {
+export function carryApprovedFolders(appConfigDir: string, from: string, to: string): Promise<string[] | undefined> {
   const next = lock.then(async () => {
-    if (from === to) return;
+    if (from === to) return undefined;
     const { store, damaged } = await readStoreStrict(appConfigDir); // re-read under the lock
     const list = [...own(store, to)];
     let added = 0;
@@ -143,9 +144,30 @@ export function carryApprovedFolders(appConfigDir: string, from: string, to: str
         added++;
       }
     }
-    if (!added) return;
+    if (!added) return undefined;
     store[to] = list;
     await writeStore(appConfigDir, store, damaged);
+    return [...list];
+  });
+  lock = next.catch(() => {});
+  return next;
+}
+
+/**
+ * FR-1207 (6): the split was given up before anything named `to`, so no library will ever have that id: the copy
+ * `carryApprovedFolders` wrote under it is taken back. Only that copy: the list under `to` must still be `carried`,
+ * entry for entry and in order, or nothing is written. A file that reads as damaged by now is left as it is (setting
+ * it aside, with its notice, is for a change somebody asked for); one that cannot be read refuses, as for every
+ * change. Not part of the package's interface.
+ */
+export function dropCarriedApprovedFolders(appConfigDir: string, to: string, carried: readonly string[]): Promise<void> {
+  const next = lock.then(async () => {
+    const { store, damaged } = await readStoreStrict(appConfigDir); // re-read under the lock
+    if (damaged || !Object.hasOwn(store, to)) return;
+    const list = store[to]!;
+    if (list.length !== carried.length || list.some((f, n) => f !== carried[n])) return;
+    delete store[to];
+    await writeStore(appConfigDir, store, false);
   });
   lock = next.catch(() => {});
   return next;

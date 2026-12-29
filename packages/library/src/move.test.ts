@@ -28,7 +28,7 @@ import {
   planMove,
 } from "./move.js";
 import { acquireLock, releaseLock } from "./lock.js";
-import { approvedFolders, rememberApprovedFolders } from "./import/approved-folders.js";
+import { ApprovedFoldersUnreadableError, approvedFolders, rememberApprovedFolders } from "./import/approved-folders.js";
 import { addWatchedFolder, listWatchedFolders, removeWatchedFolder, setWatchFolder } from "./import/watch.js";
 import { getWatchChoices, reserveWatchDownload, setWatchChoices } from "./import/watch-choices.js";
 import { ZOTERO_SYNC_FILE, ZOTERO_SYNC_HISTORY_FILE, pauseLink, putZoteroSyncRun, readZoteroSyncHistory, readZoteroSyncSettings, setZoteroSyncUnfinished, writeZoteroSyncSettings, zoteroHistoryBackoff, type ZoteroSyncRun } from "./import/zotero-sync-settings.js";
@@ -6081,10 +6081,107 @@ describe("FR-1105 (4), FR-1150: after a split, what waits on this computer reach
       const { approved: _a, ...kept1 } = await under(f.id1);
       expect(kept1).toEqual({ folders: f.before.folders, choices: f.before.choices });
       expect((await under(f.id1)).approved).toEqual(f.approved);
+      // FR-1207 (6): the journal names the number the old place will get, so the copy made for it is kept for the finishing.
+      const named = (JSON.parse(await readFile(join(at("N1"), ".move-journal.json"), "utf8")) as { switch: { remainingLibraryId: string } }).switch.remainingLibraryId;
+      expect(named).not.toBe(f.id1);
+      expect((await under(named)).approved).toEqual(f.approved);
       const x = await opened(src());
       expect(await listWatchedFolders({ repo: x.repo, lib: x.lib }, f.c.id)).toMatchObject([{ id: f.c.watch, dir: f.c.dir }]);
       expect(await getWatchChoices({ repo: x.repo, lib: x.lib }, f.c.id, f.c.watch)).toMatchObject({ paused: true });
       expect(await approvedFolders(x.lib)).toEqual(f.approved);
+    });
+
+    it("FR-1207 (6): a split given up because the list of old copies cannot be read leaves no copy of the approved folders under a number no library has; the next try carries them", async () => {
+      const f = await withFolders();
+      const before = await bytes();
+      // A folder where the list should be: it cannot be read, and the split stops before anything is switched.
+      await mkdir(join(config(), "pending-old-copies.json"));
+      const err = (await take(f, "N1", ["A", "B"]).catch((e: unknown) => e)) as Error;
+      expect(err).toBeInstanceOf(OldCopiesUnreadableError);
+      expect(err.message).toMatch(/stopped before anything was switched/);
+      expect(err.message).toMatch(/still where it was/);
+      expect(err.message).toMatch(/no old copy is listed for deletion/);
+      expect(await numberOf(src())).toBe(f.id1);
+      expect(Object.keys(await stored(APPROVED))).toEqual([f.id1]);
+      expect((await under(f.id1)).approved).toEqual(f.approved);
+      expect(await bytes()).toEqual(before);
+      // A second failure adds nothing either.
+      await expect(take(f, "N1", ["A", "B"])).rejects.toBeInstanceOf(OldCopiesUnreadableError);
+      expect(await bytes()).toEqual(before);
+      // The list can be read again: the split goes through and the library that stays has the approvals.
+      await rm(join(config(), "pending-old-copies.json"), { recursive: true });
+      const done = await take(f, "N1", ["A", "B"]);
+      expect([done.verified, done.warnings]).toEqual([true, []]);
+      const rest = await numberOf(src());
+      expect(rest).not.toBe(f.id1);
+      expect(Object.keys(await stored(APPROVED)).sort()).toEqual([f.id1, rest].sort());
+      expect((await under(rest)).approved).toEqual(f.approved);
+      expect((await under(f.id1)).approved).toEqual(f.approved);
+      await assertCarried(f, src());
+      await assertMovedKept(f);
+    });
+
+    it("FR-1207 (6): when the copy cannot be taken back either, the person still gets the error of the list of old copies, not the approved folders' one", async () => {
+      const f = await withFolders();
+      await mkdir(join(config(), "pending-old-copies.json"));
+      // From the moment the list of old copies is asked for (the carry is done by then), the approved folders cannot be read.
+      const real = fsp.readFile.bind(fsp) as (...a: unknown[]) => Promise<unknown>;
+      let armed = false;
+      let refused = 0;
+      const spy = vi.spyOn(fsp, "readFile").mockImplementation((async (path: unknown, ...rest: unknown[]) => {
+        if (String(path).endsWith("pending-old-copies.json")) armed = true;
+        if (armed && String(path).endsWith(APPROVED)) {
+          refused++;
+          throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+        }
+        return real(path, ...rest);
+      }) as never);
+      syncBuiltinESMExports();
+      let err: unknown;
+      try {
+        err = await take(f, "N1", ["A", "B"]).catch((e: unknown) => e);
+      } finally {
+        spy.mockRestore();
+        syncBuiltinESMExports();
+      }
+      expect(refused).toBe(1);
+      expect(err).toBeInstanceOf(OldCopiesUnreadableError);
+      expect(err).not.toBeInstanceOf(ApprovedFoldersUnreadableError);
+      expect((err as Error).message).toMatch(/stopped before anything was switched/);
+      expect((err as Error).message).toMatch(/no old copy is listed for deletion/);
+      expect(await numberOf(src())).toBe(f.id1);
+      // A limit that stays: the copy could not be taken back, so it lies under the number no library has. The library's own list is whole.
+      expect(Object.keys(await stored(APPROVED))).toHaveLength(2);
+      expect((await under(f.id1)).approved).toEqual(f.approved);
+    });
+
+    it("FR-1207 (6): a split given up because the list of libraries cannot be read at that point takes the copy back too, and the error is the registry's own", async () => {
+      const f = await withFolders();
+      const before = await bytes();
+      const exclude = f.repo.listProjects().filter((p) => !["A", "B"].includes(p.name)).map((p) => p.id);
+      const registry = join(config(), "libraries.json");
+      const kept = await readFile(registry, "utf8");
+      // At the switch, after everything was copied and compared, a folder stands where the list of libraries should be.
+      const err = await executeMove(f.lib, at("N1"), {
+        deps: mkDeps(),
+        env,
+        excludeProjectIds: exclude,
+        onProgress: async (p) => {
+          if (p.phase !== "switch") return;
+          await rm(registry);
+          await mkdir(registry);
+        },
+      }).catch((e: unknown) => e);
+      await rm(registry, { recursive: true });
+      await writeFile(registry, kept);
+      expect((err as NodeJS.ErrnoException).code).toBe("EISDIR");
+      expect(err).not.toBeInstanceOf(OldCopiesUnreadableError);
+      expect(err).not.toBeInstanceOf(ApprovedFoldersUnreadableError);
+      expect(await numberOf(src())).toBe(f.id1);
+      expect(await readdir(at("N1"))).toContain(".move-journal.json");
+      expect(JSON.parse(await readFile(join(at("N1"), ".move-journal.json"), "utf8"))).not.toHaveProperty("switch");
+      expect(Object.keys(await stored(APPROVED))).toEqual([f.id1]);
+      expect(await bytes()).toEqual(before);
     });
 
     it("cut, and the researcher sets the watch up anew at the old place before the split is finished: what she chose there stays, the old number's entry goes", async () => {

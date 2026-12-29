@@ -44,7 +44,7 @@ import {
   sameFolder,
   type PendingOldCopy,
 } from "./old-copies.js";
-import { carryApprovedFolders } from "./import/approved-folders.js";
+import { carryApprovedFolders, dropCarriedApprovedFolders } from "./import/approved-folders.js";
 import { carryWatchSettings } from "./import/watch.js";
 import { carryZoteroSync } from "./import/zotero-sync-settings.js";
 import { addKnownPath, registerLibrary } from "./registry.js";
@@ -1158,28 +1158,37 @@ export async function executeMove(lib: Library, destRoot: string, opts: MoveOpti
   // FR-1134: the folders approved for imports were approved for the library as a whole, so the half that stays keeps them
   // too: copied once, here, before that half exists, so that nothing approved for either half later reaches the other
   // (a finishing does not copy again). A convenience: a list that cannot be read or written never stops a split, and the
-  // library that stays then asks again.
-  if (remainingLibraryId) await carryApprovedFolders(deps.appConfigDir, lib.id, remainingLibraryId).catch(() => {});
+  // library that stays then asks again. FR-1207 (6): when the split is given up below, before the journal names the new
+  // id, no library will ever have it, and the copy is taken back.
+  // Limits that stay: a carry that wrote its copy and then failed (its result is unknown here), a taking back that fails,
+  // a stop of the process between here and the journal's writing, and a failed writing of the journal all leave the copy.
+  const carriedFolders = remainingLibraryId ? await carryApprovedFolders(deps.appConfigDir, lib.id, remainingLibraryId).catch(() => undefined) : undefined;
   // Durably, before the old copy is marked: the destination stays findable after any crash
   // (listUnfinishedMoves, Library.movedTo, and the registry's known paths).
   // A list that cannot be read stops the move here, before anything is switched (Task 68, ruling 1).
-  const rec = await addPendingOldCopy(
-    deps,
-    {
-      oldRoot: resolve(lib.root),
-      newRoot: dest,
-      libraryId: lib.id,
-      split,
-      movedFolders: moved.map((p) => p.folder),
-      movedProjectIds,
-      movedAway,
-      moveId,
-    },
-    { files: hashes, dirs: src.dirs.map((d) => d.rel) },
-  ).catch((err: unknown) => {
-    throw err instanceof OldCopiesUnreadableError ? new OldCopiesUnreadableError("move") : err;
-  });
-  await addKnownPath(lib.id, dest, deps);
+  let rec: Awaited<ReturnType<typeof addPendingOldCopy>>;
+  try {
+    rec = await addPendingOldCopy(
+      deps,
+      {
+        oldRoot: resolve(lib.root),
+        newRoot: dest,
+        libraryId: lib.id,
+        split,
+        movedFolders: moved.map((p) => p.folder),
+        movedProjectIds,
+        movedAway,
+        moveId,
+      },
+      { files: hashes, dirs: src.dirs.map((d) => d.rel) },
+    ).catch((err: unknown) => {
+      throw err instanceof OldCopiesUnreadableError ? new OldCopiesUnreadableError("move") : err;
+    });
+    await addKnownPath(lib.id, dest, deps);
+  } catch (err) {
+    if (remainingLibraryId && carriedFolders) await dropCarriedApprovedFolders(deps.appConfigDir, remainingLibraryId, carriedFolders).catch(() => {});
+    throw err;
+  }
   j.phase = "switching";
   j.filesDone = [...done];
   j.switch = {
