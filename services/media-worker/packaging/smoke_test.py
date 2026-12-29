@@ -1126,15 +1126,39 @@ def wav_duration(path: Path) -> float:
         return w.getnframes() / w.getframerate()
 
 
+def tiny_model_files() -> tuple[str, ...]:
+    """The files the worker asks of the `tiny` model's folder (`ao_worker/toolpins.py`, `MODEL_PINS`).
+
+    Loaded by file path under a private name: importing the `ao_worker` package would set `HF_HUB_OFFLINE` in this
+    process (which makes the one download of `ensure_model`), and under `python -I` it is not importable at all.
+    """
+    import importlib.util
+
+    name = "ao_smoke_toolpins"
+    module = sys.modules.get(name)
+    if module is None:
+        spec = importlib.util.spec_from_file_location(name, HERE.parent / "ao_worker" / "toolpins.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module  # before the body runs: its dataclasses look their module up here
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            del sys.modules[name]
+            raise
+    return tuple(file for file, _, _ in module.MODEL_PINS["tiny"][1])
+
+
 def ensure_model(models: Path, allow_download: bool) -> tuple[bool, str]:
     """Makes sure faster-whisper's `tiny` model is in `models` (Hugging Face cache layout)."""
     try:
         from faster_whisper.utils import download_model
     except ImportError:
         return False, "faster_whisper not importable in the smoke test's Python; cannot check or fetch the model"
+    files = tiny_model_files()  # outside the `try` below: a list that cannot be read is an error, not "not cached"
     try:
         path = download_model("tiny", cache_dir=str(models), local_files_only=True)
-        if (Path(path) / "model.bin").is_file():
+        # FR-888: the worker's own list (toolpins.MODEL_PINS), as transcribe.py refuses a folder that lacks one of them
+        if all((Path(path) / file).is_file() for file in files):
             return True, f"tiny model already on disk ({Path(path).name})"
     except Exception:  # noqa: BLE001 - not cached
         pass

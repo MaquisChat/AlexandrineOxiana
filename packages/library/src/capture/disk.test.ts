@@ -77,4 +77,10 @@ describe("the disk a library is on", () => {
     const noName = fakeExecFile({ stdout: "<plist><dict></dict></plist>" });
     expect(await diskName("/Users/someone/Lib", { platform: "darwin", execFile: noName.fn })).toBeNull();
   });
+
+  it("diskName is null when diskutil ends without an error and without any output", async () => {
+    const empty = fakeExecFile({ stdout: "" });
+    expect(await diskName("/Users/someone/Lib", { platform: "darwin", execFile: empty.fn })).toBeNull();
+    expect(empty.calls).toHaveLength(1); // diskutil was asked: the null is not the off-Mac path
+  });
 });

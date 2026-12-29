@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { buildPdf } from "../tests/fixtures/generate.mjs";
 import { APP_ORIGIN, expect, gotoWhenQuiet, libraryWithProject, test, type AppHarness, type Page } from "./fixtures.js";
 import { LIBRARY_DIR } from "./paths.js";
-import { pressByMouse, SCROLL_SETTLE_MS } from "./press.js";
+import { pressByMouse } from "./press.js";
 
 /** Types paths into the drop area ("Attach files…") and waits for the attach outcome list. */
 async function attachByTyping(page: Page, paths: string[]): Promise<void> {
@@ -299,35 +299,10 @@ async function steady(page: Page, at: { x: number; y: number }, ms: number): Pro
 }
 
 /**
- * As `pressByMouse` (press.ts) — the control brought into view, the page at rest (the same place on two looks more than
- * SCROLL_SETTLE_MS apart), the pointer moved beside it and onto it, then pressed — but the
- * pointer comes to rest `dy` px below the control's top edge (R371 e: inside the place of the next entry's "Accept" too).
+ * Where the rhythms "near the top edge" rest the pointer: this many px below the top edge of "Accept" (R371 e: inside
+ * the place of the next entry's "Accept" too). The press itself is `pressByMouse`'s, with its wait for the page at rest.
  */
-async function pressByMouseNearTop(page: Page, control: ReturnType<Page["getByRole"]>, dy = 6): Promise<{ x: number; y: number }> {
-  await control.scrollIntoViewIfNeeded();
-  await expect(control).toBeVisible();
-  let last = "";
-  await expect
-    .poll(
-      async () => {
-        const b = await control.boundingBox();
-        const at = JSON.stringify(b && [Math.round(b.x), Math.round(b.y)]);
-        const settled = b !== null && at === last;
-        last = at;
-        return settled;
-      },
-      { timeout: 60_000, intervals: [SCROLL_SETTLE_MS + 100] },
-    )
-    .toBe(true);
-  const box = (await control.boundingBox())!;
-  const x = box.x + box.width / 2;
-  const y = box.y + dy;
-  await page.mouse.move(Math.max(1, box.x - 30), y + 40);
-  await page.mouse.move(x, y, { steps: 3 });
-  await page.mouse.down();
-  await page.mouse.up();
-  return { x, y };
-}
+const NEAR_TOP_DY = 6;
 
 const RHYTHMS: Array<{ name: string; press(page: Page): Promise<void> }> = [
   {
@@ -343,8 +318,8 @@ const RHYTHMS: Array<{ name: string; press(page: Page): Promise<void> }> = [
   { name: "a click every 400 ms without moving the pointer", press: async (page) => steady(page, await pressByMouse(page, accept(page)), 400) },
   { name: "a click every 700 ms without moving the pointer", press: async (page) => steady(page, await pressByMouse(page, accept(page)), 700) },
   // R371 e: the pointer near Accept's top edge, where the next entry's Accept stands in WebKit too.
-  { name: "a click every 150 ms near the top edge of Accept without moving the pointer", press: async (page) => steady(page, await pressByMouseNearTop(page, accept(page)), 150) },
-  { name: "a click every 700 ms near the top edge of Accept without moving the pointer", press: async (page) => steady(page, await pressByMouseNearTop(page, accept(page)), 700) },
+  { name: "a click every 150 ms near the top edge of Accept without moving the pointer", press: async (page) => steady(page, await pressByMouse(page, accept(page), NEAR_TOP_DY), 150) },
+  { name: "a click every 700 ms near the top edge of Accept without moving the pointer", press: async (page) => steady(page, await pressByMouse(page, accept(page), NEAR_TOP_DY), 700) },
   {
     name: "Enter held for a second",
     press: async (page) => {

@@ -14,9 +14,10 @@ export const SCROLL_SETTLE_MS = 250;
  * A press by mouse as a researcher makes it (R322, R323, R327 b): the control brought into view first (a scroll forgets
  * where controls stood), then — once the page has come to rest: the control stands at the same place on two looks in a
  * row and the page's own last scroll event is more than SCROLL_SETTLE_MS behind (both read from the page, not a fixed
- * time) — the pointer moved beside it and onto it (two movements at different places), then pressed.
+ * time) — the pointer moved beside it and onto it (two movements at different places), then pressed. The pointer comes
+ * to rest `dy` px below the control's top edge; left out: at its middle.
  */
-export async function pressByMouse(page: Page, control: ReturnType<Page["getByRole"]>): Promise<{ x: number; y: number }> {
+export async function pressByMouse(page: Page, control: ReturnType<Page["getByRole"]>, dy?: number): Promise<{ x: number; y: number }> {
   // The page's last scroll event, as the screen sees it (window, capture phase); installed once per page.
   await page.evaluate(() => {
     const w = window as unknown as { __aoLastScroll?: number };
@@ -42,7 +43,7 @@ export async function pressByMouse(page: Page, control: ReturnType<Page["getByRo
     .toBe(true);
   const box = (await control.boundingBox())!;
   const x = box.x + box.width / 2;
-  const y = box.y + box.height / 2;
+  const y = dy === undefined ? box.y + box.height / 2 : box.y + dy;
   await page.mouse.move(Math.max(1, box.x - 30), y + 40);
   await page.mouse.move(x, y, { steps: 3 });
   await page.mouse.down();
