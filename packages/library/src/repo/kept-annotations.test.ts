@@ -997,6 +997,11 @@ describe.each([["a plain project", false], ["an encrypted project", true]] as co
       const g: Fx = { pid: projectId, sid, assetId: sf.assets[0]!.id, dir, file: join(dir, f.file.slice(f.dir.length + 1)) };
       // The changed highlights are taken over (true also after a repair that warns; not after one that refuses).
       expect(await shown(g)).toEqual(["numbat", "wombat"]);
+      // They are the copy's own: each has a new id and belongs to the copy's source (right, and to stay).
+      const ids = (await repo.getSource(f.pid, f.sid)).annotations.map((x) => x.id);
+      expect(ids).toHaveLength(2);
+      expect(sf.annotations.map((x) => x.id).filter((id) => ids.includes(id))).toEqual([]);
+      expect(sf.annotations.map((x) => x.sourceId)).toEqual([sid, sid]);
       // To turn round: the copy's record holds the checksum of the file as the restore wrote it, never compared with
       // the one the backup's record held ...
       expect(await counted(g)).toEqual({ annotationCount: 2, annotationsSha256: sha(await plain(g, g.file)) });
