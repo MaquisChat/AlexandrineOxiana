@@ -382,6 +382,8 @@ describe("FR-1209 (4): a project's recheck belongs to the library it was started
 
   // FR-1221 (6), as today: what the code does, recorded here; nobody has judged it (as the plain reopening above). The
   // job's rule is the library's id and place, not the session, so a library open in between changes nothing for it.
+  // It guards no line of its own: a fault that stops the job here stops it in the test above too, and shows in both as
+  // the 60 s limit of the test (the last event never comes), not as a failed comparison.
   it("the first library opened again while its source is still held, another library open in between: the recheck goes on to its last event, as today", async () => {
     const m = await heldAtTheSecond();
     expect((await call("POST", "/libraries/close")).status).toBe(200);

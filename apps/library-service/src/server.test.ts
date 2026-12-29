@@ -2983,11 +2983,13 @@ describe("review round 3: move and background work (R106)", () => {
     // FR-1221 (7b): the queue is read again as the copy is about to begin and when it has ended (set once the queue is known).
     let queueNow = (): unknown[] => [];
     let asTheCopyBegins: unknown[] = [];
+    let copying = false;
     await start({
       worker: slowProvider(40, gate),
       autoStartWorker: true,
       beforeExecuteMove: async () => {
         asTheCopyBegins = queueNow();
+        copying = true;
       },
     });
     await openNewLibrary();
@@ -3016,13 +3018,23 @@ describe("review round 3: move and background work (R106)", () => {
     const resumeWhenOpened = svc.state.resumeWhenOpened.bind(svc.state);
     vi.spyOn(svc.state, "resumeWhenOpened").mockImplementationOnce((...args) => {
       whenTheCopyHasEnded = queueNow();
+      copying = false;
       return resumeWhenOpened(...args);
+    });
+    // Every piece of work started while the library is copied, by its kind: a queue started again during the copy is
+    // named here by itself (a copy that then fails never comes to the reading above).
+    const startedDuringTheCopy: string[] = [];
+    const startWork = svc.state.startWork.bind(svc.state);
+    vi.spyOn(svc.state, "startWork").mockImplementation((kind, fn) => {
+      if (copying) startedDuringTheCopy.push(kind);
+      return startWork(kind, fn);
     });
     const moved = await call({ method: "POST", url: "/libraries/move", body: { dest: join(tmp, "Moved") } });
     release(); // also when the move never came to its drain: nothing waits for ever
     expect(afterTheWait).toEqual([1, 4]); // stopped between links, not waited for to its end
     // The queue stays stopped, at the same link, for the whole copy: nothing of it runs while the library is copied.
     expect(asTheCopyBegins).toEqual([1, 4, false]);
+    expect(startedDuringTheCopy).not.toContain("capture");
     expect(whenTheCopyHasEnded).toEqual([1, 4, false]);
     expect(moved.body).toContain('"done":true');
     expect(svc.state.session!.lib.root).toBe(join(tmp, "Moved"));
@@ -3171,6 +3183,8 @@ describe("review round 3: move and background work (R106)", () => {
     [
       "a lookup cache write does not end in time",
       // The move waits this long for the write, then refuses; the import is at rest, so no earlier wait needs it (FR-982).
+      // Every earlier wait of this move has the same limit and refuses with the same answer: on a slow machine the case
+      // then fails at the reading below (never a false pass). If that is ever seen, raise the limit, do not lower it.
       { suspendTimeoutMs: 5_000 },
       (reading) => {
         let at: unknown[] = [];
