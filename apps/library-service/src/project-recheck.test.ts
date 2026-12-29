@@ -380,6 +380,39 @@ describe("FR-1209 (4): a project's recheck belongs to the library it was started
     expect(await call("GET", `/projects/${m.pid}/recheck`)).toMatchObject({ status: 200, json: { running: null } });
   }, 60_000);
 
+  // FR-1221 (6), as today: what the code does, recorded here; nobody has judged it (as the plain reopening above). The
+  // job's rule is the library's id and place, not the session, so a library open in between changes nothing for it.
+  it("the first library opened again while its source is still held, another library open in between: the recheck goes on to its last event, as today", async () => {
+    const m = await heldAtTheSecond();
+    expect((await call("POST", "/libraries/close")).status).toBe(200);
+    const otherPath = join(tmp, "Other");
+    const other = await call("POST", "/libraries", { path: otherPath, name: "Other" });
+    expect(other.status, other.body).toBe(200);
+    expect(other.json.libraryId).not.toBe(m.libraryId);
+    await opened();
+    expect(svc.state.workKinds()).toContain("recheck"); // still held while the other library was open
+    expect((await call("POST", "/libraries/close")).status).toBe(200);
+    expect((await call("POST", "/libraries/open", { path: m.root })).json).toMatchObject({ mode: "read-write" });
+    await opened();
+    expect(svc.state.session!.lib.id).toBe(m.libraryId);
+    expect(svc.state.workKinds()).toContain("recheck");
+    expect(await call("GET", `/projects/${m.pid}/recheck`)).toMatchObject({ status: 200, json: { running: { jobId: m.jobId, done: 1, total: 3 } } });
+    const before = await contents(otherPath);
+    const finished = nextEvent((e) => recheckEvent(e) && e.data.finished === true);
+    m.events.length = 0;
+    m.release();
+    const last = await finished;
+    expect(m.events.filter(recheckEvent).map((e) => e.data)).toEqual([
+      { kind: "recheck", jobId: m.jobId, projectId: m.pid, done: 2, total: 3, finished: false },
+      { kind: "recheck", jobId: m.jobId, projectId: m.pid, done: 3, total: 3, finished: false },
+      last.data,
+    ]);
+    expect(last.data).toEqual({ kind: "recheck", jobId: m.jobId, projectId: m.pid, done: 3, total: 3, changed: 0, failed: 0, finished: true });
+    expect(await call("GET", `/projects/${m.pid}/recheck`)).toMatchObject({ status: 200, json: { running: null } });
+    // Nothing of the recheck reached the library that was open in between.
+    expect(await contents(otherPath)).toEqual(before);
+  }, 60_000);
+
   it("a recheck stopped for a move goes on in the moved library, at its new place, to its last event", async () => {
     const pid = await projectWithTwoSources();
     const s = svc.state.requireWritable();
