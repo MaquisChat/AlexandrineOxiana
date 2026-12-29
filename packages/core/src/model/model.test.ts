@@ -274,6 +274,15 @@ describe("Asset.derivation: how a derived file was made (FR-013)", () => {
     expect(without.derivation).toBeUndefined();
     expect(without).not.toHaveProperty("derivation");
   });
+  it("takes an empty operation, provider or trigger, and a vendor's id for where it ran", () => {
+    // No lower bound on these strings and no closed list for ranAt: a file written so must still be read.
+    for (const loose of [{ operation: "" }, { provider: "" }, { triggeredBy: "" }, { ranAt: "vendor-x" }, { ranAt: "" }]) {
+      const made = { ...d(), ...loose };
+      const r = Asset.safeParse({ ...base(), derivation: made });
+      expect(r.success, JSON.stringify(loose)).toBe(true);
+      if (r.success) expect(r.data.derivation, JSON.stringify(loose)).toEqual(made);
+    }
+  });
   it("needs every field but the model name", () => {
     for (const key of ["parents", "operation", "provider", "ranAt", "params", "at", "triggeredBy"] as const) {
       const lacking: Record<string, unknown> = d();
@@ -447,6 +456,9 @@ describe("SourceDraft: a source before the library has filed it (FR-013)", () =>
     }
   });
   it("keeps a citation key when the draft has one, and does not need one", () => {
+    const none = SourceDraft.safeParse(draft());
+    expect(none.success).toBe(true);
+    if (none.success) expect(none.data).not.toHaveProperty("citationKey");
     expect(SourceDraft.parse({ ...draft(), citationKey: "barrio2026" }).citationKey).toBe("barrio2026");
     expect(SourceDraft.safeParse({ ...draft(), citationKey: 5 }).success).toBe(false);
   });
