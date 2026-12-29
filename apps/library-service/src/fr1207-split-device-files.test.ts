@@ -5,11 +5,16 @@
  *   split, so the next start reopens it at its new place; once the half that stayed is opened, the next start
  *   reopens that half.
  * - `find-screen.json` and `extension-pairings.json` are left byte for byte by a split and by opening either half.
+ *   The synthetic pairing is one of a known synthetic token, so the service itself is asked whether the browser is
+ *   still paired: after the start, after the split, after opening the half that stayed, and after a restart.
  *   The service gives the remembered project as stored in either half; the screen is what declines a project the
  *   open library does not hold (packages/ui/src/screens/FindAcquire.tsx, `holds`; FindAcquire.test.tsx, "a stale
  *   remembered project falls back to the first unlocked one").
+ * Not covered here: a split with an encrypted or locked project (none of the three files depends on a project's
+ * encryption), and a finished split whose new place could not be opened (no seam for it without product code).
  * Tests only; the helpers are copies of the file-local ones in move-finish.test.ts.
  */
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -29,8 +34,23 @@ consent:
 processing:
   metadata_lookup: []
 `;
+/** A synthetic browser's token (never a real one); the pairings file holds its SHA-256, as the service stores it. */
+const EXT_TOKEN = "synthetic-extension-token-0123456789abcdef";
+const PAIRING_ID = "synthetic-pairing-1";
 /** A synthetic pairing: a usable entry needs a token hash and an extension origin (auth.ts, usablePairings). */
-const PAIRINGS = JSON.stringify({ v: 1, extensions: [{ id: "synthetic-pairing-1", tokenSha256: "ab".repeat(32), origin: `chrome-extension://${"abcdefghijklmnop".repeat(2)}` }] });
+const PAIRINGS = JSON.stringify({
+  v: 1,
+  extensions: [
+    {
+      id: PAIRING_ID,
+      origin: `chrome-extension://${"abcdefghijklmnop".repeat(2)}`,
+      tokenSha256: createHash("sha256").update(EXT_TOKEN).digest("hex"),
+      pairedAt: "2026-01-02T03:04:05.000Z",
+    },
+  ],
+});
+/** Whether the running service still takes the synthetic browser for paired (its memory, not the file). */
+const pairedNow = () => svc!.pairing.extensionFor(EXT_TOKEN)?.id;
 
 let tmp: string;
 let deps: Deps;
@@ -174,11 +194,15 @@ describe("FR-1207 (4): find-screen.json and extension-pairings.json over a finis
     // The baseline is read after the start and the library's making, so nothing of those is taken for the split's doing.
     const baseline = await bytes();
     expect(JSON.parse(Buffer.from(baseline.find, "base64").toString("utf8"))).toMatchObject(remembered);
-    expect(JSON.parse(Buffer.from(baseline.pairings, "base64").toString("utf8"))).toEqual(JSON.parse(PAIRINGS));
+    // The pairings file is also the very bytes written before the start: reading it at start writes nothing, so a
+    // start that rewrote it the same way every time would show here (the baseline alone would hide it).
+    expect(Buffer.from(baseline.pairings, "base64").toString("utf8")).toBe(PAIRINGS);
+    expect(pairedNow()).toBe(PAIRING_ID);
 
     expect(lastLine(await move(f.dest, [f.kept])).done).toBe(true);
     await svc!.state.idle();
     expect(await bytes()).toEqual(baseline);
+    expect(pairedNow()).toBe(PAIRING_ID);
     // In the moved half (open now) the service gives the settings as stored, though this half does not hold Kept:
     // the screen declines it (FindAcquire.tsx, `holds`; FindAcquire.test.tsx, the stale remembered project).
     expect(await names()).toEqual(["Field", "Study"]);
@@ -197,10 +221,12 @@ describe("FR-1207 (4): find-screen.json and extension-pairings.json over a finis
     const stayedQueue = await call({ url: `/projects/${f.kept}/find` });
     expect([stayedQueue.status, stayedQueue.json.checkEverything]).toEqual([200, true]);
     expect(await bytes()).toEqual(baseline);
+    expect(pairedNow()).toBe(PAIRING_ID);
 
     // A start after it all reads the same pairing and the same settings.
     await restart();
     expect(await bytes()).toEqual(baseline);
+    expect(pairedNow()).toBe(PAIRING_ID);
     expect((await call({ url: "/find/screen" })).json).toEqual(remembered);
   });
 });
