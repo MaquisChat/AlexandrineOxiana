@@ -149,6 +149,20 @@ describe("reader route (Task R7)", () => {
     expect(document.getElementById(screen.getByRole("main").getAttribute("aria-labelledby")!)).toBe(h1);
   });
 
+  it("FR-995 (3): a title of only spaces stays the heading's text as it is, not the plain heading", async () => {
+    serve({ source: () => HttpResponse.json({ ...SOURCE_FILE, source: { ...SOURCE_FILE.source, title: { variants: [{ value: "  " }] } } }) });
+    window.history.replaceState(null, "", "/reader?project=p1&source=s1");
+    render(<Host />);
+    await screen.findByTestId("reader-screen");
+    const h1 = document.getElementById("ao-reader-title")!;
+    expect(h1.tagName).toBe("H1");
+    // As before the change: only an empty title gives the plain heading; spaces are shown as they were given.
+    expect(h1.textContent).toBe("  ");
+    expect(h1.getAttribute("dir")).toBe("auto");
+    expect(h1.children).toHaveLength(0);
+    expect(document.querySelectorAll("#ao-reader-title")).toHaveLength(1);
+  });
+
   it("a read-only library opens the reader read-only", async () => {
     serve({ mode: "read-only" });
     window.history.replaceState(null, "", "/reader?project=p1&source=s1&annotation=n1");
