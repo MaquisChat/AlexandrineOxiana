@@ -23,6 +23,17 @@
  * expectation must hold with or without such a repair: the destruction went through with one certificate, and
  * afterwards every entry is zeroed and nothing plain is left.
  *
+ * What the pair tells apart, and what it does not reach (shown by planted faults at the review, none committed):
+ *   - a repair of window 1 only (a second wait before the change) flips A's three lines and leaves B's as they are; a
+ *     wait at the return, after a change that went through, flips all six. Such a repair answers only a few
+ *     milliseconds past the bound, so the pending and the zeros lines are the deciding ones, not the timing line;
+ *   - B also measures the moment the certificate's file appears in the retention folder (a watcher started at the
+ *     ask): the lock's entry is pending and the held files are not zeroed at that moment. A plain expectation;
+ *   - the zeroing is expected no later than the lock's bound and `ZERO_MARGIN_MS` after the lock (the bound itself is
+ *     pinned by the fr828 tests; here it only keeps a zeroing at twice the bound from passing);
+ *   - NOT reached here: what the cut job is told when the destruction ends (`endDestruction`'s "went through"): in
+ *     both tests the lock has already taken the set-aside folder by then. fr834-destroy-ends-jobs.test.ts covers it.
+ *
  * No hard link to any file of the work folder anywhere here: a file with a second name is never zeroed by the lock's
  * hold (fs/shred.ts: only link count 1). Read descriptors only.
  *
@@ -33,7 +44,7 @@
  */
 import { AsyncResource } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync } from "node:fs";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { basename, join } from "node:path";
@@ -47,7 +58,7 @@ import { ownTempPlace, type OwnTempPlace } from "./working-copies-testing.js";
 
 const hooks = vi.hoisted(() => ({
   /** Runs once, inside the change's real read of the project's `retention` folder, before the real read. */
-  beforeCertificate: undefined as undefined | (() => void),
+  beforeCertificate: undefined as undefined | ((dir: string) => void),
   /** How often that hook ran. */
   ran: 0,
 }));
@@ -62,7 +73,7 @@ vi.mock("./repo/io.js", async (orig) => {
       if (hook && basename(dir) === "retention") {
         hooks.beforeCertificate = undefined;
         hooks.ran++;
-        hook();
+        hook(dir);
       }
       return real.namesIn(dir);
     },
@@ -72,6 +83,8 @@ vi.mock("./repo/io.js", async (orig) => {
 const TOKEN = "stub-token-0123456789";
 const POLL_MS = 10;
 const B = LOCK_CANCEL_BOUND_MS;
+/** How long after the lock's bound the zeroing of the entry may end at the latest (well under a second bound). */
+const ZERO_MARGIN_MS = 1_500;
 /** The recording's bytes (the job's input); in the clear only in a decrypted copy. */
 const IN_MARK = "FR889-input-audio-Wm4Tz8";
 /** The worker's output text, written plain by the worker into `out`. */
@@ -352,8 +365,8 @@ async function oneCertificate(p: Project): Promise<string> {
 }
 
 /** With or without a repair: every entry of the project ends, every held file is zeros, nothing plain is left. */
-async function allZeroedAfter(p: Project, held: number[]): Promise<void> {
-  expect(await overwritesSettled(p.id, Date.now() + 10_000)).toEqual({ pending: 0 });
+async function allZeroedAfter(p: Project, held: number[], lockedAt: number): Promise<void> {
+  expect(await overwritesSettled(p.id, lockedAt + B + ZERO_MARGIN_MS), `every entry zeroed within the bound and ${ZERO_MARGIN_MS} ms after the lock`).toEqual({ pending: 0 });
   expect(held.map(heldZeros)).toEqual(held.map(() => true));
   expect(await plainInTmp()).toEqual([]);
   expect(unhandled).toEqual([]);
@@ -402,7 +415,7 @@ describe("FR-889: the certificate of a destruction and a lock's late entry", () 
     expect.soft(pendingAtReturn, "AS BUILT (FR-889): the lock's entry is pending when the destruction answers").toBeGreaterThanOrEqual(1);
     expect.soft(zerosAtReturn.every(Boolean), "AS BUILT (FR-889): not every held file is zeroed when the destruction answers").toBe(false);
 
-    await allZeroedAfter(p, held);
+    await allZeroedAfter(p, held, lockedAt);
     await j.t.run;
   });
 
@@ -413,8 +426,18 @@ describe("FR-889: the certificate of a destruction and a lock's late entry", () 
     let locking: Promise<unknown> | undefined;
     let lockedAt = 0;
     let pendingAtAsk = -1;
-    hooks.beforeCertificate = () => {
+    // Read at the moment the certificate's file first appears in the retention folder (a watcher started at the ask).
+    let atCertificate: undefined | { ms: number; pending: number; zeros: boolean[] };
+    let watch: ReturnType<typeof setInterval> | undefined;
+    releases.push(() => clearInterval(watch));
+    hooks.beforeCertificate = (dir) => {
       lockedAt = Date.now();
+      const look = () => {
+        if (!readdirSync(dir).some((n) => n.startsWith("destruction-"))) return;
+        clearInterval(watch);
+        atCertificate = { ms: Date.now() - lockedAt, pending: entryCount(), zeros: held.map(heldZeros) };
+      };
+      watch = setInterval(look, 1);
       // Not awaited: the key is wiped only after the change this runs in.
       locking = ask().then(
         () => "locked",
@@ -430,6 +453,7 @@ describe("FR-889: the certificate of a destruction and a lock's late entry", () 
     const pendingAtReturn = (await overwritesSettled(p.id, Date.now())).pending;
     const took = returnedAt - lockedAt;
     const answer = res instanceof Error ? `rejected (${res.constructor.name})` : "resolved";
+    say(`B: the certificate's file appeared ${atCertificate?.ms} ms after the lock was asked, pending then ${atCertificate?.pending}, zeros then ${JSON.stringify(atCertificate?.zeros)}`);
     say(`B: destroyRaw ${answer}; answered ${took} ms after the lock was asked (bound ${B}); pending at the ask ${pendingAtAsk}, at the return ${pendingAtReturn}; zeros at the return ${JSON.stringify(zerosAtReturn)}`);
 
     // Preconditions: the hook ran once, inside the change, and the lock asked there made its entry in that step.
@@ -444,11 +468,19 @@ describe("FR-889: the certificate of a destruction and a lock's late entry", () 
     expect.soft(pendingAtReturn, "AS BUILT (FR-889): the lock's entry is pending when the destruction answers").toBeGreaterThanOrEqual(1);
     expect.soft(zerosAtReturn.every(Boolean), "AS BUILT (FR-889): not every held file is zeroed when the destruction answers").toBe(false);
 
+    // The certificate's file appeared while the lock's entry was pending and no held file was zeroed (measured, not
+    // inferred from the return). Plain: a repair at the return does not change it. (After the soft lines above, so that
+    // one run shows all of them.)
+    expect(atCertificate, "the watcher never saw the certificate's file appear in the retention folder").toBeDefined();
+    expect(atCertificate?.pending, "the lock's entry was no longer pending when the certificate's file appeared").toBeGreaterThanOrEqual(1);
+    expect(atCertificate?.zeros, "a held file was already zeroed when the certificate's file appeared").toEqual(held.map(() => false));
+
     expect(await locking).toBe("locked");
     await until(j.t.settled);
-    await allZeroedAfter(p, held);
+    await allZeroedAfter(p, held, lockedAt);
 
-    // The fact that matters: the certificate was written although the lock had been asked and its entry was pending.
+    // The fact that matters: the certificate was written although the lock had been asked and its entry was pending
+    // (the moment its file appeared is measured above; here: it is the one certificate of the one destruction).
     await kit.repo.unlockProject(p.id, PASS);
     const cert = await oneCertificate(p);
     if (!(res instanceof Error)) expect((res as DestroyResult).certificatePath).toBe(cert);
