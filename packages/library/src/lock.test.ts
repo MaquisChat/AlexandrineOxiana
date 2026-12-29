@@ -72,6 +72,45 @@ async function setAge(ageMs: number): Promise<void> {
 }
 /** The files opened in the library's folder other than the lock's own temporary file: the probes. */
 const probesMade = () => opened.filter((p) => !isTempNameOf(basename(p), ".lock"));
+
+/**
+ * FR-1219 (4): a watch on the lock's register of removals (`removals` in lock.ts, a `Map` private to its module, keyed by
+ * a JSON array that ends in the folder's real path), kept from here through `Map.prototype` and only for keys that name
+ * this test's temporary folder. It notes each entry made and which entries are there now, and it counts the looks. Its
+ * purpose: a fault that leaves an ended removal registered makes a take look again and again without ever giving the
+ * thread back, so that no time limit of the test run can fire; past `LOOKS_LIMIT` looks in one test the look throws
+ * instead, the take rejects and the test fails by name. (A true wait looks a handful of times.)
+ */
+const mapSet = Map.prototype.set;
+const mapDelete = Map.prototype.delete;
+const mapHas = Map.prototype.has;
+const LOOKS_LIMIT = 1_000;
+const register = { entered: [] as string[], there: new Set<string>(), looks: 0, onEntered: undefined as (() => void) | undefined };
+const isRemovalKey = (k: unknown): k is string => typeof k === "string" && k.startsWith('["') && k.includes(basename(tmp));
+function watchRegister(): void {
+  Object.assign(register, { entered: [], there: new Set<string>(), looks: 0, onEntered: undefined });
+  Map.prototype.set = function (this: Map<unknown, unknown>, k: unknown, v: unknown) {
+    if (isRemovalKey(k)) {
+      register.entered.push(k);
+      register.there.add(k);
+      register.onEntered?.();
+    }
+    return mapSet.call(this, k, v);
+  };
+  Map.prototype.delete = function (this: Map<unknown, unknown>, k: unknown) {
+    if (isRemovalKey(k)) register.there.delete(k);
+    return mapDelete.call(this, k);
+  };
+  Map.prototype.has = function (this: Map<unknown, unknown>, k: unknown) {
+    if (isRemovalKey(k) && ++register.looks > LOOKS_LIMIT) throw new Error("an ended removal is still registered: the take would never answer");
+    return mapHas.call(this, k);
+  };
+}
+function unwatchRegister(): void {
+  Map.prototype.set = mapSet;
+  Map.prototype.delete = mapDelete;
+  Map.prototype.has = mapHas;
+}
 const probeLeftovers = async () => (await readdir(root)).filter((n) => n !== ".lock" && n !== "library.json");
 
 beforeEach(async () => {
@@ -80,6 +119,7 @@ beforeEach(async () => {
   await fsp.mkdir(root);
   now = Date.now();
   opened = [];
+  watchRegister();
   vi.mocked(fsp.open).mockImplementation(((p: Parameters<typeof real.open>[0], ...rest: unknown[]) => {
     if (String(p).startsWith(`${root}/`)) opened.push(String(p));
     return (real.open as (...a: unknown[]) => ReturnType<typeof real.open>)(p, ...rest);
@@ -87,6 +127,7 @@ beforeEach(async () => {
   vi.mocked(fsp.stat).mockImplementation(real.stat as typeof fsp.stat);
 });
 afterEach(async () => {
+  unwatchRegister();
   vi.mocked(fsp.open).mockImplementation(real.open);
   vi.mocked(fsp.stat).mockImplementation(real.stat as typeof fsp.stat);
   vi.mocked(fsp.readFile).mockImplementation(real.readFile);
@@ -690,13 +731,14 @@ describe("FR-1199 (3): a removal of the lock file still under way, and a take of
   const onDisk = async () => readFile(lockFile(), "utf8").then((t) => (JSON.parse(t) as LockInfo).pid, () => "none");
   /**
    * Each removal of the lock file, in the order it was asked for, stands still until its `go`; then the real removal runs,
-   * or `fails` is thrown in its place. `there` resolves when it is reached.
+   * or `fails` is thrown in its place. `there` resolves when it is reached. `lock` is the lock file as the giving back
+   * spells it, where that is not through `root`.
    */
-  function heldRemovals(count: number, fails?: string) {
+  function heldRemovals(count: number, fails?: string, lock = lockFile()) {
     const holds = Array.from({ length: count }, () => ({ there: gate(), go: gate() }));
     let n = 0;
     vi.mocked(fsp.unlink).mockImplementation((async (p: Parameters<typeof real.unlink>[0]) => {
-      const h = String(p) === lockFile() ? holds[n++] : undefined;
+      const h = String(p) === lock ? holds[n++] : undefined;
       if (h) {
         h.there.go();
         await h.go.at;
@@ -711,6 +753,13 @@ describe("FR-1199 (3): a removal of the lock file still under way, and a take of
     return deps;
   };
 
+  // FR-1219 (4): whatever a test did, done or failed, one removal or two: when they have ended nothing stays registered.
+  // The entry leaves a few turns after its removal has ended, so the loop is given one turn first.
+  afterEach(async () => {
+    await new Promise((r) => setImmediate(r));
+    expect([...register.there]).toEqual([]);
+  });
+
   it("the take waits until the removal has ended, and its lock is there afterwards", async () => {
     const deps = await taken();
     const [h] = heldRemovals(1);
@@ -721,6 +770,61 @@ describe("FR-1199 (3): a removal of the lock file still under way, and a take of
     h!.go();
     await giving;
     expect({ early, got: await taking, lock: await onDisk() }).toEqual({ early: "waits", got: { acquired: true }, lock: 200 });
+    // FR-1219 (4): the watch on the register sees this file's removals at all (it would be blind to a register of another form).
+    expect({ entered: register.entered.length > 0, looked: register.looks > 0 }).toEqual({ entered: true, looked: true });
+  });
+
+  it("FR-1219 (4): a take begun in the very call that hands the removal to the drive waits for it", async () => {
+    // The earliest a take can begin after the hand-over. It does not catch a gap shorter than the take's own first call
+    // to the drive (the folder's real path); the order test below holds that.
+    const deps = await taken();
+    const go = gate();
+    let taking: ReturnType<typeof acquireLock> | undefined;
+    vi.mocked(fsp.unlink).mockImplementation(((p: Parameters<typeof real.unlink>[0]) => {
+      if (taking || String(p) !== lockFile()) return real.unlink(p);
+      taking = acquireLock(root, deps);
+      return go.at.then(() => real.unlink(p));
+    }) as typeof real.unlink);
+    const giving = releaseLock(root, deps);
+    await vi.waitFor(() => expect(taking).toBeDefined(), { interval: 5 });
+    const early = await soFar(taking!);
+    go.go();
+    await giving;
+    expect({ early, got: await soFar(taking!, 2_000), lock: await onDisk() }).toEqual({ early: "waits", got: { acquired: true }, lock: 200 });
+  });
+
+  // The reach of each case: the link cases (this one and the reverse below) are the ones that hold that the key is the
+  // folder's real path; the dotted and the up-and-back case hold only against a key made from the path as written.
+  it.each([
+    ["a symbolic link to it", () => join(tmp, "Link")],
+    ["a dotted path", () => `${root}/.`],
+    ["a path that goes up and comes back", () => `${tmp}/Other/../Lib`],
+  ])("FR-1219 (4): a removal through the folder's own path holds up a take through %s", async (_, spelled) => {
+    await real.symlink(root, join(tmp, "Link"));
+    await real.mkdir(join(tmp, "Other"));
+    const deps = await taken();
+    const [h] = heldRemovals(1);
+    const giving = releaseLock(root, deps);
+    await h!.there;
+    const taking = acquireLock(spelled(), deps);
+    const early = await soFar(taking);
+    h!.go();
+    await giving;
+    expect({ early, got: await soFar(taking, 2_000), lock: await onDisk() }).toEqual({ early: "waits", got: { acquired: true }, lock: 200 });
+  });
+
+  it("FR-1219 (4): a removal through a symbolic link to the folder holds up a take through the folder's own path", async () => {
+    const link = join(tmp, "Link");
+    await real.symlink(root, link);
+    const deps = await taken();
+    const [h] = heldRemovals(1, undefined, join(link, ".lock"));
+    const giving = releaseLock(link, deps);
+    await h!.there;
+    const taking = acquireLock(root, deps);
+    const early = await soFar(taking);
+    h!.go();
+    await giving;
+    expect({ early, got: await soFar(taking, 2_000), lock: await onDisk() }).toEqual({ early: "waits", got: { acquired: true }, lock: 200 });
   });
 
   it("another computer, and another process of this one, are not held up by it", async () => {
@@ -891,7 +995,7 @@ describe("FR-1199 (3): a removal of the lock file still under way, and a take of
     expect(await onDisk()).toBe("none");
   });
 
-  it("nothing lies between the asking of `free` and the removal: no call to the drive and not one turn", async () => {
+  it("nothing lies between the asking of `free` and the removal: no call to the drive and not one turn, and the removal is registered before that turn", async () => {
     const deps = await taken();
     const seen: string[] = [];
     vi.mocked(fsp.realpath).mockImplementation(((...a: Parameters<typeof real.realpath>) => {
@@ -910,12 +1014,13 @@ describe("FR-1199 (3): a removal of the lock file still under way, and a take of
       seen.push("unlink");
       return real.unlink(p);
     }) as typeof real.unlink);
+    register.onEntered = () => seen.push("registered");
     await releaseLock(root, deps, () => {
       seen.push("free");
       queueMicrotask(() => seen.push("turn"));
       return true;
     });
-    expect(seen.slice(seen.indexOf("free"))).toEqual(["free", "unlink", "turn"]);
+    expect(seen.slice(seen.indexOf("free"))).toEqual(["free", "unlink", "registered", "turn"]);
     expect(seen).toContain("realpath");
   });
 

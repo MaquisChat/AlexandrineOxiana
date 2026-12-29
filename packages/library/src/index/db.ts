@@ -443,6 +443,8 @@ CREATE TEMP TABLE IF NOT EXISTS t_consents (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL, participant_id TEXT NOT NULL, scope TEXT NOT NULL, date TEXT NOT NULL,
   expires TEXT, withdrawn_at TEXT
 );
+-- FR-1042: projects whose rows here were dropped by the lock of another project opened by the same key (ids only).
+CREATE TEMP TABLE IF NOT EXISTS t_dropped_with_sharer (project_id TEXT PRIMARY KEY);
 CREATE VIRTUAL TABLE IF NOT EXISTS temp.t_source_text USING fts5(${FTS_COLUMNS});
 CREATE VIRTUAL TABLE IF NOT EXISTS temp.t_annotation_text USING fts5(${ANNOTATION_FTS_COLUMNS});
 CREATE TEMP TABLE IF NOT EXISTS t_annotation_chunks (
@@ -833,23 +835,43 @@ export function removeSource(db: IndexDb, id: string): void {
   })();
 }
 
-/** Drops everything held in memory for an encrypted project (called when it is locked). */
-export function purgeProject(db: IndexDb, projectId: string): void {
+/**
+ * Drops everything held in memory for an encrypted project (called when it is locked).
+ * FR-1042, `note`: what becomes of the note that this project's rows were dropped by the lock of another project opened
+ * by the same key (`droppedWithSharer`); the note is in memory and goes with this connection (a rebuild puts a new one
+ * in place). "own": the purge is the project's own (its own lock, its own reload): the note is removed. "sharer": the
+ * lock is the other project's: if anything of this project was held, the note is written. "keep": the purge belongs to
+ * the reload that puts those rows back: the note stays as it is until that reload has ended (`forgetDroppedWithSharer`).
+ */
+export function purgeProject(db: IndexDb, projectId: string, note: "own" | "sharer" | "keep" = "own"): void {
   db.transaction(() => {
     const ids = (db.prepare("SELECT id FROM temp.t_sources WHERE project_id = ?").all(projectId) as Array<{ id: string }>).map((r) => r.id);
+    let held = ids.length;
     for (const id of ids) deleteSourceFrom(db, TEMP, id);
     for (const t of ["t_collections", "t_participants", "t_sessions", "t_consents"]) {
-      db.prepare(`DELETE FROM temp.${t} WHERE project_id = ?`).run(projectId);
+      held += db.prepare(`DELETE FROM temp.${t} WHERE project_id = ?`).run(projectId).changes;
     }
     // tags listed in the project's project.json go with it whatever their scope ('workspace' included)
-    db.prepare("DELETE FROM temp.t_tags WHERE project_id = ?").run(projectId);
+    held += db.prepare("DELETE FROM temp.t_tags WHERE project_id = ?").run(projectId).changes;
     // safety net: anything else still keyed by the project
     db.prepare("DELETE FROM temp.t_source_text WHERE project_id = ?").run(projectId);
     db.prepare("DELETE FROM temp.t_comment_text WHERE project_id = ?").run(projectId);
     db.prepare("DELETE FROM temp.t_comment_chunks WHERE source_id NOT IN (SELECT id FROM temp.t_sources)").run();
     db.prepare("DELETE FROM temp.t_annotation_text WHERE project_id = ?").run(projectId);
     db.prepare("DELETE FROM temp.t_annotation_chunks WHERE source_id NOT IN (SELECT id FROM temp.t_sources)").run();
+    if (note === "own") db.prepare("DELETE FROM temp.t_dropped_with_sharer WHERE project_id = ?").run(projectId);
+    else if (note === "sharer" && held > 0) db.prepare("INSERT OR IGNORE INTO temp.t_dropped_with_sharer (project_id) VALUES (?)").run(projectId);
   })();
+}
+
+/** FR-1042: whether the project's memory rows were dropped by the lock of a project that shares its key and are not back yet. */
+export function droppedWithSharer(db: IndexDb, projectId: string): boolean {
+  return db.prepare("SELECT 1 FROM temp.t_dropped_with_sharer WHERE project_id = ?").get(projectId) !== undefined;
+}
+
+/** FR-1042: the rows a sharer's lock dropped are back (the reload ran to its end with the key in place): the note goes. */
+export function forgetDroppedWithSharer(db: IndexDb, projectId: string): void {
+  db.prepare("DELETE FROM temp.t_dropped_with_sharer WHERE project_id = ?").run(projectId);
 }
 
 export function indexProject(db: IndexDb, p: Project, locked = false): void {

@@ -7,7 +7,7 @@ import type { KeyRing } from "../crypto/keys.js";
 import type { IndexSink, ProjectJson } from "../repo/state.js";
 import { computeStamps, listProjectEntries, newestChangeId, projectKey, stampFor, stampStands, type ChangeStamps, type Stamp, type Stamps } from "./changes.js";
 import {
-  getMeta, indexLockedSource, indexProject, indexProjectEntities, indexSource, purgeProject, removeSource, setMeta, upsertReviewItem, type IndexDb, type IndexHandle,
+  getMeta, indexLockedSource, indexProject, indexProjectEntities, indexSource, droppedWithSharer, forgetDroppedWithSharer, purgeProject, removeSource, setMeta, upsertReviewItem, type IndexDb, type IndexHandle,
 } from "./db.js";
 import { readIndexTexts, readSource, withAnnotations } from "./load.js";
 import { JOBS_FILE, refreshJobRows, upgradeLegacyJobs, type Hold } from "../job-journal.js";
@@ -35,8 +35,12 @@ export async function indexUnlockedProject(
   projectId: string,
   /** Asked before the project's jobs of an older version go into its journal (FR-1188); refused, they stay in the index. */
   hold: Hold,
-  /** Test seam: runs after each source file is read (a lock may happen here). */
-  hooks: { afterRead?: () => void | Promise<void> } = {},
+  /**
+   * `afterRead`, a test seam: runs after each source file is read (a lock may happen here).
+   * `forSharer` (FR-1042): the reload puts back what the lock of another project of the same key dropped. Its note stays
+   * until this reload has ended with the key still in place; cut short by a lock, the rows are owed to the next unlock.
+   */
+  hooks: { afterRead?: () => void | Promise<void>; forSharer?: boolean } = {},
 ): Promise<{ indexed: number; errors: Array<{ folder: string; message: string }> }> {
   const out = { indexed: 0, errors: [] as Array<{ folder: string; message: string }> };
   const entry = (await listProjectEntries(root)).find((e) => e.data?.project.id === projectId);
@@ -45,12 +49,13 @@ export async function indexUnlockedProject(
   if (!k || !keyRing.isPubliclyUnlocked(k.keyId)) return out;
   // The project can be locked while we await file reads: check the key before every insert.
   const still = () => keyRing.isPubliclyUnlocked(k.keyId) && keyRing.get(k.keyId) === k.key;
+  const note = hooks.forSharer ? "keep" : "own";
   const interrupted = () => {
     // A later unlock owns its own TEMP rows. Only purge if the project is still locked.
-    if (!keyRing.isPubliclyUnlocked(k.keyId)) purgeProject(db, projectId);
+    if (!keyRing.isPubliclyUnlocked(k.keyId)) purgeProject(db, projectId, note);
     return { indexed: 0, errors: [] };
   };
-  purgeProject(db, projectId);
+  purgeProject(db, projectId, note);
   indexProject(db, { ...entry.data.project, folder: entry.rel });
   if (still()) indexProjectEntities(db, entry.data, true);
   let names: string[] = [];
@@ -100,6 +105,7 @@ export async function indexUnlockedProject(
     out.errors.push({ folder: `${entry.rel}/${JOBS_FILE}`, message: err instanceof Error ? err.message : String(err) });
   }
   if (!still()) return interrupted();
+  if (hooks.forSharer) forgetDroppedWithSharer(db, projectId);
   return out;
 }
 
@@ -214,7 +220,7 @@ async function moveStamp(handle: IndexHandle, projectId: string, seen: ChangeSta
 }
 
 /** The methods a governed change's view passes on (all but `forChange`). */
-const VIEWED = ["indexSource", "removeSource", "indexProject", "indexLockedProject", "purgeProject", "projectUnlocked", "checkpointLog", "indexReviewItem"] as const satisfies readonly Exclude<keyof IndexSink, "forChange">[];
+const VIEWED = ["indexSource", "removeSource", "indexProject", "indexLockedProject", "purgeProject", "projectUnlocked", "sharerUnlocked", "checkpointLog", "indexReviewItem"] as const satisfies readonly Exclude<keyof IndexSink, "forChange">[];
 /** Fails the typecheck when an `IndexSink` method other than `forChange` is missing from VIEWED (a hook would find it undefined). */
 type IsTrue<T extends true> = T;
 type ViewedCoversSink = IsTrue<[Exclude<keyof IndexSink, "forChange" | (typeof VIEWED)[number]>] extends [never] ? true : false>;
@@ -343,8 +349,8 @@ export function createIndexSink(
         if (ctx) await stamp(await info(p.id));
       });
     },
-    purgeProject(projectId) {
-      purgeProject(handle.db, projectId);
+    purgeProject(projectId, withSharer) {
+      purgeProject(handle.db, projectId, withSharer === true ? "sharer" : "own");
     },
     async checkpointLog() {
       // FR-833 round 28: the log is emptied and the file that held it zeroed (`IndexHandle.scrubLog`); busy, three tries
@@ -365,6 +371,16 @@ export function createIndexSink(
       return counted(async () => {
         if (!ctx) return;
         await handle.loadOnLiveDb((db) => indexUnlockedProject(db, ctx.root, ctx.keyRing, projectId, hold));
+        await stamp(await info(projectId), true);
+      });
+    },
+    sharerUnlocked(projectId, hold) {
+      return counted(async () => {
+        if (!ctx) return;
+        // Only what a sharer's lock dropped is loaded again: rows that were not here before stay away (FR-1042). The
+        // note is read here and removed by the load itself, at its end: a load a lock cuts short leaves it in place.
+        if (!(await handle.withLiveDb((db) => droppedWithSharer(db, projectId)))) return;
+        await handle.loadOnLiveDb((db) => indexUnlockedProject(db, ctx.root, ctx.keyRing, projectId, hold, { forSharer: true }));
         await stamp(await info(projectId), true);
       });
     },
