@@ -1379,6 +1379,23 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
     expect(worker.submitted.filter((j) => j.type === "capture.download")).toHaveLength(1);
   });
 
+  it("FR-1239 (3): an index with no recorded project stamps is not current: a miss in it falls back to reading the sources", async () => {
+    const p = await project();
+    const first = await capture.captureUrl(p.id, YT, { transcribe: false });
+    // The source keeps its row (so "every source has a row" would hold) but the row no longer names the post, and the
+    // index has never been stamped: the miss must not be final, or the post is taken as new and downloaded again.
+    handle.db.prepare("UPDATE sources SET platform_post_id = NULL").run();
+    handle.db.prepare("DELETE FROM meta WHERE key = 'projectStamps'").run();
+    expect(handle.db.prepare("SELECT 1 FROM meta WHERE key = 'projectStamps'").get()).toBeUndefined();
+    expect(handle.db.prepare("SELECT id FROM v_sources WHERE project_id = ? AND locked = 0").all(p.id)).toEqual([{ id: first.sourceId }]);
+    const reads = vi.spyOn(repo, "getSource");
+    expect(await capture.captureUrl(p.id, YT, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: first.sourceId });
+    expect(reads.mock.calls.some(([, id]) => id === first.sourceId)).toBe(true); // the files answered
+    reads.mockRestore();
+    expect(repo.listSourceIds(p.id)).toEqual([first.sourceId]);
+    expect(worker.submitted.filter((j) => j.type === "capture.download")).toHaveLength(1);
+  });
+
   /**
    * The set-up of the FR-1108 (5) tests: a second library with a project "Guard" and one beside it, an index whose sink
    * records what a lookup would see at each write, and a capture over both.
