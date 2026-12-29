@@ -1835,7 +1835,8 @@ describe("bytes the parser refuses on a connection whose answer is under way (FR
         "GET http://10.0.0.1/ HTTP/1.1\r\nHost: 10.0.0.1\r\n\r\n",
     );
     expect(answer).not.toContain("403");
-    expect(answer.split("HTTP/1.1 ").length - 1).toBeLessThanOrEqual(1);
+    expect(statusOf(answer)).toBe(407);
+    expect(answer.split("HTTP/1.1 ").length - 1).toBe(1);
     expect(p.stats().refused).toEqual([]);
   });
 
