@@ -94,6 +94,23 @@ describe("FR-056: two writers of the anchors file", () => {
     once(() => otherSaves({ [K1]: rec(4, "a"), [K3]: rec(2, "c") }));
     await store().set(K2, head(1, "b"), LATER);
     expect(onDisk()).toEqual({ [K1]: rec(4, "a"), [K3]: rec(2, "c"), [K2]: rec(1, "b", undefined, LATER) });
+    // One redo and no more: the read, the comparison that differs, the second read, the comparison that agrees.
+    expect(io.reads).toBe(4);
+  });
+
+  it("1: a file another process makes between this writer's read (no file) and its save is kept, with this one", async () => {
+    once(() => otherSaves({ [K3]: rec(2, "c") }));
+    await store().set(K2, head(1, "b"), LATER);
+    expect(onDisk()).toEqual({ [K3]: rec(2, "c"), [K2]: rec(1, "b", undefined, LATER) });
+    expect(io.reads).toBe(4);
+  });
+
+  it("1: a file taken away between this writer's read and its save is not put back as it was read", async () => {
+    await otherSaves({ [K1]: rec(4, "a") });
+    once(() => rm(path()));
+    await store().set(K2, head(1, "b"), LATER);
+    expect(onDisk()).toEqual({ [K2]: rec(1, "b", undefined, LATER) });
+    expect(io.reads).toBe(4);
   });
 
   it("2: several stores of one file in one process, many records at once, starting with no file: every record is there", async () => {
