@@ -240,6 +240,8 @@ describe("GET /libraries/integrity: the whole answer is one line, however long (
     expect(Object.keys(over.lines.at(-1)!)).toEqual(["result"]);
     for (const l of over.lines.slice(0, -1)) expect(Object.keys(l)).toEqual(["progress"]);
     expect(over.lines.at(-1)!.result.report.missing).toEqual(fake.report!.missing);
+    // And nothing more than the check's report: the measured size is that of the findings alone.
+    expect(over.lines.at(-1)!.result.report).toEqual(fake.report);
     expect(over.lines.at(-1)!.result.report.missing).toHaveLength(first);
     // For the record (the number depends on the names this library gives its folders).
     console.info(`FR-1238: one finding is ${each} bytes (path ${Buffer.byteLength(real.path)}: ${real.path}); the line passes 1 MB at ${first} findings (${over.bytes} bytes); ${first - 1} findings are ${within.bytes} bytes`);

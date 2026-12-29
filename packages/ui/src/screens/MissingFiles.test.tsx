@@ -347,7 +347,9 @@ describe("Missing files: the check says how far it is, and can be stopped (R641 
       // The whole line with its newline, in one chunk. The stream is not ended after it: the page cancels the
       // body as it refuses the line, and closing a cancelled body would throw here.
       check.asks[0]!.send({ result: answer });
-      const alert = await screen.findByRole("alert", {}, { timeout: LONG });
+      // A shorter wait than the test's own limit: should the refusal one day not come, the test fails saying
+      // that the alert is missing, and not only that its time ran out.
+      const alert = await screen.findByRole("alert", {}, { timeout: LONG / 3 });
       expect(alert.textContent).toBe(REFUSAL);
       expect(screen.getByRole("button", { name: "Check again" })).toBeTruthy();
       // Nothing of what was found: no list, no count, none of the paths.
