@@ -4,7 +4,13 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { HelperBudget, helperUsage, onHelperRelease, wakeHelperWaiters } from "../citation/sandbox-input.js";
 import { type Body, type Frame, PAGE_INPUT_UNITS, PAGE_OUTPUT_UNITS } from "../helper-frames.mjs";
 import { PAGE_TEXT_READER, ResourceMissingError } from "../resources.js";
-import { type PageRequest, PageTextPool } from "./page-text-pool.js";
+import { type PageRequest, PageTextPool, PLACES, WAITING } from "./page-text-pool.js";
+
+// Every test below is written for two places and eight waiting pages. With another number about twenty of them fail,
+// most with left-over charges or a time limit that say nothing of the number (FR-1240 (4), tried).
+if (PLACES !== 2 || WAITING !== 8) {
+  throw new Error(`page-text-pool.test.ts is written for 2 places and 8 waiting pages; the pool has ${PLACES} and ${WAITING}. Adapt its tests with the number.`);
+}
 
 const host = vi.hoisted(() => ({ stopped: false, launch: vi.fn<() => Child>() }));
 vi.mock("../helper-process.js", () => ({ helpersStopped: () => host.stopped, startHelper: host.launch }));
