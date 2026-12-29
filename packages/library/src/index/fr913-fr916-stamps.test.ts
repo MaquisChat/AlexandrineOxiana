@@ -684,7 +684,19 @@ describe("FR-924: a restore whose index was written only in part does not count 
       const spy = vi.spyOn(sink, "indexReviewItem").mockImplementationOnce(async () => {
         throw new Error("disk");
       });
+      // Each review row a per-change view is asked to write is counted: the restore must write them through such a
+      // view (FR-924: its writes record no stamp), never through the sink itself.
+      let throughView = 0;
+      const forChange = sink.forChange!;
+      const views = vi.spyOn(sink as IndexSink & Required<Pick<IndexSink, "forChange">>, "forChange").mockImplementation(function (this: IndexSink, projectId, seen) {
+        const view = forChange.call(this, projectId, seen);
+        const write = view.indexReviewItem;
+        if (write) view.indexReviewItem = (row) => (throughView++, write(row));
+        return view;
+      });
       const copy = (await restoreBackup(app.repo, b.path, { locationEnv: onDisk() })).projectId;
+      expect({ asked: spy.mock.calls.length, throughView }).toEqual({ asked: 1, throughView: 1 });
+      views.mockRestore();
       spy.mockRestore();
       expect(app.repo.indexErrors.map((e) => ({ op: e.op, message: (e.error as Error).message }))).toEqual([{ op: "project.restored", message: "disk" }]);
       expect(held(app.h, copy)).toEqual({ rows: 5, stamped: false });
