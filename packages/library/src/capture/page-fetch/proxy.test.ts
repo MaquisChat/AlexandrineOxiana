@@ -1840,6 +1840,110 @@ describe("bytes the parser refuses on a connection whose answer is under way (FR
     expect(p.stats().refused).toEqual([]);
   });
 
+  it("an answer half sent, then bytes the parser cannot read: the half body is the last thing on the connection", async () => {
+    const up = await tcpFixture((s) => s.once("data", () => s.write("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf-")));
+    const r = table({ "site.example": ["127.0.0.1"] });
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyPublicLoopbackPorts: [up.port] });
+    const s = net.connect(portOf(p), "127.0.0.1");
+    let got = "";
+    let sent = false;
+    s.on("error", () => {});
+    const gone = closed(s);
+    s.on("data", (c: Buffer) => {
+      got += c.toString("latin1");
+      if (!sent && got.endsWith("\r\n\r\nhalf-")) {
+        sent = true;
+        s.write("\x01 garbage\r\n\r\n");
+      }
+    });
+    s.write(`GET http://site.example:${up.port}/ HTTP/1.1\r\nHost: site.example:${up.port}\r\n${auth(p)}\r\n`);
+    await gone;
+    expect(sent).toBe(true);
+    expect(got).not.toContain("403");
+    expect(statusOf(got)).toBe(200);
+    expect(got.endsWith("\r\n\r\nhalf-")).toBe(true);
+    expect(got.split("HTTP/1.1 ").length - 1).toBe(1);
+  });
+
+  it("two requests in one write, the first answered and the second still open, then bytes the parser cannot read: the first answer alone", async () => {
+    // The upstream answers /1 and leaves /2 open, whether the two come on one connection or on two.
+    const up = await tcpFixture((s) => {
+      let head = "";
+      s.on("data", (d: Buffer) => {
+        head += d.toString("latin1");
+        for (let i = head.indexOf("\r\n\r\n"); i >= 0; i = head.indexOf("\r\n\r\n")) {
+          if (head.slice(0, i).startsWith("GET /1 ")) s.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+          head = head.slice(i + 4);
+        }
+      });
+    });
+    const r = table({ "site.example": ["127.0.0.1"] });
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyPublicLoopbackPorts: [up.port] });
+    const s = net.connect(portOf(p), "127.0.0.1");
+    let got = "";
+    let sent = false;
+    s.on("error", () => {});
+    const gone = closed(s);
+    s.on("data", (c: Buffer) => {
+      got += c.toString("latin1");
+      if (!sent && got.endsWith("\r\n\r\nok")) {
+        sent = true;
+        // The first answer's own close comes in the proxy's turns after its last byte; the second answer is open all the while.
+        setImmediate(() => setImmediate(() => setImmediate(() => setImmediate(() => s.write("\x01 garbage\r\n\r\n")))));
+      }
+    });
+    const one = (path: string): string => `GET http://site.example:${up.port}${path} HTTP/1.1\r\nHost: site.example:${up.port}\r\n${auth(p)}\r\n`;
+    s.write(one("/1") + one("/2"));
+    await gone;
+    expect(sent).toBe(true);
+    expect(got).not.toContain("403");
+    expect(statusOf(got)).toBe(200);
+    expect(got.endsWith("\r\n\r\nok")).toBe(true);
+    expect(got.split("HTTP/1.1 ").length - 1).toBe(1);
+    expect(p.stats().requests).toBe(2);
+  });
+
+  // Two more causes of the same kind, named here so that they are not taken for new ones: a client that
+  // ends its side before its request's body is whole, and a request for a private address that says it
+  // closes and has bytes behind it. Neither is recorded, before or after; neither gets an answer now.
+  it("a client that ends its side before its request's body is whole, while the lookup is open: the connection is only ended", async () => {
+    const { p, asked, connects, finish } = await heldProxy();
+    const s = net.connect(portOf(p), "127.0.0.1");
+    const chunks: Buffer[] = [];
+    s.on("data", (c: Buffer) => chunks.push(c));
+    s.on("error", () => {});
+    const gone = closed(s);
+    s.write(`POST http://site.example/ HTTP/1.1\r\nHost: site.example\r\n${auth(p)}Content-Length: 10\r\n\r\nabc`);
+    await new Promise<void>((r) => {
+      const wait = (): void => void (asked.length > 0 ? r() : setImmediate(wait));
+      wait();
+    });
+    s.end();
+    await gone;
+    expect(Buffer.concat(chunks).toString("latin1")).toBe("");
+    await finish();
+    expect(connects).toEqual([]);
+    expect(asked).toEqual(["site.example"]);
+    expect(p.stats()).toEqual({ requests: 1, bytes: expect.any(Number), refused: [] });
+  });
+
+  it("a request for a private address that says it closes, with bytes behind it in the same write: no answer, nothing recorded, nothing reached", async () => {
+    const r = table({ "site.example": ["10.0.0.1"] });
+    const connects: string[] = [];
+    const p = await proxyOf({
+      allowLoopback: false,
+      ...LIMITS,
+      resolve: r.resolve,
+      testOnlyConnect: (ip, port) => (connects.push(`${ip} ${port}`), new net.Socket()),
+    });
+    const answer = await exchange(p, `GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n${auth(p)}Connection: close\r\n\r\njunk`);
+    expect(answer).toBe("");
+    await new Promise((res) => setImmediate(res));
+    expect(r.calls).toEqual(["site.example"]);
+    expect(connects).toEqual([]);
+    expect(p.stats()).toEqual({ requests: 1, bytes: expect.any(Number), refused: [] });
+  });
+
   it("control: a request the parser cannot read, with nothing under way, gets the whole fixed refusal", async () => {
     const r = table({ "site.example": ["93.184.216.34"] });
     const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyConnect: () => new net.Socket() });
