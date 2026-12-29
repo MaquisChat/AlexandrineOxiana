@@ -11,9 +11,12 @@
  *
  * How the window is reached here: `destroyRaw` on a locked project is refused by the plan's own reads and by the
  * change, so only a lock that lands after the plan's last read of the project lets the destruction go on to
- * `endJobsOn`. The product has no seam there; this file wraps `endJobsOn` (a module mock of this file only) and asks the
- * lock right before the real one runs. That is one turn the product does not have at that place: what these tests show
- * is "reached by a lock landing in the plan's last await", nothing wider.
+ * `endJobsOn`. The product has no seam there. The lock is asked from inside the plan's REAL last await: the read of
+ * the app's list of old copies (`holdingOldCopies`, retention.ts; a module mock of old-copies.js, of this file only,
+ * runs the test's hook and then the real read). No turn is added that the product does not have: a lock asked while
+ * that read is under way lands exactly there. `endJobsOn` is wrapped only to look, in the same turn, at what the cut
+ * left (it awaits nothing of the test's). What these tests show is "reached by a lock asked during the plan's read of
+ * the list of old copies", nothing wider; the list is empty here (a list that names old copies was not tried).
  *
  * The lines marked "AS BUILT (FR-892)" state what the code does today and what a repair ("the folder is taken at once")
  * would change knowingly. Every other expectation is the lock's promise and must hold with or without such a repair:
@@ -44,8 +47,14 @@ import { DestructionInProgressError, LOCK_CANCEL_BOUND_MS, WorkerClient } from "
 import { ownTempPlace, type OwnTempPlace } from "./working-copies-testing.js";
 
 const hooks = vi.hoisted(() => ({
-  /** Runs right before the real `endJobsOn` (the plan is made; its last read of the project is over). */
-  beforeEndJobs: undefined as undefined | (() => Promise<void> | void),
+  /**
+   * Runs once, inside the plan's real last await (its read of the list of old copies, after its last read of the
+   * project), before the real read.
+   */
+  inLastRead: undefined as undefined | (() => Promise<void> | void),
+  /** How often that hook ran, and how often the wrapper had run by then (0: the cut had not begun). */
+  reads: 0,
+  wrappedAtRead: -1,
   /** Runs in the same turn in which the real `endJobsOn` has cut its jobs and set their folders aside (no await between). */
   atCut: undefined as undefined | (() => void),
   /** How often the wrapper ran. */
@@ -61,11 +70,27 @@ vi.mock("./destroy-jobs.js", async (orig) => {
     ...real,
     endJobsOn: async (d: Parameters<typeof real.endJobsOn>[0], ms: number) => {
       hooks.wrapped++;
-      await hooks.beforeEndJobs?.();
       // The real one runs synchronously as far as its first await: every job is cut and its folder set aside by then.
       const ending = real.endJobsOn(d, ms);
       hooks.atCut?.();
       return ending;
+    },
+  };
+});
+vi.mock("./old-copies.js", async (orig) => {
+  const real = await orig<typeof import("./old-copies.js")>();
+  return {
+    ...real,
+    oldCopiesOfLibrary: async (...args: Parameters<typeof real.oldCopiesOfLibrary>) => {
+      const hook = hooks.inLastRead;
+      // The plan's read is the one that names the project (retention.ts, `holdingOldCopies`).
+      if (hook && args[2]?.projectId !== undefined) {
+        hooks.inLastRead = undefined;
+        hooks.reads++;
+        hooks.wrappedAtRead = hooks.wrapped;
+        await hook();
+      }
+      return real.oldCopiesOfLibrary(...args);
     },
   };
 });
@@ -111,13 +136,15 @@ beforeEach(async () => {
   hooks.stores.ocr = 0;
   hooks.stores.proxy = 0;
   hooks.wrapped = 0;
+  hooks.reads = 0;
+  hooks.wrappedAtRead = -1;
   unhandled.length = 0;
   process.on("unhandledRejection", onUnhandled);
   process.on("uncaughtException", onUnhandled);
 });
 afterEach(async () => {
   for (const r of releases.splice(0)) r();
-  hooks.beforeEndJobs = undefined;
+  hooks.inLastRead = undefined;
   hooks.atCut = undefined;
   retentionSeams.betweenPlanAndChange = undefined;
   queueSeams.beforeStore = undefined;
@@ -413,10 +440,17 @@ interface Item {
   stores: () => number;
   /** The stand-in worker's jobs (none for the edit). */
   jobs: HeldJob[];
+  /** Called in the turn in which the item has settled (set by a test). */
+  onEnd?: () => void;
 }
 async function startItem(kind: Kind, p: Project, cancelMode: "ok" | "never" = "ok", beforeEdit?: () => void): Promise<Item> {
   let ended = false;
-  const mark = <T>(run: Promise<T>) => run.finally(() => void (ended = true));
+  let item: Item;
+  const mark = <T>(run: Promise<T>) =>
+    run.finally(() => {
+      ended = true;
+      item.onEnd?.();
+    });
   if (kind === "edit") {
     const sf = await recording(p);
     const store = vi.spyOn(kit.repo, "addDerivedAsset");
@@ -428,12 +462,14 @@ async function startItem(kind: Kind, p: Project, cancelMode: "ok" | "never" = "o
         (e: unknown) => e,
       ),
     );
-    return { originalId: sf.assets[0]!.id, outcome, ended: () => ended, stores: () => store.mock.calls.length, jobs: [] };
+    item = { originalId: sf.assets[0]!.id, outcome, ended: () => ended, stores: () => store.mock.calls.length, jobs: [] };
+    return item;
   }
   const worker = await heldWorker(writeFileOutput, cancelMode);
   const c = client(worker);
   const q = await queued(kind, p, c);
-  return { originalId: q.original.id, outcome: mark(q.result), ended: () => ended, stores: () => hooks.stores[kind], jobs: worker.jobs };
+  item = { originalId: q.original.id, outcome: mark(q.result), ended: () => ended, stores: () => hooks.stores[kind], jobs: worker.jobs };
+  return item;
 }
 
 /** The item's answer when a destruction cut it: the queues stay pending; the edit is refused (the class, no words). */
@@ -475,19 +511,31 @@ describe("FR-892: a real queue item cut while its project is ALREADY LOCKED (the
       let stopAtCut: boolean | undefined;
       let unlockedAtCut: boolean | undefined;
       let atCut: Look | undefined;
-      hooks.beforeEndJobs = async () => {
+      hooks.inLastRead = async () => {
         await kit.repo.lockProject(p.id);
         stopAtCut = kit.repo.lockStopOf(p.id).aborted;
         unlockedAtCut = kit.repo.isUnlocked(p.id);
       };
-      hooks.atCut = () => void (atCut ??= look(qdir!, links));
+      let cutAt = 0;
+      let failedAt = 0;
+      hooks.atCut = () => {
+        if (atCut) return;
+        cutAt = performance.now();
+        atCut = look(qdir!, links);
+      };
+      // The edit only (its end is a few turns of this process, no reading in between): what is at the folder's own
+      // place, read in the turn in which the item has ended.
+      let atEnd: Look | undefined;
+      if (kind === "edit") item.onEnd = () => void (atEnd = look(qdir!, links));
       kit.clock.now = DAY;
       const destroying = destroyRaw(kit.repo, p.id, [item.originalId], "tester").then(
         (v) => v as unknown,
-        (e: unknown) => e,
+        (e: unknown) => ((failedAt = performance.now()), e),
       );
       await until(() => atCut !== undefined);
       expect(hooks.wrapped).toBe(1);
+      // The lock was asked inside the plan's real read of the list of old copies, before the cut began.
+      expect({ reads: hooks.reads, wrappedAtRead: hooks.wrappedAtRead }).toEqual({ reads: 1, wrappedAtRead: 0 });
       // 1. the window was reached: the lock had answered and the project's stop was aborted when the cut began.
       expect(stopAtCut).toBe(true);
       expect(unlockedAtCut).toBe(false);
@@ -505,8 +553,10 @@ describe("FR-892: a real queue item cut while its project is ALREADY LOCKED (the
       expect(atCut!.asideFiles).toHaveLength(links.length);
       expect(atCut!.intact).toEqual(links.map(() => true));
 
-      // The destruction fails (its change refuses a locked project) one bound after the cut, the item still held.
+      // The destruction fails (its change refuses a locked project) one bound after the cut, the item still held: the
+      // cut item was waited for, one bound, before anything else (measured; a timer may fire a little early).
       expect(await destroying).toBeInstanceOf(ProjectLockedError);
+      expect(failedAt - cutAt).toBeGreaterThanOrEqual(B - 100);
       expect(item.ended()).toBe(false);
       const later = look(qdir!, links);
       expect(later.plain).toEqual([]);
@@ -519,6 +569,14 @@ describe("FR-892: a real queue item cut while its project is ALREADY LOCKED (the
       go.open();
       expectCut(kind, await item.outcome);
       expect(item.stores()).toBe(0);
+      if (kind === "edit") {
+        // The item that was cut leaves its folder's place alone at its end (FR-837): the empty file that holds the
+        // place is still there, the name still held and the sealed files not yet overwritten; they are the
+        // destruction's to overwrite and remove.
+        expect(atEnd?.place).toBe("empty-file");
+        expect(atEnd?.held).toBe(true);
+        expect(atEnd?.aside).toEqual(atCut!.aside);
+      }
       await endedClean(p, qdir!, atCut!.aside, links);
       expect(unhandled).toEqual([]);
     });
@@ -555,7 +613,7 @@ describe("FR-892: a real queue item cut while its project's LOCK IS PENDING (ask
       let pendingAtCut: boolean | undefined;
       let stopAtCut: boolean | undefined;
       let atCut: Look | undefined;
-      hooks.beforeEndJobs = () => {
+      hooks.inLastRead = () => {
         locking = kit.repo.lockProject(p.id);
         locking.catch(() => {});
         pendingAtCut = kit.repo.lockPending(p.id);
@@ -569,6 +627,8 @@ describe("FR-892: a real queue item cut while its project's LOCK IS PENDING (ask
       );
       await until(() => atCut !== undefined);
       expect(hooks.wrapped).toBe(1);
+      // The lock was asked inside the plan's real read of the list of old copies, before the cut began.
+      expect({ reads: hooks.reads, wrappedAtRead: hooks.wrappedAtRead }).toEqual({ reads: 1, wrappedAtRead: 0 });
       // 1. the window was reached: the lock was pending and the project's stop aborted when the cut began.
       expect(pendingAtCut).toBe(true);
       expect(stopAtCut).toBe(true);
@@ -590,6 +650,8 @@ describe("FR-892: a real queue item cut while its project's LOCK IS PENDING (ask
       expect(answered.plain).toEqual([]);
       // 4. AS BUILT (FR-892): no lock listener was armed, so the lock's answer itself took nothing: the sealed files are
       // still under the set-aside name then, unless the item's own end (and the overwrite after it) came first.
+      // (The second branch, "the item's end came first", never ran in any round so far: every run printed "item ended
+      // = false, set-aside name still there = true".)
       const stillAside = answered.aside.length === 1;
       if (stillAside) {
         expect(answered.aside).toEqual(atCut!.aside);
@@ -632,7 +694,7 @@ describe("FR-892: a text recognition item still inside its worker job (the cance
     let stopAtCut: boolean | undefined;
     let endedAtCut: boolean | undefined;
     let atCut: Look | undefined;
-    hooks.beforeEndJobs = async () => {
+    hooks.inLastRead = async () => {
       const locking = kit.repo.lockProject(p.id);
       // In the same turn as the lock's ask: the client's own lock listener has taken the job's folder.
       jobFolderAtLock = lstatSync(join(temp.copies(), jobDirs[0]!), { throwIfNoEntry: false })?.isDirectory() === true;
@@ -653,6 +715,7 @@ describe("FR-892: a text recognition item still inside its worker job (the cance
     );
     await until(() => atCut !== undefined);
     expect(hooks.wrapped).toBe(1);
+    expect({ reads: hooks.reads, wrappedAtRead: hooks.wrappedAtRead }).toEqual({ reads: 1, wrappedAtRead: 0 });
     expect(stopAtCut).toBe(true);
     expect(jobFolderAtLock).toBe(false);
     expect(plainAtLock).toEqual([]);
@@ -661,6 +724,8 @@ describe("FR-892: a text recognition item still inside its worker job (the cance
     // Which of the two happened is the run's to say (not forced): the item still inside its worker job when the cut
     // began (cut, its folder set aside: empty, or sealed files only), or already ended by the lock (never cut, its
     // folder removed by itself).
+    // (The first branch, "already ended", never ran in any round so far: every run printed "the item had ended before
+    // the cut = false".)
     if (endedAtCut) {
       expect(atCut!.held).toBe(false);
       expect(atCut!.aside).toEqual([]);
