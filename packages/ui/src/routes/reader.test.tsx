@@ -64,6 +64,9 @@ function serve(opts: { assets?: unknown[]; mode?: "read-write" | "read-only"; so
   return requests;
 }
 
+/** An invented title that begins with a right-to-left letter (Hebrew). */
+const RTL_TITLE = "\u05E9\u05DC\u05D5\u05DD \u05E2\u05D5\u05DC\u05DD";
+
 describe("reader route (Task R7)", () => {
   beforeEach(() => window.history.replaceState(null, "", "/"));
 
@@ -109,9 +112,41 @@ describe("reader route (Task R7)", () => {
     // The source's title, through UserText.
     const h1 = screen.getByRole("heading", { level: 1 });
     expect(h1.textContent).toContain("Ethnography at Work");
-    expect(h1.querySelector("[dir=auto]")).not.toBeNull();
+    expect(h1.getAttribute("dir")).toBe("auto");
     // One file: no choice offered.
     expect(screen.queryByRole("group", { name: "File" })).toBeNull();
+  });
+
+  it("FR-995 (3): a right-to-left title is the heading's own text, so the heading itself takes its direction from it", async () => {
+    serve({ source: () => HttpResponse.json({ ...SOURCE_FILE, source: { ...SOURCE_FILE.source, title: { variants: [{ value: RTL_TITLE }] } } }) });
+    window.history.replaceState(null, "", "/reader?project=p1&source=s1");
+    render(<Host />);
+    await screen.findByTestId("reader-screen");
+    const h1 = screen.getByRole("heading", { level: 1 });
+    expect(h1.tagName).toBe("H1");
+    expect(h1.id).toBe("ao-reader-title");
+    expect(h1.textContent).toBe(RTL_TITLE);
+    expect(h1.getAttribute("dir")).toBe("auto");
+    // A descendant with a direction of its own would hide the letters from the heading's "auto" (it would stay left-to-right).
+    expect(h1.querySelector("[dir]")).toBeNull();
+    expect(h1.children).toHaveLength(0);
+    // The page is still named by this heading, and there is one element of that id.
+    expect(screen.getByRole("main").getAttribute("aria-labelledby")).toBe("ao-reader-title");
+    expect(document.querySelectorAll("#ao-reader-title")).toHaveLength(1);
+    expect(document.getElementById("ao-reader-title")).toBe(h1);
+  });
+
+  it("FR-995 (3): a source without a title keeps the plain heading, with no direction set", async () => {
+    serve({ source: () => HttpResponse.json({ ...SOURCE_FILE, source: { ...SOURCE_FILE.source, title: { variants: [{ value: "" }] } } }) });
+    window.history.replaceState(null, "", "/reader?project=p1&source=s1");
+    render(<Host />);
+    await screen.findByTestId("reader-screen");
+    const h1 = screen.getByRole("heading", { level: 1 });
+    expect(h1.id).toBe("ao-reader-title");
+    expect(h1.textContent).toBe("Reader");
+    expect(h1.hasAttribute("dir")).toBe(false);
+    expect(h1.querySelector("[dir]")).toBeNull();
+    expect(document.getElementById(screen.getByRole("main").getAttribute("aria-labelledby")!)).toBe(h1);
   });
 
   it("a read-only library opens the reader read-only", async () => {

@@ -131,6 +131,30 @@ describe("the reader route with a search hit's words (Task R12)", () => {
     expect(screen.queryByText("Looking for the words…")).toBeNull();
   });
 
+  it("FR-995 (3): while it looks, a right-to-left title is the heading's own text, so the heading takes its direction from it", async () => {
+    const title = "\u05E9\u05DC\u05D5\u05DD \u05E2\u05D5\u05DC\u05DD";
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    serve(TWO, async () => {
+      await gate;
+      return list([rec("n2", "a2", "habitus")])();
+    });
+    server.use(http.get(url("/projects/:id/sources/:sid"), () => HttpResponse.json({ ...SOURCE_FILE, source: { ...SOURCE_FILE.source, title: { variants: [{ value: title }] } }, assets: TWO })));
+    setPendingFind("p1", "s1", "habitus");
+    window.history.replaceState(null, "", "/reader?project=p1&source=s1");
+    render(<Host />);
+    await screen.findByText("Looking for the words…");
+    expect(screen.queryByTestId("reader-screen")).toBeNull();
+    const h1 = screen.getByRole("heading", { level: 1 });
+    expect(h1.id).toBe("ao-reader-title");
+    expect(h1.textContent).toBe(title);
+    expect(h1.getAttribute("dir")).toBe("auto");
+    expect(h1.querySelector("[dir]")).toBeNull();
+    expect(document.getElementById(screen.getByRole("main").getAttribute("aria-labelledby")!)).toBe(h1);
+    release();
+    await shownScreen();
+  });
+
   it("with no match in any file opens the first file and still hands the words over (the screen says nothing matched)", async () => {
     serve(TWO, list([rec("n1", "a1", "alpha"), rec("n2", "a2", "beta")]));
     setPendingFind("p1", "s1", "gamma");
