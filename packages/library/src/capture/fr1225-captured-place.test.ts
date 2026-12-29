@@ -11,7 +11,7 @@
  * The files are synthetic (`extract/place-testing.ts`), the worker is a stand-in; the reader is the real one, not a stub.
  */
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { extname, join } from "node:path";
 import type { AuditEvent, Project } from "@ao/core";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { OPEN_GOV, makeKit, makeProject, type Kit } from "../export/test-kit.js";
@@ -19,6 +19,7 @@ import { shutdownExif } from "../extract/exif.js";
 import { extractMetadata } from "../extract/index.js";
 import { ROUTE_POINT, asJpeg, placeFilm, placePhoto, type PlaceBlock } from "../extract/place-testing.js";
 import { LOCATED_MEDIA, mayHaveLocation } from "../import/resolve.js";
+import { projectPolicy, wouldRefuse } from "../repo/repo.js";
 import type { JobResult, WorkerClient } from "../worker-client.js";
 import { createLinkCapture } from "./link-capture.js";
 
@@ -88,6 +89,24 @@ async function auditEvents(p: Project): Promise<AuditEvent[]> {
   return out;
 }
 
+/** The decisions the audit holds of a store that was allowed. A capture must add to them: a store leaves its entry. */
+async function allowedStores(p: Project): Promise<number> {
+  return (await auditEvents(p)).filter((e) => e.action === "store" && e.decision?.result === "allow").length;
+}
+
+/**
+ * The project's rule as it is stored, and whether a store that names a place would be refused there. Asked before each
+ * capture, so that a test cannot run in another kind of project than its title says.
+ */
+async function ruleOf(p: Project) {
+  const policy = await projectPolicy(kit.repo, p.id);
+  return {
+    atRest: policy?.encryption.atRest,
+    places: policy?.sharing.locationMetadata,
+    refusesPlace: await wouldRefuse(kit.repo, p.id, [{ action: "store", store: { identifiable: false, hasLocation: true } }]),
+  };
+}
+
 /**
  * The capture stored a new source. (Its answer is "needs-review", not "created": the stand-in's sparse details leave
  * fields to look at. Either is a store.)
@@ -103,14 +122,22 @@ async function capture(p: Project, d: Download) {
   return { out: out! };
 }
 
-/** Every original of the project that lies unencrypted and is a picture, film or recording that may hold a place: [type, place]. */
+/** What a drop of a file with this ending would be given as its type. */
+const TYPE_BY_ENDING: Record<string, string> = { ".m4a": "audio/mp4", ".mov": "video/quicktime", ".jpg": "image/jpeg" };
+
+/**
+ * Every original of the project that lies unencrypted and is a picture, film or recording that may hold a place:
+ * [type, place]. The type is taken from the file's ending, not from the type the store recorded (that only where the
+ * ending is unknown): a store of the same readable bytes under another recorded type must not count as mended.
+ */
 async function readablePlaces(p: Project): Promise<Array<[string, boolean]>> {
   const found: Array<[string, boolean]> = [];
   for (const id of kit.repo.listSourceIds(p.id)) {
     for (const a of (await kit.repo.getSource(p.id, id)).assets) {
-      if (a.role !== "original" || a.encrypted || !LOCATED_MEDIA.test(a.mime)) continue;
-      const read = await extractMetadata(join(kit.lib.root, a.path), a.mime);
-      if (mayHaveLocation(a.mime, read)) found.push([a.mime, !!(read.media?.gps || read.media?.locationText)]);
+      const mime = TYPE_BY_ENDING[extname(a.path).toLowerCase()] ?? a.mime;
+      if (a.role !== "original" || a.encrypted || !LOCATED_MEDIA.test(mime)) continue;
+      const read = await extractMetadata(join(kit.lib.root, a.path), mime);
+      if (mayHaveLocation(mime, read)) found.push([mime, !!(read.media?.gps || read.media?.locationText)]);
     }
   }
   return found;
@@ -136,6 +163,8 @@ for (const mode of ["coarsen", "strip"] as const) {
   describe(`FR-1225 (6), as it is today, not as it should be: locationMetadata ${mode} in a project that is not encrypted`, () => {
     it.each(DOWNLOADS)("the saved link stores $name readable, with the place in it, and the audit knows of no place", async (d) => {
       const p = await makeProject(kit, gov(mode), false);
+      expect(await ruleOf(p)).toEqual({ atRest: "optional", places: mode, refusesPlace: true });
+      const before = await allowedStores(p);
       const { out } = await capture(p, d);
       expectStored(out);
       const sf = await kit.repo.getSource(p.id, out.sourceId!);
@@ -145,7 +174,8 @@ for (const mode of ["coarsen", "strip"] as const) {
       // The stored bytes are the downloaded ones, and the place is still in them.
       expect((await readFile(join(kit.lib.root, kept.path))).equals(d.bytes())).toBe(true);
       expect(await readablePlaces(p)).toEqual([[d.mime, true]]);
-      // No refusal, and no store under a location condition.
+      // The store was audited; no refusal, and no store under a location condition.
+      expect(await allowedStores(p)).toBeGreaterThan(before);
       const decisions = (await auditEvents(p)).filter((e) => e.decision);
       expect(decisions.filter((e) => e.decision!.result === "deny")).toEqual([]);
       expect(decisions.filter((e) => JSON.stringify(e.decision!.conditions ?? []).includes("location"))).toEqual([]);
@@ -155,6 +185,7 @@ for (const mode of ["coarsen", "strip"] as const) {
     // It says nothing of how the capture then ends (refused, or stored without the file): that is not decided.
     it.fails.each(DOWNLOADS)("what should hold: after the saved link no readable original holds a place ($name)", async (d) => {
       const p = await makeProject(kit, gov(mode), false);
+      expect(await ruleOf(p)).toEqual({ atRest: "optional", places: mode, refusesPlace: true });
       await capture(p, d);
       expect(await readablePlaces(p)).toEqual([]);
     });
@@ -164,15 +195,19 @@ for (const mode of ["coarsen", "strip"] as const) {
 describe('FR-1225 (6), as it is today, not as it should be: encryption atRest "off" (the rule\'s own refusal for a drop)', () => {
   it("the saved link stores a recording with a recorded route readable, and nothing is refused", async () => {
     const p = await makeProject(kit, gov("strip", "off"), false);
+    expect(await ruleOf(p)).toEqual({ atRest: "off", places: "strip", refusesPlace: true });
+    const before = await allowedStores(p);
     const { out } = await capture(p, DOWNLOADS[0]!);
     expectStored(out);
     expect(await readablePlaces(p)).toEqual([["audio/mp4", true]]);
+    expect(await allowedStores(p)).toBeGreaterThan(before);
     expect((await auditEvents(p)).filter((e) => e.decision?.result === "deny")).toEqual([]);
   });
 
   // `it.fails`: this states what should hold; when the fault is mended this turns red, and becomes a plain `it`.
   it.fails("what should hold: after the saved link no readable original holds a place", async () => {
     const p = await makeProject(kit, gov("strip", "off"), false);
+    expect(await ruleOf(p)).toEqual({ atRest: "off", places: "strip", refusesPlace: true });
     await capture(p, DOWNLOADS[0]!);
     expect(await readablePlaces(p)).toEqual([]);
   });
@@ -181,10 +216,18 @@ describe('FR-1225 (6), as it is today, not as it should be: encryption atRest "o
 describe("FR-1225 (6): what must stay, today and after any repair", () => {
   it.each(DOWNLOADS)("locationMetadata keep: the saved link stores $name, and nothing is refused", async (d) => {
     const p = await makeProject(kit, gov("keep"), false);
+    // A project that keeps places: there a store that names one is not refused (in the others it is, see above).
+    expect(await ruleOf(p)).toEqual({ atRest: "optional", places: "keep", refusesPlace: false });
+    const before = await allowedStores(p);
     const { out } = await capture(p, d);
     expectStored(out);
     const sf = await kit.repo.getSource(p.id, out.sourceId!);
-    expect(sf.assets.filter((a) => a.role === "original" && LOCATED_MEDIA.test(a.mime)).map((a) => a.mime).sort()).toEqual([d.mime, ...(d.beside ? [d.beside.mime] : [])].sort());
+    const stored = sf.assets.filter((a) => a.role === "original" && LOCATED_MEDIA.test(a.mime));
+    expect(stored.map((a) => [a.mime, a.encrypted === true]).sort()).toEqual([[d.mime, false], ...(d.beside ? [[d.beside.mime, false]] : [])].sort());
+    // The file is stored as it was downloaded: the same bytes, readable, its place in it.
+    expect((await readFile(join(kit.lib.root, stored.find((a) => a.mime === d.mime)!.path))).equals(d.bytes())).toBe(true);
+    expect(await readablePlaces(p)).toEqual([[d.mime, true]]);
+    expect(await allowedStores(p)).toBeGreaterThan(before);
     expect((await auditEvents(p)).filter((e) => e.decision?.result === "deny")).toEqual([]);
   });
 });
