@@ -773,7 +773,10 @@ export function lockAsksOf(core: RepoCore, projectId: string): number {
 export function lockStopOf(core: RepoCore, projectId: string): AbortSignal {
   // A lock asked and waiting for the running write turn counts too: inside that turn the key is still visible, and a
   // stop made then would never be aborted (the lock has already aborted and dropped the project's stop).
-  if ((core.pendingLocks.has(projectId) && core.encrypted(core.state(projectId))) || !isUnlocked(core, projectId)) return AbortSignal.abort(new ProjectLockedError(projectId));
+  // FR-1042: so does the waiting lock of another project opened by the same key (read only: nothing of either is set).
+  const st = core.state(projectId);
+  const waiting = core.encrypted(st) && (core.pendingLocks.has(projectId) || sharersOf(core, st).some((o) => core.pendingLocks.has(o.project.id)));
+  if (waiting || !isUnlocked(core, projectId)) return AbortSignal.abort(new ProjectLockedError(projectId));
   let c = core.lockStops.get(projectId);
   if (!c) core.lockStops.set(projectId, (c = new AbortController()));
   return c.signal;

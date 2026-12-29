@@ -837,11 +837,13 @@ export function removeSource(db: IndexDb, id: string): void {
 
 /**
  * Drops everything held in memory for an encrypted project (called when it is locked).
- * FR-1042, `withSharer`: the lock is another project's, opened by the same key. If anything of this project was held, it
- * is noted here, in memory, as dropped that way (`takeDroppedWithSharer`); the note goes with this connection (a rebuild
- * puts a new one in place). A purge of the project for itself (its own lock, its own reload) removes the note.
+ * FR-1042, `note`: what becomes of the note that this project's rows were dropped by the lock of another project opened
+ * by the same key (`droppedWithSharer`); the note is in memory and goes with this connection (a rebuild puts a new one
+ * in place). "own": the purge is the project's own (its own lock, its own reload): the note is removed. "sharer": the
+ * lock is the other project's: if anything of this project was held, the note is written. "keep": the purge belongs to
+ * the reload that puts those rows back: the note stays as it is until that reload has ended (`forgetDroppedWithSharer`).
  */
-export function purgeProject(db: IndexDb, projectId: string, withSharer = false): void {
+export function purgeProject(db: IndexDb, projectId: string, note: "own" | "sharer" | "keep" = "own"): void {
   db.transaction(() => {
     const ids = (db.prepare("SELECT id FROM temp.t_sources WHERE project_id = ?").all(projectId) as Array<{ id: string }>).map((r) => r.id);
     let held = ids.length;
@@ -857,14 +859,19 @@ export function purgeProject(db: IndexDb, projectId: string, withSharer = false)
     db.prepare("DELETE FROM temp.t_comment_chunks WHERE source_id NOT IN (SELECT id FROM temp.t_sources)").run();
     db.prepare("DELETE FROM temp.t_annotation_text WHERE project_id = ?").run(projectId);
     db.prepare("DELETE FROM temp.t_annotation_chunks WHERE source_id NOT IN (SELECT id FROM temp.t_sources)").run();
-    if (!withSharer) db.prepare("DELETE FROM temp.t_dropped_with_sharer WHERE project_id = ?").run(projectId);
-    else if (held > 0) db.prepare("INSERT OR IGNORE INTO temp.t_dropped_with_sharer (project_id) VALUES (?)").run(projectId);
+    if (note === "own") db.prepare("DELETE FROM temp.t_dropped_with_sharer WHERE project_id = ?").run(projectId);
+    else if (note === "sharer" && held > 0) db.prepare("INSERT OR IGNORE INTO temp.t_dropped_with_sharer (project_id) VALUES (?)").run(projectId);
   })();
 }
 
-/** FR-1042: whether the project's memory rows were dropped by the lock of a project that shares its key; the note is removed. */
-export function takeDroppedWithSharer(db: IndexDb, projectId: string): boolean {
-  return db.prepare("DELETE FROM temp.t_dropped_with_sharer WHERE project_id = ?").run(projectId).changes > 0;
+/** FR-1042: whether the project's memory rows were dropped by the lock of a project that shares its key and are not back yet. */
+export function droppedWithSharer(db: IndexDb, projectId: string): boolean {
+  return db.prepare("SELECT 1 FROM temp.t_dropped_with_sharer WHERE project_id = ?").get(projectId) !== undefined;
+}
+
+/** FR-1042: the rows a sharer's lock dropped are back (the reload ran to its end with the key in place): the note goes. */
+export function forgetDroppedWithSharer(db: IndexDb, projectId: string): void {
+  db.prepare("DELETE FROM temp.t_dropped_with_sharer WHERE project_id = ?").run(projectId);
 }
 
 export function indexProject(db: IndexDb, p: Project, locked = false): void {

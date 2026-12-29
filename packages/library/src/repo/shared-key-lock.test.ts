@@ -361,3 +361,173 @@ describe("FR-1042: what an unlock shows of the two afterwards is as it was befor
     expect(await unlocksIn(orig)).toBe(1);
   });
 });
+
+describe("FR-1042 (after review): a lock that falls into the reload of the project that shares the key", () => {
+  /** The index sink of the kit, asking a lock of `orig` once `when()` holds after the original's own reload (polled between events). */
+  async function lockAfterOwnReload(orig: string, when: () => boolean): Promise<{ arm: () => void; asked: () => Promise<void> }> {
+    const base = createIndexSink(handle, { root: kit.lib.root, keyRing: kit.ring });
+    let armed = false;
+    let ask!: (locking: Promise<void>) => void;
+    const asked = new Promise<Promise<void>>((r) => (ask = r));
+    const sink: IndexSink = {
+      ...base,
+      async projectUnlocked(id, hold) {
+        await base.projectUnlocked!(id, hold);
+        if (!armed || id !== orig) return;
+        armed = false;
+        const tick = () => (when() ? ask(kit.repo.lockProject(orig)) : void setImmediate(tick));
+        setImmediate(tick);
+      },
+    };
+    await kit.reopen({ index: sink });
+    // the reopened repository starts locked
+    await kit.repo.unlockProject(orig, PASS);
+    return { arm: () => (armed = true), asked: async () => await (await asked) };
+  }
+
+  it("10. lock, unlock, a lock directly after the original's own reload (before a row of the copy is back), unlock: the copy has its titles, as before the lock repair", async () => {
+    const { orig, copy } = await pair();
+    const { arm, asked } = await lockAfterOwnReload(orig, () => true);
+    await kit.repo.unlockProject(copy, PASS);
+    expect(rowsOf(copy)).toEqual(OPEN_ROWS);
+    await kit.repo.lockProject(orig);
+    arm();
+    await kit.repo.unlockProject(orig, PASS).catch((e: unknown) => expect(e).toBeInstanceOf(ProjectLockedError));
+    await asked();
+    expect(kit.ring.size).toBe(0);
+    await kit.repo.unlockProject(orig, PASS);
+    expect(kit.repo.isUnlocked(copy)).toBe(true);
+    expect(rowsOf(orig)).toEqual(OPEN_ROWS);
+    expect(rowsOf(copy)).toEqual(OPEN_ROWS);
+    expect(kit.repo.indexErrors).toEqual([]);
+  });
+
+  it("10b. lock, unlock, a lock in the middle of the copy's reload (two of its six rows back), unlock: the copy has all its titles, as before the lock repair", async () => {
+    const p = await makeProject(kit, undefined, true, "Sealed Origin");
+    for (let i = 0; i < 6; i++) await addSource(kit, p, { title: `${TITLE} ${i}` });
+    const b = await backupProject(kit.repo, p.id, { locationEnv: onDisk() });
+    const copy = (await restoreBackup(kit.repo, b.path, { locationEnv: onDisk() })).projectId;
+    const orig = p.id;
+    const copyRows = () => (handle.db.prepare("SELECT COUNT(*) AS n FROM temp.t_sources WHERE project_id = ?").get(copy) as { n: number }).n;
+    const titles = (id: string) => search(handle.db, { projectId: id }).items.filter((x) => !x.locked && x.title.startsWith(TITLE)).length;
+    const { arm, asked } = await lockAfterOwnReload(orig, () => copyRows() >= 2);
+    await kit.repo.unlockProject(copy, PASS);
+    expect(titles(copy)).toBe(6);
+    await kit.repo.lockProject(orig);
+    arm();
+    await kit.repo.unlockProject(orig, PASS).catch((e: unknown) => expect(e).toBeInstanceOf(ProjectLockedError));
+    await asked();
+    expect(kit.ring.size).toBe(0);
+    await kit.repo.unlockProject(orig, PASS);
+    expect(kit.repo.isUnlocked(copy)).toBe(true);
+    expect(titles(orig)).toBe(6);
+    expect(titles(copy)).toBe(6);
+    expect(kit.repo.indexErrors).toEqual([]);
+  });
+
+  it("11. a lock stop asked for the copy inside its own running turn, while the original's lock waits for that turn, is already ended", async () => {
+    const { orig, copy } = await pair();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    onTestFinished(() => release());
+    let entered!: () => void;
+    const inside = new Promise<void>((r) => (entered = r));
+    let inTurn: AbortSignal | undefined;
+    const done = importChange(kit.repo, copy, STORE, async () => {
+      entered();
+      await gate;
+      inTurn = kit.repo.lockStopOf(copy);
+    }, { op: "test.shared-key-lock" });
+    await inside;
+    const locking = kit.repo.lockProject(orig);
+    expect(kit.repo.lockPending(copy)).toBe(false); // the sharer's own lock state is not touched
+    release();
+    await done;
+    await locking;
+    expect(inTurn?.aborted).toBe(true);
+    expect(inTurn?.reason).toBeInstanceOf(ProjectLockedError);
+    expect((inTurn?.reason as ProjectLockedError).projectId).toBe(copy);
+    expect(kit.repo.lockPending(copy)).toBe(false);
+  });
+
+  it("11b. a project with a key of its own gets a live lock stop inside its running turn while another project's lock waits", async () => {
+    const { orig } = await pair();
+    const other = await makeProject(kit, undefined, true, "Other Sealed");
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    onTestFinished(() => release());
+    let entered!: () => void;
+    const inside = new Promise<void>((r) => (entered = r));
+    let inTurn: AbortSignal | undefined;
+    const done = importChange(kit.repo, other.id, STORE, async () => {
+      entered();
+      await gate;
+      inTurn = kit.repo.lockStopOf(other.id);
+    }, { op: "test.shared-key-lock" });
+    await inside;
+    const locking = kit.repo.lockProject(orig);
+    release();
+    await done;
+    await locking;
+    expect(inTurn?.aborted).toBe(false);
+  });
+
+  it("12. after a lock and an unlock of the original the copy gets a new lock stop that is not ended", async () => {
+    const { orig, copy } = await pair();
+    const before = kit.repo.lockStopOf(copy);
+    await kit.repo.lockProject(orig);
+    expect(kit.repo.lockStopOf(copy).aborted).toBe(true);
+    await kit.repo.unlockProject(orig, PASS);
+    const after = kit.repo.lockStopOf(copy);
+    expect(before.aborted).toBe(true);
+    expect(after).not.toBe(before);
+    expect(after.aborted).toBe(false);
+  });
+
+  it("13. three projects of one key: a lock of one takes all three; an unlock of another brings back its own and the third's, an unlock of the first all three", async () => {
+    const { p, backup } = await sealedOriginal();
+    const b = (await restoreBackup(kit.repo, backup, { locationEnv: onDisk() })).projectId;
+    const c = (await restoreBackup(kit.repo, backup, { locationEnv: onDisk() })).projectId;
+    const a = p.id;
+    expect(found()).toBe(3);
+    await kit.repo.lockProject(a);
+    expect(memoryRows()).toBe(0);
+    await kit.repo.unlockProject(a, PASS);
+    expect([rowsOf(a), rowsOf(b), rowsOf(c)]).toEqual([OPEN_ROWS, OPEN_ROWS, OPEN_ROWS]);
+    await kit.repo.lockProject(a);
+    expect(memoryRows()).toBe(0);
+    // b named: its own reload; c was taken out by a's lock and comes back; a was taken out by its own lock and stays out
+    await kit.repo.unlockProject(b, PASS);
+    expect([rowsOf(a), rowsOf(b), rowsOf(c)]).toEqual([LOCKED_ROWS, OPEN_ROWS, OPEN_ROWS]);
+    expect(kit.repo.indexErrors).toEqual([]);
+  });
+
+  it("14. a reload of the copy that fails gives one index error and the unlock still succeeds; the next unlock of the original brings the copy back", async () => {
+    const { orig, copy } = await pair();
+    const base = createIndexSink(handle, { root: kit.lib.root, keyRing: kit.ring });
+    let failing = false;
+    await kit.reopen({
+      index: {
+        ...base,
+        sharerUnlocked(id: string, hold: () => Promise<void>) {
+          if (failing && id === copy) throw new Error("simulated reload failure");
+          return base.sharerUnlocked!(id, hold);
+        },
+      } as IndexSink,
+    });
+    await kit.repo.unlockProject(orig, PASS);
+    await kit.repo.unlockProject(copy, PASS);
+    await kit.repo.lockProject(orig);
+    failing = true;
+    await kit.repo.unlockProject(orig, PASS);
+    expect(kit.repo.indexErrors).toHaveLength(1);
+    expect(kit.repo.indexErrors[0]).toMatchObject({ op: "project.unlock" });
+    expect(rowsOf(orig)).toEqual(OPEN_ROWS);
+    expect(rowsOf(copy)).toEqual(LOCKED_ROWS);
+    failing = false;
+    await kit.repo.lockProject(orig);
+    await kit.repo.unlockProject(orig, PASS);
+    expect(rowsOf(copy)).toEqual(OPEN_ROWS);
+    expect(kit.repo.indexErrors).toHaveLength(1);
+  });
+});
