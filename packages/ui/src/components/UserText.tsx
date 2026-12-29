@@ -12,12 +12,13 @@ export interface UserTextProps {
   /** BCP 47 language of the text, when known. */
   lang?: string;
   className?: string;
+  id?: string;
   "data-testid"?: string;
 }
 
-export function UserText({ children, as: Tag = "span", lang, className, "data-testid": testId }: UserTextProps) {
+export function UserText({ children, as: Tag = "span", lang, className, id, "data-testid": testId }: UserTextProps) {
   return (
-    <Tag dir="auto" lang={lang} className={className} data-testid={testId}>
+    <Tag id={id} dir="auto" lang={lang} className={className} data-testid={testId}>
       {children}
     </Tag>
   );

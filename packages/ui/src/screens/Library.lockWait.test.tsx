@@ -12,7 +12,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it, onTestFinished } from "vitest";
-import { CURRENT_RW, libraryHandlers, PROJECTS, server, serviceError, testApi, url, useMockService } from "../test/service";
+import { CURRENT_RW, libraryHandlers, PROJECTS, server, serviceError, sseAttempts, testApi, url, useMockService } from "../test/service";
 import { Library } from "./Library";
 
 useMockService();
@@ -795,5 +795,88 @@ describe("FR-1204 (2), open: a list asked for before the one last shown, answere
     expect(listed(/^Dissertation/)?.textContent, "the fault: the badge the newer list gave is gone").not.toMatch(/GDPR/);
     expect(listed(/Tide-line interviews/), "the fault: a project the newer list named is dropped").toBeNull();
     expect(listed(/Clinic interviews/), "the fault: the selected project, which the newer list named, is dropped").toBeNull();
+  });
+});
+
+/**
+ * FR-852, the point Ruling R933 left open; not repaired. The screen counts a lock, and reads the running transcriptions
+ * again, only at the "Lock project" button. When it learns of a lock another way (here: an action refused because the
+ * project was locked in another window), nothing is counted and nothing is read, so a slow earlier answer brings the
+ * locked project's line back, and a line it had stays, until the next read. Every line below marked "the fault" is what
+ * the screen does today and is NOT wanted; the mend (count the lock and send the read where the screen marks a project
+ * locked) turns each of them round. It is left out because it changes at which moments a line of the app, and the notice
+ * of a private copy beside it, are on screen, which nobody has approved yet.
+ */
+describe("FR-852, open (R933): a lock learned from a refusal is not counted and sends no read of the running transcriptions", () => {
+  const STATE = { open: true, ...CURRENT_RW, integrityWarnings: [], projectWarnings: {} };
+  const jobsAnswer = (transcriptions: unknown[]) => ({ workerReady: true, imports: [], proxyFailures: [], ocrFailures: [], transcriptions });
+  const line = () => screen.getByRole("status", { name: "Background jobs" }).textContent;
+  const unlockHandler = () => http.post(url("/projects/:id/unlock"), () => HttpResponse.json({ unlocked: true }));
+  /** Locked elsewhere (another window): from now on the project's sources are refused; one letter typed asks for them. */
+  async function learnLockFromRefusal(user: ReturnType<typeof userEvent.setup>) {
+    server.use(http.get(url("/projects/p2/sources"), () => serviceError(423, "PROJECT_LOCKED", "This project is locked.")));
+    await user.type(screen.getByLabelText("Search sources"), "x");
+    expect(await screen.findByLabelText(PASSPHRASE_FIELD)).toBeTruthy();
+  }
+
+  it("a read sent when the screen opens and answered after the refusal, listing the locked project's run, brings its line back beside the unlock form (after the button it shows no line)", async () => {
+    let releaseFirst = () => {};
+    const firstHeld = new Promise<void>((r) => (releaseFirst = r));
+    onTestFinished(() => releaseFirst());
+    let reads = 0;
+    server.use(
+      http.get(url("/jobs"), async () => {
+        reads++;
+        // Every later read is answered as the service answers for a locked project: it lists nothing.
+        if (reads > 1) return HttpResponse.json(jobsAnswer([]));
+        await firstHeld;
+        return HttpResponse.json(jobsAnswer([{ jobId: "j1", projectId: "p2", status: "running", progress: 0.05 }]));
+      }),
+      unlockHandler(),
+      ...libraryHandlers(),
+    );
+    const user = userEvent.setup();
+    render(<Library api={testApi()} current={CURRENT_RW as never} />);
+    await unlockClinic(user);
+    await learnLockFromRefusal(user);
+    await flush();
+    expect(line(), "no line before the earlier read answers").toBe("");
+    expect(reads, "the fault: no read was sent when the lock was learned").toBe(1);
+    releaseFirst();
+    await flush();
+    expect(screen.queryByLabelText(PASSPHRASE_FIELD), "the unlock form is shown").not.toBeNull();
+    expect(line(), "the fault: the locked project's line is back").toBe("Transcribing recordings 5/100");
+    expect(reads, "the fault: still no read").toBe(1);
+  });
+
+  it("a line made by an event stays beside the unlock form after the refusal (after the button it goes)", async () => {
+    let reads = 0;
+    const ev = sseAttempts(() => [
+      { type: "library.state", data: STATE },
+      { type: "job.progress", data: { kind: "transcription", jobId: "j1", projectId: "p2", done: 5, total: 100, finished: false } },
+    ]);
+    server.use(
+      ev.handler,
+      http.get(url("/jobs"), () => {
+        reads++;
+        return HttpResponse.json(jobsAnswer([]));
+      }),
+      unlockHandler(),
+      ...libraryHandlers(),
+    );
+    const user = userEvent.setup();
+    render(<Library api={testApi()} current={CURRENT_RW as never} />);
+    expect(await screen.findByText(/Transcribing recordings 5\/100/)).toBeTruthy();
+    await unlockClinic(user);
+    await flush();
+    expect(line()).toBe("Transcribing recordings 5/100");
+    const before = reads;
+    expect(before, "read at the open only: an unlock sends no read").toBe(1);
+    expect(ev.attempts(), "the event stream opened once").toBe(1);
+    await learnLockFromRefusal(user);
+    await flush();
+    expect(screen.queryByLabelText(PASSPHRASE_FIELD), "the unlock form is shown").not.toBeNull();
+    expect(line(), "the fault: the locked project's line is still there").toBe("Transcribing recordings 5/100");
+    expect(reads, "the fault: no read was sent when the lock was learned").toBe(before);
   });
 });

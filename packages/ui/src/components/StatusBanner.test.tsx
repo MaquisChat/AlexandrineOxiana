@@ -127,7 +127,8 @@ describe("StatusBanner", () => {
     ["attention-unreadable", /An unrecognised item is in the attention folder of Dissertation.*set it aside/],
     ["audit-waiting", /kept on this computer.*another computer had the library open.*next opens the library with write access/],
     ["permissions-not-set", /restored to Dissertation could not be made private to you.*tried again.*set it aside/],
-    ["audit-recorded-late", /recorded in the audit log of Dissertation now.*marked as recorded late/],
+    // FR-1109: the owner's sentence (decision A3 (a) of 25 December), held word for word.
+    ["audit-recorded-late", /^Changes to Dissertation that could not be recorded at the time were recorded in the audit log of Dissertation now\. They are marked as recorded late\.$/],
     ["refusal-unrecorded", /refused request could not be recorded in the library's audit log. Nothing was changed/],
   ])("warning %s in plain language", (warning, text) => {
     render(<StatusBanner variant={{ kind: "warning", warning, project: "Dissertation" }} />);

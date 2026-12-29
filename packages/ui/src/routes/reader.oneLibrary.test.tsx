@@ -66,7 +66,7 @@ const sourceOf = (sid: string, title: string) => ({ ...SOURCE_FILE, source: { ..
  * Library A is open; library B holds a project and sources of the same ids. `changes` is what reached each library's
  * own handlers; a refused request reaches none. `projectsOfB`: B's projects (default: the same project).
  */
-function service(o: { projectsOfB?: string[]; assets?: unknown[]; libraries?: () => Promise<void> } = {}) {
+function service(o: { projectsOfB?: string[]; assets?: unknown[]; libraries?: () => Promise<void>; titleOfA?: string } = {}) {
   const two = twoLibraries();
   const events = liveEvents();
   const changes: Record<string, string[]> = { [A]: [], [B]: [] };
@@ -85,7 +85,7 @@ function service(o: { projectsOfB?: string[]; assets?: unknown[]; libraries?: ()
       return HttpResponse.json({ libraries: [], current });
     }),
     http.get(url("/projects"), () => HttpResponse.json({ projects: (here() === A ? ["p1"] : (o.projectsOfB ?? ["p1"])).map((id) => ({ id, name: "An invented project", encrypted: false, unlocked: true })) })),
-    http.get(url("/projects/p1/sources/:sid"), ({ params }) => HttpResponse.json({ ...sourceOf(String(params.sid), here() === A ? TITLE_A : TITLE_B), ...(o.assets ? { assets: o.assets } : {}) })),
+    http.get(url("/projects/p1/sources/:sid"), ({ params }) => HttpResponse.json({ ...sourceOf(String(params.sid), here() === A ? (o.titleOfA ?? TITLE_A) : TITLE_B), ...(o.assets ? { assets: o.assets } : {}) })),
     http.get(url("/projects/p1/sources/:sid/annotations"), () => HttpResponse.json({ annotations: [], count: 0, textChars: 0 })),
     http.post(url("/projects/p1/sources/:sid/annotations"), () => (onAdd ? onAdd() : changed("add")())),
     http.patch(url("/projects/p1/sources/:sid/annotations/:id"), changed("change")),
@@ -224,6 +224,21 @@ describe("Reader — each request names the library the source was read from (FR
     expect(screen.queryByRole("heading", { name: "Project not found" })).toBeNull();
     expect(seen.ever("Project not found")).toBe(false);
     expect(seen.ever(LIBRARY_CLOSED_TEXT)).toBe(false);
+  });
+
+  it("FR-995 (3): ended with the title kept (the project is known plain), a right-to-left title is the heading's own text and the heading takes its direction from it", async () => {
+    const title = "\u05E9\u05DC\u05D5\u05DD \u05E2\u05D5\u05DC\u05DD";
+    const svc = service({ titleOfA: title });
+    await show(svc);
+    svc.serve(B);
+    await states(svc, B);
+    await closed();
+    const h1 = screen.getByRole("heading", { level: 1 });
+    expect(h1.id).toBe("ao-reader-title");
+    expect(h1.textContent).toBe(title);
+    expect(h1.getAttribute("dir")).toBe("auto");
+    expect(h1.querySelector("[dir]")).toBeNull();
+    expect(document.getElementById(screen.getByRole("main").getAttribute("aria-labelledby")!)).toBe(h1);
   });
 
   it("three refusals together: the reader ends once", async () => {

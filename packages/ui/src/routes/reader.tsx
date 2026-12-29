@@ -102,6 +102,20 @@ export function fileOfFind(list: readonly AnnotationRecord[], files: readonly { 
 
 const fileName = (a: Asset): string => a.path.split(/[\\/]/).pop() || a.path;
 
+/**
+ * The reader's heading once the source is read: its title as the heading's own text, so that the heading takes its
+ * direction from the title (FR-995 (3); a `dir="auto"` element inside would hide the letters from the heading's own).
+ */
+function ReaderTitle({ title }: { title: string }) {
+  return title ? (
+    <UserText as="h1" id="ao-reader-title">
+      {title}
+    </UserText>
+  ) : (
+    <h1 id="ao-reader-title">Reader</h1>
+  );
+}
+
 function failureOf(err: unknown): ReaderStateKind | "no-source" {
   // FR-756 (R586 M5): given up at the time limit — not said to be out of reach.
   if (isNoAnswerInTime(err)) return "no-answer";
@@ -463,7 +477,7 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
     const s = ended === "locked" ? READER_STATES.locked : ended === "gone" ? GONE : CLOSED;
     return (
       <main className="ao-page ao-reader-page" aria-labelledby="ao-reader-title">
-        <h1 id="ao-reader-title">{title ? <UserText>{title}</UserText> : "Reader"}</h1>
+        <ReaderTitle title={title} />
         <ReaderStateView heading={s.heading} sentence={s.sentence} focus>
           <LibraryLink projectId={projectId} />
         </ReaderStateView>
@@ -473,7 +487,7 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
   if (wantsLocating) {
     return (
       <main className="ao-page ao-reader-page" aria-labelledby="ao-reader-title">
-        <h1 id="ao-reader-title">{title ? <UserText>{title}</UserText> : "Reader"}</h1>
+        <ReaderTitle title={title} />
         <p role="status">{words !== undefined ? "Looking for the words…" : "Looking for that highlight or note…"}</p>
       </main>
     );
@@ -481,9 +495,7 @@ export function ReaderRoute({ client, loc, firstReadMs = FIRST_READ_TIMEOUT_MS, 
   const assetId = pdfs.find((f) => f.id === asked)?.id ?? (located?.key === key ? pdfs.find((f) => f.id === located.assetId)?.id : undefined) ?? (pdfs.find((f) => !f.missing) ?? pdfs[0])?.id;
   return (
     <main className="ao-page ao-reader-page" aria-labelledby="ao-reader-title">
-      <h1 id="ao-reader-title">
-        {title ? <UserText>{title}</UserText> : "Reader"}
-      </h1>
+      <ReaderTitle title={title} />
       {pdfs.length > 1 && assetId && (
         <fieldset className="ao-reader-files">
           <legend>File</legend>
