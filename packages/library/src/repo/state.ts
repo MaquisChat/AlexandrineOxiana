@@ -40,13 +40,19 @@ export interface IndexSink {
   /**
    * Called synchronously when an encrypted project is locked: drop everything held for it beyond
    * manifest-level fields (R30). Optional; absent means nothing to drop.
+   * FR-1042, `withSharer`: the lock is not this project's own but that of another project opened by the same key.
    */
-  purgeProject?(projectId: string): void;
+  purgeProject?(projectId: string, withSharer?: boolean): void;
   /**
    * Called after an encrypted project was unlocked so its content can be indexed again; in a read-only library too. `hold`
    * (FR-1188) is awaited directly before anything is written into the library: it throws without the lock. Optional.
    */
   projectUnlocked?(projectId: string, hold: () => Promise<void>): void | Promise<void>;
+  /**
+   * FR-1042: called after the unlock of another project opened by the same key. Indexes this project's content again
+   * only if `purgeProject(id, true)` had dropped it and nothing has replaced it since; otherwise nothing. Optional.
+   */
+  sharerUnlocked?(projectId: string, hold: () => Promise<void>): void | Promise<void>;
   /**
    * Empties the index's write-ahead log into its file (`wal_checkpoint(TRUNCATE)`), so that what was just removed from
    * the index is in no byte of its files (FR-833, R868 1): a busy log is tried again (three tries, 200 ms apart); if it

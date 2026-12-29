@@ -337,6 +337,16 @@ async function finishUnlock(
   } catch (error) {
     core.indexErrors.push({ op: "project.unlock", error });
   }
+  // FR-1042: what a lock took out of the index for a project that shares this key is put back, and nothing else: no
+  // audit entry, no unlock of that project (it counts as unlocked by the key alone, as before).
+  for (const o of sharersOf(core, st)) {
+    if (overtaken()) break;
+    try {
+      await core.index.sharerUnlocked?.(o.project.id, () => holdLibrary(core.library));
+    } catch (error) {
+      core.indexErrors.push({ op: "project.unlock", error });
+    }
+  }
   if (overtaken()) throw new ProjectLockedError(projectId);
 }
 
@@ -681,32 +691,51 @@ export function lockProject(core: RepoCore, projectId: string): Promise<void> {
   core.lockAsks.set(projectId, (core.lockAsks.get(projectId) ?? 0) + 1);
   // FR-769 (R641 A1): the lookups of the project's running imports and attaches end now; nothing more is sent for it.
   if (core.encrypted(st)) {
-    core.lockStops.get(projectId)?.abort(new ProjectLockedError(projectId));
-    core.lockStops.delete(projectId);
+    // FR-1042: the key goes for every project it opens, so their stops end too, each with its own project named.
+    for (const id of [projectId, ...sharersOf(core, st).map((o) => o.project.id)]) {
+      core.lockStops.get(id)?.abort(new ProjectLockedError(id));
+      core.lockStops.delete(id);
+    }
   }
   const unlocking = core.pendingUnlocks.get(projectId);
   const done = lockAtOnce(core, projectId, st);
   return unlocking ? unlocking.then(() => done) : done;
 }
 
+/**
+ * FR-1042: the other encrypted projects opened by this project's key (a restored copy carries its original's key id).
+ * Looked up anew at each call: a copy can come into being while a lock waits.
+ */
+function sharersOf(core: RepoCore, st: ProjectState): ProjectState[] {
+  const keyId = st.project.encryption.keyId;
+  if (keyId === undefined || !core.encrypted(st)) return [];
+  return [...core.projects.values()].filter((o) => o !== st && core.encrypted(o) && o.project.encryption.keyId === keyId);
+}
+
 function lockAtOnce(core: RepoCore, projectId: string, st: ProjectState): Promise<void> {
   const pending = core.pendingLocks.get(projectId);
   if (pending) return pending;
   const keyId = st.project.encryption.keyId;
-  const purge = () => {
+  const purgeOf = (id: string, of: ProjectState, withSharer: boolean) => {
     // A failure must not keep the project unlocked.
     try {
-      core.index.purgeProject?.(projectId);
+      if (withSharer) core.index.purgeProject?.(id, true);
+      else core.index.purgeProject?.(id);
     } catch (error) {
       core.indexErrors.push({ op: "project.lock", error });
     }
     for (const p of lockPurges) {
       try {
-        p(core, st);
+        p(core, of);
       } catch (error) {
         core.indexErrors.push({ op: "project.lock", error });
       }
     }
+  };
+  const purge = () => {
+    purgeOf(projectId, st, false);
+    // FR-1042: the key is wiped for every project it opens: what is held in memory of the others goes with it.
+    for (const o of sharersOf(core, st)) purgeOf(o.project.id, o, true);
   };
   const lock = () => {
     purge();

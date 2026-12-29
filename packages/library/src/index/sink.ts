@@ -7,7 +7,7 @@ import type { KeyRing } from "../crypto/keys.js";
 import type { IndexSink, ProjectJson } from "../repo/state.js";
 import { computeStamps, listProjectEntries, newestChangeId, projectKey, stampFor, stampStands, type ChangeStamps, type Stamp, type Stamps } from "./changes.js";
 import {
-  getMeta, indexLockedSource, indexProject, indexProjectEntities, indexSource, purgeProject, removeSource, setMeta, upsertReviewItem, type IndexDb, type IndexHandle,
+  getMeta, indexLockedSource, indexProject, indexProjectEntities, indexSource, purgeProject, removeSource, setMeta, takeDroppedWithSharer, upsertReviewItem, type IndexDb, type IndexHandle,
 } from "./db.js";
 import { readIndexTexts, readSource, withAnnotations } from "./load.js";
 import { JOBS_FILE, refreshJobRows, upgradeLegacyJobs, type Hold } from "../job-journal.js";
@@ -214,7 +214,7 @@ async function moveStamp(handle: IndexHandle, projectId: string, seen: ChangeSta
 }
 
 /** The methods a governed change's view passes on (all but `forChange`). */
-const VIEWED = ["indexSource", "removeSource", "indexProject", "indexLockedProject", "purgeProject", "projectUnlocked", "checkpointLog", "indexReviewItem"] as const satisfies readonly Exclude<keyof IndexSink, "forChange">[];
+const VIEWED = ["indexSource", "removeSource", "indexProject", "indexLockedProject", "purgeProject", "projectUnlocked", "sharerUnlocked", "checkpointLog", "indexReviewItem"] as const satisfies readonly Exclude<keyof IndexSink, "forChange">[];
 /** Fails the typecheck when an `IndexSink` method other than `forChange` is missing from VIEWED (a hook would find it undefined). */
 type IsTrue<T extends true> = T;
 type ViewedCoversSink = IsTrue<[Exclude<keyof IndexSink, "forChange" | (typeof VIEWED)[number]>] extends [never] ? true : false>;
@@ -343,8 +343,8 @@ export function createIndexSink(
         if (ctx) await stamp(await info(p.id));
       });
     },
-    purgeProject(projectId) {
-      purgeProject(handle.db, projectId);
+    purgeProject(projectId, withSharer) {
+      purgeProject(handle.db, projectId, withSharer === true);
     },
     async checkpointLog() {
       // FR-833 round 28: the log is emptied and the file that held it zeroed (`IndexHandle.scrubLog`); busy, three tries
@@ -364,6 +364,15 @@ export function createIndexSink(
     projectUnlocked(projectId, hold) {
       return counted(async () => {
         if (!ctx) return;
+        await handle.loadOnLiveDb((db) => indexUnlockedProject(db, ctx.root, ctx.keyRing, projectId, hold));
+        await stamp(await info(projectId), true);
+      });
+    },
+    sharerUnlocked(projectId, hold) {
+      return counted(async () => {
+        if (!ctx) return;
+        // Only what a sharer's lock dropped is loaded again: rows that were not here before stay away (FR-1042).
+        if (!(await handle.withLiveDb((db) => takeDroppedWithSharer(db, projectId)))) return;
         await handle.loadOnLiveDb((db) => indexUnlockedProject(db, ctx.root, ctx.keyRing, projectId, hold));
         await stamp(await info(projectId), true);
       });
