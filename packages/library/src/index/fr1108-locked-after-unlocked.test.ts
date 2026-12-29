@@ -11,14 +11,28 @@ import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/p
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Provenance, type SourceDraft } from "@ao/core";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { createLibrary, type Library } from "../library.js";
 import type { IndexSink, Repo } from "../repo/index.js";
 import { pauseBetweenSourceFilesForTests } from "../repo/sources.js";
 import { openTestRepo } from "../repo/testing.js";
-import { stampStands, type Stamp } from "./changes.js";
+import { stampFor, stampStands, type Stamp } from "./changes.js";
+
+// FR-1220 (8): every `readdir` is recorded and, when a test sets a hook, waits for it before the real call. With no
+// hook set nothing changes. The folder `<project>/changes` is read by each reading of a project's stamp, after the
+// manifest's time was read: that is where a test lets the manifest change from outside.
+const dirReads = vi.hoisted(() => ({ before: undefined as undefined | ((path: string) => Promise<void>), paths: [] as string[] }));
+vi.mock("node:fs/promises", async (orig) => {
+  const real = await orig<typeof import("node:fs/promises")>();
+  const readdir = (async (...args: unknown[]) => {
+    dirReads.paths.push(String(args[0]));
+    if (dirReads.before) await dirReads.before(String(args[0]));
+    return (real.readdir as (...a: unknown[]) => unknown)(...args);
+  }) as typeof real.readdir;
+  return { ...real, readdir, default: { ...((real as { default?: object }).default ?? real), readdir } };
+});
 import { INDEX_FILE, IndexHandle, createIndexSink, getMeta, isIndexStale, openIndexChecked, rebuildIndexIfNeeded, search } from "./index.js";
 
 const NOW = "2026-11-12T10:00:00.000Z";
@@ -159,6 +173,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   pauseBetweenSourceFilesForTests(undefined);
+  dirReads.before = undefined;
+  dirReads.paths = [];
   for (const h of handles.splice(0)) {
     try {
       h.close();
@@ -369,6 +385,54 @@ async function lockAndOpenTwice(o: { h: IndexHandle; repo: Repo }) {
   return { second, third: { rebuilt: third.rebuilt, kept: kept(third.h) } };
 }
 
+/** The folder each reading of the encrypted project's stamp lists, after it read the manifest's time. */
+const changesDir = () => join(lib.root, srel, "changes");
+/**
+ * FR-1220 (8): one edit of a title, with the manifest rewritten from outside (the entry of `letters` gone, and its
+ * folder) at one of the listings of `changesDir()` the edit makes, counted from 0. The edit reads the stamp once
+ * before it commits and once after, and each reading lists the folder the same number of times: the first half of
+ * the listings is the reading before the commit, the second half the reading after it.
+ */
+async function editWithManifestRewrittenAt(o: { h: IndexHandle; repo: Repo }, pick: (count: number) => number) {
+  // The count is taken from an edit of the same kind, not written here: a change in how often the folder is listed
+  // must fail this test, not make it aim at another reading.
+  dirReads.paths = [];
+  await o.repo.updateSource(sid, notes, titled("Quay registers"));
+  const count = dirReads.paths.filter((p) => p === changesDir()).length;
+  expect(count).toBeGreaterThanOrEqual(4);
+  expect(count % 2).toBe(0);
+  const before = stamps(o.h)[sid] as Stamp & { lines: number; mtimeMs: number };
+  const timeBefore = await manifestTime();
+  expect(before.mtimeMs).toBe(timeBefore);
+  const folder = await folderOf(letters);
+  const at = pick(count);
+  let seen = 0;
+  let ran = 0;
+  // Both readings of the stamp swallow an error: one thrown in here would only show as a stamp that did not move.
+  let failed: unknown;
+  dirReads.before = async (p) => {
+    if (p !== changesDir() || seen++ !== at) return;
+    ran++;
+    try {
+      await rm(join(lib.root, folder), { recursive: true });
+      await rewriteManifest((sources) => sources.filter((m) => m.id !== letters));
+    } catch (e) {
+      failed = e;
+    }
+  };
+  await o.repo.updateSource(sid, notes, titled("Quay registers, second copy"));
+  dirReads.before = undefined;
+  const after = stamps(o.h)[sid] as Stamp & { lines: number; mtimeMs: number };
+  const timeAfter = await manifestTime();
+  expect(timeAfter).not.toBe(timeBefore);
+  const time = after.mtimeMs === timeBefore ? "before the rewrite" : after.mtimeMs === timeAfter ? "after the rewrite" : "neither";
+  const during = { ran, failed, indexErrors: o.repo.indexErrors, linesMoved: after.lines - before.lines, time, stale: await stale(o.h) };
+  await o.repo.lockProject(sid);
+  end(o);
+  const next = await opening();
+  return { during, next: { rebuilt: next.rebuilt, kept: kept(next.h), listed: listedIn(next.h, sid) } };
+}
+
 describe("FR-1108 (4): a rebuild that ran while the project was unlocked", () => {
   it("R: rows as the manifest names them (a source with a year among them): the opening after, with the project locked, builds nothing again", async () => {
     const o = await opening();
@@ -432,6 +496,27 @@ describe("FR-1108 (4): a rebuild that ran while the project was unlocked", () =>
     await rebuildIndexIfNeeded(o.h, ring, lib, { force: true });
     expect(await lockAndOpenTwice(o)).toEqual({ second: { rebuilt: true, kept: [notes], listed: 1 }, third: { rebuilt: false, kept: [notes] } });
   });
+
+  it("D: the manifest names another folder for a source than the one it lies in, an unlock, a forced rebuild: the next opening with the project locked builds again, and the row then holds the manifest's folder", async () => {
+    // FR-1220 (8): the folder is part of the comparison of the rows with the manifest. Without it the stamp of this
+    // rebuild would stand for the locked project too, and the row would stay as the walk with the key wrote it.
+    const o = await opening();
+    const elsewhere = `${srel}/Sources/elsewhere`;
+    const rowFolder = (h: IndexHandle) => (h.db.prepare("SELECT folder FROM main.sources WHERE id = ?").get(letters) as { folder: string } | undefined)?.folder;
+    await rewriteManifest((sources) => sources.map((m) => (m.id === letters ? { ...m, folder: elsewhere } : m)));
+    await o.repo.unlockProject(sid, "pw");
+    await rebuildIndexIfNeeded(o.h, ring, lib, { force: true });
+    const real = rowFolder(o.h);
+    expect({ stale: await stale(o.h), kept: kept(o.h), rowIsTheManifests: real === elsewhere, rowIsSet: typeof real }).toEqual({ stale: false, kept: [notes, letters].sort(), rowIsTheManifests: false, rowIsSet: "string" });
+    await o.repo.lockProject(sid);
+    end(o);
+    const both = [notes, letters].sort();
+    const next = await opening();
+    expect({ rebuilt: next.rebuilt, kept: kept(next.h), listed: listedIn(next.h, sid), folder: rowFolder(next.h) }).toEqual({ rebuilt: true, kept: both, listed: 2, folder: elsewhere });
+    end(next);
+    const third = await opening();
+    expect({ rebuilt: third.rebuilt, kept: kept(third.h), folder: rowFolder(third.h) }).toEqual({ rebuilt: false, kept: both, folder: elsewhere });
+  });
 });
 
 describe("FR-1108 (4): what a stamp may not take in", () => {
@@ -453,6 +538,52 @@ describe("FR-1108 (4): what a stamp may not take in", () => {
     end(o);
     const next = await opening();
     expect({ rebuilt: next.rebuilt, kept: kept(next.h), listed: listedIn(next.h, sid) }).toEqual({ rebuilt: true, kept: [notes], listed: 1 });
+  });
+
+  it("O1: the manifest's time is read before the log: a manifest rewritten while the log is read is not in the stamp", async () => {
+    // FR-1220 (8): with the time read after the log, the stamp would hold the time of a manifest it never stood for.
+    const o = await opening();
+    await o.repo.unlockProject(sid, "pw");
+    const data = JSON.parse(await readFile(join(lib.root, srel, "project.json"), "utf8")) as Parameters<typeof stampFor>[2];
+    const timeBefore = await manifestTime();
+    let ran = 0;
+    let failed: unknown;
+    dirReads.before = async (p) => {
+      if (p !== changesDir() || ran++) return;
+      await touchManifest().catch((e: unknown) => { failed = e; });
+    };
+    const stamp = await stampFor(lib.root, srel, data, ring);
+    dirReads.before = undefined;
+    const timeAfter = await manifestTime();
+    expect({ ran: ran > 0, failed, mode: stamp.mode, time: stamp.mtimeMs, moved: timeAfter !== timeBefore }).toEqual({ ran: true, failed: undefined, mode: "changes", time: timeBefore, moved: true });
+    expect(stamp.mtimeMs).not.toBe(timeAfter);
+  });
+
+  it("O2: the manifest rewritten from outside while a committed change reads its stamp again: the stamp moves with the old time, and the next opening builds again", async () => {
+    // FR-1220 (8): the reading after the commit is the one the sink takes whole. Aimed at the first listing of that
+    // reading (the time is read before it); the same at its last listing gives the same answer.
+    const o = await opening();
+    await o.repo.unlockProject(sid, "pw");
+    expect(await editWithManifestRewrittenAt(o, (count) => count / 2)).toEqual({
+      during: { ran: 1, failed: undefined, indexErrors: [], linesMoved: 1, time: "before the rewrite", stale: true },
+      next: { rebuilt: true, kept: [notes], listed: 1 },
+    });
+  });
+
+  it("N: today's answer, not judged right: the manifest rewritten from outside while a change that does not write it reads its stamp before the commit is taken for current, and the next opening keeps a source the manifest no longer names", async () => {
+    // FR-1220 (3), found with (8): from the reading before the commit to the reading after it, nothing compares the
+    // manifest's time, so the moved stamp holds the time of the rewritten manifest. The index then counts as current,
+    // the next opening with the project locked builds nothing, and the source the manifest no longer names stays
+    // kept and listed until some rebuild. This test records that; it does not say it is right. A repair (the stamp
+    // moves only when the manifest's time is the same before and after) turns this test round: `time` the old one,
+    // `stale` true, `rebuilt` true, `kept` and `listed` without the source. That repair makes the next opening
+    // rebuild where it does not today, which a person sees; it waits for the owner.
+    const o = await opening();
+    await o.repo.unlockProject(sid, "pw");
+    expect(await editWithManifestRewrittenAt(o, () => 0)).toEqual({
+      during: { ran: 1, failed: undefined, indexErrors: [], linesMoved: 1, time: "after the rewrite", stale: false },
+      next: { rebuilt: false, kept: [notes, letters].sort(), listed: 2 },
+    });
   });
 
   it("L: an unlock that ends without the key (a lock cut its load short) after the manifest changed outside: no stamp is recorded for the changed manifest", async () => {

@@ -1379,46 +1379,90 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
     expect(worker.submitted.filter((j) => j.type === "capture.download")).toHaveLength(1);
   });
 
+  it("FR-1239 (3): an index with no recorded project stamps is not current: a miss in it falls back to reading the sources", async () => {
+    const p = await project();
+    const first = await capture.captureUrl(p.id, YT, { transcribe: false });
+    // The source keeps its row (so "every source has a row" would hold) but the row no longer names the post, and the
+    // index has never been stamped: the miss must not be final, or the post is taken as new and downloaded again.
+    handle.db.prepare("UPDATE sources SET platform_post_id = NULL").run();
+    handle.db.prepare("DELETE FROM meta WHERE key = 'projectStamps'").run();
+    expect(handle.db.prepare("SELECT 1 FROM meta WHERE key = 'projectStamps'").get()).toBeUndefined();
+    expect(handle.db.prepare("SELECT id FROM v_sources WHERE project_id = ? AND locked = 0").all(p.id)).toEqual([{ id: first.sourceId }]);
+    const reads = vi.spyOn(repo, "getSource");
+    expect(await capture.captureUrl(p.id, YT, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: first.sourceId });
+    expect(reads.mock.calls.some(([, id]) => id === first.sourceId)).toBe(true); // the files answered
+    reads.mockRestore();
+    expect(repo.listSourceIds(p.id)).toEqual([first.sourceId]);
+    expect(worker.submitted.filter((j) => j.type === "capture.download")).toHaveLength(1);
+  });
+
+  /**
+   * The set-up of the FR-1108 (5) tests: a second library with a project "Guard" and one beside it, an index whose sink
+   * records what a lookup would see at each write, and a capture over both.
+   */
+  async function guardSetUp(encrypted: boolean) {
+    const lib2 = await createLibrary(join(tmp, "Lib2"), "Lib2", deps());
+    const handle2 = new IndexHandle(lib2.root);
+    closers.push(async () => {
+      handle2.close();
+      await lib2.close();
+    });
+    const inner = createIndexSink(handle2, { root: lib2.root, keyRing: ring });
+    // What a lookup would see at each write of the post's index row: is the source among the repository's ids, and has
+    // it a row? The first write recorded need not be the creating change's own (a capture writes the row again in later
+    // changes): what is held is "no row before the repository knows the source".
+    const seen: Array<{ id: string; known: boolean; rowBefore: boolean; rowAfter: boolean }> = [];
+    // FR-1239 (3): and at the end of each governed change in the project: how many sources the repository knows, and
+    // how many of them have a row.
+    const ends: Array<{ known: number; rows: number }> = [];
+    let ids: () => string[] = () => [];
+    let guarded = "";
+    const keep = { rows: false };
+    const row = (id: string) => handle2.db.prepare("SELECT 1 FROM v_sources WHERE id = ?").get(id) !== undefined;
+    const sink: typeof inner = {
+      ...inner,
+      async indexSource(sf, text) {
+        const id = sf.source.id;
+        const at = { id, known: ids().includes(id), rowBefore: row(id) };
+        await inner.indexSource(sf, text);
+        if (sf.source.identifiers.platformPostId) seen.push({ ...at, rowAfter: row(id) });
+      },
+      removeSource: (id) => (keep.rows ? Promise.resolve() : inner.removeSource(id)),
+      forChange: (id, stamps) => {
+        const view = inner.forChange!.call(sink, id, stamps);
+        const finish = view.finish;
+        return Object.assign(view, {
+          finish(ok: boolean) {
+            if (id === guarded) ends.push({ known: ids().length, rows: ids().filter(row).length });
+            return finish.call(view, ok);
+          },
+        });
+      },
+    };
+    const repo2 = await openTestRepo(lib2, ring, { scryptN: FAST, actor: "tester", index: sink });
+    const mk = async (name: string) => (await repo2.createProject({ name, governanceYaml: encrypted ? ENC_GOV : GOV, encryption: encrypted ? { enabled: true, passphrase: "pw" } : { enabled: false } })).project;
+    const p = await mk("Guard");
+    const other = await mk("Beside");
+    const c = createLinkCapture({ repo: repo2, worker: new WorkerClient({ repo: repo2, worker, index: { db: handle2.db }, pollMs: 5 }), index: handle2 });
+    const downloads = () => worker.submitted.filter((j) => j.type === "capture.download").length;
+    ids = () => repo2.listSourceIds(p.id);
+    guarded = p.id;
+    return { handle2, inner, seen, ends, keep, row, repo2, p, other, c, downloads };
+  }
+
   for (const encrypted of [false, true]) {
     it(`FR-1108 (5): the repository knows a new post before the index has its row (${encrypted ? "encrypted, unlocked" : "plain"} project)`, async () => {
       // A guard of an order, not of a fault: `findExisting` takes the ids from the repository and the rows from the index
       // in one step, so it must never meet a row whose source the repository does not know yet.
-      const lib2 = await createLibrary(join(tmp, "Lib2"), "Lib2", deps());
-      const handle2 = new IndexHandle(lib2.root);
-      closers.push(async () => {
-        handle2.close();
-        await lib2.close();
-      });
-      const inner = createIndexSink(handle2, { root: lib2.root, keyRing: ring });
-      // What a lookup would see at each write of the post's index row: is the source among the repository's ids, and has
-      // it a row? The first write recorded need not be the creating change's own (a capture writes the row again in later
-      // changes): what is held is "no row before the repository knows the source".
-      const seen: Array<{ id: string; known: boolean; rowBefore: boolean; rowAfter: boolean }> = [];
-      let ids: () => string[] = () => [];
-      let keepRows = false;
-      const row = (id: string) => handle2.db.prepare("SELECT 1 FROM v_sources WHERE id = ?").get(id) !== undefined;
-      const sink: typeof inner = {
-        ...inner,
-        async indexSource(sf, text) {
-          const id = sf.source.id;
-          const at = { id, known: ids().includes(id), rowBefore: row(id) };
-          await inner.indexSource(sf, text);
-          if (sf.source.identifiers.platformPostId) seen.push({ ...at, rowAfter: row(id) });
-        },
-        removeSource: (id) => (keepRows ? Promise.resolve() : inner.removeSource(id)),
-        forChange: (id, stamps) => inner.forChange!.call(sink, id, stamps),
-      };
-      const repo2 = await openTestRepo(lib2, ring, { scryptN: FAST, actor: "tester", index: sink });
-      const mk = async (name: string) => (await repo2.createProject({ name, governanceYaml: encrypted ? ENC_GOV : GOV, encryption: encrypted ? { enabled: true, passphrase: "pw" } : { enabled: false } })).project;
-      const p = await mk("Guard");
-      const other = await mk("Beside");
-      const c = createLinkCapture({ repo: repo2, worker: new WorkerClient({ repo: repo2, worker, index: { db: handle2.db }, pollMs: 5 }), index: handle2 });
-      const downloads = () => worker.submitted.filter((j) => j.type === "capture.download").length;
-      ids = () => repo2.listSourceIds(p.id);
+      const { handle2, inner, seen, ends, keep, row, repo2, p, other, c, downloads } = await guardSetUp(encrypted);
       const out = await c.captureUrl(p.id, YT, { transcribe: false });
       expect(out.status).toBe("created");
       expect(seen[0]).toEqual({ id: out.sourceId, known: true, rowBefore: false, rowAfter: true });
       for (const s of seen) expect(s).toMatchObject({ id: out.sourceId, known: true, rowAfter: true });
+      // FR-1239 (3): and the other way round, the creating change's own row: no change in the project ends with a source
+      // the repository knows and the index has no row of (a lookup after it would read the files, or take the post as new).
+      expect(ends.some((e) => e.known === 1)).toBe(true);
+      for (const e of ends) expect(e.rows).toBe(e.known);
       // and once the change is over the index alone answers: a second capture is a duplicate, with no download
       expect(await c.captureUrl(p.id, YT, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: out.sourceId });
       expect(downloads()).toBe(1);
@@ -1436,14 +1480,53 @@ ${basis ? `consent:\n  defaultLegalBasis:\n    social-media: "${basis}"\n` : ""}
       expect(beside.sourceId).not.toBe(out.sourceId);
       expect(downloads()).toBe(2);
       // a removed source whose row stayed behind is not the post: the repository's ids drop the row, the link is new again
-      keepRows = true;
+      keep.rows = true;
       await repo2.deleteSource(p.id, out.sourceId!);
-      keepRows = false;
+      keep.rows = false;
       expect(row(out.sourceId!)).toBe(true);
       const again = await c.captureUrl(p.id, YT, { transcribe: false });
       expect(again.status).toBe("created");
       expect(again.sourceId).not.toBe(out.sourceId);
       expect(downloads()).toBe(3);
+    });
+
+    it(`FR-1239 (3): with the index current, a lookup reads no source file${encrypted ? "; a source without its in-memory row is not counted as indexed" : ""} (${encrypted ? "encrypted, unlocked" : "plain"} project)`, async () => {
+      const { handle2, inner, repo2, p, c, downloads } = await guardSetUp(encrypted);
+      const out = await c.captureUrl(p.id, YT, { transcribe: false });
+      expect(out.status).toBe("created");
+      const reads = vi.spyOn(repo2, "getSource");
+      const readsOfFirst = () => reads.mock.calls.filter(([, id]) => id === out.sourceId).length;
+      if (encrypted) {
+        // The project's in-memory rows dropped by hand while its key stays in the ring: the state of an unlock whose
+        // reload has not yet loaded the source. Its row on disk is a manifest row (no post id, locked), and the recorded
+        // stamp is still the files' stamp: only the filter `locked = 0` keeps the miss from being final.
+        inner.purgeProject!(p.id);
+        expect(repo2.isUnlocked(p.id)).toBe(true);
+        expect(handle2.db.prepare("SELECT locked FROM v_sources WHERE id = ?").get(out.sourceId)).toEqual({ locked: 1 });
+        const set = handle2.db.prepare("UPDATE main.projects SET locked = ? WHERE id = ?");
+        // FR-1239 (2): the project's own row says nothing here; the answer is the same with its column at 1 and at 0.
+        for (const locked of [0, 1, 0]) {
+          expect(set.run(locked, p.id).changes).toBe(1);
+          expect(await c.captureUrl(p.id, YT, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: out.sourceId });
+          expect(repo2.listSourceIds(p.id)).toEqual([out.sourceId]);
+          expect(downloads()).toBe(1);
+        }
+        expect(readsOfFirst()).toBeGreaterThan(0); // the files answered
+        await inner.indexSource(await repo2.getSource(p.id, out.sourceId!));
+        expect(handle2.db.prepare("SELECT locked FROM v_sources WHERE id = ?").get(out.sourceId)).toEqual({ locked: 0 });
+        reads.mockClear();
+      }
+      // Speed, held as a count: another link's lookup misses in a current index, and that miss is final.
+      const second = await c.captureUrl(p.id, YT_CONFLICT, { transcribe: false });
+      expect(second.status).toBe("needs-review"); // that link's own nature
+      expect(second.sourceId).not.toBe(out.sourceId);
+      expect(readsOfFirst()).toBe(0);
+      // and the repeat of the first link is answered by the index's hit: the one read left is not the lookup's, it is
+      // the question whether the post was saved only in part (FR-1072).
+      reads.mockClear();
+      expect(await c.captureUrl(p.id, YT, { transcribe: false })).toMatchObject({ status: "duplicate", sourceId: out.sourceId });
+      expect(readsOfFirst()).toBe(1);
+      expect(downloads()).toBe(2);
     });
   }
 
