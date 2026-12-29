@@ -491,13 +491,15 @@ describe("FR-892: a real queue item cut while its project is ALREADY LOCKED (the
       // 1. the window was reached: the lock had answered and the project's stop was aborted when the cut began.
       expect(stopAtCut).toBe(true);
       expect(unlockedAtCut).toBe(false);
-      // 2. the item was cut, its folder set aside by the destruction: the empty file at its place, one set-aside name.
+      // 3. the lock's promise: no file by any name holds unencrypted words. (Looked at before 2 and 4, so that a repair
+      // that takes the folder at once fails below, at what it changes knowingly, with this one seen to hold.)
+      expect(atCut!.plain).toEqual([]);
+      // 2. the item was cut by the destruction: its name held, the empty file at its place.
       expect(atCut!.held).toBe(true);
       expect(atCut!.place).toBe("empty-file");
+      // 4. AS BUILT (FR-892), first half: the folder is still under one set-aside name.
       expect(atCut!.aside).toHaveLength(1);
       expect(isSetAsideName(atCut!.aside[0]!)).toBe(true);
-      // 3. the lock's promise: no file by any name holds unencrypted words.
-      expect(atCut!.plain).toEqual([]);
       // 4. AS BUILT (FR-892): no lock listener was armed, so the lock that has answered did not take the folder: it is
       // still there under its set-aside name, with the item's sealed files (the hard links read the bytes they had).
       expect(atCut!.asideFiles).toHaveLength(links.length);
