@@ -138,6 +138,8 @@ export interface KeepingOptions {
   cancelAnswerMs?: number;
   /** Called as a cancel request arrives, before it is looked at (a test ends the job there: a cancel that comes just too late). */
   onCancel?: (job: KeptJob) => void;
+  /** While this says true, a question about a job is not answered: its connection is cut (a worker that has stopped answering). Cancels still arrive. */
+  dropPolls?: () => boolean;
   token?: string;
   closers?: Array<() => Promise<void> | void>;
 }
@@ -268,6 +270,7 @@ export async function keepingWorker(
       }
       return send(202, answer);
     }
+    if (opts.dropPolls?.()) return void req.socket.destroy();
     job.polls++;
     if (job.status === undefined) return gone();
     const body = JSON.stringify(view(job));

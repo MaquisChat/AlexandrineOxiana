@@ -16,6 +16,8 @@
  * Tests 33 on (after FR-1210's review) pin lines that no test held: a destruction that comes during the job's very last
  * steps, one that comes while the copy's name is being removed, a lock or a destruction alone during the copy of a job
  * that carries a caller's signal, and that no descriptor is closed on the service's thread.
+ *
+ * Tests 37 and 38 (FR-1222 (7)): a step of the job's end that throws does not skip the job's last step.
  */
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -33,7 +35,7 @@ import { ProjectLockedError } from "./repo/errors.js";
 import { decryptBytes, encryptBytes } from "./repo/io.js";
 import { projectDataKey } from "./repo/repo.js";
 import { destroyRaw } from "./retention.js";
-import { heldTemp } from "./tmp-registry.js";
+import { activeTemp, heldTemp } from "./tmp-registry.js";
 import { transcriptionJob } from "./transcription-jobs.js";
 import { JobEndedByDestructionError, JobInterruptedError, LOCK_CANCEL_BOUND_MS, WorkerClient, WorkerJobError, WorkerUnavailableError, type JobResult, type WorkerJob } from "./worker-client.js";
 import { ownTempPlace, type OwnTempPlace } from "./working-copies-testing.js";
@@ -1487,6 +1489,26 @@ describe("FR-1210 (4): a work folder that a destruction could not move aside is 
   });
 });
 
+/**
+ * FR-1222 (7): makes the job's last removal of its own name from the names in use (the step just before the job's last
+ * step) throw once, after it has done its work. The product has no seam for a throw in the job's end; none of its steps
+ * throws today. `name` is the job's work folder's name; removals of other names, and any later one, go on as they are.
+ */
+function throwAtJobsEnd(name: string) {
+  const planted = new Error("planted: a step of the job's end threw");
+  let thrown = 0;
+  const spy = vi.spyOn(activeTemp, "delete").mockImplementation((n: string) => {
+    const had = Set.prototype.delete.call(activeTemp, n);
+    if (n === name && thrown === 0) {
+      thrown++;
+      throw planted;
+    }
+    return had;
+  });
+  cleanups.push(() => spy.mockRestore());
+  return { planted, thrown: () => thrown, restore: () => spy.mockRestore() };
+}
+
 describe("FR-1210, after its review: lines that no test held", () => {
   it("33. a destruction that comes during the job's very last steps (its work folder is being removed, the job no longer listens for one): the copy's bytes are zeros when the job has ended, the descriptor closed", async () => {
     const h = await heldInFinish();
@@ -1618,5 +1640,128 @@ describe("FR-1210, after its review: lines that no test held", () => {
     const source = readFileSync(new URL("./worker-client.ts", import.meta.url), "utf8");
     expect(source).toContain("close as closeFd");
     expect(source).not.toMatch(/closeSync/);
+  });
+
+  it("37. FR-1222 (7): a step of the job's end throws after a destruction came during it: the job's last step still runs, the copy's bytes are zeros when the job has ended, the descriptor closed", async () => {
+    const h = await heldInFinish();
+    const [dir] = workPaths();
+    const plant = throwAtJobsEnd(basename(dir!));
+    let letRm!: () => void;
+    const held = new Promise<void>((r) => (letRm = r));
+    cleanups.push(() => letRm());
+    let atRm = false;
+    rmSeam.before = (path) => {
+      if (path !== dir) return undefined;
+      atRm = true;
+      return held;
+    };
+    h.letFinish();
+    await until(() => atRm, 3_000);
+    expect(h.c.heldKeys).toBe(0); // the job is in its `finally`
+    expect(detachedOn(h.ino)).toBe(0);
+    const d = h.destruction();
+    const ending = endJobsOn(d, LOCK_CANCEL_BOUND_MS);
+    await pause(100);
+    expect(h.t.settled).toBe(false);
+    expect(plant.thrown()).toBe(0);
+    letRm();
+    // The same object, not its text: the run's errors pass through a step that may rewrite a stack.
+    expect(await within(h.t.run, 5_000)).toBe(plant.planted);
+    expect(plant.thrown()).toBe(1);
+    expect(zeros(h.fd)).toBe(true); // the last step ran, and the job's end waited for the zeroing
+    expect(detachedOn(h.ino)).toBe(1);
+    plant.restore();
+    expect(await within(ending, 5_000)).not.toBe("late");
+    expect(await within(endDestruction(d, false, LOCK_CANCEL_BOUND_MS), 5_000)).not.toBe("late");
+    await until(() => onlyTheTests(h.ino, h.fd), 2_000).catch(() => {});
+    expect(onlyTheTests(h.ino, h.fd)).toBe(true);
+    expect(activeTemp.has(basename(dir!))).toBe(false);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    await until(() => workPaths().length === 0 && heldTemp.size === 0, 5_000).catch(() => {});
+    expect(workPaths()).toEqual([]);
+    expect(heldTemp.size).toBe(0);
+  });
+
+  // On the code before the repair this fails only on Linux: elsewhere `onlyTheTests` is always true, as for test 27.
+  it("38. FR-1222 (7): a step of the job's end throws and no destruction came: the copy is never written to, and after the job's end the app holds no descriptor on it", async () => {
+    const h = await heldInFinish();
+    const [dir] = workPaths();
+    const plant = throwAtJobsEnd(basename(dir!));
+    h.letFinish();
+    expect(await within(h.t.run, 5_000)).toBe(plant.planted);
+    expect(plant.thrown()).toBe(1);
+    plant.restore();
+    await until(() => onlyTheTests(h.ino, h.fd), 2_000).catch(() => {});
+    expect(onlyTheTests(h.ino, h.fd)).toBe(true);
+    expect(detachedOn(h.ino)).toBe(0);
+    expect(readAll(h.fd).toString("utf8")).toBe(`audio bytes ${IN_MARK} of E`);
+    expect(activeTemp.has(basename(dir!))).toBe(false);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    await until(() => workPaths().length === 0 && heldTemp.size === 0, 5_000).catch(() => {});
+    expect(workPaths()).toEqual([]);
+    expect(heldTemp.size).toBe(0);
+  });
+
+  // The throw of 37 and 38 stands just before the last step. This one stands near the beginning of the job's end, so
+  // that the guard cannot be narrowed to the end's tail unseen. What the throw skips (the work folder's removal, its
+  // names) is not guarded, and is tidied here by the test. Like 38, it fails without the guard only on Linux.
+  it("39. FR-1222 (7): one of the first steps of the job's end throws and no destruction came: the job's last step still runs, after the job's end the app holds no descriptor on the copy", async () => {
+    const h = await heldInFinish();
+    const [dir] = workPaths();
+    const name = basename(dir!);
+    const id = name.slice("worker-".length);
+    const active = (h.c as unknown as { active: Set<string> }).active;
+    expect(active.has(id)).toBe(true);
+    const planted = new Error("planted: an early step of the job's end threw");
+    let thrown = 0;
+    const spy = vi.spyOn(active, "delete").mockImplementation((n: string) => {
+      const had = Set.prototype.delete.call(active, n);
+      if (n === id && thrown++ === 0) throw planted;
+      return had;
+    });
+    cleanups.push(() => spy.mockRestore());
+    h.letFinish();
+    expect(await within(h.t.run, 5_000)).toBe(planted);
+    expect(thrown).toBe(1);
+    spy.mockRestore();
+    expect(existsSync(dir!)).toBe(true); // the throw came before the work folder's removal: the steps after it were skipped
+    await until(() => onlyTheTests(h.ino, h.fd), 2_000).catch(() => {});
+    expect(onlyTheTests(h.ino, h.fd)).toBe(true);
+    expect(detachedOn(h.ino)).toBe(0);
+    expect(readAll(h.fd).toString("utf8")).toBe(`audio bytes ${IN_MARK} of E`);
+    // What the planted throw skipped, done by hand, so that the tests after this one find nothing of the job.
+    rmSync(dir!, { recursive: true, force: true });
+    heldTemp.delete(name);
+    activeTemp.delete(name);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    expect(workPaths()).toEqual([]);
+  });
+
+  it("40. FR-1210 (2), from the review of FR-1222 (7): when a job has ended, nothing it put on the project's lock signal is left there", async () => {
+    const { p, input } = await encrypted();
+    const signal = kit.repo.lockStopOf(p.id);
+    const left = new Map<unknown, number>();
+    const add = vi.spyOn(signal, "addEventListener").mockImplementation(function (this: AbortSignal, ...a: unknown[]) {
+      if (a[0] === "abort") left.set(a[1], (left.get(a[1]) ?? 0) + 1);
+      return (EventTarget.prototype.addEventListener as (...x: unknown[]) => void).apply(this, a);
+    });
+    const remove = vi.spyOn(signal, "removeEventListener").mockImplementation(function (this: AbortSignal, ...a: unknown[]) {
+      if (a[0] === "abort" && left.has(a[1])) left.delete(a[1]);
+      return (EventTarget.prototype.removeEventListener as (...x: unknown[]) => void).apply(this, a);
+    });
+    cleanups.push(() => (add.mockRestore(), remove.mockRestore()));
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    const t = track(c.submit(p.id, tjob(input, true)));
+    await until(() => launcher.procs.length === 1);
+    expect(left.size).toBeGreaterThan(0); // the job listens for a lock while it runs
+    launcher.procs[0]!.finish();
+    expect(await within(t.run, 5_000)).toMatchObject({ type: "audio.transcribe", encrypted: true });
+    expect(signal.aborted).toBe(false);
+    expect([...left.keys()].map((l) => (l as { name?: string }).name)).toEqual([]);
+    expect(await slotFree()).toBe(true);
   });
 });
