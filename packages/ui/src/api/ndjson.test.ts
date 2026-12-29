@@ -167,6 +167,34 @@ describe("client.ndjson()", () => {
     expect(measured).toBeLessThan(10 * bytes.length);
   }, SLOW);
 
+  it("the newline is looked for in the new text only, not in the whole unfinished line on every chunk (FR-161, FR-1238)", async () => {
+    const { bytes, value } = lineOf(900_000, "y");
+    const parts = [...cut(bytes, 1000), NL];
+    server.use(http.post(url("/s"), () => byteChunks(parts)));
+    // Counted by hand, as above: the characters every search for a newline was run over. Only searches of
+    // strings are counted, and only for "\n": what else runs under the test does not search a megabyte for it.
+    const proto = String.prototype;
+    const original = proto.indexOf;
+    let searched = 0;
+    proto.indexOf = function (this: string, what: string, from?: number) {
+      if (what === "\n") searched += this.length;
+      return original.call(this, what, from);
+    };
+    let got: { out: unknown[]; code: string | undefined };
+    try {
+      got = await drain(testClient().ndjson("POST", "/s"));
+    } finally {
+      proto.indexOf = original;
+    }
+    expect(got.code).toBeUndefined();
+    expect(got.out).toHaveLength(1);
+    expect((got.out[0] as { x: string }).x === value).toBe(true);
+    // Each chunk once, and the whole buffer once when the newline comes: about twice the line. Searching the
+    // buffer on every chunk is about four hundred million characters.
+    expect(searched).toBeGreaterThanOrEqual(bytes.length);
+    expect(searched).toBeLessThan(10 * bytes.length);
+  }, SLOW);
+
   describe("the 1 MB limit lies at the same byte however the line arrives (FR-161)", () => {
     const kinds: [string, string][] = [
       ["one-byte", "y"],
@@ -227,6 +255,26 @@ describe("client.ndjson()", () => {
       const one = new Uint8Array([...enc.encode('{"a":1}\n{"b":2}\n'), ...rest]);
       server.use(http.post(url("/s"), () => byteChunks([one])));
       await expect(drain(testClient().ndjson("POST", "/s"))).resolves.toEqual({ out: [{ a: 1 }, { b: 2 }], code: "PAYLOAD_TOO_LARGE" });
+    }, SLOW);
+
+    // FR-1238, recorded, not judged right: this is the shape of the missing-files check when its list is long.
+    // Progress lines, then the whole result as one last line, complete with its newline, above 1 MB: the lines
+    // before it are yielded, the result is refused and never yielded.
+    it("short lines, then a last complete line above 1 MB: the short lines are yielded and the last is refused (FR-1238)", async () => {
+      const progress = [{ progress: { checked: 0, total: 8000 } }, { progress: { checked: 4000, total: 8000 } }, { progress: { checked: 8000, total: 8000 } }];
+      const head = enc.encode(progress.map((p) => `${JSON.stringify(p)}\n`).join(""));
+      const big = new Uint8Array([...lineOf(MAX_NDJSON_LINE_BYTES + 1, "y").bytes, ...NL]);
+      // The big line whole in one chunk, newline and all: refused as a finished line.
+      server.use(http.post(url("/s"), () => byteChunks([head, big])));
+      await expect(drain(testClient().ndjson("POST", "/s"))).resolves.toEqual({ out: progress, code: "PAYLOAD_TOO_LARGE" });
+      // A line of exactly 1 MB in the same place is yielded: the limit is on the line without its newline.
+      const fits = lineOf(MAX_NDJSON_LINE_BYTES, "y");
+      server.use(http.post(url("/s"), () => byteChunks([head, new Uint8Array([...fits.bytes, ...NL])])));
+      const got = await drain(testClient().ndjson("POST", "/s"));
+      expect(got.code).toBeUndefined();
+      expect(got.out).toHaveLength(4);
+      expect(got.out.slice(0, 3)).toEqual(progress);
+      expect((got.out[3] as { x: string }).x === fits.value).toBe(true);
     }, SLOW);
   });
 });

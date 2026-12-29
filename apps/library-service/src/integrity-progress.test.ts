@@ -4,22 +4,29 @@
  * `{ result: <the plain answer> }`; a client that goes away aborts the check; the plain answer is
  * unchanged for every other caller.
  */
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { deviceDeps, type Deps } from "@ao/library";
+import { deviceDeps, type Deps, type IntegrityReport } from "@ao/library";
 import { buildPdf } from "../../../tests/fixtures/generate.mjs";
 import { createService, type LibraryService } from "./server.js";
 
 /** A test's hold on the check: while set, the route's check waits for its signal (standing for a long check). */
 const hold: { on: boolean; signal?: AbortSignal; started?: () => void } = { on: false };
+/** A test's own report: while set, the route's check answers with it at once (standing for a library that has lost much). */
+const fake: { report?: IntegrityReport } = {};
 vi.mock("@ao/library", async (orig) => {
   const real = await orig<typeof import("@ao/library")>();
   return {
     ...real,
     checkIntegrity: async (...args: Parameters<typeof real.checkIntegrity>) => {
+      if (fake.report) {
+        args[2]?.onProgress?.(0, fake.report.checked);
+        args[2]?.onProgress?.(fake.report.checked, fake.report.checked);
+        return fake.report;
+      }
       if (!hold.on) return real.checkIntegrity(...args);
       const signal = args[2]?.signal;
       hold.signal = signal;
@@ -56,6 +63,7 @@ beforeEach(async () => {
   hold.on = false;
   delete hold.signal;
   delete hold.started;
+  delete fake.report;
 });
 afterEach(async () => {
   await svc?.close();
@@ -151,5 +159,89 @@ describe("GET /libraries/integrity with its progress (R641 D3)", () => {
     const again = await call({ url: "/libraries/integrity?sample=full", headers: { host: `127.0.0.1:${port}`, accept: "application/x-ndjson" } });
     expect(again.status).toBe(200);
     expect(again.body.trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>).at(-1)).toHaveProperty("result");
+  });
+});
+
+/**
+ * FR-1238, recorded, not judged right. The check's whole answer is ONE line of the stream: every missing,
+ * mismatched and online-only file with its asset id and path, and the id of every hashed asset. The page
+ * (packages/ui/src/api/client.ts, MAX_NDJSON_LINE_BYTES) refuses a line above 1 MB, measured without its
+ * newline in UTF-8, and shows its refusal where the list would be. These tests fix where that begins for
+ * findings shaped as the real check gives them; they do not say it is right. Measured here: the line passes
+ * 1 MB at 6,512 missing files (161 bytes each: a path of 100 bytes as the library names it for a project
+ * "Study" and a source "Paper 0"; longer names bring it sooner, entries of a locked project, which have no
+ * asset id, later).
+ * Not built, by arithmetic only: the hashed ids alone (39 bytes each) pass 1 MB at about 26,900 ids, that is
+ * a library of about 540,000 files with the usual 5 % hashed and nothing missing.
+ */
+describe("GET /libraries/integrity: the whole answer is one line, however long (FR-1238, recorded, not judged right)", () => {
+  const LIMIT = 1024 * 1024; // packages/ui/src/api/client.ts MAX_NDJSON_LINE_BYTES (this package does not depend on the page)
+  const NDJSON = { accept: "application/x-ndjson" };
+
+  /** The first file with this ending under a folder. */
+  async function find(dir: string, ending: string): Promise<string | undefined> {
+    for (const e of await readdir(dir, { withFileTypes: true, recursive: true })) if (e.isFile() && e.name.endsWith(ending)) return join(e.parentPath, e.name);
+    return undefined;
+  }
+  /** `n` findings of the real one's shape: the same lengths, a different id and a different path each. */
+  function findings(real: { assetId: string; path: string }, n: number) {
+    // The four characters the library puts in brackets after a source folder's name are counted up, and the
+    // last twelve digits of the id.
+    expect(real.path).toMatch(/\[[0-9a-z]{4}\]/);
+    return Array.from({ length: n }, (_, i) => ({
+      assetId: `${real.assetId.slice(0, 24)}${i.toString(16).padStart(12, "0")}`,
+      path: real.path.replace(/\[[0-9a-z]{4}\]/, `[${i.toString(36).padStart(4, "0")}]`),
+    }));
+  }
+  const reportOf = (missing: IntegrityReport["missing"]): IntegrityReport => ({ checked: 20_000, hashed: 0, hashedAssetIds: [], presenceOnly: 0, missing, mismatched: [], placeholders: [], errors: [] });
+  /** The stream's lines as sent (without their newlines) and as read. */
+  async function ask() {
+    const r = await call({ url: "/libraries/integrity?sample=full", headers: NDJSON });
+    expect(r.status).toBe(200);
+    expect(r.body.endsWith("\n")).toBe(true);
+    const raw = r.body.slice(0, -1).split("\n");
+    return { raw, lines: raw.map((l) => JSON.parse(l) as Record<string, any>) };
+  }
+
+  it("a library that has lost some seven thousand files answers with one line above 1 MB; one file fewer and it is within", async () => {
+    await library(1);
+    // A real finding: the stored file is taken away, and the real check says what it misses.
+    const stored = await find(join(tmp, "Lib"), ".pdf");
+    expect(stored).toBeDefined();
+    await rm(stored!);
+    const truth = await ask();
+    const real = truth.lines.at(-1)!.result.report.missing[0] as { assetId: string; path: string };
+    expect(truth.lines.at(-1)!.result.report.missing).toHaveLength(1);
+    expect(real.assetId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    expect(stored!.replaceAll("\\", "/").endsWith(real.path)).toBe(true);
+
+    // The size of the line with no finding and of each finding more, measured from what the route sends.
+    const size = async (n: number) => {
+      fake.report = reportOf(findings(real, n));
+      const got = await ask();
+      return { ...got, bytes: Buffer.byteLength(got.raw.at(-1)!) };
+    };
+    const one = (await size(1)).bytes;
+    const each = (await size(2)).bytes - one; // a finding and its comma
+    expect((await size(5)).bytes).toBe(one + 4 * each);
+    // The smallest number of findings whose line is above the limit: one + (n - 1) * each > LIMIT.
+    const first = Math.floor((LIMIT - one) / each) + 2;
+    expect(first).toBeGreaterThan(4_000);
+    expect(first).toBeLessThan(12_000);
+
+    const within = await size(first - 1);
+    expect(within.bytes).toBeLessThanOrEqual(LIMIT);
+    expect(within.lines.at(-1)!.result.report.missing).toHaveLength(first - 1);
+
+    const over = await size(first);
+    expect(over.bytes).toBeGreaterThan(LIMIT);
+    // One line holds the result, it is the last, and it holds every finding: the service sends all of it.
+    expect(over.lines.filter((l) => "result" in l)).toHaveLength(1);
+    expect(Object.keys(over.lines.at(-1)!)).toEqual(["result"]);
+    for (const l of over.lines.slice(0, -1)) expect(Object.keys(l)).toEqual(["progress"]);
+    expect(over.lines.at(-1)!.result.report.missing).toEqual(fake.report!.missing);
+    expect(over.lines.at(-1)!.result.report.missing).toHaveLength(first);
+    // For the record (the number depends on the names this library gives its folders).
+    console.info(`FR-1238: one finding is ${each} bytes (path ${Buffer.byteLength(real.path)}: ${real.path}); the line passes 1 MB at ${first} findings (${over.bytes} bytes); ${first - 1} findings are ${within.bytes} bytes`);
   });
 });
