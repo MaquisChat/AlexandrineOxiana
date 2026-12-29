@@ -4939,6 +4939,8 @@ describe("move/status says what is true after a lost connection (R379, FR-A19)",
     // Refused before its handler, with no body to take a destination or an attempt from.
     const broken = await svc.app.inject({ method: "POST", url: "/libraries/move", headers: { ...auth, "content-type": "application/json" }, payload: "{" });
     expect(broken.statusCode).toBe(400);
+    // The answer itself goes out whole: the hook that looks at it neither breaks nor replaces it.
+    expect(broken.json()).toEqual({ error: { code: "VALIDATION", message: "The request body is not valid JSON." } });
     expect((await call({ url: "/libraries/move/status" })).json.failed).toEqual(kept);
     await vi.waitFor(async () => expect((await call({ url: "/libraries/move/status" })).json.running).toBe(false));
   });
