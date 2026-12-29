@@ -185,6 +185,12 @@ describe.skipIf(!HAVE_WORKER)("capture, with the real media worker and the fake 
 
   const cap = (args: string[], env: NodeJS.ProcessEnv = {}) => ao(args, { AO_LIBRARY: lib, ...env });
 
+  /** A case saves what it reads: new when the case runs alone, already there after an earlier case of the group. */
+  const have = async (url: string) => {
+    const r = await cap(["capture", url, "--project", "Open", "--no-transcribe"]);
+    expect(r.code, r.stdout + r.stderr).toBe(0);
+  };
+
   it("capture prints created with the library-relative folder, then duplicate", async () => {
     const first = await cap(["capture", YT, "--project", "Open", "--no-transcribe"]);
     expect(first.code, first.stderr).toBe(0);
@@ -213,6 +219,8 @@ describe.skipIf(!HAVE_WORKER)("capture, with the real media worker and the fake 
   }, 60_000);
 
   it("list and recheck show the planted conflict with its reason", async () => {
+    await have(YT);
+    await have(YT_CONFLICT);
     const list = await cap(["list", "--project", "Open", "--needs-review"]);
     expect(list.code).toBe(0);
     expect(list.stdout).toContain("[needs review]");
@@ -238,6 +246,7 @@ describe.skipIf(!HAVE_WORKER)("capture, with the real media worker and the fake 
   }, 60_000);
 
   it("recheck saves its result: a stale verification on disk is replaced and shows up again", async () => {
+    await have(YT_CONFLICT);
     const list = json(await cap(["--json", "list", "--project", "Open"]));
     const conflict = list.sources.find((x: any) => x.needsReview);
     expect(conflict).toBeTruthy();
@@ -282,6 +291,7 @@ describe.skipIf(!HAVE_WORKER)("capture, with the real media worker and the fake 
   }, 60_000);
 
   it("--cookies-from-browser without acknowledgement exits 3 with the explanation; the flag lets it through", async () => {
+    await have(YT);
     const denied = await cap(["capture", YT, "--project", "Open", "--no-transcribe", "--cookies-from-browser", "chrome"]);
     expect(denied.code).toBe(3);
     expect(denied.stderr).toContain("Platforms may restrict or suspend accounts");
