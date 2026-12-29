@@ -294,6 +294,16 @@ describe("schedules inside the project", () => {
     expect((await listSchedules(kit.repo, p.id)).map((x) => x.id)).toEqual([s.id]);
   });
 
+  it("a locked encrypted project with no schedules file: listSchedules throws ProjectLockedError, never an empty list", async () => {
+    // With a file there, the key's own check refuses a locked read too; with none, only the check before the read does.
+    const p = await makeProject(kit, OPEN_GOV, true);
+    expect(await scheduleFiles(p)).toEqual([]);
+    expect(await listSchedules(kit.repo, p.id)).toEqual([]);
+    await kit.repo.lockProject(p.id);
+    await expect(listSchedules(kit.repo, p.id)).rejects.toBeInstanceOf(ProjectLockedError);
+    expect(await scheduleFiles(p)).toEqual([]);
+  });
+
   for (const encrypted of [false, true]) {
     it(`a schedules file of formatVersion 2: listSchedules throws SchedulesNewerError; every write refused; the file byte-identical${encrypted ? " (encrypted project)" : ""}`, async () => {
       const p = await makeProject(kit, OPEN_GOV, encrypted);
@@ -485,6 +495,17 @@ describe("schedules inside the project", () => {
       ["an option value not a choice", one({ ...s, options: { quality: "4k" } })],
       ["two entries with one id", JSON.stringify({ formatVersion: 1, schedules: [s, { ...other, id: s.id }] })],
       ["two entries with one address", JSON.stringify({ formatVersion: 1, schedules: [s, { ...other, url: s.url, platform: s.platform }] })],
+      ["platform not one of the three", one({ ...s, platform: "facebook" })],
+      ["platform in other letters", one({ ...s, platform: "Instagram" })],
+      ["no platform", one(without("platform"))],
+      ["paused as text", one({ ...s, paused: "no" })],
+      ["paused a number", one({ ...s, paused: 0 })],
+      ["paused null", one({ ...s, paused: null })],
+      ["no paused", one(without("paused"))],
+      ["id not text", one({ ...s, id: 5 })],
+      ["address not text", one({ ...s, url: 5 })],
+      ["every not a choice", one({ ...s, every: "monthly" })],
+      ["an entry that is null", JSON.stringify({ formatVersion: 1, schedules: [null] })],
       ["formatVersion 1.5", JSON.stringify({ formatVersion: 1.5, schedules: [s] })],
     ];
     // The table's entries differ from a readable file by the one field only.
