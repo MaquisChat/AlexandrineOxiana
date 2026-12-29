@@ -1206,17 +1206,48 @@ export class WorkerClient {
       throw err;
     } finally {
       try {
-        lockStop?.removeEventListener("abort", onLock);
-        destroyStop.removeEventListener("abort", onDestroy);
-        this.records.delete(id);
-        this.dropKey(id);
-        this.active.delete(id);
+        // FR-1252 (1): every step of the job's end runs whatever an earlier one did; the first error is thrown at the end.
+        let endError: { thrown: unknown } | undefined;
+        const keep = (e: unknown) => void (endError ??= { thrown: e });
+        try {
+          lockStop?.removeEventListener("abort", onLock);
+        } catch (e) {
+          keep(e);
+        }
+        try {
+          destroyStop.removeEventListener("abort", onDestroy);
+        } catch (e) {
+          keep(e);
+        }
+        try {
+          this.records.delete(id);
+        } catch (e) {
+          keep(e);
+        }
+        try {
+          this.dropKey(id);
+        } catch (e) {
+          keep(e);
+        }
+        try {
+          this.active.delete(id);
+        } catch (e) {
+          keep(e);
+        }
         // FR-879: a turn taken and not handed to the job's process (the copy failed or was cut, a stop came after the
         // grant) is given back here, once; and only after the work folder (the copy in it) is gone, so that the next
         // job's copy does not begin beside it. (Removed as below; a folder left to a destruction is that destruction's.)
         if (turn !== undefined && !turnHandedOver) {
-          if (!leftInPlace) await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
-          turn();
+          try {
+            if (!leftInPlace) await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
+          } catch (e) {
+            keep(e);
+          }
+          try {
+            turn();
+          } catch (e) {
+            keep(e);
+          }
         }
         // FR-825 (R852 1, 2): what took the place of a folder the lock removed stays, and its name held, while the worker
         // may still be writing (it did not say within the bound that the job ended): a tail, without the key, waits for it.
@@ -1225,35 +1256,77 @@ export class WorkerClient {
           // overwrites it in place and removes it; then its place is released, or waited for by the tail as at a lock.
           // FR-837 (R892, attack B11): when the overwrite failed the owner keeps the place held until it is done; after a
           // FAILED destruction the job's re-offer then found the place held, so it is offered again once the place is released.
-          if (cut.posted && !cut.ended) void ending.shredded.then(() => this.tail(tmp, cut, workerId, posting, projectId));
-          else
-            void ending.shredded.then(() => {
-              releasePlace(tmp);
-              if (life.destroyed === false) this.reofferIfFree(projectId);
-            });
+          try {
+            if (cut.posted && !cut.ended) void ending.shredded.then(() => this.tail(tmp, cut, workerId, posting, projectId));
+            else
+              void ending.shredded.then(() => {
+                releasePlace(tmp);
+                if (life.destroyed === false) this.reofferIfFree(projectId);
+              });
+          } catch (e) {
+            keep(e);
+          }
         } else if (cut.at && cut.posted && !cut.ended && ownRef.proc) {
           // FR-828 point 4: a lock's bound passed before the job's process exited: its place and its slot stay held until
           // the exit.
-          this.exitTail(tmp, ownRef.proc, projectId, ownRef.release);
+          try {
+            this.exitTail(tmp, ownRef.proc, projectId, ownRef.release);
+          } catch (e) {
+            keep(e);
+          }
         } else if (cut.at && cut.posted && !cut.ended) {
-          this.tail(tmp, cut, workerId, posting, projectId);
+          try {
+            this.tail(tmp, cut, workerId, posting, projectId);
+          } catch (e) {
+            keep(e);
+          }
         } else {
-          await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
-          heldTemp.delete(`worker-${id}`);
+          try {
+            await fsp.rm(tmp, { recursive: true, force: true }).catch(() => {});
+          } catch (e) {
+            keep(e);
+          }
+          try {
+            heldTemp.delete(`worker-${id}`);
+          } catch (e) {
+            keep(e);
+          }
           // FR-834: a job a destruction cut is offered again only once the destruction failed (ruling 5).
           if (cut.at && cut.by !== "destroy") life.cutEnded = true;
         }
-        activeTemp.delete(`worker-${id}`);
+        try {
+          activeTemp.delete(`worker-${id}`);
+        } catch (e) {
+          keep(e);
+        }
         if (sealedDir !== undefined) {
           // Only the app writes there, and it is done: the folder goes, or a lock's empty file. A destruction's empty file is
           // the destruction's (it frees the place once the job has left); a folder made after it is empty, and goes here.
-          if (destroyStop.aborted) await fsp.rmdir(sealedDir).catch(() => {});
-          else {
-            await fsp.rm(sealedDir, { recursive: true, force: true }).catch(() => {});
-            heldTemp.delete(basename(sealedDir));
+          if (destroyStop.aborted) {
+            try {
+              await fsp.rmdir(sealedDir).catch(() => {});
+            } catch (e) {
+              keep(e);
+            }
+          } else {
+            try {
+              await fsp.rm(sealedDir, { recursive: true, force: true }).catch(() => {});
+            } catch (e) {
+              keep(e);
+            }
+            try {
+              heldTemp.delete(basename(sealedDir));
+            } catch (e) {
+              keep(e);
+            }
           }
-          activeTemp.delete(basename(sealedDir));
+          try {
+            activeTemp.delete(basename(sealedDir));
+          } catch (e) {
+            keep(e);
+          }
         }
+        if (endError) throw endError.thrown;
       } finally {
         // FR-1210 (2), the job's last step. A destruction came (also after the listener above was removed): what is still
         // held is zeroed, and the job's end waits for it at most one bound from the zeroing's start, so that the
