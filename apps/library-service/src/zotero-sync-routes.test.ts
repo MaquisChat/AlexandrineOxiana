@@ -1300,11 +1300,18 @@ describe("FR-1242: a run that hangs past the stop's wait, seen from the library 
       const turn = () => new Promise((r) => setImmediate(r));
       const sw = call({ method: "POST", url: "/libraries", body: { path: join(tmp, "Other"), name: "Other" } }).finally(() => (switched = true));
       await isAborted;
-      await turn();
+      const abortedAt = Date.now();
+      // In real time (the clock moves with it): a close that did not wait for the run would be through by now, its
+      // grace is 50 ms here.
+      await new Promise((r) => setTimeout(r, 400));
       expect(switched).toBe(false);
-      await vi.advanceTimersByTimeAsync(59_000);
-      await turn();
+      expect(svc.state.session?.lib.name).not.toBe("Other");
+      // To the 59th second after the stop, and no further.
+      await vi.advanceTimersByTimeAsync(Math.max(0, abortedAt + 59_000 - Date.now()));
+      await new Promise((r) => setTimeout(r, 200));
+      expect(Date.now() - abortedAt).toBeLessThan(60_000);
       expect(switched).toBe(false);
+      expect(svc.state.session?.lib.name).not.toBe("Other");
       expect(svc.state.zoteroSync.running).toEqual(running);
       await vi.advanceTimersByTimeAsync(1_000);
       const other = await sw;
@@ -1329,14 +1336,18 @@ describe("FR-1242: a run that hangs past the stop's wait, seen from the library 
       expect(svc.state.zoteroSync.obstacleTo(svc.state, linkThere)).toBe("busy");
       // Stop waits its own 60 seconds, then says stopped, and nothing stopped. Recorded here, not judged right (FR-1242).
       let stopAnswered = false;
+      const stopAskedAt = Date.now();
       const stop = call({ method: "POST", url: "/zotero/sync/stop", body: {} }).finally(() => (stopAnswered = true));
       for (let i = 0; i < 20; i++) await turn();
       expect(stopAnswered).toBe(false);
-      await vi.advanceTimersByTimeAsync(59_000);
+      await vi.advanceTimersByTimeAsync(Math.max(0, stopAskedAt + 59_000 - Date.now()));
       await turn();
+      expect(Date.now() - stopAskedAt).toBeLessThan(60_000);
       expect(stopAnswered).toBe(false);
       await vi.advanceTimersByTimeAsync(1_000);
       const stopped = await stop;
+      // Not after more than its 60 seconds either (to the second: the clock also moves with real time).
+      expect(Date.now() - stopAskedAt).toBeLessThan(61_000);
       expect(stopped.status, stopped.body).toBe(200);
       expect(stopped.json).toEqual({ stopped: true });
       expect(svc.state.zoteroSync.running).toEqual(running);
