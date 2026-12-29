@@ -11,6 +11,7 @@
  * FR-924: a restored copy gets its stamp once the last of its sources is in the index, never while only some of them are.
  * A locked copy too: its rows first, then its stamp, and the index holds it as locked (L1, L2); an error is noted
  * whatever its code, ENOENT (L2, E1) or none (L3).
+ * FR-1008: a restored copy's review entries are written into the index with its sources, before its stamp (V1 to V4).
  * Helpers as in `fr897-outside-change.test.ts`.
  */
 import * as fs from "node:fs";
@@ -28,7 +29,7 @@ import type { LocationEnv } from "../location.js";
 import type { IndexSink, Repo } from "../repo/index.js";
 import { openTestRepo } from "../repo/testing.js";
 import { changeLogLines, changeLogReads, newestProjectChangeId } from "./changes.js";
-import { INDEX_FILE, IndexHandle, createIndexSink, getMeta, isIndexStale, openIndexChecked, rebuildIndexIfNeeded, search } from "./index.js";
+import { INDEX_FILE, IndexHandle, createIndexSink, getMeta, isIndexStale, openIndexChecked, rebuildIndex, rebuildIndexIfNeeded, search } from "./index.js";
 
 const NOW = "2026-11-12T10:00:00.000Z";
 const OPEN_GOV = `identifiability:
@@ -613,6 +614,113 @@ describe("FR-924: a restore whose index was written only in part does not count 
     expect(repo.indexErrors).toEqual([]);
     expect(repo.listSourceIds(copy)).toHaveLength(3);
     expect(new Set(given)).toEqual(new Set([copy, ...repo.listSourceIds(copy)]));
+  });
+
+  describe("FR-1008: a restored copy's review entries are in the index at once, as a rebuild would write them", () => {
+    const REASON = "Consent was withdrawn by letter.";
+    type Row = { id: string; project_id: string; source_id: string | null; batch_id: string | null; kind: string; status: string; payload_json: string; created_at: string };
+    /** The index's review rows of a project. */
+    const reviewRows = (h: IndexHandle, projectId: string) =>
+      h.db.prepare("SELECT id, project_id, source_id, batch_id, kind, status, payload_json, created_at FROM main.review_items WHERE project_id = ? ORDER BY id").all(projectId) as Row[];
+
+    /** Two more sources in the project, each with a review entry: one left pending, one decided. */
+    async function withEntries(app: { h: IndexHandle; repo: Repo }, project: string): Promise<void> {
+      const made: string[] = [];
+      for (const t of ["Withdrawn interview", "Withdrawn letter"]) {
+        made.push((await app.repo.createSource(project, draft(t), files(), { provenance: prov(), reviewItem: { kind: "verification", fields: {}, reasons: [REASON] } })).source.id);
+      }
+      const entry = app.h.db.prepare("SELECT id FROM main.review_items WHERE source_id = ?").get(made[1]!) as { id: string };
+      await app.repo.reviewedAfterWithdrawal(project, entry.id, "Checked");
+      expect(reviewRows(app.h, project).map((r) => r.status).sort()).toEqual(["pending", "resolved"]);
+    }
+
+    it("V1: a plain project with a pending and a decided entry: the copy's rows are there after the restore, they name the copy alone, and a rebuild changes none of them", async () => {
+      const app = await openAsTheApp();
+      await withEntries(app, pid);
+      const original = reviewRows(app.h, pid);
+      const b = await backupProject(app.repo, pid, { locationEnv: onDisk() });
+      const copy = (await restoreBackup(app.repo, b.path, { locationEnv: onDisk() })).projectId;
+      expect(app.repo.indexErrors).toEqual([]);
+      expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+      const rows = reviewRows(app.h, copy);
+      expect(rows.map((r) => r.status).sort()).toEqual(["pending", "resolved"]);
+      expect(rows.every((r) => r.payload_json.includes(REASON))).toBe(true);
+      // The copy's own: its sources, its ids; the original's rows as they were.
+      const sources = new Set(app.repo.listSourceIds(copy));
+      expect(rows.filter((r) => !sources.has(r.source_id ?? ""))).toEqual([]);
+      expect(rows.filter((r) => original.some((o) => o.id === r.id))).toEqual([]);
+      expect(reviewRows(app.h, pid)).toEqual(original);
+      await rebuildIndex(app.h, ring, lib);
+      expect(reviewRows(app.h, copy)).toEqual(rows);
+      expect(reviewRows(app.h, pid)).toEqual(original);
+    });
+
+    it("V2: an encrypted project restored with its key at hand: the copy's rows are there, without the reasons, and a rebuild changes none of them", async () => {
+      const app = await openAsTheApp();
+      const s = (await app.repo.createProject({ name: "S", governanceYaml: OPEN_GOV, encryption: { enabled: true, passphrase: "pw" } })).project.id;
+      await withEntries(app, s);
+      const original = reviewRows(app.h, s);
+      const b = await backupProject(app.repo, s, { locationEnv: onDisk() });
+      const copy = (await restoreBackup(app.repo, b.path, { locationEnv: onDisk() })).projectId;
+      expect(app.repo.isUnlocked(copy)).toBe(true);
+      expect(app.repo.indexErrors).toEqual([]);
+      expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(false);
+      const rows = reviewRows(app.h, copy);
+      expect(rows.map((r) => r.status).sort()).toEqual(["pending", "resolved"]);
+      expect(rows.filter((r) => r.payload_json.includes("reasons") || r.payload_json.includes(REASON))).toEqual([]);
+      const sources = new Set(app.repo.listSourceIds(copy));
+      expect(rows.filter((r) => !sources.has(r.source_id ?? ""))).toEqual([]);
+      expect(rows.filter((r) => original.some((o) => o.id === r.id))).toEqual([]);
+      await rebuildIndex(app.h, ring, lib);
+      expect(reviewRows(app.h, copy)).toEqual(rows);
+      expect(reviewRows(app.h, s)).toEqual(original);
+    });
+
+    it("V3: a review row of the copy cannot be written: the error is noted, the copy has no stamp, the index counts as behind, and the app's next open holds both rows", async () => {
+      const app = await openAsTheApp();
+      await withEntries(app, pid);
+      const b = await backupProject(app.repo, pid, { locationEnv: onDisk() });
+      const sink = app.sink as IndexSink & Required<Pick<IndexSink, "indexReviewItem">>;
+      const spy = vi.spyOn(sink, "indexReviewItem").mockImplementationOnce(async () => {
+        throw new Error("disk");
+      });
+      // Each review row a per-change view is asked to write is counted: the restore must write them through such a
+      // view (FR-924: its writes record no stamp), never through the sink itself.
+      let throughView = 0;
+      const forChange = sink.forChange!;
+      const views = vi.spyOn(sink as IndexSink & Required<Pick<IndexSink, "forChange">>, "forChange").mockImplementation(function (this: IndexSink, projectId, seen) {
+        const view = forChange.call(this, projectId, seen);
+        const write = view.indexReviewItem;
+        if (write) view.indexReviewItem = (row) => (throughView++, write(row));
+        return view;
+      });
+      const copy = (await restoreBackup(app.repo, b.path, { locationEnv: onDisk() })).projectId;
+      expect({ asked: spy.mock.calls.length, throughView }).toEqual({ asked: 1, throughView: 1 });
+      views.mockRestore();
+      spy.mockRestore();
+      expect(app.repo.indexErrors.map((e) => ({ op: e.op, message: (e.error as Error).message }))).toEqual([{ op: "project.restored", message: "disk" }]);
+      expect(held(app.h, copy)).toEqual({ rows: 5, stamped: false });
+      expect(await isIndexStale(lib.root, app.h.db, ring)).toBe(true);
+      app.h.close();
+      const again = await openAsTheApp();
+      expect(reviewRows(again.h, copy).map((r) => r.status).sort()).toEqual(["pending", "resolved"]);
+      expect(held(again.h, copy)).toEqual({ rows: 5, stamped: true });
+    });
+
+    it("V4: a locked copy has no review row in the index, after the restore and after a rebuild without its key, as any locked project", async () => {
+      const app = await openAsTheApp();
+      const s = (await app.repo.createProject({ name: "S", governanceYaml: OPEN_GOV, encryption: { enabled: true, passphrase: "pw" } })).project.id;
+      await withEntries(app, s);
+      const b = await backupProject(app.repo, s, { locationEnv: onDisk() });
+      await app.repo.lockProject(s);
+      expect(app.repo.isUnlocked(s)).toBe(false);
+      const { copy } = await restoreLocked(app, b.path, (_n, _id, pass) => pass());
+      expect(app.repo.indexErrors).toEqual([]);
+      expect(held(app.h, copy)).toEqual({ rows: 2, stamped: true });
+      expect(reviewRows(app.h, copy)).toEqual([]);
+      await rebuildIndex(app.h, ring, lib);
+      expect(reviewRows(app.h, copy)).toEqual([]);
+    });
   });
 });
 

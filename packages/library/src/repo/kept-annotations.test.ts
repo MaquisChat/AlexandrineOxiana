@@ -5,6 +5,7 @@
  * the record forget them, and never deletes, empties or overwrites their file; once the file is there again they are
  * shown, and found, again. What removes highlights on purpose works as before.
  */
+import { createHash } from "node:crypto";
 import fsp, { copyFile, cp, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -962,6 +963,55 @@ describe.each([["a plain project", false], ["an encrypted project", true]] as co
       expect(names.every((n) => n.startsWith("annotations.unreadable-"))).toBe(true);
       expect((await Promise.all(names.map((n) => readFile(join(dir, n), "utf8")))).sort()).toEqual([BAD, "[{ damaged again"].sort());
       expect(sf.annotations.map((a) => a.quote)).toEqual(["numbat"]);
+    });
+
+    // This pins behaviour that is known to be wrong, so that it is on record and cannot change unseen. The record of a
+    // source keeps the checksum of its highlights file; a file changed outside the app no longer matches it, and the
+    // library says so on every read. A restore never compares the two: it writes the file anew and records the new
+    // checksum, so the copy looks as if the app had written those highlights. When the repair comes (owner questions
+    // C1 and C7 of the open decisions) the expectations marked "to turn round" below are to be turned round.
+    it("FR-1190 (5), a record of what is wrong today: a backup whose highlights were changed outside the app is restored with a fresh checksum, and the copy does not say so", async () => {
+      const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+      const changedOutside = (pid: string) => repo.integrityWarnings.filter((w) => w.kind === "annotations-hash-mismatch" && w.projectId === pid).length;
+      const f = await fixture(encrypted, ["quokka", "wombat"]);
+      const was = await counted(f);
+      // A hand (or a sync tool) changes a highlight; the file stays a valid list.
+      const original = await plain(f, f.file);
+      expect(was.annotationsSha256).toBe(sha(original));
+      const changed = original.replace("quokka", "numbat");
+      expect(changed).not.toBe(original);
+      await store(f, f.file, changed);
+      const bytes = await readFile(f.file);
+      // Right, and to stay: the original shows them as they are now, says that they were changed, and keeps its record.
+      expect(await shown(f)).toEqual(["numbat", "wombat"]);
+      expect(changedOutside(f.pid)).toBe(1);
+      expect(await counted(f)).toEqual(was);
+      expect(was.annotationsSha256).not.toBe(sha(changed));
+
+      const saved = await backupProject(repo, f.pid, {});
+      const { projectId } = await restoreBackup(repo, saved.path);
+      if (encrypted) await repo.unlockProject(projectId, PASS);
+      const sid = repo.listSourceIds(projectId)[0]!;
+      const sf = await repo.getSource(projectId, sid);
+      const dir = join(lib.root, sf.source.folder);
+      const g: Fx = { pid: projectId, sid, assetId: sf.assets[0]!.id, dir, file: join(dir, f.file.slice(f.dir.length + 1)) };
+      // The changed highlights are taken over (true also after a repair that warns; not after one that refuses).
+      expect(await shown(g)).toEqual(["numbat", "wombat"]);
+      // They are the copy's own: each has a new id and belongs to the copy's source (right, and to stay).
+      const ids = (await repo.getSource(f.pid, f.sid)).annotations.map((x) => x.id);
+      expect(ids).toHaveLength(2);
+      expect(sf.annotations.map((x) => x.id).filter((id) => ids.includes(id))).toEqual([]);
+      expect(sf.annotations.map((x) => x.sourceId)).toEqual([sid, sid]);
+      // To turn round: the copy's record holds the checksum of the file as the restore wrote it, never compared with
+      // the one the backup's record held ...
+      expect(await counted(g)).toEqual({ annotationCount: 2, annotationsSha256: sha(await plain(g, g.file)) });
+      // ... and so no read of the copy says that these highlights were changed outside the app.
+      await repo.getSource(projectId, sid);
+      expect(changedOutside(projectId)).toBe(0);
+      // The original is untouched, and still says it once.
+      expect(await counted(f)).toEqual(was);
+      expect(await readFile(f.file)).toEqual(bytes);
+      expect(changedOutside(f.pid)).toBe(1);
     });
 
     it("an index made while the new list stood alone is made again when the good copy is back, and not before", async () => {
