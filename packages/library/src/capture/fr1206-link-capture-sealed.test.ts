@@ -11,7 +11,9 @@
  *  - `publishSeams.afterFile`: after each file the worker client hands over into the capture's folder;
  *  - the `fs/promises` `rm` of a path in the capture's folder (the info file, the raw comment lists, the folder itself);
  *  - the store (`createSourcePreAuthorized`) as it is entered, all inputs still in the folder;
- *  - after the outcome.
+ *  - after the outcome;
+ *  - each `fs/promises` `writeFile` into the capture's folder: the bytes given to it are read (not the files again), so a
+ *    clear file that is written and at once written over sealed is seen too.
  *
  * S3 is the control: the same two runs in a plain project find every marker class in the capture's folder, so the
  * encrypted runs cannot pass through a misspelt marker or a seam that never fires.
@@ -19,8 +21,14 @@
  * The limit: the downloader and the transcriber are stand-ins, the worker client is the real one. This holds what the
  * app itself hands over and writes, not what a real tool leaves in the private folder of this computer (there the
  * working copy is clear by design, decision 38 (b)); that folder lies outside the library here and is not read.
+ *
+ * A second limit: between two seams only `writeFile` is watched. A clear file that another call (a stream, a copy, a
+ * rename) puts into the capture's folder and takes away or seals before the next seam is not seen; the worker client's
+ * hand-over is looked at after each file is in place, not while it is written. The two other files the capture writes
+ * there, `refresh.platform-metadata.json` (a refresh of a post) and `rest.platform-metadata.json` (a post saved in
+ * part), are not met by these runs: they go through the same `writeSnapshot`, and no test reads them.
  */
-import { basename, delimiter, join } from "node:path";
+import { basename, delimiter, join, relative, sep } from "node:path";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -40,6 +48,8 @@ import { FAKE_TOOLS_DIR, startToolWorker, type ToolWorker } from "./testing.js";
 const fsHooks = vi.hoisted(() => ({
   /** Awaited before a removal (`fs/promises` rm) of the path. */
   beforeRm: undefined as undefined | ((path: string) => Promise<void> | undefined),
+  /** Called before a `fs/promises` writeFile, with the path and the bytes given to it. */
+  onWrite: undefined as undefined | ((path: string, data: unknown) => void),
 }));
 vi.mock("node:fs/promises", async (orig) => {
   const real = await orig<typeof import("node:fs/promises")>();
@@ -47,7 +57,11 @@ vi.mock("node:fs/promises", async (orig) => {
     await fsHooks.beforeRm?.(String(path));
     return (real.rm as (...a: unknown[]) => Promise<void>)(path, ...rest);
   }) as typeof real.rm;
-  return { ...real, default: { ...real, rm }, rm };
+  const writeFile = (async (path: unknown, data: unknown, ...rest: unknown[]) => {
+    if (typeof path === "string") fsHooks.onWrite?.(path, data);
+    return (real.writeFile as (...a: unknown[]) => Promise<void>)(path, data, ...rest);
+  }) as typeof real.writeFile;
+  return { ...real, default: { ...real, rm, writeFile }, rm, writeFile };
 });
 
 const storeHooks = vi.hoisted(() => ({
@@ -91,12 +105,23 @@ const TITLE = "Market day in Kumasi: a walk through the stalls";
 const YT_PROFILE = "https://www.youtube.com/@fake.dancer?si=trackme";
 const YT_POST = "fakeDance01";
 
+/** The channel item's own words: its caption, which is its title. */
+const ITEM_WORDS = "Dance number 1";
+/**
+ * The library's ordinary keeping of names. The channel run's project does not pseudonymize file names, so the item's
+ * title is part of its folder's and files' names (`Sources/<date> Fake Dancer - Dance number 1 [..]/original/...enc`),
+ * and those paths are listed in the project's manifest and in the index, in an encrypted project too. That is not
+ * this point (a capture's own folder); the item's words are not read for in these files, and are everywhere else.
+ */
+const KEEPS_NAMES = /^(Projects\/[^/]+\/manifest\.json|library\.sqlite(-wal|-shm)?)$/u;
+
 /** What the stand-in tools write, by class. `signIn` is taken out of every details file before it is handed over, in a plain project too. */
 const MARKS = {
   media: ["fake video bytes ", "fake profile video "],
   thumbnail: [" fake thumbnail"],
   captions: ["platform caption words"],
-  details: [TITLE],
+  /** The single link's title, and the channel item's own words (its caption, which is its title). */
+  details: [TITLE, ITEM_WORDS],
   comments: ["commenter_one", "commenter_two", "Where is this?", "Lovely!"],
   transcript: ["Welcome to the market."],
   /** What the channel says of itself: in the listing that a channel's capture downloads first. */
@@ -106,7 +131,7 @@ const MARKS = {
 type MarkClass = keyof typeof MARKS;
 const CLASSES = Object.keys(MARKS) as MarkClass[];
 /** The classes read for under the whole library (the content; the sign-ins are read for under `.tmp` and, apart, everywhere). */
-const CONTENT: MarkClass[] = ["media", "thumbnail", "captions", "details", "comments", "transcript"];
+const CONTENT: MarkClass[] = ["media", "thumbnail", "captions", "details", "comments", "transcript", "channel"];
 
 let tmp: string;
 /** The test's own temporary place: the private folder of this computer is there, outside the library. */
@@ -157,6 +182,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   fsHooks.beforeRm = undefined;
+  fsHooks.onWrite = undefined;
   storeHooks.onStore = undefined;
   publishSeams.afterFile = undefined;
   vi.restoreAllMocks();
@@ -232,7 +258,8 @@ function recorder(): { looks: Look[]; look: (seam: string) => Promise<void> } {
     const inTmp: string[] = [];
     for (const c of CLASSES) for (const f of await readable(tmpDir, [...MARKS[c]])) inTmp.push(`${c}: ${f}`);
     const inLibrary: string[] = [];
-    for (const c of CONTENT) for (const f of await readable(lib.root, [...MARKS[c]])) if (!f.startsWith(".tmp/")) inLibrary.push(`${c}: ${f}`);
+    for (const c of CONTENT) for (const f of await readable(lib.root, [...MARKS[c]].filter((m: string) => m !== ITEM_WORDS))) if (!f.startsWith(".tmp/")) inLibrary.push(`${c}: ${f}`);
+    for (const f of await readable(lib.root, [ITEM_WORDS])) if (!f.startsWith(".tmp/") && !KEEPS_NAMES.test(f)) inLibrary.push(`details: ${f}`);
     looks.push({ seam, names: names.sort(), inTmp, inLibrary, signIns: await readable(lib.root, [...MARKS.signIn]) });
   };
   const inCapture = (p: string) => /[/\\]\.tmp[/\\]capture-[^/\\]+([/\\]|$)/u.test(p);
@@ -241,6 +268,14 @@ function recorder(): { looks: Look[]; look: (seam: string) => Promise<void> } {
   };
   fsHooks.beforeRm = async (path) => {
     if (inCapture(path)) await look(`rm ${/[/\\]capture-[^/\\]+$/u.test(path) ? "the folder" : basename(path)}`);
+  };
+  // The bytes given to a write into the capture's folder: read as they are, in the clear or not.
+  fsHooks.onWrite = (path, data) => {
+    if (!inCapture(path) || !(typeof data === "string" || data instanceof Uint8Array)) return;
+    const text = typeof data === "string" ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("latin1");
+    const rel = relative(tmpDir, path).split(sep).join("/");
+    const inTmp = CLASSES.filter((c) => MARKS[c].some((m) => text.includes(m))).map((c) => `${c}: ${rel}`);
+    looks.push({ seam: `write ${basename(path)}`, names: [], inTmp, inLibrary: [], signIns: [] });
   };
   storeHooks.onStore = () => look("store");
   return { looks, look };
@@ -311,6 +346,7 @@ describe("FR-1206 (5): a link capture's own folder and an encrypted project", ()
     expect(holding(MARKS.thumbnail)).toHaveLength(1);
     expect(holding(MARKS.captions).length).toBeGreaterThan(0);
     expect(holding(MARKS.details)).toContain("platform-metadata");
+    expect(all).toContain("write snapshot.platform-metadata.json");
     expect(holding(MARKS.transcript)).toEqual(["transcript", "transcript"]);
     expect(holding(MARKS.signIn)).toEqual([]);
   }, SLOW);
@@ -339,6 +375,9 @@ describe("FR-1206 (5): a link capture's own folder and an encrypted project", ()
     expect(saw(looks, atRemoval, /^comments-0\.platform-comments\.json$/u)).toBe(true);
     expect(saw(looks, atRemoval, /^snapshot\.platform-metadata\.json$/u)).toBe(true);
     expect(saw(looks, /^store$/u, /^comments-0\.platform-comments\.json$/u)).toBe(true);
+    // The two files the capture writes itself were given to the write seam.
+    expect(all).toContain("write snapshot.platform-metadata.json");
+    expect(all).toContain("write comments-0.platform-comments.json");
 
     const stored = await storedOf(p.id, YT_POST, true);
     expect(stored.every((a) => a.encrypted)).toBe(true);
@@ -347,6 +386,8 @@ describe("FR-1206 (5): a link capture's own folder and an encrypted project", ()
     expect(comments[0]!.text).toContain("Lovely!");
     expect(comments[0]!.text).toContain("Where is this?");
     expect(stored.filter((a) => a.text.includes("fake profile video "))).toHaveLength(1);
+    // The item's own words are the right marker: its stored details hold them.
+    expect(stored.filter((a) => a.kind === "platform-metadata" && a.text.includes(ITEM_WORDS))).toHaveLength(1);
   }, SLOW);
 
   it("S3. the control: the same two runs into a PLAIN project find every marker class in the capture's own folder at one seam at least, and the sign-ins nowhere under the library", async () => {
@@ -363,8 +404,10 @@ describe("FR-1206 (5): a link capture's own folder and an encrypted project", ()
     const two = recorder();
     expect(await link().captureProfile(plain.id, YT_PROFILE, profileOpts)).toMatchObject({ created: 1 });
     await two.look("end");
-    // The channel's item has another title, so the details class is the first run's.
-    expect(classesInCapture(two.looks)).toEqual(["media", "thumbnail", "comments", "channel"]);
+    expect(classesInCapture(two.looks)).toEqual(["media", "thumbnail", "details", "comments", "channel"]);
+    // The write seam reads the stripped details and comments in the clear as they are written.
+    const writes = two.looks.filter((l) => l.seam.startsWith("write ")).flatMap((l) => l.inTmp.map((f) => `${f.split(":")[0]}: ${basename(f)}`));
+    expect(writes).toEqual(expect.arrayContaining(["details: snapshot.platform-metadata.json", "comments: comments-0.platform-comments.json"]));
     expect(found(two.looks, "signIns")).toEqual([]);
     // Each of the two files that hold comments is read in the clear: the raw list and the stripped one.
     const commentFiles = new Set(two.looks.flatMap((l) => l.inTmp.filter((f) => f.startsWith("comments: capture-")).map((f) => basename(f))));
