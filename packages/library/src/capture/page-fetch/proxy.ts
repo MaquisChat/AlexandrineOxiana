@@ -268,6 +268,8 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
   const counted = new WeakMap<net.Socket, number>();
   /** The upstream sockets opened for each client socket: ended when that client leaves. */
   const upstreamsOf = new WeakMap<net.Socket, Set<net.Socket>>();
+  /** How many answers are under way on each client socket: asked for, and not yet closed. */
+  const pending = new WeakMap<net.Socket, number>();
 
   function track(s: net.Socket): void {
     if (closed) {
@@ -483,9 +485,10 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
   // A request the parser cannot read: the fixed refusal, nothing recorded (its credentials are unknown).
   // One with more header lines than Node reads (16 KB; many cookies) is a browser's own and gets no answer at all:
   // the browser would show the refusal as the site's page (FR-1077).
+  // With an answer pending or half sent on that connection nothing is written, the connection is only ended (FR-830, R872).
   server.on("clientError", (err: NodeJS.ErrnoException, s: net.Socket) =>
     shield(() => s.destroy(), () => {
-      if (s.writable && err.code !== "HPE_HEADER_OVERFLOW") s.end(REASON_403);
+      if (s.writable && err.code !== "HPE_HEADER_OVERFLOW" && (pending.get(s) ?? 0) === 0) s.end(REASON_403);
       s.destroy();
     })(),
   );
@@ -493,6 +496,8 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
 
   server.on("request", (req: http.IncomingMessage, res: http.ServerResponse) => {
     const client = req.socket;
+    pending.set(client, (pending.get(client) ?? 0) + 1);
+    res.once("close", () => pending.set(client, Math.max(0, (pending.get(client) ?? 1) - 1)));
     const x = exchangeOf(client, res);
     // Only admitted exchanges have a key. Distinguish our own fixed 502
     // from a site's answer without trusting any header supplied by the site.

@@ -1111,6 +1111,7 @@ async function rawUpstream(answerFor: (path: string) => string): Promise<TcpFixt
 }
 
 const FIXED_502 = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const FIXED_403 = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 /** How many timers keep the process alive now (socket idle timers and unref'd ones are not counted). */
 function liveTimers(): number {
@@ -1766,6 +1767,108 @@ describe("two test gaps of the second look (R865, M5)", () => {
     const refusedTarget = `GET http://10.0.0.1/ HTTP/1.1\r\nHost: 10.0.0.1\r\n${auth(p)}Connection: close\r\n\r\n`;
     expect(statusOf(await exchange(p, refusedTarget))).toBe(403);
     expect(p.stats().bytes).toBe(Buffer.byteLength(wrong) + Buffer.byteLength(refusedTarget));
+  });
+});
+
+describe("bytes the parser refuses on a connection whose answer is under way (FR-830, R872)", () => {
+  /** A proxy whose lookup stays open until the test ends, with what it was asked and what it connected to. */
+  async function heldProxy(): Promise<{ p: FetchProxy; asked: string[]; connects: string[]; finish: () => Promise<void> }> {
+    let release: (v: string[]) => void = () => {};
+    const held = new Promise<string[]>((r) => (release = r));
+    onTestFinished(() => release(["93.184.216.34"]));
+    const asked: string[] = [];
+    const connects: string[] = [];
+    const p = await proxyOf({
+      allowLoopback: false,
+      ...LIMITS,
+      resolve: (h) => (asked.push(h), held),
+      testOnlyConnect: (ip, port) => (connects.push(`${ip} ${port}`), new net.Socket()),
+    });
+    const finish = async (): Promise<void> => {
+      release(["93.184.216.34"]);
+      await held;
+      await new Promise((r) => setImmediate(r));
+    };
+    return { p, asked, connects, finish };
+  }
+
+  it("more bytes behind a request that says it closes, in the same write, while the lookup is open: the connection is only ended", async () => {
+    const { p, asked, connects, finish } = await heldProxy();
+    const answer = await exchange(
+      p,
+      `GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n${auth(p)}Connection: close\r\n\r\n` +
+        "GET http://10.0.0.1/ HTTP/1.1\r\nHost: 10.0.0.1\r\n\r\n",
+    );
+    expect(answer).toBe("");
+    await finish();
+    expect(connects).toEqual([]);
+    expect(asked).toEqual(["site.example"]);
+    expect(p.stats()).toEqual({ requests: 1, bytes: expect.any(Number), refused: [] });
+  });
+
+  it("the same with the extra byte in a later write", async () => {
+    const { p, asked, connects, finish } = await heldProxy();
+    const s = net.connect(portOf(p), "127.0.0.1");
+    const chunks: Buffer[] = [];
+    s.on("data", (c: Buffer) => chunks.push(c));
+    s.on("error", () => {});
+    const gone = closed(s);
+    s.write(`GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\n${auth(p)}Connection: close\r\n\r\n`);
+    await new Promise<void>((r) => {
+      const wait = (): void => void (asked.length > 0 ? r() : setImmediate(wait));
+      wait();
+    });
+    s.write("x");
+    await gone;
+    expect(Buffer.concat(chunks).toString("latin1")).toBe("");
+    await finish();
+    expect(connects).toEqual([]);
+    expect(asked).toEqual(["site.example"]);
+    expect(p.stats()).toEqual({ requests: 1, bytes: expect.any(Number), refused: [] });
+  });
+
+  it("more bytes behind a request answered 407: no second status line follows the 407", async () => {
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS });
+    const answer = await exchange(
+      p,
+      "GET http://site.example/ HTTP/1.1\r\nHost: site.example\r\nProxy-Authorization: Basic eDp5\r\nConnection: close\r\n\r\n" +
+        "GET http://10.0.0.1/ HTTP/1.1\r\nHost: 10.0.0.1\r\n\r\n",
+    );
+    expect(answer).not.toContain("403");
+    expect(answer.split("HTTP/1.1 ").length - 1).toBeLessThanOrEqual(1);
+    expect(p.stats().refused).toEqual([]);
+  });
+
+  it("control: a request the parser cannot read, with nothing under way, gets the whole fixed refusal", async () => {
+    const r = table({ "site.example": ["93.184.216.34"] });
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyConnect: () => new net.Socket() });
+    expect(await exchange(p, `GET http:site.example/ HTTP/1.1\r\nHost: site.example\r\n${auth(p)}Connection: close\r\n\r\n`)).toBe(FIXED_403);
+    expect(r.calls).toEqual([]);
+    expect(p.stats().refused).toEqual([]);
+  });
+
+  it("control: bytes the parser cannot read after a finished answer on a kept connection get the fixed refusal", async () => {
+    const up = await rawUpstream(() => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    const r = table({ "site.example": ["127.0.0.1"] });
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: r.resolve, testOnlyPublicLoopbackPorts: [up.port] });
+    const s = net.connect(portOf(p), "127.0.0.1");
+    let got = "";
+    let sent = false;
+    s.on("error", () => {});
+    const gone = closed(s);
+    s.on("data", (c: Buffer) => {
+      got += c.toString("latin1");
+      if (!sent && got.endsWith("\r\n\r\nok")) {
+        sent = true;
+        // The answer's own close comes in the proxy's turns after its last byte: two turns of this process are behind it.
+        setImmediate(() => setImmediate(() => s.write("\x01 garbage\r\n\r\n")));
+      }
+    });
+    s.write(`GET http://site.example:${up.port}/ HTTP/1.1\r\nHost: site.example:${up.port}\r\n${auth(p)}\r\n`);
+    await gone;
+    expect(sent).toBe(true);
+    expect(statusOf(got)).toBe(200);
+    expect(got.endsWith(`ok${FIXED_403}`)).toBe(true);
   });
 });
 
