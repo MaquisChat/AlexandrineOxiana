@@ -793,6 +793,8 @@ describe("FR-1199 (3): a removal of the lock file still under way, and a take of
     expect({ early, got: await soFar(taking!, 2_000), lock: await onDisk() }).toEqual({ early: "waits", got: { acquired: true }, lock: 200 });
   });
 
+  // The reach of each case: the link cases (this one and the reverse below) are the ones that hold that the key is the
+  // folder's real path; the dotted and the up-and-back case hold only against a key made from the path as written.
   it.each([
     ["a symbolic link to it", () => join(tmp, "Link")],
     ["a dotted path", () => `${root}/.`],
