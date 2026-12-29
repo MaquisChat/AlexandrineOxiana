@@ -6121,6 +6121,40 @@ describe("FR-1105 (4), FR-1150: after a split, what waits on this computer reach
       await assertMovedKept(f);
     });
 
+    it("FR-1207 (6): when the copy cannot be taken back either, the person still gets the error of the list of old copies, not the approved folders' one", async () => {
+      const f = await withFolders();
+      await mkdir(join(config(), "pending-old-copies.json"));
+      // From the moment the list of old copies is asked for (the carry is done by then), the approved folders cannot be read.
+      const real = fsp.readFile.bind(fsp) as (...a: unknown[]) => Promise<unknown>;
+      let armed = false;
+      let refused = 0;
+      const spy = vi.spyOn(fsp, "readFile").mockImplementation((async (path: unknown, ...rest: unknown[]) => {
+        if (String(path).endsWith("pending-old-copies.json")) armed = true;
+        if (armed && String(path).endsWith(APPROVED)) {
+          refused++;
+          throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+        }
+        return real(path, ...rest);
+      }) as never);
+      syncBuiltinESMExports();
+      let err: unknown;
+      try {
+        err = await take(f, "N1", ["A", "B"]).catch((e: unknown) => e);
+      } finally {
+        spy.mockRestore();
+        syncBuiltinESMExports();
+      }
+      expect(refused).toBe(1);
+      expect(err).toBeInstanceOf(OldCopiesUnreadableError);
+      expect(err).not.toBeInstanceOf(ApprovedFoldersUnreadableError);
+      expect((err as Error).message).toMatch(/stopped before anything was switched/);
+      expect((err as Error).message).toMatch(/no old copy is listed for deletion/);
+      expect(await numberOf(src())).toBe(f.id1);
+      // A limit that stays: the copy could not be taken back, so it lies under the number no library has. The library's own list is whole.
+      expect(Object.keys(await stored(APPROVED))).toHaveLength(2);
+      expect((await under(f.id1)).approved).toEqual(f.approved);
+    });
+
     it("FR-1207 (6): a split given up because the list of libraries cannot be read at that point takes the copy back too, and the error is the registry's own", async () => {
       const f = await withFolders();
       const before = await bytes();

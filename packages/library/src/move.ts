@@ -1160,6 +1160,8 @@ export async function executeMove(lib: Library, destRoot: string, opts: MoveOpti
   // (a finishing does not copy again). A convenience: a list that cannot be read or written never stops a split, and the
   // library that stays then asks again. FR-1207 (6): when the split is given up below, before the journal names the new
   // id, no library will ever have it, and the copy is taken back.
+  // Limits that stay: a carry that wrote its copy and then failed (its result is unknown here), a taking back that fails,
+  // a stop of the process between here and the journal's writing, and a failed writing of the journal all leave the copy.
   const carriedFolders = remainingLibraryId ? await carryApprovedFolders(deps.appConfigDir, lib.id, remainingLibraryId).catch(() => undefined) : undefined;
   // Durably, before the old copy is marked: the destination stays findable after any crash
   // (listUnfinishedMoves, Library.movedTo, and the registry's known paths).
