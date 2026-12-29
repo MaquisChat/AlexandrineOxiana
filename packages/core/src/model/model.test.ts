@@ -9,7 +9,9 @@ import {
   LinkedRelativePath,
   BIBLIO_FIELDS,
   Source,
+  SourceDraft,
   SourceFile,
+  Tag,
   dateRuleZone,
   inLang,
   newId,
@@ -249,6 +251,68 @@ describe("Asset.hiddenFromListAt (FR-846 B)", () => {
   });
 });
 
+// FR-013: what the schema holds today about a derived file's making; no rule ties `role` to `derivation`.
+describe("Asset.derivation: how a derived file was made (FR-013)", () => {
+  const base = () => ({ ...fixture().assets[0]!, role: "derived", kind: "transcript" });
+  const d = () => ({
+    parents: [newId()],
+    operation: "transcribe",
+    provider: "ao-media",
+    ranAt: "local",
+    params: { job: newId(), lang: "es", nested: { beam: 5, words: ["a", "b"] }, count: 3 },
+    at: "2026-11-09T10:00:00.000Z",
+    triggeredBy: "me",
+  });
+  it("is kept through a parse, with its params untouched; the model name is optional", () => {
+    const made = d();
+    expect(Asset.parse({ ...base(), derivation: made }).derivation).toEqual(made);
+    expect(Asset.parse({ ...base(), derivation: made }).derivation).not.toHaveProperty("model");
+    expect(Asset.parse({ ...base(), derivation: { ...made, model: "m-1" } }).derivation).toEqual({ ...made, model: "m-1" });
+    expect(Asset.parse({ ...base(), derivation: { ...made, parents: [] } }).derivation?.parents).toEqual([]);
+    expect(Asset.parse({ ...base(), derivation: { ...made, params: {} } }).derivation?.params).toEqual({});
+    const without = Asset.parse(base());
+    expect(without.derivation).toBeUndefined();
+    expect(without).not.toHaveProperty("derivation");
+  });
+  it("needs every field but the model name", () => {
+    for (const key of ["parents", "operation", "provider", "ranAt", "params", "at", "triggeredBy"] as const) {
+      const lacking: Record<string, unknown> = d();
+      delete lacking[key];
+      expect(Asset.safeParse({ ...base(), derivation: lacking }).success, key).toBe(false);
+    }
+  });
+  it("refuses fields of the wrong shape", () => {
+    const wrong = [
+      { parents: ["not-an-id"] },
+      { parents: "x" },
+      { at: "yesterday" },
+      { at: "2026-11-09T10:00:00+01:00" },
+      { params: "x" },
+      { params: null },
+      { params: [1] },
+      { model: 5 },
+      { operation: 5 },
+    ];
+    for (const bad of wrong) {
+      expect(Asset.safeParse({ ...base(), derivation: { ...d(), ...bad } }).success, JSON.stringify(bad)).toBe(false);
+    }
+  });
+  it("drops a key it does not know, and does not refuse the asset for it", () => {
+    const made = d();
+    expect(Asset.parse({ ...base(), derivation: { ...made, extra: 1 } }).derivation).toEqual(made);
+  });
+});
+
+describe("Asset.sha256 (FR-013)", () => {
+  const base = () => ({ ...fixture().assets[0]! });
+  it("is 64 lowercase hex digits, and nothing else", () => {
+    expect(Asset.parse({ ...base(), sha256: "0123456789abcdef".repeat(4) }).sha256).toBe("0123456789abcdef".repeat(4));
+    for (const bad of ["A".repeat(64), "a".repeat(63), "a".repeat(65), "g".repeat(64), ""]) {
+      expect(Asset.safeParse({ ...base(), sha256: bad }).success, bad).toBe(false);
+    }
+  });
+});
+
 describe("LibraryRelativePath", () => {
   it("rejects unsafe paths", () => {
     for (const p of ["/etc/x", "a\\b", "a/../b", "..", "C:/x", "c:x", ""]) {
@@ -336,6 +400,65 @@ describe("Anchor / Annotation", () => {
   });
 });
 
+describe("Tag.scope (FR-013)", () => {
+  const t = () => ({ id: newId(), name: "método" });
+  it("is the workspace or a project's id", () => {
+    const inWorkspace = { ...t(), scope: "workspace" };
+    expect(Tag.parse(inWorkspace)).toEqual(inWorkspace);
+    const inProject = { ...t(), scope: newId() };
+    expect(Tag.parse(inProject)).toEqual(inProject);
+    const coloured = { ...inProject, color: "#aa0000" };
+    expect(Tag.parse(coloured)).toEqual(coloured);
+  });
+  it("refuses any other scope, and a tag without one", () => {
+    for (const bad of ["Workspace", "project", "", " workspace", newId().toUpperCase(), "123e4567-e89b-42d3-a456-426614174000", 5, null]) {
+      expect(Tag.safeParse({ ...t(), scope: bad }).success, JSON.stringify(bad)).toBe(false);
+    }
+    expect(Tag.safeParse(t()).success).toBe(false);
+  });
+  it("refuses an empty name and an id that is not one", () => {
+    expect(Tag.safeParse({ ...t(), scope: "workspace", name: "" }).success).toBe(false);
+    expect(Tag.safeParse({ ...t(), scope: "workspace", id: "not-an-id" }).success).toBe(false);
+  });
+});
+
+describe("SourceDraft: a source before the library has filed it (FR-013)", () => {
+  const FILED = ["id", "folder", "createdAt", "createdBy", "modifiedAt", "modifiedBy", "provenance"] as const;
+  const draft = () => {
+    const whole: Record<string, unknown> = { ...fixture().source };
+    for (const key of [...FILED, "citationKey"]) delete whole[key];
+    return whole;
+  };
+  it("parses without what the library assigns, and keeps what the importer gave", () => {
+    const whole = fixture().source;
+    const parsed = SourceDraft.parse(draft());
+    expect(parsed.type).toBe(whole.type);
+    expect(parsed.title).toEqual(whole.title);
+    expect(parsed.identifiers).toEqual(whole.identifiers);
+    expect(parsed.availability).toEqual({ status: "available" });
+    for (const key of [...FILED, "citationKey"]) expect(parsed, key).not.toHaveProperty(key);
+  });
+  it("drops each field the library assigns when a draft still carries it", () => {
+    const whole: Record<string, unknown> = fixture().source;
+    for (const key of FILED) {
+      const r = SourceDraft.safeParse({ ...draft(), [key]: whole[key] });
+      expect(r.success, key).toBe(true);
+      if (r.success) expect(r.data, key).not.toHaveProperty(key);
+    }
+  });
+  it("keeps a citation key when the draft has one, and does not need one", () => {
+    expect(SourceDraft.parse({ ...draft(), citationKey: "barrio2026" }).citationKey).toBe("barrio2026");
+    expect(SourceDraft.safeParse({ ...draft(), citationKey: 5 }).success).toBe(false);
+  });
+  it("still needs what a source needs: a type and a title", () => {
+    for (const key of ["type", "title"]) {
+      const lacking = draft();
+      delete lacking[key];
+      expect(SourceDraft.safeParse(lacking).success, key).toBe(false);
+    }
+  });
+});
+
 describe("ImportOptions / ImportBatch", () => {
   it("defaults", () => {
     expect(ImportOptions.parse({})).toEqual({
@@ -350,6 +473,13 @@ describe("ImportOptions / ImportBatch", () => {
       autoAcceptThreshold: 0.9,
       fileNamePatterns: [],
     });
+  });
+
+  it("autoAcceptThreshold lies between 0 and 1, ends included (FR-013)", () => {
+    for (const ok of [0, 1, 0.5]) expect(ImportOptions.parse({ autoAcceptThreshold: ok }).autoAcceptThreshold).toBe(ok);
+    for (const bad of [-0.01, 1.01, "0.9", Number.NaN]) {
+      expect(ImportOptions.safeParse({ autoAcceptThreshold: bad }).success, String(bad)).toBe(false);
+    }
   });
 
   it("accepts profile-capture source kind", () => {
