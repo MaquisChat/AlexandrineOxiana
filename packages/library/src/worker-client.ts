@@ -833,6 +833,11 @@ export class WorkerClient {
     // up when a destruction ends the job (no time-out of its own in a plain project, as before). FR-1222 (11): made when
     // the cancel is sent, so the bound counts from the cancel and not from the start of the job's run.
     const cancelStop = () => lockBound(lockStop ? stop : undefined) ?? destroyStop;
+    // The caller's cancel alone keeps the stop made here, when the run begins, as before FR-1222 (11): made at the send it
+    // would end a profile's list read at a close of the library as CANCELLED (an audit entry and an estimate's answer
+    // where there was none), and that waits for the owner's word. The tests marked as failing in
+    // fr863-worker-keeps-job.test.ts show what stays open.
+    const callerCancelStop = cancelStop();
     const cut: LockCut = { at: 0, posted: false, cancelSent: false, cancelAnswered: false, ended: false };
     const lockedNow = () => dataKey !== null && (lockStop?.aborted === true || !this.repo.isUnlocked(projectId));
     // FR-834: what ended the job, if anything has: what cut it first, else a destruction, else its project's lock.
@@ -1081,7 +1086,7 @@ export class WorkerClient {
           await this.sendCancel(workerId, cut, cancelStop());
           throw err;
         }
-        const polled = await this.poll(workerId, job, cut, stop, cancelStop);
+        const polled = await this.poll(workerId, job, cut, stop, cancelStop, callerCancelStop);
         if (!polled) {
           // FR-825: the lock ended the wait. The worker is asked (once) to cancel, within a bound; then the job ends as
           // the caller's own abort, if it came too, asks; else cancelled-locked (R142: run again at the unlock).
@@ -1266,9 +1271,10 @@ export class WorkerClient {
 
   /**
    * Polls the worker until the job ends; undefined as soon as `lockStop` is aborted (FR-825: the lock ends the wait; FR-834:
-   * or a destruction of the job's input). `cancelStop`: makes the stop of a cancel sent from here, when it is sent.
+   * or a destruction of the job's input). `cancelStop`: makes the stop of the cancel sent
+   * when the worker is given up, when it is sent; `callerCancelStop`: the stop of the caller's cancel, made when the run began.
    */
-  private async poll(workerId: string, job: WorkerJob, cut: LockCut, lockStop: AbortSignal, cancelStop: () => AbortSignal | undefined): Promise<WorkerJobState | undefined> {
+  private async poll(workerId: string, job: WorkerJob, cut: LockCut, lockStop: AbortSignal, cancelStop: () => AbortSignal | undefined, callerCancelStop: AbortSignal | undefined): Promise<WorkerJobState | undefined> {
     let last = -1;
     let failures = 0;
     for (;;) {
@@ -1277,7 +1283,7 @@ export class WorkerClient {
         cut.cancelSent = true;
         // FR-825 (R852 3): for a job of an encrypted project the caller's cancel waits neither past a lock nor for ever.
         // FR-834: nor, in any project, past a destruction of the job's input.
-        await this.sendCancel(workerId, cut, cancelStop());
+        await this.sendCancel(workerId, cut, callerCancelStop);
       }
       await sleepUnless(this.pollMs, lockStop);
       if (lockStop?.aborted) return undefined;

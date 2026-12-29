@@ -491,14 +491,19 @@ describe("FR-863, an encrypted project: after a lock the worker holds no result 
   });
 });
 
-describe("FR-1222 (11): the time limit of a cancel sent for a job of an encrypted project is made when the cancel is sent", () => {
+describe("FR-1222 (11): the time limit of a cancel sent for a job of an encrypted project when its worker is given up is made when the cancel is sent; the caller's cancel still has the one made when the run began", () => {
   // The stop of such a cancel carries a time-out (`lockBound`, LOCK_CANCEL_BOUND_MS). It used to be made once, when the
   // job's run began: later than that into the run every cancel sent from the run was refused before it left, and, being
-  // counted as sent, kept the lock's own cancel from going out too. These pin that the cancel reaches the worker however
-  // long the job has run, and that it still waits neither past a lock nor past the bound.
+  // counted as sent, kept the lock's own cancel from going out too. The cancel sent when the worker is given up (and the
+  // one after a job could not be recorded as running) is now made at the send: these pin that it reaches the worker
+  // however long the job has run, and that it still waits neither past a lock nor past the bound.
+  // The caller's cancel is NOT mended: mended, it ends a profile's list read at a close of the library as CANCELLED,
+  // which writes an audit entry and answers an estimate where neither happened before, and that needs the owner's word.
+  // The four tests marked as failing say what it should do; with `callerCancelStop` made at the send (worker-client.ts)
+  // they pass as plain tests.
   const LATE = LOCK_CANCEL_BOUND_MS + 300;
 
-  it("the caller's cancel of a job of an encrypted project reaches the worker, also later than the lock's bound into the run", async () => {
+  it.fails("the caller's cancel of a job of an encrypted project reaches the worker, also later than the lock's bound into the run", async () => {
     const { pid, input, output } = await encryptedProject();
     const worker = await keepingWorker(ocrDone, { hold: true });
     const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
@@ -538,7 +543,7 @@ describe("FR-1222 (11): the time limit of a cancel sent for a job of an encrypte
     expect(existsSync(output)).toBe(false);
   });
 
-  it("the caller's cancel later than the bound, then the lock: the worker has heard the one cancel, and the job ends as the caller's cancel asks", async () => {
+  it.fails("the caller's cancel later than the bound, then the lock: the worker has heard the one cancel, and the job ends as the caller's cancel asks", async () => {
     const { pid, input, output } = await encryptedProject();
     const worker = await keepingWorker(ocrDone, { hold: true });
     const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
@@ -561,7 +566,7 @@ describe("FR-1222 (11): the time limit of a cancel sent for a job of an encrypte
     expect(existsSync(output)).toBe(false);
   });
 
-  it("a cancel sent later than the bound whose answer never comes holds the job up for the bound, counted from the cancel, and no longer", async () => {
+  it.fails("a cancel sent later than the bound whose answer never comes holds the job up for the bound, counted from the cancel, and no longer", async () => {
     const { pid, input, output } = await encryptedProject();
     const worker = await keepingWorker(ocrDone, { hold: true, hangCancels: 1 });
     const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
@@ -585,7 +590,7 @@ describe("FR-1222 (11): the time limit of a cancel sent for a job of an encrypte
     expect({ requests: job.cancelRequests, acks: job.acks, holds: worker.holds(job) }).toEqual({ requests: 2, acks: 1, holds: false });
   });
 
-  it("a lock cuts a cancel sent later than the bound whose answer never comes: the job ends at the lock, not at the cancel's bound", async () => {
+  it.fails("a lock cuts a cancel sent later than the bound whose answer never comes: the job ends at the lock, not at the cancel's bound", async () => {
     const { pid, input, output } = await encryptedProject();
     const worker = await keepingWorker(ocrDone, { hold: true, hangCancels: 1 });
     const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
@@ -605,6 +610,48 @@ describe("FR-1222 (11): the time limit of a cancel sent for a job of an encrypte
     expect(took).toBeLessThan(LOCK_CANCEL_BOUND_MS / 2);
     await client.tailsEnded();
     expect(worker.holds(job)).toBe(false);
+    expect(existsSync(output)).toBe(false);
+  });
+
+  it("the cancel of the give-up whose answer never comes holds the job's end up for the bound, counted from the cancel, and no longer", async () => {
+    const { pid, input, output } = await encryptedProject();
+    let deaf = false;
+    const worker = await keepingWorker(ocrDone, { hold: true, hangCancels: 1, dropPolls: () => deaf });
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    const t = settle(client.submit(pid, { type: "pdf.ocr", input, inputEncrypted: true, output, params: {} }));
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    await pause(LATE);
+    const job = worker.jobs[0]!;
+    deaf = true;
+    await until(() => job.cancelRequests === 1); // sent, and waiting for its answer
+    const t0 = Date.now();
+    const err = await t.run;
+    const waited = Date.now() - t0;
+    expect(err).toBeInstanceOf(WorkerUnavailableError);
+    expect(waited).toBeGreaterThan(LOCK_CANCEL_BOUND_MS / 2); // it was waited for (the bound was not already over)
+    expect(waited).toBeLessThan(LOCK_CANCEL_BOUND_MS * 2); // and for the bound, not for a longer time or for ever
+    expect({ requests: job.cancelRequests, cancels: job.cancels }).toEqual({ requests: 1, cancels: 0 }); // one, never sent again
+    expect(existsSync(output)).toBe(false);
+  });
+
+  it("a lock cuts the cancel of the give-up whose answer never comes: the job ends at the lock, not at the cancel's bound", async () => {
+    const { pid, input, output } = await encryptedProject();
+    let deaf = false;
+    const worker = await keepingWorker(ocrDone, { hold: true, hangCancels: 1, dropPolls: () => deaf });
+    const client = new WorkerClient({ repo, worker, index: { db }, pollMs: POLL_MS });
+    const t = settle(client.submit(pid, { type: "pdf.ocr", input, inputEncrypted: true, output, params: {} }));
+    await until(() => (worker.jobs[0]?.polls ?? 0) > 0);
+    await pause(LATE);
+    const job = worker.jobs[0]!;
+    deaf = true;
+    await until(() => job.cancelRequests === 1); // sent, and waiting for its answer
+    const t0 = Date.now();
+    await repo.lockProject(pid);
+    const err = await t.run;
+    const took = Date.now() - t0;
+    expect(err).toBeInstanceOf(ProjectLockedError); // the lock ends the job, as it ends any job it cuts
+    expect(took).toBeLessThan(LOCK_CANCEL_BOUND_MS * 0.75);
+    expect(job.cancelRequests).toBe(1);
     expect(existsSync(output)).toBe(false);
   });
 });
