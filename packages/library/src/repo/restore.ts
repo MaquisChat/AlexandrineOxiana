@@ -64,6 +64,7 @@ import { SEALED_LINE_PURPOSES } from "./sealed-purposes.js";
 import { loadProjectFolder, parseProjectJson, type Manifest, type ProjectState, type RepoCore } from "./state.js";
 import { SET_ASIDE } from "./joined-annotations.js";
 import { listSourceIds, readSourceFile } from "./sources.js";
+import { readReviewEntries, reviewRow } from "./review.js";
 
 /**
  * Complete lines of a sealed or plain `.jsonl` file that a restore could not open and copied through unchanged
@@ -932,6 +933,8 @@ export async function adoptRestoredProject(
           const unstamped = core.index.forChange?.(st.project.id, () => undefined) ?? core.index;
           await unstamped.indexProject(st.project);
           for (const id of listSourceIds(core, st.project.id)) await unstamped.indexSource(await readSourceFile(core, st, id));
+          // FR-1008: the copy's review entries too, every one as a rebuild writes them (R31), and before the stamp like the sources.
+          for (const e of await readReviewEntries(core, st)) await unstamped.indexReviewItem?.(reviewRow(e, core.encrypted(st)));
           await core.index.indexProject(st.project);
         } else if (core.index.indexLockedProject) {
           // Restored with a key derived for the restore alone: the copy is locked, and the index
