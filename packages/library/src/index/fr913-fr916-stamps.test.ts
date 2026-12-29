@@ -11,11 +11,8 @@
  * FR-924: a restored copy gets its stamp once the last of its sources is in the index, never while only some of them are.
  * A locked copy too: its rows first, then its stamp, and the index holds it as locked (L1, L2); an error is noted
  * whatever its code, ENOENT (L2, E1) or none (L3).
-<<<<<<< HEAD
  * FR-1008: a restored copy's review entries are written into the index with its sources, before its stamp (V1 to V4).
-=======
  * FR-1239: what the index holds of a project that is locked afterwards (L1b), and a locked write that meets an unlock's load (L4).
->>>>>>> wip/fr1220-index-tests
  * Helpers as in `fr897-outside-change.test.ts`.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -34,12 +31,8 @@ import type { LocationEnv } from "../location.js";
 import type { IndexSink, Repo } from "../repo/index.js";
 import { openTestRepo } from "../repo/testing.js";
 import { changeLogLines, changeLogReads, newestProjectChangeId } from "./changes.js";
-<<<<<<< HEAD
 import { INDEX_FILE, IndexHandle, createIndexSink, getMeta, isIndexStale, openIndexChecked, rebuildIndex, rebuildIndexIfNeeded, search } from "./index.js";
-=======
-import { INDEX_FILE, IndexHandle, createIndexSink, getMeta, isIndexStale, openIndexChecked, rebuildIndexIfNeeded, search } from "./index.js";
 import { indexUnlockedProject } from "./sink.js";
->>>>>>> wip/fr1220-index-tests
 
 const NOW = "2026-11-12T10:00:00.000Z";
 const OPEN_GOV = `identifiability:

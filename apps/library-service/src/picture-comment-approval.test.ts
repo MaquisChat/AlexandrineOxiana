@@ -2,7 +2,7 @@ import { cp, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { GovernanceConflictError, deviceDeps } from "@ao/library";
 import { LIBRARY_CLOSED_TEXT } from "@ao/shared";
 import { AUDIT_REASONS_FILE } from "../../../packages/library/src/repo/audit-reasons.js";
@@ -908,6 +908,141 @@ it("places the refusal of an unnamed decision before the check that the session 
   expect(named.json().error.reason).toBeUndefined();
   expect(unnamed.statusCode, unnamed.body).toBe(409);
   expect(unnamed.json().error).toMatchObject(libraryUnnamed);
+});
+
+/**
+ * FR-1221 (2): another session object stands in the open one's place, with the same library, repository and closing
+ * signal unless `over` says otherwise; the returned function puts the true session back. The product never makes this
+ * state: every replacement of the session closes the old library first, so the guard's other clauses answer for it
+ * too. It exists only so that the clause "the session is still the open one" is held by itself.
+ */
+function standIn(over: Partial<NonNullable<LibraryService["state"]["session"]>> = {}) {
+  const s = svc.state.session!;
+  svc.state.session = { ...s, ...over };
+  const back = () => {
+    svc.state.session = s;
+  };
+  onTestFinished(back); // a second net only: each test puts the session back itself, before the service is closed
+  return back;
+}
+
+it("answers a carry as a conflict when the session is no longer the open one once its proof is checked, the library neither closed nor closing", async () => {
+  const { id, repo, get, put, approve } = await project();
+  const sha256 = await approve();
+  const verify = repo.hasPictureCommentApproval.bind(repo);
+  let proof: boolean | undefined;
+  let back = () => {};
+  vi.spyOn(repo, "hasPictureCommentApproval").mockImplementationOnce(async (...args) => {
+    proof = await verify(...args);
+    back = standIn();
+    return proof;
+  });
+  let response: Awaited<ReturnType<typeof put>>;
+  try {
+    response = await put(revised, sha256, carry);
+  } finally {
+    back();
+  }
+  expect(proof).toBe(true);
+  // Today's answer for a decision whose session is gone when its proof is checked: the decision is written and
+  // approved in its own library and still answered as a conflict. Recorded here, not judged right.
+  expect(response.statusCode, response.body).toBe(409);
+  expect(response.json().error.code).toBe("CONFLICT");
+  expect(response.json().error.message).toBe(new GovernanceConflictError().message);
+  expect(response.json().error.reason).toBeUndefined();
+  expect((await repo.getGovernance(id)).yaml).toBe(revised);
+  expect(await repo.hasPictureCommentApproval(id)).toBe(true);
+  expect((await get()).json()).toMatchObject({ yaml: revised, pictureCommentsApproved: true });
+});
+
+it("shows approval as off when the session is no longer the open one once the proof of a read is checked, and as on again for the open one", async () => {
+  const { repo, get, approve } = await project();
+  const sha256 = await approve();
+  const verify = repo.hasPictureCommentApproval.bind(repo);
+  let proof: boolean | undefined;
+  let back = () => {};
+  vi.spyOn(repo, "hasPictureCommentApproval").mockImplementationOnce(async (...args) => {
+    proof = await verify(...args);
+    back = standIn();
+    return proof;
+  });
+  let response: Awaited<ReturnType<typeof get>>;
+  try {
+    response = await get();
+  } finally {
+    back();
+  }
+  expect(proof).toBe(true);
+  expect(response.statusCode, response.body).toBe(200);
+  expect(response.json()).toMatchObject({ yaml: on, sha256, pictureCommentsApproved: false });
+  expect((await get()).json()).toMatchObject({ yaml: on, sha256, pictureCommentsApproved: true });
+});
+
+it("writes nothing for a decision when the session is no longer the open one before its write, the library neither closed nor closing", async () => {
+  const { id, url, repo, libraryId, get, approve } = await project();
+  const sha256 = await approve();
+  const read = repo.getGovernance.bind(repo);
+  const write = vi.spyOn(repo, "setGovernance");
+  let replaced = false;
+  let back = () => {};
+  // Several If-Match tags make the save read the current version: the only wait before its write.
+  vi.spyOn(repo, "getGovernance").mockImplementationOnce(async (...args) => {
+    const current = await read(...args);
+    back = standIn();
+    replaced = true;
+    return current;
+  });
+  let response: Awaited<ReturnType<typeof get>>;
+  try {
+    response = await svc.app.inject({
+      method: "PUT", url, payload: { yaml: revised, libraryId, pictureComments: carry },
+      headers: { authorization: `Bearer ${token}`, "if-match": `"${"0".repeat(64)}", "${sha256}"` },
+    });
+  } finally {
+    back();
+  }
+  expect(replaced).toBe(true);
+  expect(response.statusCode, response.body).toBe(409);
+  expect(response.json().error.code).toBe("CONFLICT");
+  expect(response.json().error.message).toBe(new GovernanceConflictError().message);
+  expect(response.json().error.reason).toBeUndefined();
+  expect(write).not.toHaveBeenCalled();
+  expect(await repo.getGovernance(id)).toMatchObject({ yaml: on, sha256 });
+  expect(await repo.hasPictureCommentApproval(id)).toBe(true);
+  expect((await get()).json()).toMatchObject({ yaml: on, sha256, pictureCommentsApproved: true });
+});
+
+// A save that is written never has unmet rules to name: rules that a project which is not encrypted cannot meet are
+// refused before the write, and an encrypted project has none. So what the answer's list is asked of shows only in who
+// is asked: the stand-in's repository has this one method, which refuses, and anything else asked of it would throw.
+it("asks the unmet rules of a save's answer of the library the save was written to, not of the session open when the answer leaves", async () => {
+  const { id, repo, base, url, libraryId } = await project();
+  const edited = off + "# Edited rules\n";
+  const save = repo.setGovernance.bind(repo);
+  const asked = vi.spyOn(repo, "getProject");
+  const askedOfTheStandIn = vi.fn((pid: string): never => {
+    throw new Error(`the stand-in session was asked for project ${pid}`);
+  });
+  let askedBeforeTheWrite = -1;
+  let back = () => {};
+  vi.spyOn(repo, "setGovernance").mockImplementationOnce(async (...args) => {
+    const saved = await save(...args);
+    askedBeforeTheWrite = asked.mock.calls.length;
+    back = standIn({ repo: { getProject: askedOfTheStandIn } as never });
+    return saved;
+  });
+  let response: Awaited<ReturnType<typeof call>>;
+  try {
+    response = await call("PUT", url, { yaml: edited, baseSha256: base, libraryId, reason: "Synthetic change 5120" });
+  } finally {
+    back();
+  }
+  expect(askedBeforeTheWrite).toBeGreaterThanOrEqual(0);
+  expect(response.statusCode, response.body).toBe(200);
+  expect(response.json()).toMatchObject({ unmet: [], pictureCommentsApproved: false, libraryId });
+  expect(askedOfTheStandIn).not.toHaveBeenCalled();
+  expect(asked.mock.calls.slice(askedBeforeTheWrite)).toContainEqual([id]);
+  expect((await repo.getGovernance(id)).yaml).toBe(edited);
 });
 
 it("answers a named read or save between a close and the next open as no library open", async () => {

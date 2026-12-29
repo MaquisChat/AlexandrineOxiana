@@ -551,7 +551,7 @@ describe("ao zotero sync", () => {
     };
     try {
       const first = start(true);
-      await Promise.race([first.held, first.ended]); // the batch has started; the first page of its listing is with Zotero, unanswered
+      await within(Promise.race([first.held, first.ended]), 60_000); // the batch has started; the first page of its listing is with Zotero, unanswered
       expect(first.messages, first.io.stderr + first.io.stdout).toEqual(["held"]);
       expect(existsSync(lockFile)).toBe(true);
       first.child.kill("SIGINT");

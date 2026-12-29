@@ -382,6 +382,7 @@ captureMethods: [manual_upload]
     /**
      * The names of the export's files that hold the route. Where the place of a film is unread the extraction gives no coordinates, so
      * there only the film itself could carry the route; the film whose route ends in a good point and the keep test carry this check.
+     * Each case that expects no file first shows that its own made file holds the route, so the look could find it.
      */
     async function holdingRoute(root: string): Promise<string[]> {
       const out: string[] = [];
@@ -433,6 +434,7 @@ captureMethods: [manual_upload]
         ["begins with an empty point and ends in a good one", "route-start", { track: [ROUTE_POINT_ZERO, ROUTE_POINT] }, LOCATED_NOTE],
       ])(`${mode}, a film whose recorded route %s: left out, and no file of the export holds the route`, async (_name, file, place, note) => {
         const p = await makeProject(kit, gov(mode), true, "Route");
+        expect(ROUTE.test(placeFilm("mov", place).toString("latin1"))).toBe(true); // the made film does hold what the look below seeks
         await routeFilm(p, file, place);
         const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
         expect(await filmsIn(r.path)).toEqual([]);
@@ -460,6 +462,7 @@ captureMethods: [manual_upload]
         ["ends in an empty point", "sound-route-end", { track: [ROUTE_POINT, ROUTE_POINT_ZERO] }, UNREAD_NOTE],
       ])(`${mode}, a recording whose recorded route %s: left out, and no file of the export holds the route`, async (_name, file, place, note) => {
         const p = await makeProject(kit, gov(mode), true, "Sound route");
+        expect(ROUTE.test(placeFilm("m4a", place).toString("latin1"))).toBe(true); // the made recording does hold what the look below seeks
         await routeRecording(p, file, place);
         const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
         expect(await recordingsIn(r.path)).toEqual([]);
@@ -537,6 +540,7 @@ captureMethods: [manual_upload]
 
     it("strip, a film's bytes stored as a recording, with a recorded route: left out, and no file of the export holds the route", async () => {
       const p = await makeProject(kit, gov("strip"), true, "Film as sound");
+      expect(ROUTE.test(placeFilm("mov", { track: [ROUTE_POINT, ROUTE_POINT] }).toString("latin1"))).toBe(true); // the stored bytes do hold what the look below seeks
       await routeRecording(p, "film-as-sound", { track: [ROUTE_POINT, ROUTE_POINT] }, "mov");
       const r = await exportProjectOpenFormats(kit.repo, p.id, await outDir());
       expect(await recordingsIn(r.path)).toEqual([]);

@@ -693,7 +693,7 @@ describe.skipIf(process.platform === "win32")("ending the process with a read st
   function serviceEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = {};
     for (const [k, v] of Object.entries(process.env)) if (!k.toUpperCase().startsWith("AO_")) env[k] = v;
-    return { ...env, AO_SERVICE_PORT: "0", AO_CONFIG_DIR: join(tmp, "config-main"), AO_NO_WORKER: "1", ...extra };
+    return { ...env, NODE_ENV: "test", AO_SECRETS: "memory", AO_SERVICE_PORT: "0", AO_CONFIG_DIR: join(tmp, "config-main"), AO_NO_WORKER: "1", ...extra };
   }
   /** Runs `fn` with `name` set in this runner's environment, as a developer's shell might have it; restored after. */
   async function withRunnerEnv<T>(name: string, value: string, fn: () => Promise<T>): Promise<T> {
