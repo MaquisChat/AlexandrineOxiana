@@ -10,7 +10,7 @@
  * The other process is played by a hook run just after a read of the anchors file: it saves a whole file as that
  * process would. It never goes through an `AnchorStore` of this process (the hooked read is inside the turn).
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +20,8 @@ const io = vi.hoisted(() => ({
   /** Run after each read of the anchors file, with the number of that read since `reads` was last set to 0. */
   afterRead: undefined as undefined | ((n: number) => Promise<void>),
   reads: 0,
+  /** For each making of a folder: the folder, and how many reads of the anchors file had been made by then. */
+  mkdirs: [] as { dir: string; reads: number }[],
 }));
 vi.mock("node:fs/promises", async (orig) => {
   const real = await orig<typeof import("node:fs/promises")>();
@@ -41,7 +43,11 @@ vi.mock("node:fs/promises", async (orig) => {
     if (failed) throw failed;
     return data;
   }) as typeof real.readFile;
-  return { ...real, default: { ...real, readFile }, readFile };
+  const mkdir = (async (path: unknown, ...rest: unknown[]) => {
+    io.mkdirs.push({ dir: String(path), reads: io.reads });
+    return (real.mkdir as (...a: unknown[]) => Promise<unknown>)(path, ...rest);
+  }) as typeof real.mkdir;
+  return { ...real, default: { ...real, readFile, mkdir }, readFile, mkdir };
 });
 
 import { KeyRing } from "../crypto/keys.js";
@@ -69,6 +75,8 @@ const store = () => AnchorStore.forConfigDir(dir);
 /** What another process's save leaves: the whole file, written atomically, in the file's own layout. */
 const otherSaves = (anchors: Record<string, Record_>) => writeFileAtomic(path(), JSON.stringify({ formatVersion: 1, anchors }, null, 2), { mode: 0o600 });
 const onDisk = (): Record<string, Record_> => JSON.parse(readFileSync(path(), "utf8")).anchors;
+/** The file's text as a save of these records, in this order, must leave it: the layout is part of the format. */
+const layout = (anchors: Record<string, Record_>) => JSON.stringify({ formatVersion: 1, anchors }, null, 2);
 /** The other process acts once, just after this writer's first read. */
 const once = (act: () => Promise<void>) => {
   io.reads = 0;
@@ -82,6 +90,7 @@ beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "ao-anchor-race-"));
   io.afterRead = undefined;
   io.reads = 0;
+  io.mkdirs.length = 0;
 });
 afterEach(async () => {
   io.afterRead = undefined;
@@ -94,6 +103,8 @@ describe("FR-056: two writers of the anchors file", () => {
     once(() => otherSaves({ [K1]: rec(4, "a"), [K3]: rec(2, "c") }));
     await store().set(K2, head(1, "b"), LATER);
     expect(onDisk()).toEqual({ [K1]: rec(4, "a"), [K3]: rec(2, "c"), [K2]: rec(1, "b", undefined, LATER) });
+    // The saved file is laid out as it always was, byte for byte.
+    expect(readFileSync(path(), "utf8")).toBe(layout({ [K1]: rec(4, "a"), [K3]: rec(2, "c"), [K2]: rec(1, "b", undefined, LATER) }));
     // One redo and no more: the read, the comparison that differs, the second read, the comparison that agrees.
     expect(io.reads).toBe(4);
   });
@@ -136,9 +147,17 @@ describe("FR-056: two writers of the anchors file", () => {
 
   it("3: a carrying over whose records another writer removed in between writes nothing", async () => {
     await otherSaves({ "old/p": rec(3, "a") });
-    once(() => otherSaves({ [K3]: rec(2, "c") }));
+    let theirs: number | undefined;
+    once(async () => {
+      await otherSaves({ [K3]: rec(2, "c") });
+      theirs = statSync(path()).ino;
+    });
     await store().carryOver("old", "new", ["p"]);
     expect(onDisk()).toEqual({ [K3]: rec(2, "c") });
+    // Nothing at all was saved, not even the same records again: the file is still the one the other writer placed.
+    expect(statSync(path()).ino).toBe(theirs);
+    // The read, the comparison that differs, the second read that finds nothing to carry.
+    expect(io.reads).toBe(3);
   });
 
   it("4 (i): an approval pin another writer cleared in between is not put back by a save of another record", async () => {
@@ -174,6 +193,22 @@ describe("FR-056: two writers of the anchors file", () => {
     await otherSaves({ [K1]: rec(5, "a", checked.pin) });
     await store().set(K1, head(6, "b"), LATER, checked);
     expect(onDisk()[K1]).toEqual(rec(6, "b", head(6, "b"), LATER));
+  });
+
+  it("4c: an approval given, or a pin carried on, in a save that meets another writer's save of another record is kept", async () => {
+    // 'enable': the pin goes on the new head also when the change is made a second time.
+    await otherSaves({ [K1]: rec(5, "a") });
+    once(() => otherSaves({ [K1]: rec(5, "a"), [K3]: rec(2, "c") }));
+    await store().set(K1, head(6, "b"), LATER, "enable");
+    expect(io.reads).toBe(4);
+    expect(onDisk()).toEqual({ [K1]: rec(6, "b", head(6, "b"), LATER), [K3]: rec(2, "c") });
+
+    // A carry: the record it was checked against is untouched by the other writer, so the pin goes on.
+    const checked = { head: head(6, "b"), pin: head(6, "b") };
+    once(() => otherSaves({ [K1]: rec(6, "b", head(6, "b"), LATER), [K3]: rec(3, "d") }));
+    await store().set(K1, head(7, "e"), LATER, checked);
+    expect(io.reads).toBe(4);
+    expect(onDisk()).toEqual({ [K1]: rec(7, "e", head(7, "e"), LATER), [K3]: rec(3, "d") });
   });
 
   it("6: a file that changes under the writer at every read is saved after a bounded number of tries", async () => {
@@ -219,10 +254,13 @@ describe("FR-056: two writers of the anchors file", () => {
     failSecondRead();
     await store().set(K2, head(1, "b"), LATER);
     io.afterRead = undefined;
+    // The read and the comparison that failed, and no more: a comparison that fails is not a file that changed.
+    expect(io.reads).toBe(2);
     expect(onDisk()).toEqual({ "old/p": rec(3, "a"), [K2]: rec(1, "b", undefined, LATER) });
     failSecondRead();
     await store().carryOver("old", "new", ["p"]);
     io.afterRead = undefined;
+    expect(io.reads).toBe(2);
     expect(onDisk()).toEqual({ "old/p": rec(3, "a"), [K2]: rec(1, "b", undefined, LATER), "new/p": rec(3, "a") });
   });
 
@@ -278,6 +316,44 @@ describe("FR-056: two writers of the anchors file", () => {
     expect(await overtook(() => store().carryOver("old", "new", ["p"]), () => store().set(K2, head(1, "b"), LATER))).toBe(false);
     expect(await overtook(() => store().set(K3, head(2, "c"), LATER), () => store().carryOver("old", "newer", ["p"]))).toBe(false);
     expect(onDisk()).toEqual({ "old/p": rec(3, "a"), "new/p": rec(3, "a"), "newer/p": rec(3, "a"), [K2]: rec(1, "b", undefined, LATER), [K3]: rec(2, "c", undefined, LATER) });
+  });
+
+  it("9: a writer that arrives while others still wait takes its place behind them, also after the first has finished", async () => {
+    await otherSaves({ [K1]: rec(4, "a") });
+    const three = [K2, K3, "lib-four/p"].map((k, i) => store().set(k, head(i + 1, "b"), LATER));
+    // The second writer's first read is the third read (the first writer's read and comparison come before it): the
+    // first writer is done by then, the third still waits. A fourth that arrives now must not run beside them.
+    let fourth: Promise<void> | undefined;
+    let done = false;
+    let seen: boolean | undefined;
+    io.reads = 0;
+    io.afterRead = async (n) => {
+      if (n !== 3) return;
+      io.afterRead = undefined;
+      fourth = store().set("lib-five/p", head(9, "c"), LATER).then(() => void (done = true));
+      await new Promise((r) => setTimeout(r, 100));
+      seen = done;
+    };
+    await Promise.all(three);
+    expect(fourth).toBeDefined();
+    await fourth;
+    expect(seen).toBe(false);
+    // Nobody had to make a change twice: four writers, each one read and one comparison.
+    expect(io.reads).toBe(8);
+    expect(Object.keys(onDisk()).sort()).toEqual([K1, K2, K3, "lib-four/p", "lib-five/p"].sort());
+  });
+
+  it("the folder is made before the comparison, so nothing of the writer's own is awaited between the comparison and the save", async () => {
+    await otherSaves({ "old/p": rec(3, "a") });
+    const made = async (work: () => Promise<void>) => {
+      io.reads = 0;
+      io.mkdirs.length = 0;
+      await work();
+      return io.mkdirs.filter((m) => m.dir === dir).map((m) => m.reads);
+    };
+    // One making of the folder, after the read (1) and before the comparison (2).
+    expect(await made(() => store().set(K2, head(1, "b"), LATER))).toEqual([1]);
+    expect(await made(() => store().carryOver("old", "new", ["p"]))).toEqual([1]);
   });
 
   it("carrying over with nothing to carry, or from a damaged file, makes no folder and writes nothing", async () => {
