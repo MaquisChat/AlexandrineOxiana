@@ -233,6 +233,36 @@ describe("a file from the browser that is still arriving", () => {
     expect(await browserInbox()).toEqual([]);
   });
 
+  it("a lock on the repository after the last piece, the ticket still open: the answer of a ticket that does not wait, not the answer of a file that was handed over; no file is left (FR-1241 (2))", async () => {
+    const pid = await project();
+    const eid = await entry(pid);
+    const ticket = await browserWaits(pid, eid);
+    let locks = 0;
+    let whole: Buffer | undefined;
+    let leftAtLock: string[] | undefined;
+    inboxFs.closed = async (path) => {
+      if (locks++ > 0) return;
+      // The body was read whole: the file in the inbox is complete.
+      whole = await readFile(path);
+      // The repository's own lock, not the lock route: the route stops Find first, the ticket is gone with that, and the
+      // hand-over then refuses by itself. Here the ticket stays open, so only the route's look at the lock refuses.
+      await svc.state.session!.repo.lockProject(pid);
+      // Before the route itself has done anything more with the file.
+      leftAtLock = await browserInbox();
+    };
+    const answer = await send(ticket, pdf);
+    inboxFs.closed = undefined;
+    expect(whole).toEqual(pdf);
+    // With the lock, the whole file is gone from the inbox.
+    expect(leftAtLock).toEqual([]);
+    expect(locks).toBe(1);
+    // The body was read to its end, so the connection is not closed with the answer.
+    expect({ ...answer, connection: undefined }).toEqual({ ...NOT_WAITING, connection: undefined });
+    expect(answer.connection).not.toBe("close");
+    expect(await browserInbox()).toEqual([]);
+    await unlock(pid);
+  });
+
   it("the lock of another project does not cut it", async () => {
     const pid = await project();
     const eid = await entry(pid);
