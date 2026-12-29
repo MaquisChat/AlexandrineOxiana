@@ -6,7 +6,7 @@
  * Synthetic data: two libraries that hold the same project, as after its folder was copied between them outside the app.
  */
 import { createHash } from "node:crypto";
-import { cp, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
@@ -65,14 +65,18 @@ function gate() {
  * A stand-in media helper. Its start can be held (`holdStart`), and each download waits until `release()`, then fails
  * because the video downloader is not installed. `starts`: how often the helper was started; `calls`: every job it was
  * handed (each names the address it would have contacted).
+ * `succeeds` (FR-1246 (2), off unless asked): the download then comes back with an invented post instead, its details
+ * and a small recording written into the job's folder as the helper leaves them; `wrote` names those files.
  */
-function standIn(o: { holdStart?: boolean } = {}) {
+function standIn(o: { holdStart?: boolean; succeeds?: boolean } = {}) {
   const calls: WorkerJob[] = [];
+  const wrote: string[] = [];
   const starting = gate();
   const downloading = gate();
   if (!o.holdStart) starting.open();
   const w = {
     calls,
+    wrote,
     starts: 0,
     letStart: starting.open,
     release: downloading.open,
@@ -83,6 +87,15 @@ function standIn(o: { holdStart?: boolean } = {}) {
         async submit(_pid: string, job: WorkerJob): Promise<JobResult> {
           calls.push(job);
           await downloading.held;
+          if (o.succeeds) {
+            const id = /v=(\w+)$/.exec(job.input)![1]!;
+            const info = join(job.output, `${id}.info.json`);
+            const video = join(job.output, `${id}.mp4`);
+            await writeFile(info, JSON.stringify({ id, title: `Post ${id}`, description: "An invented post.", timestamp: 1767312000, webpage_url: job.input, language: "en", availability: "public", channel: "Harbour Channel", uploader: "Harbour Channel", uploader_id: "@harbour_channel" }));
+            await writeFile(video, "an invented video");
+            wrote.push(info, video);
+            return { id: `job-${calls.length}`, type: job.type, output: job.output, files: [info, video], meta: { files: [video], infoJson: [info], comments: [], tool: "yt-dlp", toolVersion: "2026.10.22", partial: false }, encrypted: false };
+          }
           throw new WorkerToolError("TOOL_NOT_INSTALLED", "yt-dlp is not installed", "video-downloader");
         },
         async resumePending() {
@@ -456,6 +469,183 @@ it("the extension's second list, waiting for its first, when its library is clos
   expect(end).toHaveLength(1);
   expect(end[0]!.data.error).toBeUndefined();
   expect(end[0]!.data.outcome).toMatchObject({ status: "failed", errorCode: "TOOL_NOT_INSTALLED" });
+}, 60_000);
+
+// ---- FR-1246 (2): did the first list, accepted before the close, write into the library opened again? ----
+
+type Entry = { seq: number; action: string };
+/** The project's audit log and the library's own, read as the audit screens read them (oldest first), and the library's files. */
+async function seen(pid: string) {
+  const read = async (url: string) => {
+    const res = await call("GET", url);
+    expect(res.statusCode, res.body).toBe(200);
+    const page: { events: Entry[]; total: number } = res.json();
+    // The whole log, not a page of it.
+    expect(page.events).toHaveLength(page.total);
+    return page.events.slice().reverse();
+  };
+  return { project: await read(`/projects/${pid}/audit?limit=1000`), library: await read("/libraries/audit?limit=1000"), files: await contents(path) };
+}
+/** The run's own work folders under the library's `.tmp` (each a `capture-<id>` folder, removed when its link has ended). */
+const workFolders = async () => (await readdir(join(path, ".tmp")).catch(() => [] as string[])).filter((n) => n.startsWith("capture-"));
+/**
+ * What one list writes into its project's log when it is accepted and its one link is begun: one entry, the capture
+ * decision before the download. (The check at the accepting and the store decision, both allowed, write none.) Measured
+ * in the first-list cases, used for the two lists.
+ */
+const ONE_LIST = [{ action: "capture", decision: { result: "allow" }, details: { op: "capture.link", platform: "youtube", cookies: false } }];
+
+/**
+ * One list from the extension, its first link's download held; the library is closed and opened again at its place;
+ * then the download is let go and the list ends. Returns what the logs and the files were before the download came back
+ * and after the list's end, how the list ended (`end`) and how each of its links ended, in order (`outcomes`).
+ * With more than one address the following links begin only after the reopening.
+ */
+async function firstListAcrossAReopening(worker: ReturnType<typeof standIn>, urls: string[] = [YT]) {
+  // A close gives running work this long, then goes on: the list's download outlasts it, as a long one does.
+  await start(worker, { closeGraceMs: 50 });
+  const made = await call("POST", "/projects", { name: "Study", governanceYaml: rules, encryption: { enabled: false } });
+  expect(made.statusCode, made.body).toBe(200);
+  const pid: string = made.json().project.id;
+  await svc.state.idle();
+  const session = svc.state.requireSession();
+  const fresh = await seen(pid);
+  const ext = await extensionToken();
+  const first = await fromExtension(ext, pid, urls);
+  expect(first.statusCode, first.body).toBe(200);
+  const queueId: string = first.json().queueId;
+  await until(() => worker.calls.length === 1);
+  // In the session that accepted it: the list's entries, all of them, before its download.
+  const accepted = await seen(pid);
+  expect(accepted.project.slice(0, fresh.project.length)).toEqual(fresh.project);
+  expect(accepted.project.slice(fresh.project.length)).toMatchObject(ONE_LIST);
+  expect(accepted.project).toHaveLength(fresh.project.length + ONE_LIST.length);
+  expect(await workFolders()).toHaveLength(1);
+  const events: Array<{ type: string; data: any }> = [];
+  const off = svc.state.events.subscribe((e: { type: string; data: unknown }) => events.push(e));
+  onTestFinished(off);
+  expect((await call("POST", "/libraries/close")).statusCode).toBe(200);
+  const opened = await call("POST", "/libraries/open", { path });
+  expect(opened.json(), opened.body).toMatchObject({ mode: "read-write" });
+  // Another session of the same library.
+  expect(svc.state.requireSession()).not.toBe(session);
+  expect(svc.state.requireSession().lib.id).toBe(session.lib.id);
+  // What an opening does in the background has ended: only the list is left (its download is held).
+  await until(() => svc.state.workKinds().every((k) => k === "capture"));
+  await new Promise((r) => setTimeout(r, 100));
+  const before = await seen(pid);
+  // What came into the project's log between the accepting and here is the opening's own: the backup that was due
+  // (its decision and its record). Nothing of a capture.
+  expect(before.project.slice(0, accepted.project.length)).toEqual(accepted.project);
+  expect(before.project.slice(accepted.project.length).map((e) => e.action)).toEqual(["backup", "backup.create"]);
+  worker.release();
+  await until(() => events.some((e) => e.type === "capture.progress" && e.data.queueId === queueId && e.data.finished));
+  await svc.state.idle();
+  const after = await seen(pid);
+  const end = events.filter((e) => e.type === "capture.progress" && e.data.queueId === queueId && e.data.finished);
+  expect(end).toHaveLength(1);
+  const outcomes = events.filter((e) => e.type === "capture.progress" && e.data.queueId === queueId).map((e) => e.data.outcome);
+  return { pid, before, after, end: end[0]!.data, outcomes };
+}
+
+it("FR-1246 (2): a list whose download fails after its library was closed and opened again at its place writes nothing into the library opened again", async () => {
+  const worker = standIn();
+  const { before, after, end } = await firstListAcrossAReopening(worker);
+  expect(worker.calls).toHaveLength(1);
+  expect(after.project).toEqual(before.project);
+  expect(after.library).toEqual(before.library);
+  expect(after.files).toEqual(before.files);
+  expect(await workFolders()).toEqual([]);
+  // As the list ends today (the row it leaves in the library opened again is another question, not judged here).
+  expect(end.error).toBeUndefined();
+  expect(end.outcome).toMatchObject({ status: "failed", errorCode: "TOOL_NOT_INSTALLED" });
+}, 60_000);
+
+it("FR-1246 (2): a list whose download succeeds after its library was closed and opened again at its place stores no source and writes no audit entry there; only its own work folder is removed", async () => {
+  const worker = standIn({ succeeds: true });
+  const { pid, before, after, end } = await firstListAcrossAReopening(worker);
+  // The stand-in did hand a whole post back (into the run's work folder, which lies in the library opened again).
+  expect(worker.calls).toHaveLength(1);
+  expect(worker.wrote).toHaveLength(2);
+  // No source, no audit entry, no file: the session that accepted the list has ended, and its repository begins no change.
+  // (The list of sources alone proves nothing here: with the refusals taken out it stayed empty while an entry came into
+  // the log. The logs, the files and the verifying below carry the case.)
+  expect(svc.state.requireSession().repo.listSourceIds(pid)).toEqual([]);
+  expect(after.project).toEqual(before.project);
+  expect(after.library).toEqual(before.library);
+  expect(after.files).toEqual(before.files);
+  expect((await call("GET", `/projects/${pid}/audit/verify`)).json()).toMatchObject({ ok: true });
+  expect((await call("GET", "/libraries/audit/verify")).json()).toMatchObject({ ok: true });
+  // The one file step of the old run in the library opened again: its own work folder goes, with the helper's files in it.
+  expect(await workFolders()).toEqual([]);
+  for (const f of worker.wrote) await expect(stat(f)).rejects.toMatchObject({ code: "ENOENT" });
+  // As the list ends today (the row it leaves in the library opened again is another question, not judged here).
+  expect(end.error).toBeUndefined();
+  expect(end.outcome).toMatchObject({ status: "failed", errorCode: "CAPTURE_FAILED" });
+}, 60_000);
+
+it("FR-1246 (2): a list of two links, the first one's download out while its library is closed and opened again at its place: the second link begins only after the reopening and it, too, writes nothing there", async () => {
+  const worker = standIn({ succeeds: true });
+  const { pid, before, after, end, outcomes } = await firstListAcrossAReopening(worker, [YT, YT2]);
+  // The second link's capture decision is asked of the repository of the session that has ended, and is refused there:
+  // the helper is never handed its address, and no decision of it is written.
+  expect(worker.calls.map((j) => j.input)).toEqual([YT]);
+  expect(worker.wrote).toHaveLength(2);
+  expect(after.project).toEqual(before.project);
+  expect(after.library).toEqual(before.library);
+  expect(after.files).toEqual(before.files);
+  expect((await call("GET", `/projects/${pid}/audit/verify`)).json()).toMatchObject({ ok: true });
+  expect((await call("GET", "/libraries/audit/verify")).json()).toMatchObject({ ok: true });
+  expect(await workFolders()).toEqual([]);
+  for (const f of worker.wrote) await expect(stat(f)).rejects.toMatchObject({ code: "ENOENT" });
+  // As the list ends today, link by link (the row it leaves in the library opened again is another question, not judged here).
+  expect(end.error).toBeUndefined();
+  expect(outcomes).toMatchObject([
+    { url: YT, status: "failed", errorCode: "CAPTURE_FAILED" },
+    { url: YT2, status: "failed", errorCode: "CAPTURE_FAILED" },
+  ]);
+}, 60_000);
+
+it("FR-1246 (2): of two lists across a closing and reopening of their library, the entries that come into the project's log after the reopening are those of one list, the second, which ran there", async () => {
+  const worker = standIn();
+  await start(worker, { closeGraceMs: 50 });
+  const made = await call("POST", "/projects", { name: "Study", governanceYaml: rules, encryption: { enabled: false } });
+  expect(made.statusCode, made.body).toBe(200);
+  const pid: string = made.json().project.id;
+  await svc.state.idle();
+  const ext = await extensionToken();
+  expect((await fromExtension(ext, pid, [YT])).statusCode).toBe(200);
+  const second = await fromExtension(ext, pid, [YT2]);
+  expect(second.statusCode, second.body).toBe(200);
+  const waiting: string = second.json().queueId;
+  await until(() => worker.calls.length === 1);
+  const events: Array<{ type: string; data: any }> = [];
+  const off = svc.state.events.subscribe((e: { type: string; data: unknown }) => events.push(e));
+  onTestFinished(off);
+  expect((await call("POST", "/libraries/close")).statusCode).toBe(200);
+  const opened = await call("POST", "/libraries/open", { path });
+  expect(opened.json(), opened.body).toMatchObject({ mode: "read-write" });
+  await until(() => svc.state.workKinds().every((k) => k === "capture"));
+  await new Promise((r) => setTimeout(r, 100));
+  const before = await seen(pid);
+  worker.release();
+  await until(() => events.some((e) => e.type === "capture.progress" && e.data.queueId === waiting && e.data.finished));
+  await svc.state.idle();
+  const after = await seen(pid);
+  // Nothing that was there is changed; what is new stands after it.
+  expect(after.project.slice(0, before.project.length)).toEqual(before.project);
+  const added = after.project.slice(before.project.length);
+  const last = before.project.at(-1)!.seq;
+  expect(added.map((e) => e.seq)).toEqual(added.map((_, i) => last + 1 + i));
+  // Before: the first list's one entry, written in the session that accepted it. New: what one list writes, once. The
+  // entries name no address, so they cannot be told apart by what they hold: the first list, alone, adds nothing after
+  // the reopening (the two cases above), so this one is the second list's, which ran there.
+  expect(before.project.filter((e) => e.action === "capture")).toMatchObject(ONE_LIST);
+  expect(added).toMatchObject(ONE_LIST);
+  expect(added).toHaveLength(ONE_LIST.length);
+  expect(after.library).toEqual(before.library);
+  expect(after.files).not.toEqual(before.files);
+  expect((await call("GET", `/projects/${pid}/audit/verify`)).json()).toMatchObject({ ok: true });
 }, 60_000);
 
 it("the extension's second list, waiting for its first, when the library is moved meanwhile: it is captured in the moved library, as before", async () => {

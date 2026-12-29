@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vitest";
+import { MAX_NDJSON_LINE_BYTES } from "../api/client";
 import { makeApi, server, url, useMsw } from "../test/msw-governance";
 import { MissingFiles } from "./MissingFiles";
 
@@ -310,5 +311,74 @@ describe("Missing files: the check says how far it is, and can be stopped (R641 
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe("FR-1238, recorded, not judged right: the whole result is one line of the stream", () => {
+    // The service writes the check's whole answer as one NDJSON line (every missing, mismatched and online-only
+    // file, and the id of every hashed asset), and the page refuses a line above 1 MB. So a library that has
+    // lost several thousand files gets the stream's refusal where its list would be, each time it is checked.
+    // These tests record that as it is today; they do not say it is right. The repair needs the owner's word.
+    // (Not built as a test, by arithmetic only: the hashed ids alone, 39 bytes each, pass 1 MB at about 26,900
+    // ids, a library of about 540,000 files of which 5 % are hashed, with nothing missing at all.)
+    const REFUSAL = "The library service sent a line larger than 1 MB; the stream was closed.";
+    const LONG = 60_000; // jsdom lays out some thousand rows slowly on a shared machine
+    /** Made-up findings shaped as the service's: an asset id and a library-relative path, each path different. */
+    const findings = (n: number) =>
+      Array.from({ length: n }, (_, i) => {
+        const k = String(i).padStart(5, "0");
+        return { assetId: `0199aaaa-bbbb-7ccc-8ddd-0000000${k}`, path: `Projects/Study/Sources/paper-${k}-a-made-up-title-of-ordinary-length-for-a-source/original.pdf` };
+      });
+    const answerOf = (n: number) => {
+      const whole = report([]);
+      return { ...whole, report: { ...whole.report, checked: n, missing: findings(n) } };
+    };
+    const bytesOf = (answer: unknown) => new TextEncoder().encode(JSON.stringify({ result: answer })).length;
+
+    it("a result line above 1 MB shows the stream's refusal and “Check again”, and not the list", async () => {
+      const answer = answerOf(8_000);
+      expect(bytesOf(answer)).toBeGreaterThan(MAX_NDJSON_LINE_BYTES);
+      const check = ndjsonCheck();
+      server.use(check.handler);
+      render(<MissingFiles api={makeApi()} isWindows={false} />);
+      await waitFor(() => expect(check.asks).toHaveLength(1));
+      check.asks[0]!.send({ progress: { checked: 0, total: 8000 } });
+      expect(await screen.findByText("Checked 0 of 8,000 files…", SHOWN)).toBeTruthy();
+      check.asks[0]!.send({ progress: { checked: 8000, total: 8000 } });
+      // The whole line with its newline, in one chunk. The stream is not ended after it: the page cancels the
+      // body as it refuses the line, and closing a cancelled body would throw here.
+      check.asks[0]!.send({ result: answer });
+      // A shorter wait than the test's own limit: should the refusal one day not come, the test fails saying
+      // that the alert is missing, and not only that its time ran out.
+      const alert = await screen.findByRole("alert", {}, { timeout: LONG / 3 });
+      expect(alert.textContent).toBe(REFUSAL);
+      expect(screen.getByRole("button", { name: "Check again" })).toBeTruthy();
+      // Nothing of what was found: no list, no count, none of the paths.
+      expect(screen.queryByRole("list", { name: "Missing files" })).toBeNull();
+      expect(screen.queryByText(/cannot be found where the library expects them/)).toBeNull();
+      expect(screen.queryByText("No files are missing.")).toBeNull();
+      expect(document.body.textContent).not.toContain("original.pdf");
+      expect(screen.queryByText(/^Checked \d/)).toBeNull();
+      // Searching a folder is still offered beside the refusal.
+      expect(screen.getByRole("button", { name: "Search a folder…" })).toBeTruthy();
+    }, LONG);
+
+    it("the control: the same findings cut to a line under 1 MB are shown as the list, with no refusal", async () => {
+      const answer = answerOf(2_000);
+      expect(bytesOf(answer)).toBeLessThan(MAX_NDJSON_LINE_BYTES);
+      expect(bytesOf(answer)).toBeGreaterThan(MAX_NDJSON_LINE_BYTES / 4); // long, only not too long
+      const check = ndjsonCheck();
+      server.use(check.handler);
+      render(<MissingFiles api={makeApi()} isWindows={false} />);
+      await waitFor(() => expect(check.asks).toHaveLength(1));
+      check.asks[0]!.send({ progress: { checked: 2000, total: 2000 } });
+      check.asks[0]!.send({ result: answer });
+      check.asks[0]!.end();
+      const list = await screen.findByRole("list", { name: "Missing files" }, { timeout: LONG });
+      expect(list.children).toHaveLength(2_000);
+      expect(list.firstElementChild?.textContent).toBe(answer.report.missing[0]!.path);
+      expect(list.lastElementChild?.textContent).toBe(answer.report.missing[1_999]!.path);
+      expect(screen.getByText("2,000 files cannot be found where the library expects them.")).toBeTruthy();
+      expect(screen.queryByRole("alert")).toBeNull();
+    }, LONG);
   });
 });
