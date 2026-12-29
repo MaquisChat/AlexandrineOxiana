@@ -135,9 +135,13 @@ describe("the mount probe when a program ends without an error and without any o
     expect(fake.calls).toHaveLength(0);
   });
 
-  it("control: an error from mount is an unknown mount list", async () => {
+  it("control: an error from mount is an unknown mount list, whatever text came with it", async () => {
     onPlatform("darwin");
-    fake.programs.set("mount", { err: Object.assign(new Error("Command failed: mount"), { killed: true, signal: "SIGTERM" }) });
+    // A program stopped at its time limit after part of its output: the text is thrown away with the error.
+    fake.programs.set("mount", {
+      err: Object.assign(new Error("Command failed: mount"), { killed: true, signal: "SIGTERM" }),
+      stdout: "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n",
+    });
     const env = await defaultLocationEnv();
     expectNoMountsKnown(env, "darwin");
     expect(fake.calls).toHaveLength(1);
