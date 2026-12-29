@@ -382,6 +382,8 @@ const TIE_ALPHABETS: ReadonlyArray<readonly [string, readonly string[]]> = [
   ["latin", ["a", "b", "c", "d", "e"]],
   ["hangul", HANGUL],
   ["latin and digits", ["a", "b", "1", "2"]],
+  // A last word of Hangul alone is also tried by the Hangul prefix rule, a mixed one is not: ties between the two.
+  ["hangul and latin", ["김", "민", "a", "b"]],
 ];
 
 /** `letters` cut into `k` words at random places. */
