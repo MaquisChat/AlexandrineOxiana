@@ -44,6 +44,8 @@ import { unlessAsMoved } from "./repo/audit-store.js";
 import { AUDIT_SEGMENT_SIZE, projectWarnings, writeQueueTurn, type Repo } from "./repo/index.js";
 import { SimulatedCrash, openTestRepo, seams } from "./repo/testing.js";
 
+/** Tests and steps that make a link are left out on Windows (making a link needs a right an ordinary account has not, FR-1212, FR-1241 (4)). */
+const LINKS = process.platform !== "win32";
 const FAST = 2 ** 10;
 const NOW = "2026-11-09T14:30:00.000Z";
 
@@ -514,16 +516,18 @@ describe("planMove", () => {
     await writeFile(join(dest, ".DS_Store"), "finder");
     await writeFile(join(dest, ".localized"), "");
     await expect(planMove(lib, dest, env)).resolves.toBeDefined();
-    await rm(join(dest, ".DS_Store"));
-    await symlink(join(dest, ".localized"), join(dest, ".DS_Store"));
-    await expect(planMove(lib, dest, env)).rejects.toMatchObject({ code: "destination-not-empty" });
-    await rm(join(dest, ".DS_Store"));
+    if (LINKS) {
+      await rm(join(dest, ".DS_Store"));
+      await symlink(join(dest, ".localized"), join(dest, ".DS_Store"));
+      await expect(planMove(lib, dest, env)).rejects.toMatchObject({ code: "destination-not-empty" });
+      await rm(join(dest, ".DS_Store"));
+    }
     await writeFile(join(dest, ".DS_Store"), "finder");
     await writeFile(join(dest, ".hidden"), "mine");
     await expect(planMove(lib, dest, env)).rejects.toMatchObject({ code: "destination-not-empty" });
   });
 
-  it("aborts on a symbolic link inside the library, naming it", async () => {
+  it.runIf(LINKS)("aborts on a symbolic link inside the library, naming it", async () => {
     const { lib, a } = await fixture();
     await symlink(pdf, join(lib.root, a.folder, "link.pdf"));
     const err = await planMove(lib, join(tmp, "Dest"), env).catch((e: unknown) => e);
@@ -1003,7 +1007,7 @@ describe("FR-823: an entry that goes while the library is walked", () => {
     },
   );
 
-  it("the plan: a folder below the top turned into a link to nowhere before its own listing (ENOENT, yet still listed) still refuses the plan (ENOENT) as before FR-823", async () => {
+  it.runIf(LINKS)("the plan: a folder below the top turned into a link to nowhere before its own listing (ENOENT, yet still listed) still refuses the plan (ENOENT) as before FR-823", async () => {
     const { lib } = await fixture();
     await withPassing(lib);
     moveSeams.beforeReaddir = async (dir) => {
@@ -1060,7 +1064,7 @@ describe("FR-823: an entry that goes while the library is walked", () => {
     expect({ fileCount: plan.fileCount, totalBytes: plan.totalBytes }).toEqual(await counted(lib.root));
   });
 
-  it.each(["listing", "look"] as const)("any other failure stays (the review's probe E): a folder turned into a link to itself at its %s (ELOOP) fails the plan", async (at) => {
+  it.runIf(LINKS).each(["listing", "look"] as const)("any other failure stays (the review's probe E): a folder turned into a link to itself at its %s (ELOOP) fails the plan", async (at) => {
     const { lib } = await fixture();
     await withPassing(lib);
     const loop = async () => {
@@ -1169,7 +1173,7 @@ describe("FR-823: an entry that goes while the library is walked", () => {
     }
   }
 
-  it("the plan (the review's probe L2): a library opened through a link to its folder, the folder gone (its drive taken away) after the top's listing, still fails (ENOENT) as before FR-823, not with 0 files", async () => {
+  it.runIf(LINKS)("the plan (the review's probe L2): a library opened through a link to its folder, the folder gone (its drive taken away) after the top's listing, still fails (ENOENT) as before FR-823, not with 0 files", async () => {
     const real = join(tmp, "Real");
     await mkdir(real);
     const link = join(tmp, "Linked");
@@ -1297,7 +1301,7 @@ describe("deleteOldCopy", () => {
     await expect(deleteOldCopy(lib.root, res.confirmToken)).resolves.toMatchObject({ kept: [], rootRemoved: true });
   });
 
-  it("never deletes outside the old root and keeps files changed since the move", async () => {
+  it.runIf(LINKS)("never deletes outside the old root and keeps files changed since the move", async () => {
     const { lib, a, res } = await moved();
     const outside = join(tmp, "outside.txt");
     await writeFile(outside, "keep me");
@@ -1442,7 +1446,7 @@ describe("deleteOldCopy", () => {
     expect((await openLibrary(m.lib.root, mkDeps())).readOnlyReason).toBe("moved");
   });
 
-  it("FR-1208 (3): a link named .DS_Store to a file outside the old copy, and a folder of that name, are kept (green before too)", async () => {
+  it.runIf(LINKS)("FR-1208 (3): a link named .DS_Store to a file outside the old copy, and a folder of that name, are kept (green before too)", async () => {
     const m = await movedWithFinderFiles();
     const outside = join(tmp, "outside.txt");
     await writeFile(outside, "keep me");
@@ -1515,7 +1519,7 @@ residency:
     expect(r.integrityWarnings).toEqual([]);
   });
 
-  it("C2: a destination reached through a symbolic link is classified by its real path too", async () => {
+  it.runIf(LINKS)("C2: a destination reached through a symbolic link is classified by its real path too", async () => {
     const { lib, b } = await fixture(HIPAA_GOV, true);
     const home = await realpath(join(tmp));
     const macEnv: LocationEnv = { homeDir: join(home, "home"), platform: "darwin", mounts: [{ path: "/", removable: false, network: false }] };
@@ -2092,7 +2096,7 @@ describe("FR-755 (R578): finishMoveAt finishes only this computer's own unfinish
   }
 
   for (const by of ["real path", "link"] as const) {
-    it(`R583 M1: a move to a place reached through a symbolic link is recognised by what the folder is: opened by its ${by}, it finishes`, async () => {
+    it.runIf(LINKS)(`R583 M1: a move to a place reached through a symbolic link is recognised by what the folder is: opened by its ${by}, it finishes`, async () => {
       const f = await fixture();
       await mkdir(join(tmp, "Real"));
       await symlink(join(tmp, "Real"), join(tmp, "Link"));
@@ -2328,7 +2332,7 @@ describe("FR-755 (R583): split moves, the check before finishing, and what canno
     ["a link", (dir: string) => symlink("project.json", join(dir, "link.json"))],
     ["a file whose name only begins like the mark's", (dir: string) => writeFile(join(dir, "MOVED.json.txt"), "mine")],
   ] as const) {
-    it(`FR-1188 (5): ${what}, laid by hand into the project not marked yet, does not stay behind silently: refused at the opening and at the move asked again; taken away, the split ends`, async () => {
+    it.runIf(what !== "a link" || LINKS)(`FR-1188 (5): ${what}, laid by hand into the project not marked yet, does not stay behind silently: refused at the opening and at the move asked again; taken away, the split ends`, async () => {
       const f = await halfMarked(await splitFixture());
       const dir = join(f.lib.root, f.b.folder);
       const before = await readdir(dir);
@@ -2721,7 +2725,7 @@ describe("FR-755 (R583): split moves, the check before finishing, and what canno
     const at = join(dest, f.a.folder, ".DS_Store");
     await rm(at);
     // Only the link step is left out on Windows (making a link needs a right an ordinary account has not, FR-1212).
-    if (process.platform !== "win32") {
+    if (LINKS) {
       await symlink("project.json", at);
       await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: 1 } });
       await rm(at);
@@ -2768,7 +2772,7 @@ describe("FR-755 (R583): split moves, the check before finishing, and what canno
     const at = join(lib.root, a.folder, ".DS_Store");
     await rm(at);
     // Only the link step is left out on Windows (making a link needs a right an ordinary account has not, FR-1212).
-    if (process.platform !== "win32") {
+    if (LINKS) {
       await symlink("project.json", at);
       await expect(finishMoveAt(dest, mkDeps())).rejects.toMatchObject({ kind: "files-differ", detail: { count: 1, oldWhole: false } });
       await rm(at);
@@ -2850,7 +2854,7 @@ describe("FR-755 (R583): split moves, the check before finishing, and what canno
     });
   }
 
-  it("R590 N1: the old library of an unfinished split is matched by its real path: opened through a symbolic link, it is read-only too", async () => {
+  it.runIf(LINKS)("R590 N1: the old library of an unfinished split is matched by its real path: opened through a symbolic link, it is read-only too", async () => {
     const f = await splitFixture();
     moveSeams.fail = { at: "split-mark", afterFolders: 1 };
     await expect(moveSplit(f)).rejects.toMatchObject({ code: "ENOSPC" });
@@ -3020,7 +3024,7 @@ describe("FR-755 (R583): split moves, the check before finishing, and what canno
     expect((await openLibrary(lib.root, mkDeps())).movedTo).toEqual({ newRoot: dest, unfinished: true, journalDamaged: true });
   });
 
-  it("R590 N5: the old place is matched by its real path: opened through a symbolic link, it names the new place", async () => {
+  it.runIf(LINKS)("R590 N5: the old place is matched by its real path: opened through a symbolic link, it names the new place", async () => {
     const { lib, dest } = await stopped();
     await symlink(lib.root, join(tmp, "OldLink"));
     expect((await openLibrary(join(tmp, "OldLink"), mkDeps())).movedTo).toEqual({ newRoot: dest, unfinished: true });
@@ -3398,7 +3402,7 @@ describe("FR-760 (2), R641 B2: at the finishing's first step a mark without a mo
 });
 
 describe("FR-068 (R607 b): a resumed copy never writes through a link", () => {
-  it("the review's probe P2: the stopped copy's Exports replaced by a link to a folder outside holding a file; the move run again refuses before writing anything, naming it; the file outside is unchanged", async () => {
+  it.runIf(LINKS)("the review's probe P2: the stopped copy's Exports replaced by a link to a folder outside holding a file; the move run again refuses before writing anything, naming it; the file outside is unchanged", async () => {
     const { lib } = await fixture();
     const dest = join(tmp, "Dest");
     await executeMove(lib, dest, {
@@ -6647,7 +6651,7 @@ describe("FR-1112: an old copy nobody touched is not said to be cut short", () =
     }
   });
 
-  it("the old copy opened through a link to its folder: no warning, and every check is good", async () => {
+  it.runIf(LINKS)("the old copy opened through a link to its folder: no warning, and every check is good", async () => {
     const f = await moved();
     await symlink(f.lib.root, join(tmp, "Link"));
     const old = await openAgain(join(tmp, "Link"));
