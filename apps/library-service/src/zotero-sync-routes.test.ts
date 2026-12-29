@@ -8,7 +8,7 @@
  * no request; stop and close stop a run through the existing suspend, before the lock goes; a manual import and a sync
  * of the same Zotero library never run together; an undo of a sync batch pauses its link; settings are this computer's
  * file only, and a newer version's file is never overwritten; nothing runs by itself; an encrypted, locked project's
- * counts are absent.
+ * counts are absent; what the next library answers while a run of the last one hangs (FR-1242: recorded, not judged right).
  */
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -93,14 +93,14 @@ afterEach(async () => {
   await rm(tmp, { recursive: true, force: true });
 });
 
-async function start(): Promise<void> {
+async function start(o: { closeGraceMs?: number } = {}): Promise<void> {
   const logStream = new Writable({
     write: (c, _e, cb) => {
       seen.push(String(c));
       cb();
     },
   });
-  svc = await createService({ token: TOKEN, deps, logStream, worker: null });
+  svc = await createService({ token: TOKEN, deps, logStream, worker: null, ...o });
   offEvents?.();
   offEvents = svc.state.events.subscribe((e) => void events.push(e as { type: string; data: any }));
 }
@@ -1261,5 +1261,108 @@ describe("FR-1134: after a split, the Zotero sync of a project that stayed goes 
     const [next] = await runAndWait({ ref: U });
     expect(next).toMatchObject({ outcome: "failed", reason: "sync-undone" });
     expect(z.requests).toEqual([]);
+  }, 120_000);
+});
+
+describe("FR-1242: a run that hangs past the stop's wait, seen from the library opened next", () => {
+  it("the close waits its 60 seconds and goes on; the next library then answers with the old library's run as the running one, until the hung call ends", async () => {
+    // Every timer of the service is a fake one (the clock also moves on with real time, so the service works): the
+    // stop's wait of 60 seconds is moved through by hand.
+    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    let letGo: ((e: Error) => void) | undefined;
+    try {
+      await svc.close();
+      // The close's grace for registered work is short here (the hung loop is one of them); the stop's wait is not touched.
+      await start({ closeGraceMs: 50 });
+      await openLibrary();
+      const pid = await newProject();
+      expect((await saveSettings([linkOf(U, pid)])).status).toBe(200);
+      let entered!: () => void;
+      const isEntered = new Promise<void>((r) => (entered = r));
+      let aborted!: () => void;
+      const isAborted = new Promise<void>((r) => (aborted = r));
+      // A call of the runner that neither answers nor fails when it is told to stop.
+      svc.state.zoteroSync.runner = (_d, _l, o) =>
+        new Promise<never>((_r, reject) => {
+          letGo = reject;
+          o.signal?.addEventListener("abort", () => aborted());
+          entered();
+        });
+      const begun = await call({ method: "POST", url: "/zotero/sync/run", body: {} });
+      expect(begun.status, begun.body).toBe(202);
+      await isEntered;
+      const running = { ref: U, projectId: pid, done: 0, total: 0 };
+      expect(svc.state.zoteroSync.running).toEqual(running);
+      expect(syncEvents()).toEqual([{ ref: U, projectId: pid, state: "checking" }]);
+
+      // The switch closes "Lib": its stop of the sync waits 60 seconds for the run, and no longer.
+      let switched = false;
+      const turn = () => new Promise((r) => setImmediate(r));
+      const sw = call({ method: "POST", url: "/libraries", body: { path: join(tmp, "Other"), name: "Other" } }).finally(() => (switched = true));
+      await isAborted;
+      await turn();
+      expect(switched).toBe(false);
+      await vi.advanceTimersByTimeAsync(59_000);
+      await turn();
+      expect(switched).toBe(false);
+      expect(svc.state.zoteroSync.running).toEqual(running);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const other = await sw;
+      expect(other.status, other.body).toBe(200);
+      expect(svc.state.session?.lib.name).toBe("Other");
+      const otherPid = await newProject(false, "Elsewhere");
+      const linkThere = { ref: G, projectId: otherPid, fullDone: false, options: { structure: "collections" as const, duplicates: "merge" as const } };
+      // The scheduler's question says "held" until the new library has its index.
+      for (let i = 0; i < 200 && svc.state.session?.index === undefined; i++) await new Promise((r) => setTimeout(r, 25));
+      expect(svc.state.session?.index).toBeDefined();
+
+      // FR-1242: today's answers in the library opened next, while the run of the library before it still hangs.
+      // Recorded here, not judged right: a repair may turn these lines round.
+      expect(svc.state.zoteroSync.running).toEqual(running); // a project of "Lib", not of this library
+      const seenThere = await state();
+      expect(seenThere.running).toEqual({ ref: U, done: 0, total: 0 });
+      expect(seenThere.links).toEqual([]);
+      const again = await call({ method: "POST", url: "/zotero/sync/run", body: {} });
+      // Nothing is linked here, and the answer is still this one.
+      expect([again.status, again.json.error.code, again.json.error.message], again.body).toEqual([409, "CONFLICT", ZOTERO_SYNC_SENTENCES.alreadyRunning]);
+      // No automatic run starts in this library, and nothing says so.
+      expect(svc.state.zoteroSync.obstacleTo(svc.state, linkThere)).toBe("busy");
+      // Stop waits its own 60 seconds, then says stopped, and nothing stopped. Recorded here, not judged right (FR-1242).
+      let stopAnswered = false;
+      const stop = call({ method: "POST", url: "/zotero/sync/stop", body: {} }).finally(() => (stopAnswered = true));
+      for (let i = 0; i < 20; i++) await turn();
+      expect(stopAnswered).toBe(false);
+      await vi.advanceTimersByTimeAsync(59_000);
+      await turn();
+      expect(stopAnswered).toBe(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const stopped = await stop;
+      expect(stopped.status, stopped.body).toBe(200);
+      expect(stopped.json).toEqual({ stopped: true });
+      expect(svc.state.zoteroSync.running).toEqual(running);
+      expect((await state()).running).toEqual({ ref: U, done: 0, total: 0 });
+      // The run's events ended with its library: none since the switch.
+      expect(syncEvents()).toEqual([{ ref: U, projectId: pid, state: "checking" }]);
+
+      // The hung call ends at last: only now is no run in progress.
+      letGo!(new Error("released"));
+      await svc.state.zoteroSync.idle();
+      expect(svc.state.zoteroSync.running).toBeUndefined();
+      expect((await state()).running).toBeUndefined();
+      expect(svc.state.zoteroSync.obstacleTo(svc.state, linkThere)).toBeUndefined();
+      const none = await call({ method: "POST", url: "/zotero/sync/stop", body: {} });
+      expect([none.status, none.json.error.code, none.json.error.message], none.body).toEqual([409, "CONFLICT", ZOTERO_SYNC_SENTENCES.notRunning]);
+      expect(syncEvents()).toEqual([{ ref: U, projectId: pid, state: "checking" }]);
+      expect(await historyFile()).toBeUndefined();
+    } finally {
+      // Let go first (a close would wait its 60 seconds for a call still hung), then closed while the timers are still
+      // the fake ones (FR-1244), then the real timers back.
+      letGo?.(new Error("released"));
+      try {
+        await svc.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    }
   }, 120_000);
 });
