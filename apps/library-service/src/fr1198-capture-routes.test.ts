@@ -7,6 +7,7 @@
  */
 import { createHash } from "node:crypto";
 import { cp, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { rename } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
@@ -417,6 +418,46 @@ it("the extension's second list, waiting for its first, when another library is 
   // The helper was handed the first list's address only.
   expect(worker.calls.map((j) => JSON.stringify(j)).filter((j) => j.includes("aoTest00002"))).toEqual([]);
   expect(await contents(otherPath)).toEqual(before);
+}, 60_000);
+
+it("the extension's second list, waiting for its first, when another library is put at its library's place and opened meanwhile: it ends as a failed queue and nothing of it is captured there", async () => {
+  const worker = standIn();
+  // A close gives running work this long, then goes on: the first list's download outlasts it, as a long one does.
+  await start(worker, { closeGraceMs: 50 });
+  const m = await twoLibraries();
+  const ext = await extensionToken();
+  const first = await fromExtension(ext, m.pid, [YT]);
+  expect(first.statusCode, first.body).toBe(200);
+  const second = await fromExtension(ext, m.pid, [YT2]);
+  expect(second.statusCode, second.body).toBe(200);
+  const waiting: string = second.json().queueId;
+  await until(() => worker.calls.length === 1);
+  const events: Array<{ type: string; data: any }> = [];
+  const off = svc.state.events.subscribe((e: { type: string; data: unknown }) => events.push(e));
+  onTestFinished(off);
+  // The library is closed, its folder is put aside and the other library's folder is put in its place (as when
+  // folders are renamed outside the app), and that one is opened: the same folder, another library.
+  expect((await call("POST", "/libraries/close")).statusCode).toBe(200);
+  await rename(path, join(tmp, "Away"));
+  await rename(otherPath, path);
+  const opened = await call("POST", "/libraries/open", { path });
+  expect(opened.json(), opened.body).toMatchObject({ mode: "read-write" });
+  expect(svc.state.requireSession().lib.id).toBe(m.otherId);
+  expect(svc.state.requireSession().lib.root).toBe(path);
+  // What an opening does in the background has ended: only the two lists are left (the first one's download is held).
+  await until(() => svc.state.workKinds().every((k) => k === "capture"));
+  await new Promise((r) => setTimeout(r, 100));
+  const before = await contents(path);
+  worker.release();
+  await until(() => events.some((e) => e.type === "capture.progress" && e.data.queueId === waiting && e.data.finished));
+  await svc.state.idle();
+  const end = events.filter((e) => e.type === "capture.progress" && e.data.queueId === waiting);
+  expect(end).toHaveLength(1);
+  expect(end[0]!.data.error).toMatch(/^LibraryClosedError/);
+  expect(end[0]!.data.outcome).toBeUndefined();
+  // The helper was handed the first list's address only.
+  expect(worker.calls.map((j) => JSON.stringify(j)).filter((j) => j.includes("aoTest00002"))).toEqual([]);
+  expect(await contents(path)).toEqual(before);
 }, 60_000);
 
 it("the extension's second list, waiting for its first, when its library is closed and opened again at its place meanwhile: the same library, so it is captured there", async () => {
