@@ -7,7 +7,12 @@
  * This reads source text, in the manner of packages/library/src/import/test-switches-callers.test.ts. Its limit:
  * it looks per file, not per spawn. A file that holds the pair once passes even when another spawn in it goes
  * without (zotero-test-switches.test.ts starts three services outside test mode on purpose: it is the test of the
- * rule itself). That the pair works on the real entry point is shown there, by behaviour.
+ * rule itself). A start spelled another way than the two in STARTS (single quotes, a joined path) is not seen.
+ * That the pair works on the real entry point is shown there, by behaviour.
+ *
+ * Where the pair stands is looked at in one way only: the runner's own environment written as a spread
+ * (`...process.env`) later in the same object would let a shell's NODE_ENV or AO_SECRETS win again, and is named.
+ * An environment put together in any other way (a loop, a helper, Object.assign) is not followed.
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
@@ -50,6 +55,31 @@ export function withoutTheSwitch(files: string[], read: (file: string) => string
   return files.map((file) => ({ file, lacks: REQUIRED.filter((r) => !read(file).includes(r)) })).filter((x) => x.lacks.length > 0);
 }
 
+/** The runner's own environment, as a spread. Put together so that this file's text does not hold it. */
+const RUNNER_ENV = ["...", "process", ".env"].join("");
+
+/**
+ * The lines (from 1) of each entry of the pair that the runner's environment is spread over: `...process.env`
+ * standing later in the same object, where a shell's own value would win. Braces are counted as text.
+ */
+export function overwrittenByTheRunner(text: string): number[] {
+  const lines = new Set<number>();
+  for (const entry of REQUIRED) {
+    for (let at = text.indexOf(entry); at !== -1; at = text.indexOf(entry, at + 1)) {
+      let depth = 0;
+      for (let i = at + entry.length; i < text.length && depth >= 0; i += 1) {
+        if (text[i] === "{") depth += 1;
+        else if (text[i] === "}") depth -= 1;
+        else if (depth === 0 && text.startsWith(RUNNER_ENV, i)) {
+          lines.add(text.slice(0, at).split("\n").length);
+          break;
+        }
+      }
+    }
+  }
+  return [...lines].sort((a, b) => a - b);
+}
+
 describe("FR-1224 (2): tests that start the real service hand it the memory store for keys", () => {
   it("the test files are really scanned, and the ones that start the service are found", () => {
     const files = testFiles();
@@ -78,6 +108,25 @@ describe("FR-1224 (2): tests that start the real service hand it the memory stor
       { file: "otherValue", lacks: ['AO_SECRETS: "memory"'] },
       { file: "neither", lacks: ['AO_SECRETS: "memory"', 'NODE_ENV: "test"'] },
     ]);
+  });
+
+  it("an entry of the pair that the runner's own environment is spread over is named by its line", () => {
+    const pair = `${REQUIRED[1]}, ${REQUIRED[0]}`;
+    expect(overwrittenByTheRunner(`env: { ${RUNNER_ENV}, ${pair}, AO_NO_WORKER: "1" }`)).toEqual([]);
+    expect(overwrittenByTheRunner(`env: { ${pair}, ...extra }`)).toEqual([]);
+    expect(overwrittenByTheRunner(`env: { ${pair}, ${RUNNER_ENV} }`)).toEqual([1]);
+    expect(overwrittenByTheRunner(`env: {\n  ${REQUIRED[1]},\n  ${RUNNER_ENV},\n  ${REQUIRED[0]},\n}`)).toEqual([2]);
+    expect(overwrittenByTheRunner(`env: {\n  ${REQUIRED[0]},\n  other: { a: 1 },\n  ${RUNNER_ENV},\n}`)).toEqual([2]);
+    // A spread inside a nested object, or in a later object, does not overwrite the entry.
+    expect(overwrittenByTheRunner(`env: { ${pair}, more: { ${RUNNER_ENV} } }`)).toEqual([]);
+    expect(overwrittenByTheRunner(`a({ env: { ${pair} } });\nb({ env: { ${RUNNER_ENV} } });`)).toEqual([]);
+  });
+
+  it("in no test file that starts the service is the pair overwritten by the runner's own environment", () => {
+    const starters = startersOf();
+    // The look can find something here: two of the files do spread the runner's environment, before the pair.
+    expect(starters.filter((f) => readFile(f).includes(RUNNER_ENV))).toEqual(["open-library.test.ts", "server.test.ts"]);
+    expect(starters.map((file) => ({ file, lines: overwrittenByTheRunner(readFile(file)) })).filter((x) => x.lines.length > 0)).toEqual([]);
   });
 
   it("every test file that starts the service writes out both NODE_ENV: \"test\" and AO_SECRETS: \"memory\"", () => {
