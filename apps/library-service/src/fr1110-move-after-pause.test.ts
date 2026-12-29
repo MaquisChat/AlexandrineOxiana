@@ -16,7 +16,14 @@
  * The real `handle.suspend` is never replaced and the time limits are the product's own (60 s): a short limit would
  * bring back the early refusal of FR-982. A refusal (409 with one of the product's existing sentences) is therefore
  * not expected; it is allowed, so that a loaded machine does not turn the test red, and then the library must be whole
- * at its old place.
+ * at its old place. One refusal says nothing; a move that is refused nearly every time does (the imports are then not
+ * being waited for at all), so the last test counts the refusals of this file's runs and allows two. That count is a
+ * coarse guard only: that a move asked after a pause is answered with success is pinned in server.test.ts ("hold, move,
+ * finished at the new place"), not here.
+ *
+ * The run with the slowed save is the one that carries the proof against a suspend that answers a little before the
+ * run has ended: at the other moments, and above all at the two inside the paused save, such a fault is seen only by
+ * chance. It must not be dropped.
  */
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -50,6 +57,11 @@ const WORK_NOT_PAUSED = "Some background work could not be paused in time, so th
 const CHANGES_IN_FLIGHT = "Some changes are still being made. Try the move again in a moment.";
 
 const ITEMS = 12;
+/** How many of this file's moves may be refused (a loaded machine) before the refusals themselves are the finding. */
+const REFUSALS_ALLOWED = 2;
+/** The moves of this file that were answered, and those of them that were refused, each with its moment and sentence. */
+let answered = 0;
+const refusals: string[] = [];
 
 let tmp: string;
 let deps: Deps;
@@ -236,7 +248,13 @@ describe("FR-1110: a move right after an import was asked to pause", () => {
         const outcome = moved.status === 200 ? "moved" : `refused: ${moved.json?.error?.message}`;
         if (process.env.AO_FR1110_LOG) console.info(`[fr1110] moment="${moment.name}" status=${moved.status} ${outcome} seam=${seamReached} settledAtSeam=${atSeam.settled} recordAtSeam=${atSeam.record} late=${lateImportChanges.join(",")} ms=${Date.now() - started}`);
 
+        answered++;
+        // Nothing of the import's bookkeeping began in the old library once the copy was about to begin. Asked first,
+        // so that a late change is named as such and not as whatever it broke in the move's answer.
+        expect(lateImportChanges, "a change of the import began in the old library after the copy was about to begin").toEqual([]);
+
         if (moved.status === 409) {
+          refusals.push(`${moment.name}: ${String(moved.json?.error?.message)}`);
           // Not expected with the product's own limits; allowed (one of the product's existing sentences), and then
           // nothing was copied and the library is whole at its old place.
           expect([IMPORT_NOT_PAUSED, WORK_NOT_PAUSED, CHANGES_IN_FLIGHT]).toContain(moved.json?.error?.message);
@@ -269,7 +287,7 @@ describe("FR-1110: a move right after an import was asked to pause", () => {
           await svc.state.idle();
           expect((await call({ url: "/libraries/audit/verify" })).json).toMatchObject({ ok: true });
         }
-        // Nothing of the import's bookkeeping began in the old library once the copy was about to begin.
+        // Still nothing of it there, now that the import has run to its end at the place it is in.
         expect(lateImportChanges).toEqual([]);
         // Either way the import ends whole: every item once, none failed, the audit log sound.
         expect(await batchState(pid, batchId)).toBe("finished");
@@ -291,4 +309,9 @@ describe("FR-1110: a move right after an import was asked to pause", () => {
     },
     120_000,
   );
+
+  it("FR-1110: no more than two of the moves above were refused (a move that is refused nearly every time is not waiting for the import)", () => {
+    // Counts the runs of this file that came before it; run alone (a name filter) it has nothing to count and passes.
+    expect(refusals.length, `${refusals.length} of ${answered} moves were refused:\n${refusals.join("\n")}`).toBeLessThanOrEqual(REFUSALS_ALLOWED);
+  });
 });
