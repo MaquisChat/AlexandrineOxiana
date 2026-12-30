@@ -1,8 +1,11 @@
 /**
  * FR-1314 (2): the route of an import's preview, for a Zotero Web source in a project that takes no change until an
- * interrupted change is settled. The preview is refused as the start is, 409 CONFLICT with the sentence a refused change
- * of such a project has, and Zotero's server is asked nothing by either. A folder's preview in the same project answers
- * a summary as before (nothing leaves the computer there).
+ * interrupted change is settled. Today the preview answers a summary there (Zotero is asked with the saved key; with no
+ * usable key nothing is sent and the summary carries the key's note), and the start is refused. Refusing the preview as
+ * the start is refused would put the recovery's sentence where the summary and the key's note stand, which is the
+ * owner's to decide (open decisions, G26 point 3); it is not built. The first group holds today's answers; the tests
+ * marked as expected failures say what the repair would have to do. A folder's preview in the same project answers a
+ * summary (nothing leaves the computer there).
  *
  * Zotero is the in-memory stand-in (packages/library/tests/zotero/fake-zotero.ts). Nothing reaches the network.
  */
@@ -14,7 +17,7 @@ import { Writable } from "node:stream";
 import { getGlobalDispatcher, setGlobalDispatcher, type Dispatcher } from "../../../packages/library/node_modules/undici/index.js";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { deviceDeps, type Deps } from "@ao/library";
-import { useMemorySecrets } from "../../../packages/library/src/secrets-testing.js";
+import { useMemorySecrets, useNoSecretStore } from "../../../packages/library/src/secrets-testing.js";
 import { setSecret } from "../../../packages/library/src/secrets.js";
 import { FakeZotero, guardNetwork } from "../../../packages/library/tests/zotero/fake-zotero.js";
 import { createService, type LibraryService } from "./server.js";
@@ -31,6 +34,8 @@ processing:
 `;
 const ZOTERO = { kind: "zotero-web", libraryType: "user", libraryId: "42" };
 const HELD = "This project takes no changes until an interrupted change is resolved. The warning on the library's main screen says what to do.";
+const NO_STORE =
+  "No secure key store (the system keychain or credential manager) is available on this computer, so the Zotero API key cannot be read and nothing was imported from Zotero online.";
 const NO_KEY = "No Zotero API key is saved on this computer, so nothing was imported from Zotero online. Save your key first.";
 
 let tmp: string;
@@ -112,7 +117,51 @@ async function heldProject(): Promise<{ id: string; folder: string }> {
   return p;
 }
 
+/** How many items a preview counted, and the notes of those it could not read. */
+const notesOf = (summary: any): unknown => [summary.items, (summary.unreadable as { reason: string }[]).map((u) => u.reason)];
+
 const auditOf = async (p: { folder: string }) => readFile(join(tmp, "Lib", p.folder, "audit", "0001.jsonl"), "utf8");
+
+describe("FR-1314 (2): today, until the owner has answered G26 (3): a held project's Zotero Web preview answers a summary", () => {
+  // When the repair is built these turn red and are looked at again: the first is taken out; the other two say what
+  // a person with no usable key would no longer be told at the preview, which belongs in the owner's question.
+  it("with a saved key the preview answers 200 after asking Zotero; the start answers 409 with the recovery's sentence", async () => {
+    const p = await heldProject();
+    const audit = await auditOf(p);
+    const dry = await call({ method: "POST", url: `/projects/${p.id}/import/dry-run`, body: { adapter: ZOTERO } });
+    expect(dry.status, dry.body).toBe(200);
+    expect(dry.json.items).toBe(1);
+    expect(z.requests.length).toBe(3);
+    const start = await call({ method: "POST", url: `/projects/${p.id}/import`, body: { adapter: ZOTERO, options: {} } });
+    expect([start.status, start.json.error]).toEqual([409, { code: "CONFLICT", message: HELD }]);
+    expect(z.requests.length).toBe(3);
+    expect(await auditOf(p)).toBe(audit);
+  });
+
+  it("with no key saved the preview answers 200 with the key's note and sends nothing; the start says the key's sentence", async () => {
+    const p = await heldProject();
+    secrets.restore();
+    secrets = useMemorySecrets();
+    const dry = await call({ method: "POST", url: `/projects/${p.id}/import/dry-run`, body: { adapter: ZOTERO } });
+    expect(dry.status, dry.body).toBe(200);
+    expect(notesOf(dry.json)).toEqual([1, [NO_KEY]]);
+    const start = await call({ method: "POST", url: `/projects/${p.id}/import`, body: { adapter: ZOTERO, options: {} } });
+    expect([start.status, start.json.error], start.body).toEqual([400, { code: "VALIDATION", message: NO_KEY }]);
+    expect(z.requests).toEqual([]);
+  });
+
+  it("with no password store on this computer the preview answers 200 with the store's note and sends nothing; the start says the same", async () => {
+    const p = await heldProject();
+    secrets.restore();
+    secrets = useNoSecretStore();
+    const dry = await call({ method: "POST", url: `/projects/${p.id}/import/dry-run`, body: { adapter: ZOTERO } });
+    expect(dry.status, dry.body).toBe(200);
+    expect(notesOf(dry.json)).toEqual([1, [NO_STORE]]);
+    const start = await call({ method: "POST", url: `/projects/${p.id}/import`, body: { adapter: ZOTERO, options: {} } });
+    expect([start.status, start.json.error], start.body).toEqual([400, { code: "VALIDATION", message: NO_STORE }]);
+    expect(z.requests).toEqual([]);
+  });
+});
 
 describe("FR-1314 (2): the preview route of a Zotero Web import in a project with an unfinished recovery", () => {
   // Waits for the repair of FR-1314 (2): today the preview is not refused (Zotero is asked, a summary is shown).

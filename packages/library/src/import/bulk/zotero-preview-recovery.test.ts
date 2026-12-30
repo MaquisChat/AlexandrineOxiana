@@ -2,8 +2,10 @@
  * FR-1314 (2): the preview ("Scan", `--dry-run`) of a Zotero Web import in a project that takes no change until an
  * interrupted change is settled (a change that stopped part-way and could not be undone, or an audit log that could not
  * be repaired at the opening). The start of an import is refused there before anything is asked of Zotero. The preview
- * is refused in the same way, with the start's own refusal, before Zotero's server is asked anything: without that it
- * sent the saved key and the library's number to Zotero and showed a summary of an import that cannot be started.
+ * is not refused today: it sends the saved key and the library's number to Zotero and shows a summary of an import that
+ * cannot be started. Refusing it would put the recovery's sentence where a summary stands (the wizard's first step, the
+ * command line), which is the owner's to decide (open decisions, G26 point 3); it is not built. The tests marked as
+ * expected failures say what the repair would have to do; the first group holds what the preview does until then.
  *
  * What is held here: for a Zotero Web source the preview of such a project is refused with the error the start gives,
  * with no request, no audit entry and nothing written; what such a project's preview said before when it was refused
@@ -167,6 +169,22 @@ async function tree(dir: string): Promise<Map<string, string>> {
   return out;
 }
 
+/** Every path under a folder, the folders too (a folder made and left empty shows here, not in `tree`). */
+async function places(dir: string): Promise<string[]> {
+  const out: string[] = [];
+  const walk = async (d: string) => {
+    for (const e of await readdir(d, { withFileTypes: true })) {
+      const p = join(d, e.name);
+      if (e.isDirectory()) {
+        out.push(`${relative(dir, p)}/`);
+        await walk(p);
+      } else if (!e.name.endsWith("-shm") && !e.name.endsWith("-wal")) out.push(relative(dir, p));
+    }
+  };
+  await walk(dir);
+  return out.sort();
+}
+
 const refusal = async (what: Promise<unknown>): Promise<BatchRefusedError> => {
   const err = await what.then(
     () => undefined,
@@ -235,6 +253,32 @@ const recovery = async (what: Promise<unknown>): Promise<RecoveryPendingError> =
 };
 const saidHeld = (e: RecoveryPendingError) => ({ name: e.name, message: e.message, projectId: e.projectId, reason: e.reason });
 
+describe("FR-1314 (2): today, until the owner has answered G26 (3): a held project's Zotero Web preview is not refused", () => {
+  // When the repair is built these turn red and are taken out; the expected failures below then lose their marks.
+  it("the preview asks Zotero with the saved key and answers a summary; it audits nothing; the start is refused, asking nothing", async () => {
+    const p = await held();
+    const audited = (await auditEvents(p)).length;
+    const s = await bulk.dryRun(p.id, zoteroWebAdapter(web()));
+    expect(s.items).toBe(2);
+    expect(z.requests.map((r) => r.path.replace(/\?.*$/u, ""))).toEqual(["/users/42/items", "/users/42/collections", "/users/42/settings/tagColors"]);
+    const start = await recovery(startZoteroWebImport(bulkDeps(), p.id, web()));
+    expect(saidHeld(start)).toEqual({ name: "RecoveryPendingError", message: heldMessage(p.id), projectId: p.id, reason: "interrupted-change" });
+    expect(z.requests.length).toBe(3);
+    expect((await auditEvents(p)).length).toBe(audited);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
+  });
+
+  it("the preview of only what changed asks Zotero too, and so does the preview of a held, encrypted, unlocked project", async () => {
+    const p = await held();
+    await bulk.dryRun(p.id, zoteroWebAdapter({ ...web(), since: 1 }));
+    const n = z.requests.length;
+    expect(n).toBeGreaterThan(0);
+    const e = await held(ALLOWING, true);
+    expect((await bulk.dryRun(e.id, zoteroWebAdapter(web()))).items).toBe(2);
+    expect(z.requests.length).toBe(n + 3);
+  });
+});
+
 describe("FR-1314 (2): a Zotero Web preview in a project with an unfinished recovery is refused as its start is, before any request", () => {
   // Waits for the repair of FR-1314 (2): today the preview is not refused (Zotero is asked, a summary is shown).
   it.fails("no request, no audit entry, nothing written; the start gives the same refusal", async () => {
@@ -270,6 +314,16 @@ describe("FR-1314 (2): a Zotero Web preview in a project with an unfinished reco
     } finally {
       added.mockRestore();
     }
+  });
+
+  // Waits for the repair of FR-1314 (2): today the preview is not refused (Zotero is asked, a summary is shown).
+  it.fails("a held project that is encrypted and unlocked is refused too, and no folder or file is made for the scan", async () => {
+    const p = await held(ALLOWING, true);
+    const before = await places(tmp);
+    const e = await recovery(bulk.dryRun(p.id, zoteroWebAdapter(web())));
+    expect(saidHeld(e)).toEqual({ name: "RecoveryPendingError", message: heldMessage(p.id), projectId: p.id, reason: "interrupted-change" });
+    expect(z.requests).toEqual([]);
+    expect(await places(tmp)).toEqual(before);
   });
 
   // Waits for the repair of FR-1314 (2): today the preview is not refused (Zotero is asked, a summary is shown).
@@ -369,10 +423,13 @@ describe("FR-1314 (2): what a held project's preview said before with no request
 
   it("once the hold has ended (the library opened again, the change undone) the preview answers a summary again", async () => {
     const p = await held();
+    // Previewed once while held (a summary today, a refusal once the repair is built): the hold is not remembered.
+    await failure(bulk.dryRun(p.id, zoteroWebAdapter(web())));
+    const n = z.requests.length;
     repo = await openRepo();
     bulk = createBulkImport(bulkDeps());
     await expect(repo.createCollection(p.id, "x")).resolves.toBeDefined();
     expect((await bulk.dryRun(p.id, zoteroWebAdapter(web()))).items).toBe(2);
-    expect(z.requests.length).toBe(3);
+    expect(z.requests.length).toBe(n + 3);
   });
 });

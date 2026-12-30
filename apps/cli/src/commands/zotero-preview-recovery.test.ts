@@ -1,8 +1,10 @@
 /**
  * FR-1314 (2): `ao import zotero --web … --dry-run` in a project that takes no change until an interrupted change is
- * settled. The preview is refused as the import itself is, with the same sentence and exit code, and Zotero's server is
- * asked nothing by either. With no key saved both still end with the key's sentence (the key is looked for first;
- * reading it sends nothing).
+ * settled. Today the preview prints a summary there (Zotero is asked with the saved key) and the import itself is
+ * refused. Refusing the preview as the import is refused, with the same sentence and exit code, would put that sentence
+ * where the summary stands, which is the owner's to decide (open decisions, G26 point 3); it is not built. The first
+ * test holds today's output; the one marked as an expected failure says what the repair would have to do. With no key
+ * saved both end with the key's sentence (the key is looked for first; reading it sends nothing).
  *
  * The command line runs IN this process (as in zotero.test.ts), against the stand-in Zotero as the global dispatcher,
  * with an in-memory password store: nothing here reaches a real host.
@@ -134,6 +136,23 @@ async function hold(p: { id: string; folder: string }): Promise<void> {
 
 const preview = (name: string) => ao(["import", "zotero", "--web", "user:42", "--project", name, "--dry-run"]);
 const start = (name: string) => ao(["import", "zotero", "--web", "user:42", "--project", name]);
+
+describe("FR-1314 (2): today, until the owner has answered G26 (3): --dry-run in a held project prints a summary", () => {
+  // When the repair is built this turns red and is taken out; the expected failure below then loses its mark.
+  it("the preview asks Zotero, prints the summary and ends with exit 0; the import ends with exit 1 and the refusal", async () => {
+    const p = await project("Held");
+    await hold(p);
+    const dry = await preview("Held");
+    expect(dry.code, dry.stderr).toBe(0);
+    expect(dry.stdout).not.toBe("");
+    expect(dry.stderr).not.toContain("refuses changes");
+    expect(z.requests.length).toBe(3);
+    const real = await start("Held");
+    expect([real.code, real.stdout]).toEqual([1, ""]);
+    expect(real.stderr.split("\n").slice(1)).toEqual([held(p.id), ""]);
+    expect(z.requests.length).toBe(3);
+  });
+});
 
 describe("FR-1314 (2): ao import zotero --web --dry-run in a project with an unfinished recovery", () => {
   // Waits for the repair of FR-1314 (2): today the preview is not refused (Zotero is asked, a summary is shown).
