@@ -2867,7 +2867,8 @@ class Run {
     // Cost (R197, accepted for now): every Zotero highlight has a sort index, so this guard cannot tell a source that
     // still needs the back-fill from one that has had it; each unchanged, highlighted item costs one source read per
     // re-import. To be revisited when the automatic Zotero sync is planned. (`read`: the source already read, Z4.)
-    if (!item.annotations?.some((a) => a.anchor?.kind === "pdf" && a.anchor.sortIndex)) return null;
+    // The same holds for an item whose highlights are in an EPUB book, since their index is kept too (FR-1125).
+    if (!item.annotations?.some((a) => a.anchor?.sortIndex)) return null;
     try {
       const target = read ?? (await this.repo.getSource(this.projectId, sourceId));
       if (!planBackfill(target, item.annotations).length) return null;

@@ -5,8 +5,10 @@
  * (api/annotations.ts); a renamed field there breaks this file's build, optional fields included.
  *
  * The list's order: one document (file) at a time, since page 3 of one PDF is not page 3 of another
- * (A4). The documents come in the order they first appear in the source's stored annotations; the
- * annotations with no PDF place come last. Within a document the order is `sortAnnotations` (R1).
+ * (A4). The PDF documents come in the order they first appear in the source's stored annotations;
+ * then the EPUB books, each by itself, in the order they first appear (an annotation with no PDF
+ * place belongs to the book of its first EPUB place; FR-1125); the annotations with neither come
+ * last. Within a document or book the order is `sortAnnotations` (R1).
  *
  * What may be typed: a note may hold a line break (U+000A) and a tab, a quote the same (a PDF's text
  * breaks lines), a page label neither; no other control character anywhere, a carriage return
@@ -101,13 +103,19 @@ function inReadingOrder(list: readonly Annotation[]): Annotation[] {
   const groups = new Map<string, Annotation[]>();
   for (const a of list) {
     let first: PdfAnchor | undefined;
-    for (const x of a.anchors) if (x.kind === "pdf" && (!first || x.page < first.page)) first = x;
-    const key = first ? `a:${first.assetId}` : "";
+    let book: string | undefined;
+    for (const x of a.anchors) {
+      if (x.kind === "pdf" && (!first || x.page < first.page)) first = x;
+      else if (x.kind === "epub-cfi") book ??= x.assetId;
+    }
+    const key = first ? `a:${first.assetId}` : book !== undefined ? `e:${book}` : "";
     const g = groups.get(key);
     if (g) g.push(a);
     else groups.set(key, [a]);
   }
-  const keys = [...groups.keys()].sort((x, y) => (x === "" ? 1 : y === "" ? -1 : 0));
+  // PDF documents, then EPUB books, then the rest; within each rank the order of first appearance (the sort is stable).
+  const rank = (k: string) => (k === "" ? 2 : k.startsWith("e:") ? 1 : 0);
+  const keys = [...groups.keys()].sort((x, y) => rank(x) - rank(y));
   return keys.flatMap((k) => sortAnnotations(groups.get(k)!));
 }
 

@@ -31,7 +31,14 @@ const AnchorShape = z.discriminatedUnion("kind", [
     /** Zotero's sort index "PPPPP|OOOOOO|TTTTT" (page from 0, character offset, distance from page top); absent on annotations made here. */
     sortIndex: z.string().regex(/^\d{5}\|\d{6}\|\d{5}$/).optional(),
   }),
-  z.object({ kind: z.literal("epub-cfi"), ...base, cfi: z.string().min(1), quote: z.string().optional() }),
+  z.object({
+    kind: z.literal("epub-cfi"),
+    ...base,
+    cfi: z.string().min(1),
+    quote: z.string().optional(),
+    /** Zotero's sort index in an EPUB book, "SSSSS|OOOOOOOO" (the section of the book, then the offset in it); absent when Zotero gave none in this form. */
+    sortIndex: z.string().regex(/^\d{5}\|\d{8}$/).optional(),
+  }),
   z.object({
     kind: z.literal("time-range"),
     ...base,

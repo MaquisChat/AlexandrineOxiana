@@ -80,8 +80,8 @@ export interface ScanAnnotation {
   createdAt?: string;
   /** The item file (ScanFile.path) the anchor is in. */
   file?: string;
-  /** A pdf anchor carries Zotero's sort index ("PPPPP|OOOOOO|TTTTT") when it has a well-formed one. */
-  anchor?: { kind: "pdf"; page: number; rects: ScanRect[]; sortIndex?: string } | { kind: "epub-cfi"; cfi: string };
+  /** An anchor carries Zotero's sort index when it has a well-formed one of its own kind: "PPPPP|OOOOOO|TTTTT" in a PDF, "SSSSS|OOOOOOOO" in an EPUB (FR-1125). */
+  anchor?: { kind: "pdf"; page: number; rects: ScanRect[]; sortIndex?: string } | { kind: "epub-cfi"; cfi: string; sortIndex?: string };
   /**
    * Instead of `file` (Zotero Web, Task Z4): the anchor is in the source's asset with this SHA-256, a file
    * stored by an earlier import and not downloaded again (ScanContext.fileKnown). An asset is never
