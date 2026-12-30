@@ -220,16 +220,30 @@ test("a later try that ends in an unreadable body leaves the line of the earlier
 
 // The steps of ci.yml and desktop-macos.yml that keep the folder between runs (FR-1311), read as text: nothing else
 // in the repository would notice a later edit that lets a partly filled folder be saved or a missing file pass.
-function workflowSteps(text) {
-  const steps = [];
-  let cur;
+// Read with the names around them (FR-1316): the keys of the file, and of each job its keys, the names in its "env"
+// and its steps. A blank line or a comment left of a step's keys ends nothing, as on GitHub.
+function workflow(text) {
+  const top = [];
+  const jobs = {};
+  let job, cur;
+  const pair = (l) => [l.slice(0, l.indexOf(":")), l.slice(l.indexOf(":") + 1).replace(/^ /, "")];
   for (const line of text.split("\n")) {
-    if (/^ {6}- /.test(line)) steps.push((cur = [line.slice(8)]));
-    else if (cur && /^ {8}\S/.test(line)) cur.push(line.slice(8));
-    else if (cur && /^ {9,}\S/.test(line)) cur[cur.length - 1] += `\n${line.slice(8)}`;
-    else cur = undefined;
+    if (/^\s*$/.test(line) || /^ {0,7}#/.test(line)) continue;
+    const depth = line.search(/\S/);
+    if (cur && depth === 8) cur.push(line.slice(8));
+    else if (cur && depth > 8) cur[cur.length - 1] += `\n${line.slice(8)}`;
+    else if (job?.at === "steps" && /^ {6}- /.test(line)) job.steps.push((cur = [line.slice(8)]));
+    else {
+      cur = undefined;
+      if (depth === 0) job = void top.push(pair(line)[0]); // a key of the file: no job is open
+      else if (depth === 2 && top.at(-1) === "jobs") jobs[pair(line.slice(2))[0]] = job = { keys: [], env: [], steps: [] };
+      else if (depth === 4 && job) job.keys.push((job.at = pair(line.slice(4))[0]));
+      else if (depth === 6 && job?.at === "env") job.env.push(pair(line.slice(6))[0]);
+      else if (job?.at === "steps") throw new Error(`a line among the steps that belongs to no step: ${line}`);
+    }
   }
-  return steps.map((lines) => Object.fromEntries(lines.map((l) => [l.slice(0, l.indexOf(":")), l.slice(l.indexOf(":") + 1).replace(/^ /, "")])));
+  for (const j of Object.values(jobs)) j.steps = j.steps.map((lines) => Object.fromEntries(lines.map(pair)));
+  return { top, jobs };
 }
 
 // One folder under one key in all three places, so each job finds what another saved.
@@ -238,11 +252,30 @@ const RESTORE_WITH = `\n  ${FOLDER}\n  key: test-fixtures-\${{ hashFiles('script
 const SAVE_WITH = `\n  ${FOLDER}\n  key: \${{ steps.fixtures-cache.outputs.cache-primary-key }}`;
 const MAC_CACHE = "@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0";
 const KEPT = [
-  // "more" is what every step of that workflow carries besides; it follows "uses" in the cache steps.
-  { file: "ci.yml", jobs: 2, fetchKeys: ["name", "run"], run: /^(pnpm fetch-fixtures|node scripts\/fetch-fixtures\.mjs)$/, action: "@v4", more: {} },
+  // "more" is what the two cache steps of that workflow carry besides; it follows "uses".
+  // "top" and "jobs" are the keys of the file and of each job that fetches, and the names in the job's "env",
+  // all of them: any new one, honest or not, must be written here too.
+  {
+    file: "ci.yml",
+    top: ["name", "on", "concurrency", "jobs"],
+    jobs: {
+      test: { keys: ["runs-on", "timeout-minutes", "strategy", "steps"], env: [] },
+      "worker-bundle": { keys: ["if", "runs-on", "timeout-minutes", "steps"], env: [] },
+    },
+    fetchKeys: ["name", "run"],
+    run: /^(pnpm fetch-fixtures|node scripts\/fetch-fixtures\.mjs)$/,
+    action: "@v4",
+    more: { "timeout-minutes": "5" },
+  },
   {
     file: "desktop-macos.yml",
-    jobs: 1,
+    top: ["name", "on", "permissions", "concurrency", "jobs"],
+    jobs: {
+      build: {
+        keys: ["needs", "name", "runs-on", "timeout-minutes", "strategy", "env", "steps"],
+        env: ["MACOSX_DEPLOYMENT_TARGET", "CARGO_INCREMENTAL", "CARGO_TERM_COLOR", "PYTHON", "HOMEBREW_NO_AUTO_UPDATE", "HOMEBREW_NO_INSTALL_CLEANUP", "HOMEBREW_NO_ANALYTICS", "APP_DEBUG"],
+      },
+    },
     fetchKeys: ["name", "timeout-minutes", "run"],
     run: /^node scripts\/fetch-fixtures\.mjs$/,
     action: MAC_CACHE,
@@ -252,11 +285,18 @@ const KEPT = [
 
 for (const w of KEPT) {
   test(`${w.file}: wherever the files are fetched the folder is restored, then fetched and checked, then saved only after a fetch that succeeded (FR-1311)`, () => {
-    const steps = workflowSteps(readFileSync(new URL(`../.github/workflows/${w.file}`, import.meta.url), "utf8"));
-    const at = steps.flatMap((s, i) => (s.name === "Pinned test fixtures" ? [i] : []));
-    assert.equal(at.length, w.jobs);
-    for (const i of at) {
-      const [restore, fetch, save] = steps.slice(i - 1, i + 2);
+    const { top, jobs } = workflow(readFileSync(new URL(`../.github/workflows/${w.file}`, import.meta.url), "utf8"));
+    const fetches = (j) => j.steps.flatMap((s, i) => (s.name === "Pinned test fixtures" ? [i] : []));
+    // The script fails the step only while CI is "true": no "env" or "defaults" above the jobs, and none on a job
+    // that fetches, may change that; nor may the job go on after a failed step (FR-1316).
+    assert.deepEqual(top, w.top);
+    assert.deepEqual(Object.keys(jobs).filter((n) => fetches(jobs[n]).length > 0), Object.keys(w.jobs));
+    for (const [name, { keys, env }] of Object.entries(w.jobs)) {
+      const { steps } = jobs[name];
+      assert.deepEqual([jobs[name].keys, jobs[name].env], [keys, env], name);
+      const at = fetches(jobs[name]);
+      assert.equal(at.length, 1, name);
+      const [restore, fetch, save] = steps.slice(at[0] - 1, at[0] + 2);
       // The fetch step alone decides: no "continue-on-error", no "if".
       assert.deepEqual(Object.keys(fetch), w.fetchKeys);
       assert.match(fetch.run, w.run);
