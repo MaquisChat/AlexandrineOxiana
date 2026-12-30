@@ -827,6 +827,33 @@ describe("FR-1199 (3): a removal of the lock file still under way, and a take of
     expect({ early, got: await soFar(taking, 2_000), lock: await onDisk() }).toEqual({ early: "waits", got: { acquired: true }, lock: 200 });
   });
 
+  // FR-1254 (2): this pins today's fallback only: where the folder's real path cannot be read, the key is made from
+  // `resolve(root)`, so spellings that `resolve` alone brings together still meet. It does not hold the open case of
+  // FR-1219 (3): spellings that only the real path brings together (through a symbolic link) do not meet then.
+  it.each([
+    ["a dotted path", () => `${root}/.`],
+    ["a path that goes up and comes back", () => `${tmp}/Other/../Lib`],
+  ])("FR-1254 (2): the folder's real path cannot be read: a removal through %s still holds up a take through the folder's own path", async (_, spelled) => {
+    await real.mkdir(join(tmp, "Other"));
+    const deps = await taken();
+    const asked: string[] = [];
+    vi.mocked(fsp.realpath).mockImplementation((async (p: unknown) => {
+      asked.push(String(p));
+      throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    }) as unknown as typeof fsp.realpath);
+    const [h] = heldRemovals(1);
+    const giving = releaseLock(spelled(), deps);
+    // If the giving back fails before it reaches the removal, the test fails here by that error and does not wait.
+    await Promise.race([h!.there, giving]);
+    const taking = acquireLock(root, deps);
+    const early = await soFar(taking);
+    h!.go();
+    await giving;
+    expect({ early, got: await soFar(taking, 2_000), lock: await onDisk() }).toEqual({ early: "waits", got: { acquired: true }, lock: 200 });
+    // Both keys were made without the real path, each from its own spelling.
+    expect(asked).toEqual([spelled(), root]);
+  });
+
   it("another computer, and another process of this one, are not held up by it", async () => {
     const deps = await taken();
     const [h] = heldRemovals(1);
