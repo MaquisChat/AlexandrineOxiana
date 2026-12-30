@@ -426,6 +426,48 @@ describe("captureProfile", { timeout: 120_000 }, () => {
     });
   }
 
+  it("FR-807: a profile run takes its instants from the repository's clock: the start, the end, a post first seen gone and an edited post's snapshot", async () => {
+    const A = "2026-12-04T02:00:00.000Z"; // the real clock is elsewhere, and no fake timers bring the two together
+    const B = "2026-12-06T03:15:00.000Z";
+    let now = new Date(A);
+    const r = await openTestRepo(lib, ring, { scryptN: FAST, actor: "tester", tz: "UTC", clock: () => now, index: createIndexSink(handle, { root: lib.root, keyRing: ring }) });
+    const cap = createLinkCapture({ repo: r, worker: new WorkerClient({ repo: r, worker, index: { db: handle.db }, pollMs: 5 }), index: handle, sleep: async () => {} });
+    const { project: p } = await r.createProject({ name: "Clock", governanceYaml: GOV, encryption: { enabled: false } });
+    const dir = join(lib.root, p.folder, "profiles", "tiktok-fake.dancer");
+    const json = async (path: string) => JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
+    const post = async (id: string) => (await Promise.all(r.listSourceIds(p.id).map((sid) => r.getSource(p.id, sid)))).find((x) => x.source.identifiers.platformPostId === id)!;
+
+    // The first run, at A: its start and its end.
+    const first = await cap.captureProfile(p.id, TT_PROFILE, { transcribe: false });
+    expect(first).toMatchObject({ status: "completed", created: 12 });
+    expect(await json(join(lib.root, p.folder, "imports", "batch-0001", "batch.json"))).toMatchObject({ startedAt: A, finishedAt: A });
+    expect((await r.getSource(p.id, first.profileSourceId!)).source.provenance.capturedAt).toBe(A);
+    expect(await json(join(dir, "profile.json"))).toMatchObject({ firstCapturedAt: A, lastCapturedAt: A });
+    expect(await readdir(join(dir, "snapshots"))).toEqual(["profile-snapshot - modified 2026-12-04 0200.json"]);
+    expect(await readdir(join(dir, "reports"))).toEqual(["capture - modified 2026-12-04 0200.md"]);
+    const report = await readFile(join(dir, "reports", "capture - modified 2026-12-04 0200.md"), "utf8");
+    expect(report).toContain(`- Started: ${A}\n`);
+    expect(report).toContain(`- Finished: ${A}\n`);
+
+    // The second run, at B: one post is gone, another's caption is edited.
+    now = new Date(B);
+    const prof = synthetic();
+    const gone = ttId(8);
+    const edited = ttId(6);
+    await setProfile({ ...prof, items: prof.items.filter((it) => it.id !== gone).map((it) => (it.id === edited ? { ...it, caption: "Evening dance at the old market (edited)\n#dance" } : it)) });
+    expect(await cap.captureProfile(p.id, TT_PROFILE, { transcribe: false })).toMatchObject({ status: "completed", created: 0, newlyUnavailable: 1, edited: 1 });
+    expect((await post(gone)).source.availability).toEqual({ status: "unavailable-on-platform", firstNoticedAt: B });
+    const metas = (await post(edited)).assets.filter((a) => a.kind === "platform-metadata");
+    expect(metas).toHaveLength(2);
+    expect(metas[0]!.metadata?.capturedAt).toBe(A);
+    expect(metas[1]!.metadata?.capturedAt).toBe(B);
+    expect(metas[1]!.path.slice(metas[1]!.path.lastIndexOf("/") + 1)).toMatch(/ - platform-metadata 2026-12-06 0315 UTC\.json$/u);
+    expect(await json(join(dir, "profile.json"))).toMatchObject({ firstCapturedAt: A, lastCapturedAt: B });
+    expect(await json(join(lib.root, p.folder, "imports", "batch-0002", "batch.json"))).toMatchObject({ startedAt: B, finishedAt: B });
+    expect((await readdir(join(dir, "snapshots"))).sort()).toEqual(["profile-snapshot - modified 2026-12-04 0200.json", "profile-snapshot - modified 2026-12-06 0315.json"]);
+    expect((await readdir(join(dir, "reports"))).sort()).toEqual(["capture - modified 2026-12-04 0200.md", "capture - modified 2026-12-06 0315.md"]);
+  });
+
   it("FR-106: a caption that looks edited but whose post cannot be fetched is counted as not checked, in the report and the audit", async () => {
     const p = await project();
     await capture.captureProfile(p.id, TT_PROFILE, { transcribe: false });
