@@ -209,6 +209,14 @@ describe("FR-886: overwriteDetached does not zero a sparse file the disk has no 
     expect(await overwriteDetached(c.fd, (async () => undefined) as unknown as () => Promise<number>)).toBe(true);
     expect(zeros(c.reader)).toBe(true);
   });
+
+  it("an answer below zero is no free space anyone can have: it counts as 'cannot tell', and the file is zeroed", async () => {
+    const f = sparse("ask-negative.bin");
+    unlinkSync(f.p);
+    expect(await overwriteDetached(f.fd, async () => -1)).toBe(true);
+    expect(fstatSync(f.reader).size).toBe(8 * MB);
+    expect(zeros(f.reader)).toBe(true);
+  });
 });
 
 describe("FR-828 Part 0: holdTreeForOverwriteSync (the opens inside the lock)", () => {

@@ -246,7 +246,8 @@ export const ZERO_ROOM_MARGIN = 64 * 1024 * 1024;
  * FR-886: whether zeros over the whole size of the file `st` describes fit on its disk. What the zeros would newly
  * take is the size less what the file holds now (`blocks`, in units of 512 bytes); a file that holds its whole size
  * already (no holes, or its room reserved ahead) fits without the question. `free` is asked only otherwise; a question
- * that fails or answers no number counts as "cannot tell", and that fits (as Infinity does).
+ * that fails or answers no number, or a number below zero (no disk has that), counts as "cannot tell", and that fits
+ * (as Infinity does).
  */
 async function roomToZero(st: BigIntStats, free: () => Promise<number>): Promise<boolean> {
   const growth = st.size - st.blocks * 512n;
@@ -257,7 +258,7 @@ async function roomToZero(st: BigIntStats, free: () => Promise<number>): Promise
   } catch {
     return true;
   }
-  if (typeof room !== "number" || Number.isNaN(room)) return true;
+  if (typeof room !== "number" || Number.isNaN(room) || room < 0) return true;
   return Number(growth) + ZERO_ROOM_MARGIN <= room;
 }
 

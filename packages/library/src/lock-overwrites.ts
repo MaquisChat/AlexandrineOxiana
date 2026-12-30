@@ -12,6 +12,11 @@
  * service's standard error, which the app's shell writes to its log). A quit counts as a crash for what is left
  * (P0-5): blocks not yet zeroed stay un-overwritten.
  *
+ * FR-886 holds for every caller alike: the job's work folder at a lock, and a destruction's set-aside folders met by a
+ * lock (destroy-jobs.ts). There too a file with holes that has no room is left un-overwritten and counted as only
+ * deleted; the destruction hears of neither outcome (`overwritesSettled` answers only what is still pending), as it
+ * heard of no failed overwrite before.
+ *
  * Nothing here is awaited by the lock, by `processesEnded` or by `settledFor`: the lock's answer never waits for the
  * zeroing (B11). A destruction waits for its project's entries (`overwritesSettled`, keyed by the project id alone, P0-8).
  */

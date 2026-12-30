@@ -313,6 +313,37 @@ describe("FR-828 Part 0: lock-overwrites (the one call that holds, removes and o
     expect(lines).toEqual([]);
   });
 
+  it("FR-886: the free space is asked at each file's own turn, not once for the folder: the first sparse file finds no room and is only deleted, the second finds room and is zeroed", async (ctx) => {
+    const path = join(scratch, "w");
+    mkdirSync(path);
+    const readers: number[] = [];
+    for (const name of ["holes-a.bin", "holes-b.bin"]) {
+      const p = join(path, name);
+      const fd = openSync(p, "w+");
+      try {
+        ftruncateSync(fd, 8 * 1024 * 1024);
+        writeSync(fd, "SPARSE-MARKER", 0);
+      } finally {
+        closeSync(fd);
+      }
+      const st = statSync(p, { bigint: true });
+      if (st.blocks * 512n >= st.size) return ctx.skip(); // a file system without holes cannot show this
+      readers.push(readFd(p));
+    }
+    // The first file's turn asks twice (its two looks) and hears 1 MB; from then on the disk has room.
+    let asked = 0;
+    lockOverwriteSeams.freeSpace = async () => (++asked <= 2 ? 1024 * 1024 : 1024 * 1024 * 1024);
+    holdRemoveAndOwn(path, removal(path), meta("P1", { at: Date.now() - 300 }));
+    expect(heldCount()).toBe(2);
+    expect(await overwritesSettled("P1", Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(asked).toBe(3); // two looks for the first file, one for the second
+    expect(readers.map((fd) => zeros(fd)).sort()).toEqual([false, true]);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/\b1 working files\b/);
+    expect(lines[0]).toMatch(/\b0 overwrites\b/);
+    expect(heldCount()).toBe(0);
+  });
+
   it("P0-8: the wait is keyed by the project's id alone: another root's entry of the same id is waited for; another project's is not; bounded", async () => {
     const h = holdFills();
     const other = join(scratch, "elsewhere");
