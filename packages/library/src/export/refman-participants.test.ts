@@ -230,6 +230,51 @@ describe("R390 (a): every text the reference export writes goes through the name
     }
   });
 
+  it("FR-690: a page value the name rule rewrote is not cut at the hyphen of the participant's code (RIS)", async () => {
+    const { p, book } = await r390Project();
+    const risOf = async (page: string) => {
+      await kit.repo.updateSource(p.id, book, { page });
+      return (await exportRefman(kit.repo, p.id, [book], "ris")).text;
+    };
+    // The record's probe: the code stands inside longer page text.
+    const inside = await risOf("X Maria Cocina page");
+    expect(inside).toContain("SP  - X P-001 page\n");
+    expect(inside).not.toMatch(/^EP {2}-/mu);
+    // The text of the other two formats holds the value whole, and nothing of the writer's own bookkeeping.
+    for (const format of ["bibtex", "csl-json"] as const) {
+      const text = (await exportRefman(kit.repo, p.id, [book], format)).text;
+      expect(text, format).toContain("X P-001 page");
+      expect(text, format).not.toContain("pageRewritten");
+      expect(text.toLowerCase(), format).not.toContain("maria");
+      expect(text.toLowerCase(), format).not.toContain("cocina");
+    }
+    // The whole value is the name.
+    const whole = await risOf("Maria Cocina");
+    expect(whole).toContain("SP  - P-001\n");
+    expect(whole).not.toMatch(/^EP {2}-/mu);
+    // An en dash (or "--") still splits a rewritten value.
+    expect(await risOf("Maria Cocina–12")).toContain("SP  - P-001\nEP  - 12\n");
+    expect(await risOf("Maria Cocina -- 12")).toContain("SP  - P-001\nEP  - 12\n");
+    // The stated limit: a range standing before the name is written whole as the start page.
+    const before = await risOf("12-19 (Maria Cocina)");
+    expect(before).toContain("SP  - 12-19 (P-001)\n");
+    expect(before).not.toMatch(/^EP {2}-/mu);
+    for (const text of [inside, whole, before]) expect(text.toLowerCase()).not.toContain("cocina");
+  });
+
+  it("FR-690: a page value the name rule left alone is split at its first hyphen as before, in a coded source too", async () => {
+    const { p, book, repost } = await r390Project();
+    const other = await addSource(kit, p, { type: "book", title: "Other notes", creators: [{ family: "Baker", given: "Bo", role: "author" }], issued: "2002", citationKey: "baker2002" });
+    await kit.repo.updateSource(p.id, book, { page: "12-19" });
+    await kit.repo.updateSource(p.id, other.source.id, { page: "A-1" });
+    // The repost is coded for another reason (its container is rewritten); its page is not.
+    await kit.repo.updateSource(p.id, repost, { page: "12-19" });
+    const ris = (await exportRefman(kit.repo, p.id, [book, other.source.id, repost], "ris")).text;
+    expect(ris.match(/^SP {2}- 12\nEP {2}- 19$/gmu)).toHaveLength(2);
+    expect(ris).toContain("SP  - A\nEP  - 1\n");
+    expect(ris).toContain("T2  - Repost from P-001");
+  });
+
   it("a source no rule touches is written exactly as the same source in a project without participants", async () => {
     const { p } = await r390Project();
     const plain = await makeProject(kit, OPEN_GOV);
