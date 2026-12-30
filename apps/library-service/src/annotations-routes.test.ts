@@ -497,7 +497,7 @@ describe("annotation routes (Task R4)", () => {
       files.push({ path, role: "original", handling: "copy" });
     }
     const T = (n: number) => `2026-01-01T00:00:${String(n).padStart(2, "0")}.000Z`;
-    type Seeded = { quote: string; at: number; place?: { asset: 0 | 1 | 2; index?: string; kind?: "pdf" | "time-range" } };
+    type Seeded = { quote: string; at: number; place?: { asset: 0 | 1 | 2; index?: string; kind?: "pdf" | "time-range"; also?: { asset: 1 | 2; index: string } } };
     const sourceWith = async (title: string, seeded: Seeded[]) => {
       const sf = await svc.state.session!.repo.createSource(
         pid,
@@ -514,7 +514,10 @@ describe("annotation routes (Task R4)", () => {
                   ? [{ id: newId(), kind: "pdf" as const, assetId, page: 1, rects: [{ x: 50, y: 500, w: 50, h: 10 }] }]
                   : place.kind === "time-range"
                     ? [{ id: newId(), kind: "time-range" as const, assetId, startMs: 0, endMs: 5 }]
-                    : [{ id: newId(), kind: "epub-cfi" as const, assetId, cfi: `epubcfi(/6/${at * 2}!/4/2,/1:0,/1:5)`, ...(place.index ? { sortIndex: place.index } : {}) }];
+                    : [
+                        { id: newId(), kind: "epub-cfi" as const, assetId, cfi: `epubcfi(/6/${at * 2}!/4/2,/1:0,/1:5)`, ...(place.index ? { sortIndex: place.index } : {}) },
+                        ...(place.also ? [{ id: newId(), kind: "epub-cfi" as const, assetId: assets[place.also.asset]!.id, cfi: `epubcfi(/6/${at * 2}!/4/4,/1:0,/1:5)`, sortIndex: place.also.index }] : []),
+                      ];
               return { id: newId(), sourceId: sid, kind: "highlight" as const, anchors, quote, author: actor, createdAt: T(at) };
             }),
         },
@@ -551,6 +554,16 @@ describe("annotation routes (Task R4)", () => {
       { quote: "two-early", at: 5, place: { asset: 2, index: "00001|00000300" } },
     ]);
     expect(mixed.map((a) => a.quote)).toEqual(["one-c", "one-plain", "one-a", "two-early", "two-late"]);
+
+    // A highlight with places in two books (no import makes one) is listed with the book of its first place. The indexes
+    // of two books are never compared, so that book falls back to the order of making; the other book keeps its indexes.
+    const twoBooks = await sourceWith("One highlight in two books", [
+      { quote: "both", at: 1, place: { asset: 1, index: "00009|00000001", also: { asset: 2, index: "00009|00000002" } } },
+      { quote: "two-late", at: 2, place: { asset: 2, index: "00007|00000001" } },
+      { quote: "two-early", at: 3, place: { asset: 2, index: "00001|00000300" } },
+      { quote: "one-a", at: 4, place: { asset: 1, index: "00001|00000900" } },
+    ]);
+    expect(twoBooks.map((a) => a.quote)).toEqual(["both", "one-a", "two-early", "two-late"]);
   });
 
   it("a source with two PDFs: listed document by document, in reading order within each (A4); documents in the order they first appear; anchorless last", async () => {
