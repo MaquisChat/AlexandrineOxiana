@@ -5,7 +5,7 @@ import * as fsp from "node:fs/promises";
 import { basename, join, posix } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_GOVERNANCE, effectivePolicy, evaluate, likelyPairs, parseGovernance, recheckSourceFile, verifyChain, type AuditEvent, type AuditVerifyResult } from "@ao/core";
-import type { Annotation, Asset, CitationFormat, Collection, DateRule, ConsentRecord, EntityType, GovernanceConfig, PolicyDecision, Participant, PendingOcr, PendingProxy, Project, Provenance, Session, Source, SourceDraft, SourceFile, Tag, VerifyContext, WatchedFolder } from "@ao/core";
+import type { Annotation, Asset, CitationFormat, Collection, DateRule, ConsentRecord, EntityType, GovernanceConfig, PolicyDecision, PolicyRequest, Participant, PendingOcr, PendingProxy, Project, Provenance, Session, Source, SourceDraft, SourceFile, Tag, VerifyContext, WatchedFolder } from "@ao/core";
 import { legalBasisFor } from "../capture/legal-basis.js";
 import { KeyNotAvailableError } from "../crypto/format.js";
 import type { KeyRing } from "../crypto/keys.js";
@@ -54,7 +54,7 @@ import { scanIncompleteLines, type IncompleteLine } from "./incomplete-lines.js"
 import { foldName, maySourceFolder, readMaybe } from "./io.js";
 import { AUDIT_REASONS_FILE, LIBRARY_AUDIT_REASONS_FILE, auditedReason, auditedReasonIn, hasSealedReason, openLibraryReason, readLibraryReasonLines, readProjectReasons, reasonKey, reasonMatches, reasonView } from "./audit-reasons.js";
 import { type AuditReasonView, type ProjectAutomation } from "@ao/shared";
-import { authorizeOnly, decide, runMutation, type InternalMutateOptions, type MutateOptions, type MutateRequest, type RefuseHook, type Tx } from "./mutate.js";
+import { authorizeOnly, decide, enforceConditions, runMutation, type InternalMutateOptions, type MutateOptions, type MutateRequest, type RefuseHook, type Tx } from "./mutate.js";
 import {
   RECOVERY_CODE_UNSHOWN_WARNING,
   completeRecoveryActivation,
@@ -1334,6 +1334,17 @@ export async function whyRefused(repo: Repo, projectId: string, reqs: MutateRequ
     if (err instanceof PolicyDeniedError) return err.reason;
     throw err;
   }
+}
+
+/**
+ * Package-internal (FR-1287, a Zotero Web import's preview): a decision the caller has evaluated itself, as a governed
+ * change takes it: a condition the project cannot honour (`encrypt` or `pseudonymize-names` on a project that is not
+ * encrypted) makes it a deny, with the refusal's own sentence. It reads the project's state only: no lock check, no
+ * audit entry, nothing written.
+ */
+export function honouredDecision(repo: Repo, projectId: string, action: PolicyRequest["action"], d: PolicyDecision): PolicyDecision {
+  const core = cores.get(repo)!;
+  return enforceConditions(core, core.state(projectId), action, d);
 }
 
 /**
