@@ -816,6 +816,19 @@ describe("FR-924: a restore whose index was written only in part does not count 
       // The ordinary shape, and one with more than the two keys: the id alone.
       expect.soft(reviewRow(odd({ sourceId: "s0", reason: DUP, note: DUP }), true).payload).toEqual({ fields: { "/title": "unverified" }, duplicateOf: { sourceId: "s0" } });
       expect.soft(reviewRow(base, true).payload).toEqual({ fields: { "/title": "unverified" } });
+      // Neither the entry's status nor its kind brings the reason back: a decided entry and one of the other kind.
+      const whole = { sourceId: "s0", reason: DUP };
+      const others: [string, ReviewEntry][] = [["resolved", { ...base, status: "resolved", resolvedAt: NOW, duplicateOf: whole }], ["verification", { ...base, kind: "verification", duplicateOf: whole }], ["both", { ...base, kind: "verification", status: "resolved", duplicateOf: whole }]];
+      for (const [name, e] of others) {
+        expect.soft(reviewRow(e, true).payload, name).toEqual({ fields: { "/title": "unverified" }, duplicateOf: { sourceId: "s0" } });
+        expect.soft(JSON.stringify(reviewRow(e, true).payload), name).not.toContain("reason");
+        expect.soft(reviewRow(e, false).payload, name).toEqual({ fields: { "/title": "unverified" }, duplicateOf: whole, reasons: [REASON] });
+      }
+      // A duplicate that is there but empty (null, an empty text, 0): no `duplicateOf` key in either row, as before.
+      for (const d of [null, "", 0]) {
+        expect.soft(JSON.stringify(reviewRow(odd(d), true).payload), `encrypted ${JSON.stringify(d)}`).toBe(JSON.stringify({ fields: { "/title": "unverified" } }));
+        expect.soft(JSON.stringify(reviewRow(odd(d), false).payload), `plain ${JSON.stringify(d)}`).toBe(JSON.stringify({ fields: { "/title": "unverified" }, reasons: [REASON] }));
+      }
     });
 
     it("V3: a review row of the copy cannot be written: the error is noted, the copy has no stamp, the index counts as behind, and the app's next open holds both rows", async () => {

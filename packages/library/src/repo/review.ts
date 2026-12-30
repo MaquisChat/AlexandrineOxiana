@@ -3,8 +3,9 @@
  * append-only. A later line with the same id supersedes an earlier one (e.g. `status: resolved`).
  * In encrypted projects every line is sealed with the project key (like the change log), so field
  * reasons, which quote titles and names, never sit in plaintext. The index's `review_items` table
- * is a cache of this file; for encrypted projects it holds only the entry's `fields` (field names and statuses), the
- * confidence, the method and the id of a source it may duplicate (FR-1264), not the reasons, candidates or hints.
+ * is a cache of this file; for encrypted projects it holds only the entry's `fields` (today field names and
+ * statuses; passed on unchecked), the confidence, the method (unchecked too) and the id of a source it may duplicate
+ * (FR-1264), not the reasons, candidates or hints.
  */
 import { auditedReasonIn } from "./audit-reasons.js";
 import { REQUIRED_FIELDS, eventDay, newId, type AcquiredFrom, type Asset } from "@ao/core";
