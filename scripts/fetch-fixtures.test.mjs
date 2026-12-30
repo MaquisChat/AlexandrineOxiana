@@ -68,8 +68,8 @@ test("other bytes in the worktree's own folder are never taken; the right file t
   assert.equal(calls, 0);
 });
 
-// The steps of ci.yml that keep the folder between runs (FR-1311), read as text: nothing else in the repository
-// would notice a later edit that lets a partly filled folder be saved or a missing file pass.
+// The steps of ci.yml and desktop-macos.yml that keep the folder between runs (FR-1311), read as text: nothing else
+// in the repository would notice a later edit that lets a partly filled folder be saved or a missing file pass.
 function workflowSteps(text) {
   const steps = [];
   let cur;
@@ -82,31 +82,52 @@ function workflowSteps(text) {
   return steps.map((lines) => Object.fromEntries(lines.map((l) => [l.slice(0, l.indexOf(":")), l.slice(l.indexOf(":") + 1).replace(/^ /, "")])));
 }
 
-test("ci.yml: in both jobs the folder is restored, then fetched and checked, then saved only after a fetch that succeeded (FR-1311)", () => {
-  const steps = workflowSteps(readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8"));
-  const at = steps.flatMap((s, i) => (s.name === "Pinned test fixtures" ? [i] : []));
-  assert.equal(at.length, 2);
-  const folder = "path: tests/fixtures/downloaded";
-  for (const i of at) {
-    const [restore, fetch, save] = steps.slice(i - 1, i + 2);
-    // The fetch step alone decides: no "continue-on-error", no "if".
-    assert.deepEqual(Object.keys(fetch), ["name", "run"]);
-    assert.match(fetch.run, /^(pnpm fetch-fixtures|node scripts\/fetch-fixtures\.mjs)$/);
-    assert.deepEqual(restore, {
-      name: "Restore the pinned test fixtures",
-      id: "fixtures-cache",
-      uses: "actions/cache/restore@v4",
-      with: `\n  ${folder}\n  key: test-fixtures-\${{ hashFiles('scripts/fetch-fixtures.mjs') }}\n  restore-keys: |\n    test-fixtures-`,
-    });
-    // An "if" without a status function runs only when every step before it succeeded.
-    assert.deepEqual(save, {
-      name: "Save the pinned test fixtures (straight after fetching them)",
-      if: "steps.fixtures-cache.outputs.cache-hit != 'true'",
-      uses: "actions/cache/save@v4",
-      with: `\n  ${folder}\n  key: \${{ steps.fixtures-cache.outputs.cache-primary-key }}`,
-    });
-  }
-});
+// One folder under one key in all three places, so each job finds what another saved.
+const FOLDER = "path: tests/fixtures/downloaded";
+const RESTORE_WITH = `\n  ${FOLDER}\n  key: test-fixtures-\${{ hashFiles('scripts/fetch-fixtures.mjs') }}\n  restore-keys: |\n    test-fixtures-`;
+const SAVE_WITH = `\n  ${FOLDER}\n  key: \${{ steps.fixtures-cache.outputs.cache-primary-key }}`;
+const MAC_CACHE = "@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0";
+const KEPT = [
+  // "more" is what every step of that workflow carries besides; it follows "uses" in the cache steps.
+  { file: "ci.yml", jobs: 2, fetchKeys: ["name", "run"], run: /^(pnpm fetch-fixtures|node scripts\/fetch-fixtures\.mjs)$/, action: "@v4", more: {} },
+  {
+    file: "desktop-macos.yml",
+    jobs: 1,
+    fetchKeys: ["name", "timeout-minutes", "run"],
+    run: /^node scripts\/fetch-fixtures\.mjs$/,
+    action: MAC_CACHE,
+    more: { "timeout-minutes": "5" },
+  },
+];
+
+for (const w of KEPT) {
+  test(`${w.file}: wherever the files are fetched the folder is restored, then fetched and checked, then saved only after a fetch that succeeded (FR-1311)`, () => {
+    const steps = workflowSteps(readFileSync(new URL(`../.github/workflows/${w.file}`, import.meta.url), "utf8"));
+    const at = steps.flatMap((s, i) => (s.name === "Pinned test fixtures" ? [i] : []));
+    assert.equal(at.length, w.jobs);
+    for (const i of at) {
+      const [restore, fetch, save] = steps.slice(i - 1, i + 2);
+      // The fetch step alone decides: no "continue-on-error", no "if".
+      assert.deepEqual(Object.keys(fetch), w.fetchKeys);
+      assert.match(fetch.run, w.run);
+      assert.deepEqual(restore, {
+        name: "Restore the pinned test fixtures",
+        id: "fixtures-cache",
+        uses: `actions/cache/restore${w.action}`,
+        ...w.more,
+        with: RESTORE_WITH,
+      });
+      // An "if" without a status function runs only when every step before it succeeded.
+      assert.deepEqual(save, {
+        name: "Save the pinned test fixtures (straight after fetching them)",
+        if: "steps.fixtures-cache.outputs.cache-hit != 'true'",
+        uses: `actions/cache/save${w.action}`,
+        ...w.more,
+        with: SAVE_WITH,
+      });
+    }
+  });
+}
 
 test("no room for the second copy is no failure", async (t) => {
   const { out, cache } = places(t);
