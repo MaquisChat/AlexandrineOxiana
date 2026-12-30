@@ -344,6 +344,23 @@ describe("FR-828 Part 0: lock-overwrites (the one call that holds, removes and o
       expect(lines).toEqual([ONE]);
     });
 
+    it("guard: the folder stays, the refused file's name goes and ANOTHER file comes under it: still counted", async () => {
+      const { path, files } = refusedFirst();
+      const was = inoOf(files[0]!);
+      holdRemoveAndOwn(
+        path,
+        () => {
+          unlinkSync(files[0]!);
+          unlinkSync(files[1]!);
+          writeFileSync(files[0]!, "MARK-0;".repeat(10));
+        },
+        meta("P1", { at: Date.now() - 300 }),
+      );
+      expect(inoOf(files[0]!)).not.toBe(was);
+      expect(await overwritesSettled("P1", Date.now() + 5_000)).toEqual({ pending: 0 });
+      expect(lines).toEqual([ONE]);
+    });
+
     it("guard: the removal takes the folder and leaves an empty file at its place (as the held place): still counted", async () => {
       const { path } = refusedFirst();
       holdRemoveAndOwn(

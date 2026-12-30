@@ -253,7 +253,8 @@ export function holdTreeForOverwriteSync(path: string, cap: number): { fds: numb
  * inode number (measured on ext4), and that is exactly what the lock's held place does. The change time guards the same
  * inside a folder that stays; it is not proof (the system's clock for it is coarse, a few milliseconds). Synchronous;
  * never throws. Cost: nothing when every file was held or there is no root; else one `lstat` of `path`, and one per
- * listed file only when the folder is still there (the removal failed or left something).
+ * listed file only when the folder is still there (the removal failed or left something). That look is not bounded in
+ * the number of files (measured: about 41 ms for 19 936 files over a cap of 64, beside 75 to 110 ms for the hold itself).
  */
 export function stillNamedSync(path: string, root: FileId | undefined, notHeld: readonly NotHeldFile[]): number {
   if (root === undefined || notHeld.length === 0) return 0;
