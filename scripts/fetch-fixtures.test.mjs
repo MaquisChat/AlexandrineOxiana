@@ -221,7 +221,8 @@ test("a later try that ends in an unreadable body leaves the line of the earlier
 // The steps of ci.yml and desktop-macos.yml that keep the folder between runs (FR-1311), read as text: nothing else
 // in the repository would notice a later edit that lets a partly filled folder be saved or a missing file pass.
 // Read with the names around them (FR-1316): the keys of the file, and of each job its keys, the names in its "env"
-// and its steps. A blank line or a comment left of a step's keys ends nothing, as on GitHub.
+// and its steps. A blank line or a comment left of a step's keys ends nothing, as on GitHub. A job's keys stand at
+// four spaces and its steps at six, as in the two files: a job written otherwise is not read past, it throws.
 function workflow(text) {
   const top = [];
   const jobs = {};
@@ -237,6 +238,7 @@ function workflow(text) {
       cur = undefined;
       if (depth === 0) job = void top.push(pair(line)[0]); // a key of the file: no job is open
       else if (depth === 2 && top.at(-1) === "jobs") jobs[pair(line.slice(2))[0]] = job = { keys: [], env: [], steps: [] };
+      else if (job && (line.startsWith("    - ") || (!job.keys.length && depth !== 4))) throw new Error(`a job that is not indented as the two files are: ${line}`);
       else if (depth === 4 && job) job.keys.push((job.at = pair(line.slice(4))[0]));
       else if (depth === 6 && job?.at === "env") job.env.push(pair(line.slice(6))[0]);
       else if (job?.at === "steps") throw new Error(`a line among the steps that belongs to no step: ${line}`);
@@ -283,41 +285,157 @@ const KEPT = [
   },
 ];
 
+// What one workflow must hold; throws when "text" does not.
+function kept(w, text) {
+  const { top, jobs } = workflow(text);
+  const fetches = (j) => j.steps.flatMap((s, i) => (s.name === "Pinned test fixtures" ? [i] : []));
+  // The script fails the step only while CI is "true": no "env" or "defaults" above the jobs, and none on a job
+  // that fetches, may change that; nor may the job go on after a failed step (FR-1316).
+  assert.deepEqual(top, w.top);
+  assert.deepEqual(Object.keys(jobs).filter((n) => fetches(jobs[n]).length > 0), Object.keys(w.jobs));
+  for (const [name, { keys, env }] of Object.entries(w.jobs)) {
+    const { steps } = jobs[name];
+    assert.deepEqual([jobs[name].keys, jobs[name].env], [keys, env], name);
+    const at = fetches(jobs[name]);
+    assert.equal(at.length, 1, name);
+    const [restore, fetch, save] = steps.slice(at[0] - 1, at[0] + 2);
+    // The fetch step alone decides: no "continue-on-error", no "if".
+    assert.deepEqual(Object.keys(fetch), w.fetchKeys);
+    assert.match(fetch.run, w.run);
+    assert.deepEqual(restore, {
+      name: "Restore the pinned test fixtures",
+      id: "fixtures-cache",
+      uses: `actions/cache/restore${w.action}`,
+      ...w.more,
+      with: RESTORE_WITH,
+    });
+    // An "if" without a status function runs only when every step before it succeeded.
+    assert.deepEqual(save, {
+      name: "Save the pinned test fixtures (straight after fetching them)",
+      if: "steps.fixtures-cache.outputs.cache-hit != 'true'",
+      uses: `actions/cache/save${w.action}`,
+      ...w.more,
+      with: SAVE_WITH,
+    });
+  }
+}
+
+// The same file with lines put in at one place of the job (or, with no lines, the line there taken out).
+function edited(text, job, where, lines) {
+  const L = text.split("\n");
+  const from = (re, i) => L.findIndex((l, n) => n >= i && re.test(l));
+  const j = L.indexOf(`  ${job}:`);
+  const fetch = from(/^ {6}- name: Pinned test fixtures$/, j);
+  const save = from(/^ {6}- /, fetch + 1);
+  const at = {
+    top: L.indexOf("jobs:"),
+    job: j + 1,
+    env: from(/^ {4}env:$/, j) + 1,
+    "restore limit": from(/^ {8}timeout-minutes: 5$/, L.lastIndexOf("      - name: Restore the pinned test fixtures", fetch)),
+    fetch: save,
+    "save limit": from(/^ {8}timeout-minutes: 5$/, save),
+    save: from(/^ {0,6}\S/, save + 1),
+    end: L.length,
+  }[where];
+  L.splice(at, lines.length ? 0 : 1, ...lines);
+  return L.join("\n");
+}
+
+// Each of these lets a missing file pass, a partly filled folder be saved or a cache step hang (FR-1316), or is a
+// line the reader must not pass over.
+const COE = "        continue-on-error: true";
+const EDITS = [
+  ["fetch", "", COE],
+  ["fetch", "        ", COE],
+  ["fetch", "      # a comment left of the keys", COE],
+  ["save", "# a comment at the margin", COE],
+  ["fetch", "", "        env:", "          CI: ''"],
+  ["fetch", "        # a comment among the keys is read as a key"],
+  ["fetch", "      continue-on-error: true"],
+  ["top", "env:", "  CI: ''"],
+  ["top", "defaults:", "  run:", "    shell: bash"],
+  ["job", "    continue-on-error: true"],
+  ["save", "      - name: Pinned test fixtures", "        run: node scripts/fetch-fixtures.mjs", COE],
+  ["end", "  another:", "    runs-on: ubuntu-latest", "    steps:", "      - name: Pinned test fixtures", "        run: node scripts/fetch-fixtures.mjs", COE],
+  // A job written with another indentation than the file's own must not hide its steps from the reader.
+  ["end", "  another:", "      runs-on: ubuntu-latest", "      steps:", "        - name: Pinned test fixtures", "          run: node scripts/fetch-fixtures.mjs"],
+  ["end", "  another:", "    runs-on: ubuntu-latest", "    steps:", "    - name: Pinned test fixtures", "      run: node scripts/fetch-fixtures.mjs"],
+  ["restore limit"],
+  ["save limit"],
+];
+
 for (const w of KEPT) {
+  const text = readFileSync(new URL(`../.github/workflows/${w.file}`, import.meta.url), "utf8");
   test(`${w.file}: wherever the files are fetched the folder is restored, then fetched and checked, then saved only after a fetch that succeeded (FR-1311)`, () => {
-    const { top, jobs } = workflow(readFileSync(new URL(`../.github/workflows/${w.file}`, import.meta.url), "utf8"));
-    const fetches = (j) => j.steps.flatMap((s, i) => (s.name === "Pinned test fixtures" ? [i] : []));
-    // The script fails the step only while CI is "true": no "env" or "defaults" above the jobs, and none on a job
-    // that fetches, may change that; nor may the job go on after a failed step (FR-1316).
-    assert.deepEqual(top, w.top);
-    assert.deepEqual(Object.keys(jobs).filter((n) => fetches(jobs[n]).length > 0), Object.keys(w.jobs));
-    for (const [name, { keys, env }] of Object.entries(w.jobs)) {
-      const { steps } = jobs[name];
-      assert.deepEqual([jobs[name].keys, jobs[name].env], [keys, env], name);
-      const at = fetches(jobs[name]);
-      assert.equal(at.length, 1, name);
-      const [restore, fetch, save] = steps.slice(at[0] - 1, at[0] + 2);
-      // The fetch step alone decides: no "continue-on-error", no "if".
-      assert.deepEqual(Object.keys(fetch), w.fetchKeys);
-      assert.match(fetch.run, w.run);
-      assert.deepEqual(restore, {
-        name: "Restore the pinned test fixtures",
-        id: "fixtures-cache",
-        uses: `actions/cache/restore${w.action}`,
-        ...w.more,
-        with: RESTORE_WITH,
-      });
-      // An "if" without a status function runs only when every step before it succeeded.
-      assert.deepEqual(save, {
-        name: "Save the pinned test fixtures (straight after fetching them)",
-        if: "steps.fixtures-cache.outputs.cache-hit != 'true'",
-        uses: `actions/cache/save${w.action}`,
-        ...w.more,
-        with: SAVE_WITH,
-      });
+    kept(w, text);
+  });
+
+  // Holds the reader and the checks themselves: on the files as they are, a softer one would stay green.
+  test(`${w.file}: an edit that lets a missing file pass or leaves a cache step without a limit is noticed (FR-1316)`, () => {
+    for (const [name, { env }] of Object.entries(w.jobs)) {
+      const inEnv = env.length ? ["env", "      CI: ''"] : ["job", "    env:", "      CI: ''"];
+      for (const [where, ...lines] of [...EDITS, inEnv]) {
+        const other = edited(text, name, where, lines);
+        assert.notEqual(other, text);
+        assert.throws(
+          () => kept(w, other),
+          (e) => e.code === "ERR_ASSERTION" || /^a (line among the steps|job that is not indented)/.test(e.message),
+          `${name}, at "${where}": ${JSON.stringify(lines)}`,
+        );
+      }
     }
   });
 }
+
+test("the reader of the workflows skips blank lines and comments left of a step's keys, and nothing else", () => {
+  const read = (...lines) => workflow(lines.join("\n"));
+  assert.deepEqual(
+    read(
+      "name: invented",
+      "# a comment",
+      "env:",
+      "  CI: ''",
+      "jobs:",
+      "  one:",
+      "    runs-on: x",
+      "    env:",
+      "      A: 1",
+      '      "B": 2',
+      "    steps:",
+      "      - name: first",
+      "",
+      "      # a comment",
+      "   ",
+      "        run: |",
+      "          a",
+      "          # not a comment",
+      "        # a key: kept",
+      "      - run: b",
+      "    continue-on-error: true",
+      "  two:",
+      "    steps:",
+      "      - run: c",
+      "after:",
+      "  one: 1",
+    ),
+    {
+      top: ["name", "env", "jobs", "after"],
+      jobs: {
+        one: {
+          keys: ["runs-on", "env", "steps", "continue-on-error"],
+          env: ["A", '"B"'],
+          at: "continue-on-error",
+          steps: [{ name: "first", run: "|\n  a\n  # not a comment", "# a key": "kept" }, { run: "b" }],
+        },
+        two: { keys: ["steps"], env: [], at: "steps", steps: [{ run: "c" }] },
+      },
+    },
+  );
+  for (const stray of ["      run: b", "       run: b", "  # a comment\n      run: b"])
+    assert.throws(() => read("jobs:", "  one:", "    steps:", "      - run: a", stray), /^Error: a line among the steps that belongs to no step/, stray);
+  for (const job of [["   runs-on: x"], ["      runs-on: x"], ["    runs-on: x", "    steps:", "    - run: a"]])
+    assert.throws(() => read("jobs:", "  one:", ...job), /^Error: a job that is not indented as the two files are/, job.at(-1));
+});
 
 test("no room for the second copy is no failure", async (t) => {
   const { out, cache } = places(t);
