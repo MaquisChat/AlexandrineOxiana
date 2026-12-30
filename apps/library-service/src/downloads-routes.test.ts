@@ -305,6 +305,86 @@ describe("the estimate", () => {
   });
 });
 
+describe("an estimate the person has left (FR-1175)", () => {
+  /** A YouTube playlist of Shorts: its list carries no dates, so each post between the limits is asked for its date, one request each. */
+  const PLAYLIST = "https://www.youtube.com/playlist?list=PLfakeCooking01";
+  const SHORTS = 10;
+  const dayAgo = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString().slice(0, 10);
+  const shortsPlaylist = () => ({
+    platform: "youtube",
+    handle: "fakechannel",
+    displayName: "Fake Channel",
+    bio: "Synthetic.",
+    links: [],
+    avatar: "https://yt.example/a.jpg",
+    followers: 10,
+    following: 0,
+    playlist: "PLfakeCooking01",
+    title: "Cooking",
+    items: Array.from({ length: SHORTS }, (_, i) => ({ id: `fakevid${String(i).padStart(4, "0")}`, caption: `Invented video ${i}`, timestamp: Date.parse(dayAgo(i)) / 1000, listing: "shorts" })),
+  });
+  const isQuestion = (j: SubmittedJob) => j.params.metadataOnly === true && !j.params.flatList;
+  const questions = () => tw.submitted.filter(isQuestion).length;
+  const body = () => JSON.stringify({ url: PLAYLIST, options: { since: dayAgo(200) } });
+  /** The service on a real port (an injected request has no connection to close). After this every injected call needs the host with the port. */
+  async function listening(): Promise<{ pid: string; port: number; host: { host: string } }> {
+    writeFileSync(profileFile, JSON.stringify(shortsPlaylist()));
+    await start();
+    await openLibrary();
+    const pid = await project();
+    const port = await svc.listen(0);
+    return { pid, port, host: { host: `127.0.0.1:${port}` } };
+  }
+  const connections = () => new Promise<number>((res, rej) => svc.app.server.getConnections((err, n) => (err ? rej(err) : res(n))));
+
+  it("an estimate whose client goes away starts no further question", async () => {
+    const { pid, port, host } = await listening();
+    const estimate = vi.spyOn(svc.state.downloads, "estimate");
+    const third = hold((j) => isQuestion(j) && questions() === 3);
+    const ac = new AbortController();
+    const gone = fetch(`http://127.0.0.1:${port}/projects/${pid}/capture-estimate`, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: body(), signal: ac.signal }).then(
+      () => "answered",
+      () => "gone",
+    );
+    await third.reached;
+    expect(questions()).toBe(3);
+    ac.abort();
+    expect(await gone).toBe("gone");
+    // The service has seen the connection end (also where nothing listens for it): no connection is left, and one turn more.
+    const until = Date.now() + 5_000;
+    while ((await connections()) > 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 5));
+    expect(await connections()).toBe(0);
+    await new Promise((r) => setImmediate(r));
+    third.release();
+    // The estimate ends, with nobody to answer.
+    expect(estimate).toHaveBeenCalledTimes(1);
+    const ended = await (estimate.mock.results[0]!.value as Promise<unknown>).then(
+      () => "listed",
+      (err: unknown) => err,
+    );
+    expect(questions()).toBe(3);
+    expect(ended).toBeInstanceOf(WorkerJobError);
+    expect((ended as WorkerJobError).code).toBe("CANCELLED");
+    const r = await call({ url: `/projects/${pid}/downloads`, headers: host });
+    expect(r.status, r.body).toBe(200);
+    expect(r.json.runs).toEqual([]);
+  });
+
+  it("an estimate whose client stays gets the full answer", async () => {
+    const { pid, port } = await listening();
+    const estimate = vi.spyOn(svc.state.downloads, "estimate");
+    const res = await fetch(`http://127.0.0.1:${port}/projects/${pid}/capture-estimate`, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: body() });
+    const text = await res.text();
+    expect(res.status, text).toBe(200);
+    expect(JSON.parse(text)).toMatchObject({ kind: "playlist", platform: "youtube", count: SHORTS });
+    // Every post of the playlist was asked for its date, and the estimate was not ended while its client waited.
+    expect(questions()).toBe(SHORTS);
+    expect(estimate).toHaveBeenCalledTimes(1);
+    const signal = estimate.mock.calls[0]!.find((a): a is AbortSignal => a instanceof AbortSignal);
+    if (signal) expect(signal.aborted).toBe(false);
+  });
+});
+
 describe("the estimate says what happened (R687 C)", () => {
   it("a lock during the estimate's listing is 423 and no title is answered", async () => {
     await start();
