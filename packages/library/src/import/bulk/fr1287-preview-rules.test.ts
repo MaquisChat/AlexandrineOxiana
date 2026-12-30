@@ -16,7 +16,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { GOVERNANCE_NEEDS_ENCRYPTION_REASON, GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON } from "@ao/shared";
 import type { AuditEvent, Project } from "@ao/core";
 import { buildPdf } from "../../../../../tests/fixtures/generate.mjs";
@@ -70,6 +70,8 @@ captureMethods: [zotero_import, manual_upload, refman_import, calibre_import, de
 processing:
   metadata_lookup: []
 `;
+/** The same with a legal basis asked for AND recorded for a Zotero import: the bare rules have nothing else to refuse. */
+const PSEUDONYMS_WITH_BASIS = PSEUDONYMS.replace("requireLegalBasis: false", 'requireLegalBasis: true\n  defaultLegalBasis:\n    zotero-import: "legitimate interest; ethics approval 2026-01"');
 
 let tmp: string;
 let temp: OwnTempPlace;
@@ -210,6 +212,7 @@ describe("FR-1287: a Zotero Web preview in a project that cannot meet its rules 
     ["encryption at rest required", REQUIRED, GOVERNANCE_NEEDS_ENCRYPTION_REASON, NEEDS_ENCRYPTION],
     ["a rules file that leaves the encryption section out (the default: required)", PARTIAL, GOVERNANCE_NEEDS_ENCRYPTION_REASON, NEEDS_ENCRYPTION],
     ["identifiable data under pseudonymised file names", PSEUDONYMS, GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON, NEEDS_MAP],
+    ["identifiable data under pseudonymised file names, with the legal basis asked for and recorded", PSEUDONYMS_WITH_BASIS, GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON, NEEDS_MAP],
   ] as const) {
     it(`${what}, project not encrypted: no request, no audit entry, nothing written; the start says the same`, async () => {
       expect(constant).toBe(literal);
@@ -245,6 +248,22 @@ describe("FR-1287: a Zotero Web preview in a project that cannot meet its rules 
     expect(s.scans).toBe(1);
   });
 
+  it("the refusal comes before the work of the scan is set up: no lock listener is added for the refused preview", async () => {
+    for (const rules of [REQUIRED, PSEUDONYMS_WITH_BASIS]) {
+      const p = await project(rules);
+      const added = vi.spyOn(repo.lockStopOf(p.id), "addEventListener");
+      await refusal(bulk.dryRun(p.id, zoteroWebAdapter(web())));
+      expect(added).not.toHaveBeenCalled();
+      added.mockRestore();
+    }
+    // The spy does count: an allowing project's preview adds its listener.
+    const p = await project(ALLOWING);
+    const added = vi.spyOn(repo.lockStopOf(p.id), "addEventListener");
+    expect((await bulk.dryRun(p.id, zoteroWebAdapter(web()))).items).toBe(2);
+    expect(added).toHaveBeenCalled();
+    added.mockRestore();
+  });
+
   it("the same rules in an encrypted project: the preview answers a summary and Zotero was asked", async () => {
     for (const rules of [REQUIRED, PARTIAL, PSEUDONYMS]) {
       const p = await project(rules, true);
@@ -277,6 +296,20 @@ describe("FR-1287: a Zotero Web preview in a project that cannot meet its rules 
       expect(said(preview)).toEqual({ ...refusedWith(reason), missingDefaultBasis: basis });
       expect(z.requests).toEqual([]);
       expect((await auditEvents(p)).length).toBe(audited);
+    }
+  });
+
+  it("a project with no rules file at all is as it was: the default rules ask for a legal basis, with no request", async () => {
+    for (const encrypted of [false, true]) {
+      const p = await project(ALLOWING, encrypted);
+      await rm(join(lib.root, p.folder, "governance.yaml"));
+      const audited = (await auditEvents(p)).length;
+      const preview = await refusal(bulk.dryRun(p.id, zoteroWebAdapter(web())));
+      expect(said(preview)).toEqual(refusedWith("Record a legal basis for identifiable data before storing it"));
+      expect((await auditEvents(p)).length).toBe(audited);
+      const start = await refusal(startZoteroWebImport(bulkDeps(), p.id, web()));
+      expect(start.message).toBe("Policy could not be evaluated");
+      expect(z.requests).toEqual([]);
     }
   });
 
