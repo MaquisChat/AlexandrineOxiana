@@ -470,10 +470,6 @@ CREATE TEMP VIEW IF NOT EXISTS v_sources AS
          COALESCE(t.annotations_partial, s.annotations_partial) AS annotations_partial,
          COALESCE(t.comments_partial, s.comments_partial) AS comments_partial
   FROM main.sources s LEFT JOIN temp.t_sources t ON t.id = s.id;
--- A tag id listed by several unlocked encrypted projects is one tag.
-CREATE TEMP VIEW IF NOT EXISTS v_tags AS
-  SELECT id, scope, name, color FROM main.tags
-  UNION ALL SELECT id, MIN(scope), MIN(name), MIN(color) FROM temp.t_tags GROUP BY id;
 CREATE TEMP VIEW IF NOT EXISTS v_hashes AS
   SELECT source_id, sha256 FROM main.source_hashes UNION ALL SELECT source_id, sha256 FROM temp.t_source_hashes;
 CREATE TEMP VIEW IF NOT EXISTS v_isbns AS
@@ -497,26 +493,18 @@ interface Store {
   assets: string;
   colls: string;
   tags: string;
-  /** Pseudo-`main.`/`temp.` prefix for project-level tables. */
-  collections: string;
-  tagTable: string;
-  participants: string;
-  sessions: string;
-  consents: string;
 }
 const MAIN: Store = {
   sources: "main.sources", hashes: "main.source_hashes", isbns: "main.source_isbns", fts: "main.source_text",
   annFts: "main.annotation_text", annChunks: "main.annotation_chunks",
   commentFts: "main.comment_text", commentChunks: "main.comment_chunks",
-  assets: "main.assets", colls: "main.source_collections", tags: "main.source_tags", collections: "main.collections",
-  tagTable: "main.tags", participants: "main.participants", sessions: "main.sessions", consents: "main.consents",
+  assets: "main.assets", colls: "main.source_collections", tags: "main.source_tags",
 };
 const TEMP: Store = {
   sources: "temp.t_sources", hashes: "temp.t_source_hashes", isbns: "temp.t_source_isbns", fts: "temp.t_source_text",
   annFts: "temp.t_annotation_text", annChunks: "temp.t_annotation_chunks",
   commentFts: "temp.t_comment_text", commentChunks: "temp.t_comment_chunks",
-  assets: "temp.t_assets", colls: "temp.t_source_collections", tags: "temp.t_source_tags", collections: "temp.t_collections",
-  tagTable: "temp.t_tags", participants: "temp.t_participants", sessions: "temp.t_sessions", consents: "temp.t_consents",
+  assets: "temp.t_assets", colls: "temp.t_source_collections", tags: "temp.t_source_tags",
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -882,23 +870,22 @@ export function indexProject(db: IndexDb, p: Project, locked = false): void {
   ).run(p.id, p.name, p.folder, p.encryption.enabled ? 1 : 0, locked ? 1 : 0, p.createdAt);
 }
 
-/** Collections, tags and fieldwork records of a project: persistent when plain, TEMP when encrypted (R30). */
+/**
+ * Collections, tags and fieldwork records of an unlocked encrypted project, into the in-memory TEMP tables (R30); the
+ * lock's purge counts and drops them (`purgeProject`). A plain project's are not indexed: the file has no table for
+ * them (FR-1108 (2), migration 0006).
+ */
 export function indexProjectEntities(
   db: IndexDb,
   data: { project: { id: string }; collections: Collection[]; tags: Tag[]; participants: Participant[]; sessions: Session[]; consents: ConsentRecord[] },
-  prot: boolean,
 ): void {
-  const S = prot ? TEMP : MAIN;
   db.transaction(() => {
-    for (const c of data.collections) db.prepare(`INSERT OR REPLACE INTO ${S.collections} VALUES (?,?,?,?)`).run(c.id, c.projectId, c.parentId ?? null, c.name);
-    for (const t of data.tags) {
-      if (prot) db.prepare("INSERT OR REPLACE INTO temp.t_tags VALUES (?,?,?,?,?)").run(t.id, t.scope, t.name, t.color ?? null, data.project.id);
-      else db.prepare(`INSERT OR REPLACE INTO ${S.tagTable} VALUES (?,?,?,?)`).run(t.id, t.scope, t.name, t.color ?? null);
-    }
-    for (const p of data.participants) db.prepare(`INSERT OR REPLACE INTO ${S.participants} VALUES (?,?,?)`).run(p.id, p.projectId, p.code);
-    for (const s of data.sessions) db.prepare(`INSERT OR REPLACE INTO ${S.sessions} VALUES (?,?,?)`).run(s.id, s.projectId, s.date);
+    for (const c of data.collections) db.prepare("INSERT OR REPLACE INTO temp.t_collections VALUES (?,?,?,?)").run(c.id, c.projectId, c.parentId ?? null, c.name);
+    for (const t of data.tags) db.prepare("INSERT OR REPLACE INTO temp.t_tags VALUES (?,?,?,?,?)").run(t.id, t.scope, t.name, t.color ?? null, data.project.id);
+    for (const p of data.participants) db.prepare("INSERT OR REPLACE INTO temp.t_participants VALUES (?,?,?)").run(p.id, p.projectId, p.code);
+    for (const s of data.sessions) db.prepare("INSERT OR REPLACE INTO temp.t_sessions VALUES (?,?,?)").run(s.id, s.projectId, s.date);
     for (const c of data.consents) {
-      db.prepare(`INSERT OR REPLACE INTO ${S.consents} VALUES (?,?,?,?,?,?,?)`).run(c.id, c.projectId, c.participantId, c.scope, c.date, c.expires ?? null, c.withdrawn?.at ?? null);
+      db.prepare("INSERT OR REPLACE INTO temp.t_consents VALUES (?,?,?,?,?,?,?)").run(c.id, c.projectId, c.participantId, c.scope, c.date, c.expires ?? null, c.withdrawn?.at ?? null);
     }
   })();
 }

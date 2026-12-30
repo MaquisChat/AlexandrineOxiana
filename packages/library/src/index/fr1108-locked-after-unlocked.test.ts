@@ -599,7 +599,7 @@ describe("FR-1108 (4): what a stamp may not take in", () => {
     expect({ rebuilt: next.rebuilt, kept: kept(next.h) }).toEqual({ rebuilt: true, kept: [notes] });
   });
 
-  it("N: an unlock when the index keeps rows of the project and no stamp of it: none is recorded", async () => {
+  it("K: an unlock when the index keeps rows of the project and no stamp of it: none is recorded", async () => {
     const o = await opening();
     const { [sid]: _gone, ...others } = stamps(o.h);
     o.h.db.prepare("UPDATE meta SET value = ? WHERE key = 'projectStamps'").run(JSON.stringify(others));

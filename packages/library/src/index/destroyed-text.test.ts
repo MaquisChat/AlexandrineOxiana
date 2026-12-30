@@ -288,7 +288,7 @@ describe("FR-833 (R863 5): an index written by the old code is repaired once, at
     const r = await rebuildIndexIfNeeded(handle, kit.ring, kit.lib, { force: checked.needsRebuild !== undefined });
     expect(r?.errors).toEqual([]);
     expect(getMeta(handle.db, "needsRebuild")).toBeUndefined();
-    expect(getMeta(handle.db, "schemaVersion")).toBe("5");
+    expect(getMeta(handle.db, "schemaVersion")).toBe("6");
     expect(found(word)).toEqual([]);
     expect(found(cjk)).toEqual([]);
     expect(found("harbour")).toEqual([sf.source.id]);

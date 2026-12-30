@@ -125,7 +125,7 @@ it.each([undefined, "destroyed-text", "annotations"])("upgrades v4 without optin
     INSERT INTO assets VALUES ('asset', 'a', 'raw', 'platform-comments', 'comments.json', 'sha', 1, 'application/json', 0)`);
   old.close();
   db = openIndex(oldRoot);
-  expect(getMeta(db, "schemaVersion")).toBe("5");
+  expect(getMeta(db, "schemaVersion")).toBe("6");
   expect(getMeta(db, "needsRebuild")).toBe(mark);
   expect(search(db, {}).items).toMatchObject([{ id: "a", title: "Saved" }]);
   expect(db.prepare("SELECT * FROM comment_text").all()).toEqual([]);
