@@ -262,6 +262,32 @@ describe("R390 (a): every text the reference export writes goes through the name
     for (const text of [inside, whole, before]) expect(text.toLowerCase()).not.toContain("cocina");
   });
 
+  it("FR-690: the same holds for a source that is itself linked to a participant (RIS)", async () => {
+    const { p } = await r390Project();
+    const linked = await addSource(kit, p, {
+      type: "interview",
+      title: "A talk",
+      creators: [{ literal: "@maria.cocina", handle: "@maria.cocina", role: "interviewee" }],
+      issued: "2026-03-15",
+      identifiable: true,
+    });
+    // This source takes the linked path of the participant rules, not the path of a book that only names someone.
+    expect(linked.source.participantIds).toHaveLength(1);
+    const risOf = async (page: string) => {
+      await kit.repo.updateSource(p.id, linked.source.id, { page });
+      return (await exportRefman(kit.repo, p.id, [linked.source.id], "ris")).text;
+    };
+    const inside = await risOf("X Maria Cocina page");
+    expect(inside).toContain("SP  - X P-001 page\n");
+    expect(inside).not.toMatch(/^EP {2}-/mu);
+    const whole = await risOf("Maria Cocina");
+    expect(whole).toContain("SP  - P-001\n");
+    expect(whole).not.toMatch(/^EP {2}-/mu);
+    for (const text of [inside, whole]) expect(text.toLowerCase()).not.toContain("cocina");
+    // A page the name rule left alone is split as before on this path too.
+    expect(await risOf("12-19")).toContain("SP  - 12\nEP  - 19\n");
+  });
+
   it("FR-690: a page value the name rule left alone is split at its first hyphen as before, in a coded source too", async () => {
     const { p, book, repost } = await r390Project();
     const other = await addSource(kit, p, { type: "book", title: "Other notes", creators: [{ family: "Baker", given: "Bo", role: "author" }], issued: "2002", citationKey: "baker2002" });
