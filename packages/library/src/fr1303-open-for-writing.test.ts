@@ -23,7 +23,7 @@ import * as fsp from "node:fs/promises";
 const real = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
 
 import { createLibrary, openLibrary, type Deps, type Library } from "./index.js";
-import { openForWriting } from "./library.js";
+import { keepLockFile, openForWriting } from "./library.js";
 import { acquireLock, releaseLock } from "./lock.js";
 
 let tmp: string;
@@ -238,6 +238,15 @@ describe("FR-1303: whether this process has the folder open for writing, asked b
     expect(await openForWriting(dotted())).toBe(true);
     return [first, second, third];
   };
+  /**
+   * No claim on the folder is left in this process, held or not: `free` of `keepLockFile` says so once the step that
+   * asked has let go. Only the map of claims is asked; nothing here says whether a lock file is there or gone.
+   */
+  const noClaimLeft = async (): Promise<boolean> => {
+    const { letGo, free } = await keepLockFile(root, mkDeps());
+    letGo();
+    return free();
+  };
 
   it("three openings stacked, the middle one ended: the top one gives the lock back while only the lowest still holds, and the folder stays open for writing", async () => {
     const [first, second, third] = await threeWritingOpenings();
@@ -248,6 +257,7 @@ describe("FR-1303: whether this process has the folder open for writing, asked b
     expect(await openForWriting(dotted())).toBe(true);
     await first.close();
     expect(await openForWriting(dotted())).toBe(false);
+    expect(await noClaimLeft()).toBe(true);
   });
 
   it("three openings stacked, the middle and the lowest ended: the top one gives the lock back, and the folder is no longer open for writing", async () => {
@@ -258,6 +268,35 @@ describe("FR-1303: whether this process has the folder open for writing, asked b
     // At that moment none of the three claims is held, and all three are still there.
     expect(await askedWhileGivingBack(third)).toEqual([false]);
     expect(await openForWriting(dotted())).toBe(false);
+    expect(await noClaimLeft()).toBe(true);
+  });
+
+  it("three openings stacked, the top and the lowest ended: the middle one still holds, and the folder stays open for writing until it ends", async () => {
+    const [first, second, third] = await threeWritingOpenings();
+    // The top one's end puts back the claim directly below it, the middle one's, and not the lowest.
+    await third.close();
+    expect(await openForWriting(dotted())).toBe(true);
+    await first.close();
+    expect(await openForWriting(dotted())).toBe(true);
+    await second.close();
+    expect(await openForWriting(dotted())).toBe(false);
+    expect(await noClaimLeft()).toBe(true);
+  });
+
+  it("four openings stacked, the two middle ones ended: the top one gives the lock back while only the lowest still holds, and the folder stays open for writing", async () => {
+    const [first, second, third] = await threeWritingOpenings();
+    await unlink(join(root, ".lock"));
+    const fourth = keep(await openLibrary(root, mkDeps()));
+    expect(fourth.mode).toBe("read-write");
+    await second.close();
+    await third.close();
+    expect(await openForWriting(dotted())).toBe(true);
+    // At that moment the top claim and the two below it are not held; the lowest, three steps down, is.
+    expect(await askedWhileGivingBack(fourth)).toEqual([true]);
+    expect(await openForWriting(dotted())).toBe(true);
+    await first.close();
+    expect(await openForWriting(dotted())).toBe(false);
+    expect(await noClaimLeft()).toBe(true);
   });
 
   it("the real path can be read: it is asked first, once per question, so a symbolic link to the folder finds the opening", async () => {
