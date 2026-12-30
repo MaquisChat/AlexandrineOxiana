@@ -336,8 +336,10 @@ describe("schedules inside the project", () => {
       const err = await listSchedules(kit.repo, p.id).catch((e: unknown) => e);
       expect(err, body).toBeInstanceOf(Error);
       expect(err, body).not.toBeInstanceOf(SchedulesNewerError);
-      await expect(pauseSchedule(kit.repo, p.id, s.id), body).rejects.toBeInstanceOf(Error);
-      expect(await readFile(fileOf(p), "utf8")).toBe(body);
+      // The result is caught and judged with the file's text as the label: a resolved promise under ".rejects" prints no label.
+      const paused = await pauseSchedule(kit.repo, p.id, s.id).catch((e: unknown) => e);
+      expect(paused, `${body}: the pause`).toBeInstanceOf(Error);
+      expect(await readFile(fileOf(p), "utf8"), `${body}: the file`).toBe(body);
     }
   });
 
