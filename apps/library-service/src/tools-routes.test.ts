@@ -188,6 +188,57 @@ describe("installing a tool", () => {
     expect(done.finishedAt).toBeTypeOf("string");
   });
 
+  it("a job's start and end are read from the service's clock (FR-1319)", async () => {
+    const first = "2031-02-03T04:05:06.007Z";
+    const second = "2031-02-03T04:07:08.009Z";
+    const third = "2031-02-03T04:09:10.011Z";
+    let at = new Date(first);
+    const worker = stubWorker();
+    await start({ worker, autoStartWorker: false, now: () => at });
+    const seen: Array<Record<string, unknown>> = [];
+    const off = svc.state.events.subscribe((e) => {
+      if (e.type === "job.progress" && e.data.kind === "tool") seen.push(e.data);
+    });
+    const job = (await call({ method: "POST", url: "/tools/ffmpeg/install" })).json.job as ToolJob;
+    expect.soft(job.startedAt).toBe(first);
+    expect(job.finishedAt).toBeUndefined();
+    await until(() => worker.runs.length === 1);
+    at = new Date(second);
+    worker.runs[0]!.finish({ tool: "ffmpeg", action: "install", installed: ["ffmpeg"] });
+    await until(async () => (await call({ url: `/tools/jobs/${job.jobId}` })).json.job.finishedAt !== undefined);
+    const done = (await call({ url: `/tools/jobs/${job.jobId}` })).json.job as ToolJob;
+    expect(done.status).toBe("done");
+    expect.soft(done.startedAt).toBe(first);
+    expect.soft(done.finishedAt).toBe(second);
+    // the list a reloaded interface reads, and the published copies
+    const listed = (await call({ url: "/tools" })).json as ToolsResponse;
+    expect(listed.jobs.map((j) => j.jobId)).toEqual([job.jobId]);
+    expect.soft(listed.jobs[0]!.startedAt).toBe(first);
+    expect.soft(listed.jobs[0]!.finishedAt).toBe(second);
+    const copies = seen.map((e) => e.job as ToolJob);
+    expect(copies.length).toBeGreaterThanOrEqual(2);
+    expect.soft(copies.map((j) => j.startedAt)).toEqual(copies.map(() => first));
+    expect.soft(copies.slice(0, -1).map((j) => j.finishedAt)).toEqual(copies.slice(0, -1).map(() => undefined));
+    expect.soft(copies.at(-1)!.finishedAt).toBe(second);
+
+    // a job that fails ends by the same clock, at the moment it ends
+    const next = (await call({ method: "POST", url: "/tools/ffmpeg/install" })).json.job as ToolJob;
+    expect.soft(next.startedAt).toBe(second);
+    await until(() => worker.runs.length === 2);
+    at = new Date(third);
+    worker.runs[1]!.finish(new WorkerToolError("TOOL_CHECKSUM_MISMATCH", "the download does not match its published checksum, so it was not used", "ffmpeg"));
+    await until(async () => (await call({ url: `/tools/jobs/${next.jobId}` })).json.job.finishedAt !== undefined);
+    const failed = (await call({ url: `/tools/jobs/${next.jobId}` })).json.job as ToolJob;
+    off();
+    expect(failed.status).toBe("failed");
+    expect.soft(failed.startedAt).toBe(second);
+    expect.soft(failed.finishedAt).toBe(third);
+    // the first job's times did not move with the clock
+    const firstAgain = (await call({ url: `/tools/jobs/${job.jobId}` })).json.job as ToolJob;
+    expect.soft(firstAgain.startedAt).toBe(first);
+    expect.soft(firstAgain.finishedAt).toBe(second);
+  });
+
   it("publishes its progress as job.progress events of kind tool", async () => {
     const worker = stubWorker();
     await start({ worker, autoStartWorker: false });
