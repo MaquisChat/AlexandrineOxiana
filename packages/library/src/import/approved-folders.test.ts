@@ -403,7 +403,8 @@ describe("FR-518: what another program saves in the file between a change's read
       () => dropCarriedApprovedFolders(config(), "R1", ["/a", "/b"]),
     );
     expect(onDisk()).toEqual({ L1: ["/a", "/b"], R1: ["/a", "/b", "/c"] });
-    expect(statSync(cfg(FILE)).ino).toBe(ino);
+    // The same file still lies there (not a new one renamed over it); a number Windows does not keep steady.
+    if (process.platform !== "win32") expect(statSync(cfg(FILE)).ino).toBe(ino);
   });
 
   it("remembering a folder another program has added for the same library in between: nothing is written, the answer is 0", async () => {
@@ -421,7 +422,8 @@ describe("FR-518: what another program saves in the file between a change's read
     );
     expect(added).toBe(0);
     expect(onDisk()).toEqual({ Other: ["/x/y"], L1: [real] });
-    expect(statSync(cfg(FILE)).ino).toBe(ino);
+    // The same file still lies there (not a new one renamed over it); a number Windows does not keep steady.
+    if (process.platform !== "win32") expect(statSync(cfg(FILE)).ino).toBe(ino);
   });
 
   it("the tries end: a file that changes after every read is saved over at the fifth try, built on what it held then", async () => {
@@ -434,6 +436,42 @@ describe("FR-518: what another program saves in the file between a change's read
     // Five reads and four comparisons; the fifth read saw what was written after the eighth attempt.
     expect(io.attempts).toBe(9);
     expect(onDisk()).toEqual({ Other: ["/n/8"], L1: [real] });
+  });
+
+  it("a change of the same length by another program is a change: it is kept", async () => {
+    const real = await realpath(a);
+    await put({ Other: ["/x/y"] });
+    expect(await run({ 1: () => put({ Other: ["/x/z"] }) }, () => rememberApprovedFolders(at("A"), [a]))).toBe(1);
+    expect(onDisk()).toEqual({ Other: ["/x/z"], A: [real] });
+  });
+
+  it("the file is written as before: two-space JSON, keys in their order", async () => {
+    const real = await realpath(a);
+    await put({ Other: ["/x/y"] });
+    expect(await run({ 1: () => put({ Other: ["/x/y"], B: ["/b/c"] }) }, () => rememberApprovedFolders(at("A"), [a]))).toBe(1);
+    expect(readFileSync(cfg(FILE), "utf8")).toBe(JSON.stringify({ Other: ["/x/y"], B: ["/b/c"], A: [real] }, null, 2));
+  });
+
+  it("changed after the first and the second try, damaged before the third: the second try's result is saved, not the first's", async () => {
+    const real = await realpath(a);
+    await put({ Other: ["/x/y"] });
+    let damagedIt = false;
+    const added = await run(
+      {
+        // Attempts: 1 read, 2 comparison, 3 the second try's read, 4 its comparison, 5 the third try's read.
+        1: () => put({ Other: ["/x/y"], Else: ["/e/f"] }),
+        3: () => put({ Other: ["/x/y"], Else: ["/e/f"], More: ["/m/n"] }),
+        4: async () => {
+          await writeFile(cfg(FILE), "{ nope");
+          damagedIt = true;
+        },
+      },
+      () => rememberApprovedFolders(at("L1"), [a]),
+    );
+    expect(damagedIt).toBe(true);
+    expect(added).toBe(1);
+    expect(onDisk()).toEqual({ Other: ["/x/y"], Else: ["/e/f"], L1: [real] });
+    await quiet();
   });
 
   const laterTry: Array<[string, Record<string, string[]>, () => Promise<unknown>, unknown, (real: string) => Record<string, string[]>]> = [

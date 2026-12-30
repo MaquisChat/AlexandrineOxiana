@@ -16,8 +16,10 @@
  * turns within this process (`lock`, R70), and each compares the file's bytes with the bytes it read just before
  * it saves; on a difference (the command line writes this file too, in a process of its own) the change is made
  * again on the file as it is then, at most UPDATE_TRIES times, after which it is saved all the same. No lock is
- * held between processes, so a window stays open from the last comparison to the rename (wider where the save is
- * not synchronous). A file found damaged at the first read is set aside without any comparison.
+ * held between processes, so a window stays open from the last comparison to the rename, and the save's own
+ * writing and syncing of its temporary file lie inside it (wider still where the save is not synchronous): between
+ * two programs that change the file within the same instant this narrows the loss, it does not end it. A file
+ * found damaged at the first read is set aside without any comparison.
  *
  * The registry's rule (Task 68 fix round 1, found by its wider search): reading approves nothing it
  * cannot read (an import then asks again) and never writes; a change refuses on a read error other
@@ -110,9 +112,8 @@ async function changedSince(appConfigDir: string, raw: Buffer | null): Promise<b
 
 const save = (appConfigDir: string, store: Store) => writeSmallFileAtomic(join(appConfigDir, FILE), JSON.stringify(store, null, 2), { mode: 0o600 });
 
-/** A file damaged at a writer's first read is kept aside first, with the notice, and only then the fresh store is written. */
+/** A file damaged at a writer's first read is kept aside first, with the notice, and only then the fresh store is written. The folder is there. */
 async function writeOverDamaged(appConfigDir: string, store: Store): Promise<void> {
-  await fsp.mkdir(appConfigDir, { recursive: true });
   // Kept aside (never deleted, never overwritten), and only then a fresh store; never silent.
   const now = new Date();
   const stamp = now.toISOString().replace(/\.\d+Z$/u, "").replace(/[-:]/gu, "").replace("T", "-");
@@ -156,11 +157,12 @@ async function update<T>(appConfigDir: string, nothing: T, leaveDamaged: boolean
     if (damaged && leaveDamaged) return nothing;
     const made = change(store);
     if (!made) return nothing;
+    // Once here for both ways on (FR-795 (7) counts the places that make a folder with all its parents).
+    await fsp.mkdir(appConfigDir, { recursive: true });
     if (damaged) {
       await writeOverDamaged(appConfigDir, store);
       return made.result;
     }
-    await fsp.mkdir(appConfigDir, { recursive: true });
     if (tries < UPDATE_TRIES && (await changedSince(appConfigDir, raw))) {
       last = { store, result: made.result };
       continue;
