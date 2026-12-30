@@ -339,7 +339,9 @@ describe("schedules inside the project", () => {
       // The result is caught and judged with the file's text as the label: a resolved promise under ".rejects" prints no label.
       const paused = await pauseSchedule(kit.repo, p.id, s.id).catch((e: unknown) => e);
       expect(paused, `${body}: the pause`).toBeInstanceOf(Error);
-      expect(await readFile(fileOf(p), "utf8"), `${body}: the file`).toBe(body);
+      // Caught as well: a file that is gone would otherwise reject before the label is reached.
+      const left = await readFile(fileOf(p), "utf8").catch((e: unknown) => e);
+      expect(left, `${body}: the file`).toBe(body);
     }
   });
 
