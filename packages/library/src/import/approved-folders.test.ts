@@ -5,17 +5,39 @@
  * fresh store is written, and a device-level notice says so. Reading stays as it was: anything it
  * cannot read approves nothing (an import then asks again), and reading never writes.
  */
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const io = vi.hoisted(() => ({ failRead: undefined as string | undefined }));
+/**
+ * `failRead`: reads of a file whose name ends so are refused. `afterRead` (FR-518): while a test has armed it, it is
+ * called after every attempt to read the approved-folders file, a refused one included, with the number of the
+ * attempt; it plays another program that saves the file in between. A test disarms it before it reads the file itself.
+ */
+const io = vi.hoisted(() => ({
+  failRead: undefined as string | undefined,
+  afterRead: undefined as ((attempt: number) => void | Promise<void>) | undefined,
+  attempts: 0,
+}));
 vi.mock("node:fs/promises", async (orig) => {
   const real = await orig<typeof import("node:fs/promises")>();
   const readFile = (async (p: unknown, ...rest: unknown[]) => {
-    if (io.failRead && String(p).endsWith(io.failRead)) throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
-    return (real.readFile as (...a: unknown[]) => unknown)(p, ...rest);
+    const hook = String(p).endsWith("approved-import-folders.json") ? io.afterRead : undefined;
+    const attempt = hook ? ++io.attempts : 0;
+    const refused = !!io.failRead && String(p).endsWith(io.failRead);
+    let got: unknown;
+    let failed: unknown;
+    try {
+      if (!refused) got = await (real.readFile as (...a: unknown[]) => unknown)(p, ...rest);
+    } catch (err) {
+      failed = err;
+    }
+    if (hook) await hook(attempt);
+    if (refused) throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+    if (failed) throw failed;
+    return got;
   }) as typeof real.readFile;
   return { ...real, default: { ...real, readFile }, readFile };
 });
@@ -32,6 +54,8 @@ const cfg = (n: string) => join(dir, "config", n);
 
 beforeEach(async () => {
   io.failRead = undefined;
+  io.afterRead = undefined;
+  io.attempts = 0;
   dir = await mkdtemp(join(tmpdir(), "ao-approved-"));
   await mkdir(join(dir, "config"));
   a = join(dir, "A");
@@ -41,6 +65,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   io.failRead = undefined;
+  io.afterRead = undefined;
   await deviceNoticesIdle();
   await rm(dir, { recursive: true, force: true });
 });
@@ -303,5 +328,200 @@ describe("FR-1207 (6): a split given up before its mark takes the copy of the ap
     const now = await read();
     expect(Object.keys(now).sort()).toEqual(["L1", "Other"]);
     expect(now.L1).toHaveLength(2);
+  });
+});
+
+describe("FR-518: what another program saves in the file between a change's read and its save is kept", () => {
+  const config = () => join(dir, "config");
+  const at = (id: string) => ({ id, appConfigDir: config() });
+  /** The file as it lies there (not through the replaced `readFile`); undefined: no file. */
+  const onDisk = () => (existsSync(cfg(FILE)) ? (JSON.parse(readFileSync(cfg(FILE), "utf8")) as Record<string, string[]>) : undefined);
+  const put = (content: Record<string, string[]>) => writeFile(cfg(FILE), JSON.stringify(content, null, 2));
+  /** Arms the hook: `steps[n]` plays the other program after the n-th attempt to read the file. */
+  const between = (steps: Record<number, () => void | Promise<void>>) => {
+    io.attempts = 0;
+    io.afterRead = (attempt) => steps[attempt]?.();
+  };
+  /** Runs a change with the hook armed and disarms it before the test looks at the file. */
+  const run = async <T>(steps: Record<number, () => void | Promise<void>>, change: () => Promise<T>): Promise<T> => {
+    between(steps);
+    try {
+      return await change();
+    } finally {
+      io.afterRead = undefined;
+    }
+  };
+  const quiet = async () => {
+    expect((await readdir(config())).filter((n) => n.includes(".corrupt-"))).toEqual([]);
+    await deviceNoticesIdle();
+    expect(await readDeviceNotices(config())).toEqual([]);
+  };
+
+  it("remembering for one library while another program saves an approval for another: both are in the file", async () => {
+    const real = await realpath(a);
+    await put({ Other: ["/x/y"] });
+    expect(await run({ 1: () => put({ Other: ["/x/y"], B: ["/b/c"] }) }, () => rememberApprovedFolders(at("A"), [a]))).toBe(1);
+    expect(onDisk()).toEqual({ Other: ["/x/y"], B: ["/b/c"], A: [real] });
+  });
+
+  it("two first writers (no file at the read): both lists are in the file", async () => {
+    const real = await realpath(a);
+    expect(await run({ 1: () => put({ B: ["/b/c"] }) }, () => rememberApprovedFolders(at("A"), [a]))).toBe(1);
+    expect(onDisk()).toEqual({ B: ["/b/c"], A: [real] });
+  });
+
+  it("a copy while another program saves an approval under another library: it survives, and the copy is whole", async () => {
+    await put({ L1: ["/a", "/b"] });
+    const carried = await run({ 1: () => put({ L1: ["/a", "/b"], Other: ["/x/y"] }) }, () => carryApprovedFolders(config(), "L1", "R1"));
+    expect(carried).toEqual(["/a", "/b"]);
+    expect(onDisk()).toEqual({ L1: ["/a", "/b"], Other: ["/x/y"], R1: ["/a", "/b"] });
+  });
+
+  it("a copy while another program adds a folder to the list copied: the copy is made again, and says what it wrote", async () => {
+    await put({ L1: ["/a"] });
+    const carried = await run({ 1: () => put({ L1: ["/a", "/b"] }) }, () => carryApprovedFolders(config(), "L1", "R1"));
+    expect(carried).toEqual(["/a", "/b"]);
+    expect(onDisk()).toEqual({ L1: ["/a", "/b"], R1: ["/a", "/b"] });
+  });
+
+  it("a taking back while another program saves another library's list: that list survives and the copy is gone", async () => {
+    await put({ L1: ["/a", "/b"], R1: ["/a", "/b"] });
+    await run({ 1: () => put({ L1: ["/a", "/b"], R1: ["/a", "/b"], Other: ["/x/y"] }) }, () => dropCarriedApprovedFolders(config(), "R1", ["/a", "/b"]));
+    expect(onDisk()).toEqual({ L1: ["/a", "/b"], Other: ["/x/y"] });
+  });
+
+  it("a taking back while another program changes the list under the new number: no byte is written, the list stays", async () => {
+    await put({ L1: ["/a", "/b"], R1: ["/a", "/b"] });
+    let ino = 0;
+    await run(
+      {
+        1: async () => {
+          await put({ L1: ["/a", "/b"], R1: ["/a", "/b", "/c"] });
+          ino = statSync(cfg(FILE)).ino;
+        },
+      },
+      () => dropCarriedApprovedFolders(config(), "R1", ["/a", "/b"]),
+    );
+    expect(onDisk()).toEqual({ L1: ["/a", "/b"], R1: ["/a", "/b", "/c"] });
+    expect(statSync(cfg(FILE)).ino).toBe(ino);
+  });
+
+  it("remembering a folder another program has added for the same library in between: nothing is written, the answer is 0", async () => {
+    const real = await realpath(a);
+    await put({ Other: ["/x/y"] });
+    let ino = 0;
+    const added = await run(
+      {
+        1: async () => {
+          await put({ Other: ["/x/y"], L1: [real] });
+          ino = statSync(cfg(FILE)).ino;
+        },
+      },
+      () => rememberApprovedFolders(at("L1"), [a]),
+    );
+    expect(added).toBe(0);
+    expect(onDisk()).toEqual({ Other: ["/x/y"], L1: [real] });
+    expect(statSync(cfg(FILE)).ino).toBe(ino);
+  });
+
+  it("the tries end: a file that changes after every read is saved over at the fifth try, built on what it held then", async () => {
+    const real = await realpath(a);
+    await put({ Other: ["/n/0"] });
+    between({});
+    io.afterRead = (attempt) => put({ Other: [`/n/${attempt}`] });
+    const added = await rememberApprovedFolders(at("L1"), [a]).finally(() => (io.afterRead = undefined));
+    expect(added).toBe(1);
+    // Five reads and four comparisons; the fifth read saw what was written after the eighth attempt.
+    expect(io.attempts).toBe(9);
+    expect(onDisk()).toEqual({ Other: ["/n/8"], L1: [real] });
+  });
+
+  const laterTry: Array<[string, Record<string, string[]>, () => Promise<unknown>, unknown, (real: string) => Record<string, string[]>]> = [
+    ["remembering", { Other: ["/x/y"] }, () => rememberApprovedFolders(at("L1"), [a]), 1, (real) => ({ Other: ["/x/y"], L1: [real] })],
+    ["a copy", { L1: ["/a"] }, () => carryApprovedFolders(config(), "L1", "R1"), ["/a"], () => ({ L1: ["/a"], R1: ["/a"] })],
+    ["a taking back", { L1: ["/a"], R1: ["/a"] }, () => dropCarriedApprovedFolders(config(), "R1", ["/a"]), undefined, () => ({ L1: ["/a"] })],
+  ];
+  for (const [what, start, change, answer, end] of laterTry) {
+    it(`${what}, and the file is damaged by another program before the second try: the first try's result is saved, nothing set aside, no notice`, async () => {
+      const real = await realpath(a);
+      await put(start);
+      let damagedIt = false;
+      const got = await run(
+        {
+          1: () => put({ ...start, Else: ["/e/f"] }),
+          2: async () => {
+            await writeFile(cfg(FILE), "{ nope");
+            damagedIt = true;
+          },
+        },
+        change,
+      );
+      expect(damagedIt).toBe(true);
+      expect(got).toEqual(answer);
+      expect(onDisk()).toEqual(end(real));
+      await quiet();
+    });
+
+    it(`${what}, and the file cannot be read at the second try: not refused, the first try's result is saved`, async () => {
+      const real = await realpath(a);
+      await put(start);
+      let refusedIt = false;
+      const got = await run(
+        {
+          1: () => put({ ...start, Else: ["/e/f"] }),
+          2: () => {
+            io.failRead = FILE;
+            refusedIt = true;
+          },
+        },
+        change,
+      );
+      io.failRead = undefined;
+      expect(refusedIt).toBe(true);
+      expect(got).toEqual(answer);
+      expect(onDisk()).toEqual(end(real));
+      await quiet();
+    });
+
+    it(`${what}, and the comparison cannot read the file: the first try's result is saved as before, with no further read`, async () => {
+      const real = await realpath(a);
+      await put(start);
+      const got = await run(
+        {
+          1: async () => {
+            await put({ ...start, Else: ["/e/f"] });
+            io.failRead = FILE;
+          },
+        },
+        change,
+      );
+      io.failRead = undefined;
+      expect(got).toEqual(answer);
+      // The read and the refused comparison; the other program's change is lost, as it was before the comparison.
+      expect(io.attempts).toBe(2);
+      expect(onDisk()).toEqual(end(real));
+      await quiet();
+    });
+  }
+
+  it("damaged at the first read and changed in between: what lies there is set aside, one notice, the fresh store written", async () => {
+    const real = await realpath(a);
+    await writeFile(cfg(FILE), "{ nope");
+    const good = JSON.stringify({ Other: ["/x/y"] }, null, 2);
+    expect(await run({ 1: () => writeFile(cfg(FILE), good) }, () => rememberApprovedFolders(at("L1"), [a]))).toBe(1);
+    const kept = (await readdir(config())).filter((n) => n.startsWith(`${FILE}.corrupt-`));
+    expect(kept).toHaveLength(1);
+    expect(readFileSync(cfg(kept[0]!), "utf8")).toBe(good);
+    expect(onDisk()).toEqual({ L1: [real] });
+    await deviceNoticesIdle();
+    expect((await readDeviceNotices(config())).map((n) => n.kind)).toEqual(["approved-folders-list-set-aside"]);
+  });
+
+  it("the file is removed in between: the second try starts from nothing, only the writer's own list is written", async () => {
+    const real = await realpath(a);
+    await put({ Other: ["/x/y"] });
+    expect(await run({ 1: () => rm(cfg(FILE)) }, () => rememberApprovedFolders(at("L1"), [a]))).toBe(1);
+    expect(onDisk()).toEqual({ L1: [real] });
+    await quiet();
   });
 });
