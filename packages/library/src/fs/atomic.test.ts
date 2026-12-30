@@ -395,11 +395,30 @@ describe("writeSmallFileAtomic: a check directly before the file goes to its pla
     expect(thrown).toBeInstanceOf(Error);
     // Not a file-system error: the save's own refusal carries no code.
     expect((thrown as NodeJS.ErrnoException).code).toBeUndefined();
+    // And it says nothing: the refusal has no message.
+    expect((thrown as Error).message).toBe("");
     expect(readdirSync(dir)).toEqual(["s.json"]);
     expect(look("s.json")).toEqual({ temps: [], modes: [], dest: "old" });
     expect(checked).toBe(0);
     // No sync, no close, no rename: no file was opened.
     expect(steps).toEqual([]);
+  });
+
+  // The open alone gives no more than the process's mask allows: the mode asked for is set on the open file itself,
+  // so that the temporary file has it at the check already and the destination after the rename (FR-1320 (7)).
+  it.skipIf(!posix)("the synchronous path: a mode wider than the process's mask allows is the file's mode all the same", async () => {
+    const p = join(dir, "s.json");
+    await writeFile(p, "old");
+    const seen: Array<ReturnType<typeof look>> = [];
+    const mask = process.umask(0o077);
+    try {
+      await writeSmallFileAtomic(p, "new", { mode: 0o644, [beforePlaceSync]: () => void seen.push(look("s.json")) });
+    } finally {
+      process.umask(mask);
+    }
+    expect(seen).toEqual([{ temps: ["new"], modes: [0o644], dest: "old" }]);
+    expect((await stat(p)).mode & 0o777).toBe(0o644);
+    expect(await readdir(dir)).toEqual(["s.json"]);
   });
 
   it("the path Windows takes: the check comes after the temporary file's sync and close, and the rename directly after it", async () => {
