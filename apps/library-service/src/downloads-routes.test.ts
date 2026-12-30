@@ -11,6 +11,7 @@
 import { writeFileSync } from "node:fs";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { connect } from "node:net";
 import { delimiter, join } from "node:path";
 import { Writable } from "node:stream";
 import type { AuditEvent } from "@ao/core";
@@ -380,8 +381,63 @@ describe("an estimate the person has left (FR-1175)", () => {
     // Every post of the playlist was asked for its date, and the estimate was not ended while its client waited.
     expect(questions()).toBe(SHORTS);
     expect(estimate).toHaveBeenCalledTimes(1);
-    const signal = estimate.mock.calls[0]!.find((a): a is AbortSignal => a instanceof AbortSignal);
-    if (signal) expect(signal.aborted).toBe(false);
+    // The fifth argument is the client's signal: it is handed over, and it has not ended.
+    const signal = estimate.mock.calls[0]![4];
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(signal!.aborted).toBe(false);
+  });
+
+  it("a client already gone when the estimate begins is asked nothing", async () => {
+    const { pid, port, host } = await listening();
+    const estimate = vi.spyOn(svc.state.downloads, "estimate");
+    // The request is written whole and the connection ended at once: it has gone before the route listens for its end.
+    const payload = body();
+    const sock = connect(port, "127.0.0.1");
+    await new Promise<void>((res, rej) => sock.once("connect", () => res()).once("error", rej));
+    await new Promise<void>((res) =>
+      sock.write(`POST /projects/${pid}/capture-estimate HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${TOKEN}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(payload)}\r\n\r\n${payload}`, () => {
+        sock.destroy();
+        res();
+      }),
+    );
+    const until = Date.now() + 5_000;
+    while ((estimate.mock.calls.length === 0 || (await connections()) > 0) && Date.now() < until) await new Promise((r) => setTimeout(r, 5));
+    expect(estimate).toHaveBeenCalledTimes(1);
+    expect(await connections()).toBe(0);
+    const ended = await (estimate.mock.results[0]!.value as Promise<unknown>).then(
+      () => "listed",
+      (err: unknown) => err,
+    );
+    expect(questions()).toBe(0);
+    expect(ended).toBeInstanceOf(WorkerJobError);
+    expect((ended as WorkerJobError).code).toBe("CANCELLED");
+    const r = await call({ url: `/projects/${pid}/downloads`, headers: host });
+    expect(r.status, r.body).toBe(200);
+    expect(r.json.runs).toEqual([]);
+  });
+
+  it("an estimate whose client stays still ends when the library's own closing signal ends", async () => {
+    const { pid, port } = await listening();
+    const estimate = vi.spyOn(svc.state.downloads, "estimate");
+    const third = hold((j) => isQuestion(j) && questions() === 3);
+    const waits = fetch(`http://127.0.0.1:${port}/projects/${pid}/capture-estimate`, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: body() }).then(
+      (res) => res.text(),
+      () => "gone",
+    );
+    await third.reached;
+    // Only the signal: the client's signal is joined to it, it does not take its place.
+    svc.state.session!.closing.abort();
+    third.release();
+    expect(estimate).toHaveBeenCalledTimes(1);
+    const ended = await (estimate.mock.results[0]!.value as Promise<unknown>).then(
+      () => "listed",
+      (err: unknown) => err,
+    );
+    expect(questions()).toBe(3);
+    expect(ended).toBeInstanceOf(WorkerJobError);
+    expect((ended as WorkerJobError).code).toBe("CANCELLED");
+    expect(estimate.mock.calls[0]![4]!.aborted).toBe(false);
+    await waits;
   });
 });
 
