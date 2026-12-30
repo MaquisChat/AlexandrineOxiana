@@ -15,7 +15,9 @@ import type { BrowserCaptureBody, BrowserCaptureResult, ProjectChoice } from "./
 
 export function captureMessage(result: BrowserCaptureResult, notes: readonly string[]): string {
   const outcome = result.status === "merged" ? "added to the downloaded source" : "saved to your library";
-  return [`Captured: ${outcome}.`, ...notes, result.htmlNote, result.legalNote].filter(Boolean).join(" ");
+  // FR-414: the answer's two notes are taken as they came, so they are cut like an error's text.
+  const said = (v: string | undefined): string | undefined => (typeof v === "string" ? cut(v) : v);
+  return [`Captured: ${outcome}.`, ...notes, said(result.htmlNote), said(result.legalNote)].filter(Boolean).join(" ");
 }
 
 /** The part of storage.local this module uses (a stand-in in tests). */
@@ -44,6 +46,21 @@ export class ApiError extends Error {
     super(message);
     this.name = "ApiError";
   }
+}
+
+/**
+ * FR-414: what answers on the port may be another program on this computer, and its error text is shown in
+ * the popup (as text) and kept with links that were not sent. So that text is cut to this many UTF-16 units,
+ * far above any sentence of the desktop app. A bare cut: nothing is added where it was cut.
+ * The bound is per field: an error's message and its reason are cut each on its own, so a sentence that
+ * joins the two can be about twice this long.
+ */
+const SAID_MAX = 4000;
+function cut(s: string): string {
+  if (s.length <= SAID_MAX) return s;
+  // Not half a character: a pair split by the cut loses its first half too.
+  const last = s.charCodeAt(SAID_MAX - 1);
+  return s.slice(0, last >= 0xd800 && last <= 0xdbff ? SAID_MAX - 1 : SAID_MAX);
 }
 
 const KEY = "pairing";
@@ -135,9 +152,9 @@ export function createApi({ fetch: doFetch, storage }: ApiDeps) {
     if (!res.ok) {
       const err = (data as { error?: { code?: unknown; message?: unknown; reason?: unknown } } | undefined)?.error;
       const code = typeof err?.code === "string" ? err.code : `HTTP_${res.status}`;
-      const message = typeof err?.message === "string" ? err.message : `The desktop app answered ${res.status}.`;
+      const message = typeof err?.message === "string" ? cut(err.message) : `The desktop app answered ${res.status}.`;
       const shaped = typeof err?.code === "string" && typeof err?.message === "string";
-      throw new ApiError(code, message, res.status, typeof err?.reason === "string" ? err.reason : undefined, shaped);
+      throw new ApiError(code, message, res.status, typeof err?.reason === "string" ? cut(err.reason) : undefined, shaped);
     }
     if (init.only200 && res.status !== 200) throw new ApiError("BAD_REPLY", "The desktop app's answer was not understood.", res.status);
     return data as T;
