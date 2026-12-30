@@ -626,8 +626,12 @@ describe("the Mac workflow (.github/workflows/desktop-macos.yml)", () => {
     }
     // Each run saves under its own key and restores the newest by prefix, so a complete run supersedes a partial cache.
     const restores = wf.split("uses: actions/cache/restore@").slice(1).map((b) => b.slice(0, b.indexOf("\n      - ")));
-    assert.equal(restores.length, 4);
-    for (const r of restores.filter((x) => !x.includes(".cargo-tools"))) {
+    assert.equal(restores.length, 5);
+    // Two are keyed by what they hold and saved only once, complete: tauri-cli, and the pinned test files
+    // (FR-1311; scripts/fetch-fixtures.test.mjs holds those three steps).
+    const byContent = restores.filter((x) => x.includes(".cargo-tools") || x.includes("tests/fixtures/downloaded"));
+    assert.equal(byContent.length, 2);
+    for (const r of restores.filter((x) => !byContent.includes(x))) {
       assert.match(r, /key: .*-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}\n/);
       assert.match(r, /restore-keys: \|\n/);
     }
