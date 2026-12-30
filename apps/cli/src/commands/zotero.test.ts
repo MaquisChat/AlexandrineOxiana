@@ -533,6 +533,36 @@ describe("ao zotero sync", () => {
     expect(json(j).runs[0].run.reason).toBe("rules-denied");
   });
 
+  it("FR-1312: a run the project's rules deny asks Zotero nothing: no request, and the words, the exit code and the record as before", async () => {
+    const made = await ao(["--json", "project", "create", "Strict", "--encrypt", "--capture", "zotero_import"]);
+    expect(made.code, made.stderr).toBe(0);
+    articles(1);
+    await linked(link(U, { projectId: json(made).id }));
+    const n = z.requests.length;
+    const masked = (t: string) => t.replace(/\d\d:\d\d/gu, "HH:MM");
+    const r = await ao(["zotero", "sync"]);
+    expect(r.code).toBe(2);
+    // The whole output, as the code before FR-1312 printed it (the time apart).
+    expect(masked(r.stdout)).toBe(`${U}: Could not sync with Zotero at HH:MM today: ${ZOTERO_SYNC_REASON_TEXT["rules-denied"]} Nothing here was changed.\n`);
+    expect(r.stderr).toBe("");
+    const j = await ao(["--json", "zotero", "sync"]);
+    expect(j.code).toBe(2);
+    expect(j.stderr).toBe("");
+    const out = json(j);
+    expect(Object.keys(out)).toEqual(["runs"]);
+    expect(out.runs).toHaveLength(1);
+    expect(Object.keys(out.runs[0]).sort()).toEqual(["run", "status"]);
+    expect(Object.keys(out.runs[0].run).sort()).toEqual(["finishedAt", "id", "outcome", "projectId", "reason", "ref", "startedAt", "trigger"]);
+    expect(out.runs[0].run).toMatchObject({ ref: U, projectId: json(made).id, trigger: "manual", outcome: "failed", reason: "rules-denied" });
+    expect(masked(out.runs[0].status)).toBe(`Could not sync with Zotero at HH:MM today: ${ZOTERO_SYNC_REASON_TEXT["rules-denied"]} Nothing here was changed.`);
+    expect((await history()).map((x) => [x.outcome, x.reason, x.batchId])).toEqual([
+      ["failed", "rules-denied", undefined],
+      ["failed", "rules-denied", undefined],
+    ]);
+    // What FR-1312 changed: neither run asked Zotero anything (before it, each sent the key check's two requests).
+    expect(z.requests.slice(n).map((x) => x.path)).toEqual([]);
+  });
+
   it("a library held by the app is read-only: nothing runs", async () => {
     articles(2);
     await linked(link(U));

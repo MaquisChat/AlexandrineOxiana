@@ -1125,6 +1125,27 @@ describe("the scheduler in the service", () => {
     expect(z.requests.filter((r) => /\/items/u.test(r.path))).toEqual([]);
   }, 180_000);
 
+  it("FR-1312: an automatic run the project's rules refuse asks Zotero nothing at all", async () => {
+    await openLibrary();
+    const made = await call({ method: "POST", url: "/projects", body: { name: "Denied", governanceYaml: `${GOV}captureMethods: [downloader]\n`, encryption: { enabled: false } } });
+    expect(made.status, made.body).toBe(200);
+    const pid = made.json.project.id as string;
+    addItems(U, 2);
+    const libId = svc.state.session!.lib.id;
+    await saveSettings([linkOf(U, pid)], { everyMinutes: 30 });
+    const n = z.requests.length;
+    await ticks(2);
+    await ticks(30);
+    const runs = await readZoteroSyncHistory(deps.appConfigDir, libId);
+    expect(runs.map((r) => [r.trigger, r.outcome, r.reason, r.batchId])).toEqual([
+      ["automatic", "failed", "rules-denied", undefined],
+      ["automatic", "failed", "rules-denied", undefined],
+    ]);
+    expect(await sourceCount(pid)).toBe(0);
+    // What FR-1312 changed: no request in either run (before it: the key check's two requests in each).
+    expect(z.requests.slice(n).map((r) => r.path)).toEqual([]);
+  }, 180_000);
+
   it("the key is never read by the scheduler (R78): passes that start nothing ask the password store nothing", async () => {
     await openLibrary();
     const pid = await newProject();

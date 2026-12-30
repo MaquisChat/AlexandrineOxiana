@@ -460,6 +460,27 @@ describe("running (Accept 3–5)", () => {
     expect((await state()).links[0].status).toMatch(/^Checked Zotero at \d\d:\d\d today: nothing has changed since the last sync\.$/u);
   });
 
+  it("FR-1312: a run by hand that the project's rules refuse asks Zotero nothing: failed / rules-denied, no request", async () => {
+    await openLibrary();
+    const made = await call({ method: "POST", url: "/projects", body: { name: "Denied", governanceYaml: `${GOV}captureMethods: [downloader]\n`, encryption: { enabled: false } } });
+    expect(made.status, made.body).toBe(200);
+    const pid = made.json.project.id as string;
+    addItems(U, 2);
+    expect((await saveSettings([linkOf(U, pid)])).status).toBe(200);
+    const n = z.requests.length;
+    const runs = await runAndWait();
+    expect(runs).toHaveLength(1);
+    expect(runs[0]).toMatchObject({ ref: U, projectId: pid, trigger: "manual", outcome: "failed", reason: "rules-denied" });
+    expect(Object.keys(runs[0]).sort()).toEqual(["finishedAt", "id", "outcome", "projectId", "reason", "ref", "startedAt", "trigger"]);
+    expect(syncEvents().map((e) => e.state)).toEqual(["checking", "finished"]);
+    const st = await state();
+    expect(st.links[0]).toMatchObject({ ref: U, fullDone: false, lastRun: { id: runs[0].id, outcome: "failed", reason: "rules-denied" } });
+    expect(st.links[0].paused).toBeUndefined();
+    expect(st.links[0].status).toMatch(/^Could not sync with Zotero at \d\d:\d\d today: This project's rules do not allow this sync\. Change them in the project's Governance settings\. Nothing here was changed\.$/u);
+    // What FR-1312 changed: nothing was asked of Zotero (before it: the key check's two requests).
+    expect(z.requests.slice(n).map((r) => r.path)).toEqual([]);
+  });
+
   it("ref omitted runs every link that is not paused, one after another", async () => {
     await openLibrary();
     const a = await newProject(false, "A");
