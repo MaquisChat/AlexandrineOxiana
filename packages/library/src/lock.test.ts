@@ -856,6 +856,9 @@ describe("FR-1199 (3): a removal of the lock file still under way, and a take of
     expect({ early, got: await soFar(taking, 2_000), lock: await onDisk() }).toEqual({ early: "waits", got: { acquired: true }, lock: 200 });
     // Both keys were made without the real path, each from its own spelling.
     expect(asked).toEqual([spelled(), root]);
+    // FR-1302 (1): the key the register was given, whole: who (device, process) and the folder as `resolve` gives it; no
+    // coarser key and no other case would be this string. (`root` is absolute and tidy, so `resolve` leaves it as it is.)
+    expect(register.entered).toEqual([JSON.stringify([deps.deviceId, deps.pid, root])]);
   });
 
   it("FR-1254 (2): the folder's real path cannot be read: another process, and a take in another folder of the same name, are not held up", async () => {
