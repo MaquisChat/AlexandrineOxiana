@@ -1142,7 +1142,7 @@ processing:
 
   /** FR-1125: AAAA1111 gets a second file in Zotero, a small synthetic EPUB, with two highlights made out of the order of the book. */
   const EPUB_PLACES = { EPUBAN01: { cfi: "epubcfi(/6/4!/4/4,/1:0,/1:14)", index: "00001|00000040", added: "2024-05-04 09:00:00" }, EPUBAN02: { cfi: "epubcfi(/6/4!/4/2,/1:0,/1:9)", index: "00001|00000007", added: "2024-05-04 09:05:00" } };
-  const addEpub = async () => {
+  const addEpub = async (parentItemId = 1) => {
     await mkdir(join(dataDir, "storage", "ATTEPUB1"), { recursive: true });
     const book = buildZip([
       { name: "mimetype", data: "application/epub+zip", store: true },
@@ -1154,7 +1154,7 @@ processing:
     zoteroEdit((db) => {
       const item = db.prepare("INSERT INTO items (itemID, itemTypeID, libraryID, key, version, dateAdded, dateModified, clientDateModified) VALUES (?, (SELECT itemTypeID FROM itemTypes WHERE typeName = ?), 1, ?, 1, ?, ?, ?)");
       item.run(60, "attachment", "ATTEPUB1", "2024-05-01 10:00:00", "2024-05-01 10:00:00", "2024-05-01 10:00:00");
-      db.prepare("INSERT INTO itemAttachments (itemID, parentItemID, linkMode, contentType, path) VALUES (60, 1, 0, 'application/epub+zip', 'storage:book.epub')").run();
+      db.prepare("INSERT INTO itemAttachments (itemID, parentItemID, linkMode, contentType, path) VALUES (60, ?, 0, 'application/epub+zip', 'storage:book.epub')").run(parentItemId);
       let id = 61;
       for (const [key, v] of Object.entries(EPUB_PLACES)) {
         item.run(id, "annotation", key, v.added, v.added, v.added);
@@ -1225,6 +1225,22 @@ processing:
     expect(a2.source.modifiedAt).toBe(before.source.modifiedAt);
     expect(a2.source.modifiedBy).toBe(before.source.modifiedBy);
     expect(a2.annotations).toEqual(before.annotations);
+  });
+
+  it("FR-1125: an item whose only highlights are in an EPUB book is given the index too", async () => {
+    await addEpub(3); // CCCC3333 has no other file and no other highlight
+    const p = await project();
+    const bulk = bulkImport();
+    await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done;
+    const c0 = byZoteroKey(await sources(p), "CCCC3333");
+    expect(c0.annotations.map((a) => a.anchors.map((x) => x.kind))).toEqual([["epub-cfi"], ["epub-cfi"]]);
+    await stripEpubIndexes(p, c0.source.id);
+    const before = byZoteroKey(await sources(p), "CCCC3333");
+    const r = await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done; // Zotero untouched
+    expect(r.counts).toMatchObject({ updated: 0, created: 0, failed: 0, unchanged: 5 });
+    const c1 = byZoteroKey(await sources(p), "CCCC3333");
+    expect(epubIndexes(c1)).toEqual({ "zotero:EPUBAN01": "00001|00000040", "zotero:EPUBAN02": "00001|00000007" });
+    expect(c1.source.modifiedAt).toBe(before.source.modifiedAt);
   });
 
   it("FR-1125: an EPUB highlight edited here is not given the index, and stays as edited", async () => {
