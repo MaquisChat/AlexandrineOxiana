@@ -1125,7 +1125,7 @@ describe("the scheduler in the service", () => {
     expect(z.requests.filter((r) => /\/items/u.test(r.path))).toEqual([]);
   }, 180_000);
 
-  it("FR-1312: an automatic run the project's rules refuse asks Zotero nothing at all", async () => {
+  it("FR-1313, TODAY (not repaired): an automatic run the project's rules refuse has asked Zotero about the key first, at every run", async () => {
     await openLibrary();
     const made = await call({ method: "POST", url: "/projects", body: { name: "Denied", governanceYaml: `${GOV}captureMethods: [downloader]\n`, encryption: { enabled: false } } });
     expect(made.status, made.body).toBe(200);
@@ -1142,8 +1142,9 @@ describe("the scheduler in the service", () => {
       ["automatic", "failed", "rules-denied", undefined],
     ]);
     expect(await sourceCount(pid)).toBe(0);
-    // What FR-1312 changed: no request in either run (before it: the key check's two requests in each).
-    expect(z.requests.slice(n).map((r) => r.path)).toEqual([]);
+    // The fault (FR-1313): the key check's two requests in each run, before the rules were asked. A repair changes this line only.
+    const keyCheck = ["/keys/current", "/users/42/groups?limit=100&start=0"];
+    expect(z.requests.slice(n).map((r) => r.path)).toEqual([...keyCheck, ...keyCheck]);
   }, 180_000);
 
   it("the key is never read by the scheduler (R78): passes that start nothing ask the password store nothing", async () => {

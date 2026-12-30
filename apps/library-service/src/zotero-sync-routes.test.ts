@@ -460,7 +460,7 @@ describe("running (Accept 3–5)", () => {
     expect((await state()).links[0].status).toMatch(/^Checked Zotero at \d\d:\d\d today: nothing has changed since the last sync\.$/u);
   });
 
-  it("FR-1312: a run by hand that the project's rules refuse asks Zotero nothing: failed / rules-denied, no request", async () => {
+  it("FR-1313, TODAY (not repaired): a run by hand that the project's rules refuse has asked Zotero about the key first: failed / rules-denied after two requests", async () => {
     await openLibrary();
     const made = await call({ method: "POST", url: "/projects", body: { name: "Denied", governanceYaml: `${GOV}captureMethods: [downloader]\n`, encryption: { enabled: false } } });
     expect(made.status, made.body).toBe(200);
@@ -477,8 +477,8 @@ describe("running (Accept 3–5)", () => {
     expect(st.links[0]).toMatchObject({ ref: U, fullDone: false, lastRun: { id: runs[0].id, outcome: "failed", reason: "rules-denied" } });
     expect(st.links[0].paused).toBeUndefined();
     expect(st.links[0].status).toMatch(/^Could not sync with Zotero at \d\d:\d\d today: This project's rules do not allow this sync\. Change them in the project's Governance settings\. Nothing here was changed\.$/u);
-    // What FR-1312 changed: nothing was asked of Zotero (before it: the key check's two requests).
-    expect(z.requests.slice(n).map((r) => r.path)).toEqual([]);
+    // The fault (FR-1313): the key check's two requests came before the rules were asked. A repair changes this line only.
+    expect(z.requests.slice(n).map((r) => r.path)).toEqual(["/keys/current", "/users/42/groups?limit=100&start=0"]);
   });
 
   it("ref omitted runs every link that is not paused, one after another", async () => {

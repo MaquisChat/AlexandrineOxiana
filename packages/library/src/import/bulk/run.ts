@@ -3337,15 +3337,6 @@ function allocateBatchNumber(repo: Repo, projectId: string): Promise<number> {
 export const ITEM_KEY = "import-item";
 
 /** Starts a batch: options vetted and the project's rules checked first (BatchRefusedError), then batch.json, then the run. */
-/**
- * Package-internal (Zotero sync, FR-1312): the rules' part of a batch's start, for a caller that asks a server before
- * it starts the batch. The start's own check, with the start's own refusal and audited deny; an allow writes nothing.
- */
-export async function preflightBatchRules(repo: Repo, projectId: string, kind: ImportBatch["source"]["kind"], input: ImportOptionsInput = {}): Promise<void> {
-  const { approveOutside: _approvals, ...options } = acceptOptions(input);
-  await preflight(repo, projectId, kind, options);
-}
-
 export async function startBatch(
   deps: BulkImportDeps,
   projectId: string,

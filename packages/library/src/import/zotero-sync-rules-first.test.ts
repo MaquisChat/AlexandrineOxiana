@@ -1,25 +1,28 @@
 /**
- * FR-1312: a Zotero sync asks the project's rules before it asks Zotero's server about the key.
+ * FR-1313: a Zotero sync asks Zotero's server about the key before it asks the project's rules. NOT REPAIRED: these
+ * tests hold what the runner does today, so that a later repair shows exactly what it changes.
  *
  * One runner (`syncZoteroLibrary`) serves the command line, "Sync now" and the automatic runs. For a link with no
- * unfinished batch of its own it used to check the saved key with Zotero (two requests, each carrying the key and the
- * account's number) and only then start the batch, whose start asks the rules. A project whose rules refuse the import
- * so sent the key to Zotero at every run, and then said that its rules do not allow the sync.
+ * unfinished batch of its own it checks the saved key with Zotero (two requests, each carrying the key and the
+ * account's number) and only then starts the batch, whose start asks the rules. A project whose rules refuse the
+ * import so sends the key to Zotero at every run, and then says that its rules do not allow the sync.
  *
- * What is held here: a refused project is refused before the key check, by the very check the batch's start makes (the
- * same outcome, the same one audited deny, no batch, no source); an allowed run asks in the order it did and audits
- * what it did; the batch's start still asks the rules itself; the resumption of the link's own batch is as it was.
- * "Requests" is always every request the stand-in saw since a mark, never a filtered list.
+ * Why it is not repaired: asking the rules first changes what a person reads in a project with two troubles at once
+ * (the rules refuse AND the key check would fail): the rules sentence where the key check's sentence stands today, no
+ * link paused. That is the owner's to decide (the test "TWO TROUBLES" holds today's answer). A second line of the
+ * owner's is whether the rules also come before the one cheap question ("OWNER'S LINE").
  *
- * NOT changed, and pinned below ("OWNER'S LINE"): a refused project whose full sync was done still asks the one cheap
- * question first, and a Zotero library that has not changed still ends "up to date" there.
+ * Every test titled "TODAY" holds the fault as measured; a repair turns exactly those red, in the request counts (and
+ * in "TWO TROUBLES" the outcome). The others hold what a repair must keep: the outcome, the one audited deny, no batch
+ * and no source of a refused run; an allowed run's order and audit events; the resumption of the link's own batch; the
+ * batch's own check at its start. "Requests" is always every request the stand-in saw since a mark, never a filtered list.
  */
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { Project } from "@ao/core";
 import { GOVERNANCE_NEEDS_ENCRYPTION_REASON, GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON } from "@ao/shared";
 import { KeyRing } from "../crypto/keys.js";
@@ -38,37 +41,6 @@ import { batchDirs, findBatch } from "./bulk/batch.js";
 import type { BatchHandle } from "./bulk/run.js";
 import { syncZoteroLibrary, type ZoteroSyncDeps } from "./zotero-sync.js";
 import { readZoteroSyncHistory, readZoteroSyncSettings, runningZoteroSyncRuns, writeZoteroSyncSettings, type ZoteroSyncLink, type ZoteroSyncRun } from "./zotero-sync-settings.js";
-
-/** Runs once the runner's early question to the rules has been answered with an allow (the seam of the stop test). */
-const early = vi.hoisted(() => ({ allowed: undefined as undefined | (() => void) }));
-vi.mock("./bulk/run.js", async (orig) => {
-  const m = await orig<typeof import("./bulk/run.js")>();
-  const real = (m as unknown as { preflightBatchRules?: (...a: unknown[]) => Promise<void> }).preflightBatchRules;
-  return {
-    ...m,
-    ...(real
-      ? {
-          preflightBatchRules: async (...a: unknown[]) => {
-            await real(...a);
-            early.allowed?.();
-          },
-        }
-      : {}),
-  };
-});
-
-/** How often the runner set about the key check (a check begun with a stop already given sends nothing, so the requests alone cannot tell). */
-const keyChecks = vi.hoisted(() => ({ n: 0 }));
-vi.mock("./zotero-web-account.js", async (orig) => {
-  const m = await orig<typeof import("./zotero-web-account.js")>();
-  return {
-    ...m,
-    checkZoteroKey: (...a: Parameters<typeof m.checkZoteroKey>) => {
-      keyChecks.n++;
-      return m.checkZoteroKey(...a);
-    },
-  };
-});
 
 const FAST = 2 ** 10;
 const U = "user:42";
@@ -150,8 +122,6 @@ beforeEach(async () => {
   await setSecret("zotero-api-key", z.key);
 });
 afterEach(async () => {
-  early.allowed = undefined;
-  keyChecks.n = 0;
   expect(z.requests.filter((r) => r.method !== "GET")).toEqual([]);
   runningZoteroSyncRuns.clear();
   handle.close();
@@ -236,8 +206,8 @@ const stopAt = (ctl: AbortController, n: number) => (_p: string, h: BatchHandle)
   })();
 };
 
-describe("FR-1312: a refused project is refused before Zotero is asked about the key", () => {
-  it("T1: the method is not allowed, first sync: rules-denied with NO request, one audited deny, nothing made; the link is left without a batch hint", async () => {
+describe("FR-1313: a refused project is refused only after Zotero was asked about the key (today; not repaired)", () => {
+  it("T1, TODAY: the method is not allowed, first sync: rules-denied after the key check's TWO requests, one audited deny, nothing made; the link is left with the batch hint", async () => {
     const p = await project({ made: DENY });
     articles(3);
     await linked(linkOf(p));
@@ -246,10 +216,10 @@ describe("FR-1312: a refused project is refused before Zotero is asked about the
     await expectRefused(p, r);
     expect(await m.audited()).toEqual([["capture", "deny", "Capture method zotero_import is not enabled for this project", "import.batch"]]);
     expect((await stored()).paused).toBeUndefined();
-    // What FR-1312 changed (everything above is as the code before it answered): nothing was asked of Zotero, and the
-    // stored link does not say that a batch may exist (none was made).
-    expect(m.paths()).toEqual([]);
-    expect((await stored()).unfinished).toBeUndefined();
+    // The fault (FR-1313): Zotero was asked about the key before the rules were asked, and the stored link says that a
+    // batch may exist (none was made). A repair changes these two lines and nothing above.
+    expect(m.paths()).toEqual(KEY_CHECK);
+    expect((await stored()).unfinished).toBe("unknown");
   });
 
   for (const [what, o, ref, deny] of [
@@ -258,7 +228,7 @@ describe("FR-1312: a refused project is refused before Zotero is asked about the
     ["pseudonymised file names, project not encrypted", { onDisk: PSEUDONYMS }, U, ["store", "deny", GOVERNANCE_NEEDS_PSEUDONYM_MAP_REASON, "import.batch"]],
     ["a rules file that cannot be read", { onDisk: BROKEN }, U, ["capture", "deny", "Policy could not be evaluated", "import.batch"]],
   ] as const) {
-    it(`T2: ${what}: rules-denied with NO request and the same one audited deny`, async () => {
+    it(`T2, TODAY: ${what}: rules-denied after the key check's two requests, with the one audited deny`, async () => {
       const p = await project(o);
       articles(2, ref);
       await linked(linkOf(p, ref));
@@ -268,12 +238,12 @@ describe("FR-1312: a refused project is refused before Zotero is asked about the
       expect(r.ref).toBe(ref);
       expect(await m.audited()).toEqual([deny]);
       expect((await stored(ref)).paused).toBeUndefined();
-      // What FR-1312 changed (the rest is as the code before it answered): nothing was asked of Zotero.
-      expect(m.paths()).toEqual([]);
+      // The fault (FR-1313): the key check's two requests came first. A repair changes this line only.
+      expect(m.paths()).toEqual(KEY_CHECK);
     });
   }
 
-  it("T5: a full sync was done, then the rules refuse and Zotero's library changed: rules-denied after the one cheap question only", async () => {
+  it("T5, TODAY: a full sync was done, then the rules refuse and Zotero's library changed: rules-denied after the cheap question AND the key check's two requests", async () => {
     const p = await project();
     articles(2);
     expect((await sync(await linked(linkOf(p)))).outcome).toBe("finished");
@@ -289,11 +259,11 @@ describe("FR-1312: a refused project is refused before Zotero is asked about the
     expect(repo.listSourceIds(p.id)).toHaveLength(sources);
     expect(await batchDirs(repo, p.id)).toHaveLength(1);
     expect((await stored()).fullDone).toBe(true);
-    // What FR-1312 changed: the key check's two requests no longer follow the cheap question.
-    expect(m.paths()).toEqual([CHEAP]);
+    // The fault (FR-1313): the key check's two requests follow the cheap question. A repair changes this line only.
+    expect(m.paths()).toEqual([CHEAP, ...KEY_CHECK]);
   });
 
-  it("T7: after a refusal the rules are put back: the next sync finishes", async () => {
+  it("T7: after a refusal the rules are put back: the next sync finishes (TODAY the refused run asked twice)", async () => {
     const p = await project({ made: DENY });
     articles(3);
     await linked(linkOf(p));
@@ -305,29 +275,15 @@ describe("FR-1312: a refused project is refused before Zotero is asked about the
     expect(repo.listSourceIds(p.id)).toHaveLength(3);
     expect((await stored()).fullDone).toBe(true);
     expect((await stored()).unfinished).toBeUndefined();
-    expect(asked).toBe(0);
+    // The fault (FR-1313): the refused run's key check.
+    expect(asked).toBe(2);
   });
 
-  it("T7: a stop that lands while the rules are asked ends the run stopped, and nothing is asked of Zotero", async () => {
-    const p = await project();
-    articles(2);
-    await linked(linkOf(p));
-    const ctl = new AbortController();
-    early.allowed = () => ctl.abort();
-    const r = await sync(await stored(), { signal: ctl.signal });
-    expect(r).toMatchObject({ outcome: "stopped", reason: "stopped-by-you" });
-    expect(z.requests).toEqual([]);
-    // The run ended at the stop: the key check was not even begun.
-    expect(keyChecks.n).toBe(0);
-    expect(await batchDirs(repo, p.id)).toHaveLength(0);
-    expect((await stored()).unfinished).toBeUndefined();
-  });
-
-  it("T8: two troubles at once, the rules refuse AND Zotero refuses the key: the rules are said, nothing is asked, no link is paused", async () => {
-    // Before FR-1312 this run asked Zotero first: it ended failed / key-refused after one request (/keys/current,
-    // answered 403), BOTH links of the library were paused ("key-refused"), and no audit event was written (the rules
-    // were never asked). Now the rules are asked first, so the run cannot know of the key: it says rules-denied, as
-    // this project did before as soon as the key was in order, with the audited deny of every refused run.
+  it("T8, TWO TROUBLES, OWNER'S LINE (TODAY): the rules refuse AND Zotero refuses the key: the key check's sentence is said, the library's links are paused, the rules are not asked", async () => {
+    // Asking the rules first would make this run end failed / rules-denied (exit 2 on the command line) with no
+    // request, no paused link and one audited deny: the rules sentence where the key check's sentence stands today.
+    // The same holds for a library that is gone, no network, Zotero's error and a back-off. That needs the owner's
+    // yes; until then this is what happens, and this test holds it.
     const p = await project({ made: DENY });
     const other = await project();
     articles(2);
@@ -335,15 +291,18 @@ describe("FR-1312: a refused project is refused before Zotero is asked about the
     z.revokeKey();
     const m = await mark(p);
     const r = await sync(await stored());
-    expect.soft(m.paths()).toEqual([]);
-    expect.soft((await stored()).paused).toBeUndefined();
-    expect.soft((await stored(G)).paused).toBeUndefined();
-    expect.soft(await m.audited()).toEqual([["capture", "deny", "Capture method zotero_import is not enabled for this project", "import.batch"]]);
-    await expectRefused(p, r);
+    expect(r).toMatchObject({ outcome: "failed", reason: "key-refused", trigger: "manual", projectId: p.id });
+    expect(r.batchId).toBeUndefined();
+    expect(m.paths()).toEqual(["/keys/current"]);
+    expect((await stored()).paused).toBe("key-refused");
+    expect((await stored(G)).paused).toBe("key-refused");
+    expect(await m.audited()).toEqual([]);
+    expect(await batchDirs(repo, p.id)).toHaveLength(0);
+    expect(repo.listSourceIds(p.id)).toEqual([]);
   });
 });
 
-describe("FR-1312: what is as it was", () => {
+describe("FR-1313: what a repair must keep", () => {
   it("T3: the resumption of the link's own batch is refused with no request, the batch kept; it resumes once the rules allow", async () => {
     const p = await project();
     articles(24);
@@ -363,7 +322,7 @@ describe("FR-1312: what is as it was", () => {
     expect(repo.listSourceIds(p.id)).toHaveLength(24);
   });
 
-  it("T4: an allowing project: the key check, then the items, as before; the early question adds no audit event", async () => {
+  it("T4: an allowing project: the key check, then the items, and the run's audit events", async () => {
     const p = await project();
     articles(2);
     await linked(linkOf(p));
@@ -375,7 +334,7 @@ describe("FR-1312: what is as it was", () => {
     expect(paths.length).toBeGreaterThan(2);
     expect(paths.slice(2).every((x) => x.startsWith("/users/42/") && !x.includes("/groups"))).toBe(true);
     expect(paths.filter((x) => x === "/keys/current")).toHaveLength(1);
-    // The run's audit events, as the code before FR-1312 wrote them (no decision of the start's check among them).
+    // The run's audit events (no decision of the start's check among them: an allow is not audited).
     expect((await m.audited()).map(([action, result, , op]) => [action, result, op])).toEqual(ALLOWED_RUN_AUDIT);
     expect((await stored()).fullDone).toBe(true);
     expect((await stored()).unfinished).toBeUndefined();
@@ -417,7 +376,7 @@ describe("FR-1312: what is as it was", () => {
     expect(z.requests).toEqual([]);
   });
 
-  it("T9: the rules allow when the runner asks and refuse when the batch starts: the start's own check refuses, after the key check's two requests", async () => {
+  it("T9: the rules allow when the run begins and refuse when the batch starts: the start's own check refuses, after the key check's two requests", async () => {
     const p = await project();
     articles(2);
     await linked(linkOf(p));
@@ -437,7 +396,7 @@ describe("FR-1312: what is as it was", () => {
   });
 });
 
-/** T4: `[action, decision, op]` of every audit event of an allowed first sync of two articles, read on the code before FR-1312. */
+/** T4: `[action, decision, op]` of every audit event of an allowed first sync of two articles, as the runner writes them today. */
 const ALLOWED_RUN_AUDIT = [
   ["store", "allow", "import.batch.save"],
   ["capture", "allow", "source.create"],
