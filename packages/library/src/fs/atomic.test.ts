@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { readFileSync, readdirSync, statSync } from "node:fs";
 import * as realFs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { decryptStream, encryptStream } from "../crypto/format.js";
 import { generateDataKey } from "../crypto/keys.js";
 import { SimulatedCrash } from "../repo/seams.js";
-import { _renameRetry, copyFileAtomic, isTempNameOf, removeTempFilesOf, writeFileAtomic } from "./atomic.js";
+import { _renameRetry, beforePlaceSync, checkWrite, copyFileAtomic, isTempNameOf, removeTempFilesOf, writeFileAtomic, writeSmallFileAtomic } from "./atomic.js";
 import { sourceTest } from "./source-stop.js";
 
 // Wrap rename/unlink so individual tests can make them fail; by default they
@@ -320,6 +321,137 @@ describe("atomic file writes", () => {
       await expect(writeFileAtomic(join(dir, "b"), "x")).rejects.toThrow("ENOSPC");
       expect(realFs.rename).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+/**
+ * FR-1291 (1): a writer may hand the save a synchronous check that runs once the temporary file is written, synced
+ * and closed, directly before the rename. A throw leaves the destination as it was and removes the temporary file.
+ * Both paths: the synchronous one, and the one Windows takes (`_renameRetry.force`), where it runs before each attempt.
+ */
+describe("writeSmallFileAtomic: a check directly before the file goes to its place (FR-1291 (1))", () => {
+  let dir: string;
+  const posix = process.platform !== "win32";
+  const errno = (code: string) => Object.assign(new Error(code), { code });
+  /** What lies in the folder at the moment of the check: the temporary files of `name` and the destination. */
+  const look = (name: string) => {
+    const temps = readdirSync(dir).filter((n) => isTempNameOf(n, name));
+    return {
+      temps: temps.map((t) => readFileSync(join(dir, t), "utf8")),
+      modes: temps.map((t) => (posix ? statSync(join(dir, t)).mode & 0o777 : 0o600)),
+      dest: readdirSync(dir).includes(name) ? readFileSync(join(dir, name), "utf8") : undefined,
+    };
+  };
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "ao-atomic-place-"));
+  });
+  afterEach(async () => {
+    vi.mocked(realFs.rename).mockClear();
+    vi.mocked(realFs.unlink).mockClear();
+    vi.mocked(realFs.open).mockClear();
+    _renameRetry.force = false;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  for (const forced of [false, true]) {
+    const path = forced ? "the path Windows takes" : "the synchronous path";
+
+    it(`${path}: called once, when the temporary file lies whole beside the old destination`, async () => {
+      _renameRetry.force = forced;
+      const p = join(dir, "s.json");
+      await writeFile(p, "old");
+      const seen: Array<ReturnType<typeof look>> = [];
+      await writeSmallFileAtomic(p, "the new content", { mode: 0o600, [beforePlaceSync]: () => void seen.push(look("s.json")) });
+      expect(seen).toEqual([{ temps: ["the new content"], modes: [0o600], dest: "old" }]);
+      expect(await readFile(p, "utf8")).toBe("the new content");
+      if (posix) expect((await stat(p)).mode & 0o777).toBe(0o600);
+      expect(await readdir(dir)).toEqual(["s.json"]);
+    });
+
+    it(`${path}: no destination yet: there is none at the check either, and the file is there afterwards`, async () => {
+      _renameRetry.force = forced;
+      const p = join(dir, "s.json");
+      const seen: Array<ReturnType<typeof look>> = [];
+      await writeSmallFileAtomic(p, Buffer.from("bytes"), { [beforePlaceSync]: () => void seen.push(look("s.json")) });
+      expect(seen.map((s) => [s.temps, s.dest])).toEqual([[["bytes"], undefined]]);
+      expect(await readFile(p, "utf8")).toBe("bytes");
+      expect(await readdir(dir)).toEqual(["s.json"]);
+    });
+
+    it(`${path}: the check throws: that error comes out, the destination keeps its bytes, no temporary file stays`, async () => {
+      _renameRetry.force = forced;
+      const p = join(dir, "s.json");
+      await writeFile(p, "old");
+      const refusal = new Error("refused");
+      let calls = 0;
+      const refuse = () => {
+        calls++;
+        throw refusal;
+      };
+      await expect(writeSmallFileAtomic(p, "new", { mode: 0o600, [beforePlaceSync]: refuse })).rejects.toBe(refusal);
+      expect(calls).toBe(1);
+      expect(await readFile(p, "utf8")).toBe("old");
+      expect(await readdir(dir)).toEqual(["s.json"]);
+      // Where there was no file, there is none.
+      await expect(writeSmallFileAtomic(join(dir, "none.json"), "new", { [beforePlaceSync]: refuse })).rejects.toBe(refusal);
+      expect(calls).toBe(2);
+      expect(await readdir(dir)).toEqual(["s.json"]);
+      if (forced) expect(realFs.rename).not.toHaveBeenCalled();
+    });
+  }
+
+  it("the path Windows takes: the check runs before each attempt of a rename that is tried again, after the writer's own check", async () => {
+    _renameRetry.force = true;
+    const sleeps: number[] = [];
+    const realSleep = _renameRetry.sleep;
+    _renameRetry.sleep = async (ms) => {
+      sleeps.push(ms);
+    };
+    try {
+      vi.mocked(realFs.rename).mockRejectedValueOnce(errno("EPERM"));
+      const p = join(dir, "w.json");
+      await writeFile(p, "old");
+      const order: string[] = [];
+      await writeSmallFileAtomic(p, "new", {
+        [checkWrite]: () => void order.push("check"),
+        [beforePlaceSync]: () => void order.push(`place:${look("w.json").temps.join()}:${look("w.json").dest}`),
+      });
+      // The writer's check: before the open, before the write, and before each attempt; the new one only before each attempt.
+      expect(order).toEqual(["check", "check", "check", "place:new:old", "check", "place:new:old"]);
+      expect(sleeps).toEqual([20]);
+      expect(realFs.rename).toHaveBeenCalledTimes(2);
+      expect(await readFile(p, "utf8")).toBe("new");
+      expect(await readdir(dir)).toEqual(["w.json"]);
+    } finally {
+      _renameRetry.sleep = realSleep;
+    }
+  });
+
+  it("the path Windows takes: a check that throws before a second attempt ends the save: not tried again, nothing left", async () => {
+    _renameRetry.force = true;
+    const sleeps: number[] = [];
+    const realSleep = _renameRetry.sleep;
+    _renameRetry.sleep = async (ms) => {
+      sleeps.push(ms);
+    };
+    try {
+      vi.mocked(realFs.rename).mockRejectedValueOnce(errno("EBUSY"));
+      const p = join(dir, "w.json");
+      await writeFile(p, "old");
+      const refusal = new Error("refused");
+      let calls = 0;
+      const second = () => {
+        if (++calls === 2) throw refusal;
+      };
+      await expect(writeSmallFileAtomic(p, "new", { [beforePlaceSync]: second })).rejects.toBe(refusal);
+      expect(calls).toBe(2);
+      expect(sleeps).toEqual([20]);
+      expect(realFs.rename).toHaveBeenCalledTimes(1);
+      expect(await readFile(p, "utf8")).toBe("old");
+      expect(await readdir(dir)).toEqual(["w.json"]);
+    } finally {
+      _renameRetry.sleep = realSleep;
+    }
   });
 });
 
