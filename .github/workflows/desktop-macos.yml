@@ -262,9 +262,29 @@ jobs:
       - name: Tools the checks hand to the worker (Homebrew; not shipped in the app)
         timeout-minutes: 20
         run: brew install ffmpeg tesseract
+      # Kept between runs as in ci.yml (FR-1311): the same folder under the same key. The script still
+      # checks every restored file's sha256 and fetches again whatever is absent or wrong. Saved only
+      # after a fetch that succeeded, unlike the "also after a failed build" saves of this workflow, so
+      # a folder with a file missing is never saved.
+      - name: Restore the pinned test fixtures
+        id: fixtures-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        timeout-minutes: 5
+        with:
+          path: tests/fixtures/downloaded
+          key: test-fixtures-${{ hashFiles('scripts/fetch-fixtures.mjs') }}
+          restore-keys: |
+            test-fixtures-
       - name: Pinned test fixtures
         timeout-minutes: 5
         run: node scripts/fetch-fixtures.mjs
+      - name: Save the pinned test fixtures (straight after fetching them)
+        if: steps.fixtures-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        timeout-minutes: 5
+        with:
+          path: tests/fixtures/downloaded
+          key: ${{ steps.fixtures-cache.outputs.cache-primary-key }}
       - name: Restore the tiny speech model for the worker's smoke test (outside the bundle)
         id: model-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
