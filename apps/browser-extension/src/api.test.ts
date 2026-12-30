@@ -175,6 +175,54 @@ describe("pairing", () => {
     expect(storage.data.pairing).toBeDefined(); // a 403 is not a reason to forget the pairing
   });
 
+  it("cuts an error's message and reason to 4,000 units and adds nothing (FR-414)", async () => {
+    const storage = memoryStorage();
+    const message = `abc${"m".repeat(9000)}`;
+    const reason = "r".repeat(9000);
+    const { fn } = fakeFetch((url) => (url.endsWith("/links") ? { status: 403, body: { error: { code: "POLICY_DENIED", message, reason } } } : service(url)));
+    const api = createApi({ fetch: fn, storage });
+    await api.pair("48123", "123456");
+    const err = (await api.queueLinks("p1", ["https://www.tiktok.com/@a/video/12345"]).catch((e: unknown) => e)) as ApiError;
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.message.length).toBe(4000);
+    expect(err.message).toBe(message.slice(0, 4000));
+    expect(err.reason?.length).toBe(4000);
+    expect(err.reason).toBe(reason.slice(0, 4000));
+    expect(err).toMatchObject({ code: "POLICY_DENIED", status: 403, serviceShaped: true });
+    expect(storage.data.pairing).toBeDefined();
+  });
+
+  it("lets exactly 4,000 units through whole and cuts 4,001 to 4,000 (FR-414)", async () => {
+    for (const n of [4000, 4001]) {
+      const message = `${"m".repeat(n - 1)}Z`;
+      const reason = `${"r".repeat(n - 1)}Y`;
+      const { fn } = fakeFetch((url) => (url.endsWith("/links") ? { status: 403, body: { error: { code: "POLICY_DENIED", message, reason } } } : service(url)));
+      const api = createApi({ fetch: fn, storage: memoryStorage() });
+      await api.pair("48123", "123456");
+      const err = (await api.queueLinks("p1", ["https://www.tiktok.com/@a/video/12345"]).catch((e: unknown) => e)) as ApiError;
+      expect(err.message, String(n)).toBe(n === 4000 ? message : "m".repeat(4000));
+      expect(err.reason, String(n)).toBe(n === 4000 ? reason : "r".repeat(4000));
+    }
+  });
+
+  it("does not leave half a character at the cut (FR-414)", async () => {
+    const text = `${"a".repeat(3999)}\u{1F600}${"b".repeat(50)}`;
+    const { fn } = fakeFetch((url) => (url.endsWith("/links") ? { status: 403, body: { error: { code: "POLICY_DENIED", message: text, reason: text } } } : service(url)));
+    const api = createApi({ fetch: fn, storage: memoryStorage() });
+    await api.pair("48123", "123456");
+    const err = (await api.queueLinks("p1", ["https://www.tiktok.com/@a/video/12345"]).catch((e: unknown) => e)) as ApiError;
+    expect(err.message).toBe("a".repeat(3999));
+    expect(err.reason).toBe("a".repeat(3999));
+    // A pair that ends exactly at the limit is whole and stays.
+    const whole = `${"a".repeat(3998)}\u{1F600}${"b".repeat(50)}`;
+    const second = fakeFetch((url) => (url.endsWith("/links") ? { status: 403, body: { error: { code: "POLICY_DENIED", message: whole, reason: whole } } } : service(url)));
+    const api2 = createApi({ fetch: second.fn, storage: memoryStorage() });
+    await api2.pair("48123", "123456");
+    const err2 = (await api2.queueLinks("p1", ["https://www.tiktok.com/@a/video/12345"]).catch((e: unknown) => e)) as ApiError;
+    expect(err2.message).toBe(`${"a".repeat(3998)}\u{1F600}`);
+    expect(err2.reason).toBe(`${"a".repeat(3998)}\u{1F600}`);
+  });
+
   it("accepts only a token of at least 32 base64url characters", async () => {
     for (const token of ["short", "a".repeat(31), `${"a".repeat(40)}+/`, `${"a".repeat(40)}=`, `${"a".repeat(40)} `]) {
       const storage = memoryStorage();
@@ -284,6 +332,28 @@ describe("the app's port changed (R171, defect D13)", () => {
     expect(err.message).toContain(`This browser keeps port ${OLD}.`);
     expect(err.message).not.toMatch(/was not one from the desktop app/);
     expect(storage.data.pairing).toMatchObject({ port: OLD, token: TOKEN });
+  });
+
+  it("a 503 in the service's own shape with an over-long message: the first 4,000 units, then the kept port (FR-414)", async () => {
+    const storage = memoryStorage();
+    paired(storage);
+    const said = `xyz${"s".repeat(9000)}`;
+    const { fn } = fakeFetch(() => ({ status: 503, body: { error: { code: "UNAVAILABLE", message: said } } }));
+    const err = (await createApi({ fetch: fn, storage }).changePort(String(NEW)).catch((e: unknown) => e)) as ApiError;
+    expect(err.code).toBe("UNAVAILABLE");
+    expect(err.message).toBe(`${said.slice(0, 4000)} This browser keeps port ${OLD}.`);
+    expect(storage.data.pairing).toMatchObject({ port: OLD, token: TOKEN });
+  });
+
+  it("an over-long 'no library' answer is kept to its first 4,000 units, and the port is saved (FR-414)", async () => {
+    const storage = memoryStorage();
+    paired(storage);
+    const said = `xyz${"s".repeat(9000)}`;
+    const { fn } = fakeFetch(() => ({ status: 503, body: { error: { code: "LIBRARY_OFFLINE", message: said } } }));
+    const r = await createApi({ fetch: fn, storage }).changePort(String(NEW));
+    expect(r.offline).toBe(said.slice(0, 4000));
+    expect(r.projects).toBeNull();
+    expect(storage.data.pairing).toMatchObject({ port: NEW, token: TOKEN });
   });
 
   it("a redirect is refused as everywhere else (the request asks fetch to fail on one), and nothing is saved", async () => {
