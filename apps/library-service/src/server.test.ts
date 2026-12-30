@@ -1999,6 +1999,114 @@ describe("review round 1: batches (R99 I3, I4)", () => {
     expect((await call({ url: `/projects/${pid}/sources?limit=100` })).json.total).toBe(12);
   });
 
+  // FR-704: the route's "ending: wait for done" branch. No real ending run is staged (that would need a seam in the
+  // run): a handle never followed, its `done` held by the test, stands for it, as the test above places a settled one.
+  for (const ending of ["ends", "fails"] as const) {
+    it(`R436 e: a Resume while the run is still ending (its record already says it stopped) waits until the run ${ending}, then resumes from the record`, async () => {
+      await openNewLibrary();
+      const pid = await newProject();
+      const dir = await pdfFolder(12);
+      const progressed = holdBatch((d) => d.done >= 2);
+      const { batchId } = (await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dir } } })).json;
+      await progressed;
+      const batches = svc.state.session!.batches;
+      const kept = batches.get(batchId)!;
+      expect((await call({ method: "POST", url: `/imports/${batchId}/cancel` })).status).toBe(200);
+      await svc.state.idle();
+      expect(await batchState(pid, batchId)).toBe("cancelled");
+      const result = await kept.handle.done;
+      let settle!: () => void;
+      const pending = new Promise<typeof result>((resolve, reject) => {
+        settle = ending === "ends" ? () => resolve(result) : () => reject(new Error("the ending run failed"));
+      });
+      pending.catch(() => undefined);
+      // The route reads `done` only where it waits for the ending run: the first read says it has arrived there.
+      let arrived!: () => void;
+      const reached = new Promise<void>((resolve) => (arrived = resolve));
+      let resumedInPlace = 0;
+      const endingRun: typeof kept.handle = {
+        ...kept.handle,
+        resume: () => void resumedInPlace++,
+        get done() {
+          arrived();
+          return pending;
+        },
+      };
+      batches.set(batchId, { projectId: kept.projectId, handle: endingRun });
+      // Never followed, so not settled: the route takes it for a run, and the record says that run has stopped.
+      expect(svc.state.batchSettled(endingRun)).toBe(false);
+      try {
+        let answered = false;
+        const answer = call({ method: "POST", url: `/imports/${batchId}/resume` }).then((res) => {
+          answered = true;
+          return res;
+        });
+        await Promise.race([reached, answer]);
+        expect(answered).toBe(false);
+        // More round trips through the service: nothing was resumed in the meantime, in place or from the record. Sixty
+        // of them, because a resume from the record takes about twenty to show: a wait that gave up by itself at once
+        // would show here (one that gave up after a longer time would not).
+        for (let turn = 0; turn < 60; turn++) {
+          expect(await batchState(pid, batchId)).toBe("cancelled");
+          expect(batches.get(batchId)?.handle).toBe(endingRun);
+          expect(answered).toBe(false);
+        }
+        settle();
+        const res = await answer;
+        expect(res.status).toBe(200);
+        expect(res.json).toEqual({ batchId, action: "resume" });
+        expect(resumedInPlace).toBe(0);
+        expect(batches.get(batchId)?.handle).not.toBe(endingRun);
+        await svc.state.idle();
+        expect(await batchState(pid, batchId)).toBe("finished");
+        expect((await call({ url: `/projects/${pid}/sources?limit=100` })).json.total).toBe(12);
+      } finally {
+        // Unreleased, the route's call would never end.
+        settle();
+        if (batches.get(batchId)?.handle === endingRun) batches.delete(batchId);
+      }
+    });
+  }
+
+  it("R436 e: a Resume of a batch paused in place (its record says paused, its run still held) resumes that run at once, without waiting for its end", async () => {
+    await openNewLibrary();
+    const pid = await newProject();
+    const dir = await pdfFolder(12);
+    const progressed = holdBatch((d) => d.done >= 2);
+    const { batchId } = (await call({ method: "POST", url: `/projects/${pid}/import`, body: { adapter: { kind: "folder", path: dir } } })).json;
+    await progressed;
+    await importsParked(pid, batchId); // the record says `paused`, and the run waits between two items
+    const batches = svc.state.session!.batches;
+    const kept = batches.get(batchId)!;
+    // The live run's own handle, but a read of `done` is seen: the route reads it only to wait for a run's end.
+    let waiting!: () => void;
+    const waited = new Promise<"waited">((resolve) => (waiting = () => resolve("waited")));
+    const held: typeof kept.handle = {
+      ...kept.handle,
+      get done() {
+        waiting();
+        return kept.handle.done;
+      },
+    };
+    batches.set(batchId, { projectId: kept.projectId, handle: held });
+    expect(svc.state.batchSettled(held)).toBe(false);
+    try {
+      const answer = call({ method: "POST", url: `/imports/${batchId}/resume` });
+      // A held run never ends by itself: a Resume that waited for its end would never be answered.
+      expect(await Promise.race([waited, answer.then(() => "answered" as const)])).toBe("answered");
+      const res = await answer;
+      expect(res.status).toBe(200);
+      expect(res.json).toEqual({ batchId, action: "resume" });
+      await svc.state.idle();
+      expect(await batchState(pid, batchId)).toBe("finished");
+      expect((await call({ url: `/projects/${pid}/sources?limit=100` })).json.total).toBe(12);
+    } finally {
+      // Still held, the run would keep a waiting route's call open.
+      kept.handle.resume();
+      if (batches.get(batchId)?.handle === held) batches.delete(batchId);
+    }
+  });
+
   it("lock mid-import, unlock, resume: every item imported once", async () => {
     await openNewLibrary();
     const pid = await newProject(OPEN_GOV.replace("atRest: optional", "atRest: required"), true);

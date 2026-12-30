@@ -248,9 +248,10 @@ export class DownloadRunner {
     return typeof t?.installed === "boolean" ? t.installed : null;
   }
 
-  async estimate(s: Session, projectId: string, url: string, opts: RunOptions): Promise<CaptureEstimate> {
+  /** `signal`: the asker has gone (the route's client); the estimate ends as at the library's close. */
+  async estimate(s: Session, projectId: string, url: string, opts: RunOptions, signal?: AbortSignal): Promise<CaptureEstimate> {
     const worker = await this.state.workerClient();
-    const e = await this.library(s, worker).estimate(projectId, url, opts, s.closing.signal);
+    const e = await this.library(s, worker).estimate(projectId, url, opts, signal ? AbortSignal.any([s.closing.signal, signal]) : s.closing.signal);
     return { ...e, videoToolsInstalled: await this.videoToolsInstalled() };
   }
 

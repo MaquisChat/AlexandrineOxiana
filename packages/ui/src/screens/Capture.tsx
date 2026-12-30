@@ -579,6 +579,8 @@ function CaptureScreen({ client, projectId, firstReadMs = FIRST_READ_TIMEOUT_MS,
     live.current = true;
     return () => {
       live.current = false;
+      // An estimate still out is given up with the screen: the service stops asking the platform (FR-1175).
+      estimateOf.current?.ac.abort();
     };
   }, []);
 

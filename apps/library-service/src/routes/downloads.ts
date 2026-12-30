@@ -50,7 +50,7 @@ export function registerDownloads(app: FastifyInstance, ctx: Ctx): void {
     return runId;
   };
 
-  app.post("/projects/:id/capture-estimate", async (req): Promise<CaptureEstimate> => {
+  app.post("/projects/:id/capture-estimate", async (req, reply): Promise<CaptureEstimate> => {
     const { s, projectId } = unlocked(req);
     const b = bodyAs<CaptureEstimateRequest>(req);
     const url = str(b, "url", MAX_ADDRESS_LENGTH);
@@ -60,9 +60,17 @@ export function registerDownloads(app: FastifyInstance, ctx: Ctx): void {
     // The project's rules first: a refusal is 403 with their reason (audited), and nothing is listed.
     await checkCaptureAllowed(s.repo, projectId, [url]);
     requireAcknowledged(s, projectId, opts);
+    // A client that goes away (Cancel, a changed form, another screen) ends the estimate: nothing more is asked of
+    // the platform for an answer nobody reads (FR-1175). The reply's "close", not the request's (that one comes once
+    // the body is read); before the answer is finished it means the connection ended. One already gone is seen here.
+    const left = new AbortController();
+    reply.raw.once("close", () => {
+      if (!reply.raw.writableFinished) left.abort();
+    });
+    if (reply.raw.destroyed || req.raw.socket?.destroyed === true) left.abort();
     let estimate: CaptureEstimate;
     try {
-      estimate = await state.downloads.estimate(s, projectId, url, opts);
+      estimate = await state.downloads.estimate(s, projectId, url, opts, left.signal);
     } catch (err) {
       // Locked during the listing: 423, whatever the listing met.
       requireUnlocked(s, projectId);
