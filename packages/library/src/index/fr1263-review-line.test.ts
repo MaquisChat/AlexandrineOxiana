@@ -24,7 +24,7 @@ import type { Repo } from "../repo/index.js";
 import { sealLine } from "../repo/io.js";
 import { parseReviewFile } from "../repo/review.js";
 import { openTestRepo } from "../repo/testing.js";
-import { IndexHandle, createIndexSink, isIndexStale, openIndexChecked, rebuildIndex, rebuildIndexIfNeeded, search } from "./index.js";
+import { INDEX_FILE, IndexHandle, createIndexSink, isIndexStale, openIndexChecked, rebuildIndex, rebuildIndexIfNeeded, search } from "./index.js";
 
 const NOW = "2026-11-12T10:00:00.000Z";
 const OPEN_GOV = `identifiability:
@@ -199,11 +199,15 @@ describe("FR-1263: the reader of a review file takes only what the index's table
     expect(later.entries).toEqual([{ ...good, status: "resolved" }]);
   });
 
-  it("U4 (guard): an entry with fields a newer build added, without `fields` or `reasons`, with no source or with an empty id, is read", () => {
+  it("U4 (guard): an entry with fields a newer build added, without `fields` or `reasons`, with no source, with an empty, zero or false id, or with an empty date text, is read", () => {
     const lines = [
       { ...good, future: { x: 1 }, alsoNew: [1, 2] },
       { ...good, id: "b", kind: "verification", status: "resolved", sourceId: "s-1", batchId: "b-1" },
       { ...good, id: "c", sourceId: "", batchId: null },
+      // The row is written without such an id (`reviewRow` passes on only an id that is there), so the table holds it.
+      { ...good, id: "d", sourceId: 0, batchId: false },
+      // The table takes an empty text as a date: the rule asks for a text, nothing more.
+      { ...good, id: "e", createdAt: "" },
     ];
     const out = parseReviewFile(text(...lines), P, null);
     expect(out).toEqual({ entries: lines, skipped: 0, notEntries: 0 });
@@ -258,14 +262,15 @@ describe("FR-1263: one bad line of a review file does not stop the rebuild of th
     });
   }
 
-  it("T1 guard: an entry with unknown extra fields and without `fields` or `reasons` is indexed and listed (no stricter than the index)", async () => {
-    const entry = without(without(lineOf({ future: { x: 1 } }), "fields"), "reasons");
+  it("T1 guard: an import entry with unknown extra fields and without `fields` or `reasons` is indexed and listed (no stricter than the index)", async () => {
+    // Of kind "import", the other kind the app writes: `withEntries` makes verification entries only.
+    const entry = without(without(lineOf({ kind: "import", future: { x: 1 } }), "fields"), "reasons");
     const app = await openAsTheApp();
     await withEntries(app, pid);
     await byHand(app, pid, JSON.stringify(entry));
     const result = await rebuildIndex(app.h, ring, lib);
     expect(result.errors).toEqual([]);
-    expect(reviewRows(app.h, pid).filter((r) => r.id === entry.id)).toMatchObject([{ source_id: first, kind: "verification", status: "pending", created_at: NOW }]);
+    expect(reviewRows(app.h, pid).filter((r) => r.id === entry.id)).toMatchObject([{ source_id: first, kind: "import", status: "pending", created_at: NOW }]);
     expect((await listProjectReview(app.repo, pid)).items.map((e) => e.id)).toContain(entry.id);
   });
 
@@ -280,6 +285,27 @@ describe("FR-1263: one bad line of a review file does not stop the rebuild of th
     expect(r.rows).toEqual(r.good);
     expect(r.rows).toHaveLength(2);
     expect({ stale: r.stale, other: r.other, fileKept: r.fileKept, errors: r.result.errors }).toEqual({ stale: false, other: 1, fileKept: true, errors: [] });
+  });
+
+  it("T8: an index made from no file at all, as at an opening after the index file has gone: the bad lines stop nothing, leave no row and are not reported", async () => {
+    const app = await openAsTheApp();
+    await withEntries(app, pid);
+    const good = reviewRows(app.h, pid);
+    // One line the table refuses, and one it would take (a number for the date): neither is an entry.
+    await byHand(app, pid, JSON.stringify(without(lineOf({}), "kind")));
+    await byHand(app, pid, JSON.stringify(lineOf({ createdAt: 5 })));
+    const bytes = await fileOf(app, pid);
+    app.h.close();
+    for (const s of ["", "-wal", "-shm"]) await rm(join(lib.root, `${INDEX_FILE}${s}`), { force: true });
+    const c = await openIndexChecked(lib.root);
+    handles.push(c.handle);
+    expect(c.needsRebuild).toBeDefined();
+    const result = await rebuildIndexIfNeeded(c.handle, ring, lib, { force: true });
+    expect({ errors: result?.errors, indexed: result?.indexed, lockedProjects: result?.lockedProjects }).toEqual({ errors: [], indexed: 4, lockedProjects: [] });
+    expect(reviewRows(c.handle, pid)).toEqual(good);
+    expect(await isIndexStale(lib.root, c.handle.db, ring)).toBe(false);
+    expect(search(c.handle.db, { text: "tide", projectId: qid }).total).toBe(1);
+    expect((await fileOf(app, pid)).equals(bytes)).toBe(true);
   });
 
   it("T2: a restore of a backup that holds a bad line: the copy's good rows are written, nothing is noted, the copy is stamped, and the line is kept in both files", async () => {
