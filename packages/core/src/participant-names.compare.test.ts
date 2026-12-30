@@ -38,7 +38,7 @@ describe("threadCpu, this file's copy of the clock", () => {
     expect(ownMs).toBeGreaterThanOrEqual(200);
     expect(ownMs).toBeLessThan(400); // a clock that says twice the truth says 400 or more
     // The clock was started between `before` and `from` and read between `d` and `around`, so its answer lies
-    // between those two, which are equal or one step of the thread clock apart (Linux moves it in steps of a few milliseconds; about 4 ms where measured): a clock that is a little fast or slow is caught too; in a run where a step falls between the two, only an error of about 2 per cent or more.
+    // between those two, which are equal or a step of the thread clock apart, seldom two (Linux moves it in steps of up to a few milliseconds; about 4 ms where measured): a clock that is a little fast or slow is caught too; in a run where a step falls between the two, only an error of about 2 per cent or more for each such step.
     expect(ownMs).toBeGreaterThanOrEqual((d.user + d.system) / 1000);
     expect(ownMs).toBeLessThanOrEqual((around.user + around.system) / 1000);
     // The thread has now worked 200 ms or more: a clock started here has seen none of it.
