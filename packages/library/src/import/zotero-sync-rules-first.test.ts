@@ -57,6 +57,19 @@ vi.mock("./bulk/run.js", async (orig) => {
   };
 });
 
+/** How often the runner set about the key check (a check begun with a stop already given sends nothing, so the requests alone cannot tell). */
+const keyChecks = vi.hoisted(() => ({ n: 0 }));
+vi.mock("./zotero-web-account.js", async (orig) => {
+  const m = await orig<typeof import("./zotero-web-account.js")>();
+  return {
+    ...m,
+    checkZoteroKey: (...a: Parameters<typeof m.checkZoteroKey>) => {
+      keyChecks.n++;
+      return m.checkZoteroKey(...a);
+    },
+  };
+});
+
 const FAST = 2 ** 10;
 const U = "user:42";
 const G = "group:9";
@@ -138,6 +151,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   early.allowed = undefined;
+  keyChecks.n = 0;
   expect(z.requests.filter((r) => r.method !== "GET")).toEqual([]);
   runningZoteroSyncRuns.clear();
   handle.close();
@@ -303,6 +317,8 @@ describe("FR-1312: a refused project is refused before Zotero is asked about the
     const r = await sync(await stored(), { signal: ctl.signal });
     expect(r).toMatchObject({ outcome: "stopped", reason: "stopped-by-you" });
     expect(z.requests).toEqual([]);
+    // The run ended at the stop: the key check was not even begun.
+    expect(keyChecks.n).toBe(0);
     expect(await batchDirs(repo, p.id)).toHaveLength(0);
     expect((await stored()).unfinished).toBeUndefined();
   });
