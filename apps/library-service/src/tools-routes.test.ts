@@ -239,6 +239,30 @@ describe("installing a tool", () => {
     expect.soft(firstAgain.finishedAt).toBe(second);
   });
 
+  it("a cancelled job's end is read from the service's clock, when the media helper confirms it (FR-1319)", async () => {
+    const first = "2031-02-03T04:05:06.007Z";
+    const second = "2031-02-03T04:07:08.009Z";
+    const third = "2031-02-03T04:09:10.011Z";
+    let at = new Date(first);
+    const worker = stubWorker({ ignoreAbort: true });
+    await start({ worker, autoStartWorker: false, now: () => at });
+    const job = (await call({ method: "POST", url: "/tools/ffmpeg/install" })).json.job as ToolJob;
+    expect.soft(job.startedAt).toBe(first);
+    await until(() => worker.runs.length === 1);
+    at = new Date(second);
+    const asked = (await call({ method: "POST", url: `/tools/jobs/${job.jobId}/cancel` })).json.job as ToolJob;
+    expect(asked).toMatchObject({ status: "running", cancelRequested: true });
+    // asking for the cancel is not the end
+    expect(asked.finishedAt).toBeUndefined();
+    at = new Date(third);
+    worker.runs[0]!.finish(new WorkerJobError("CANCELLED", "the job was cancelled"));
+    await until(async () => (await call({ url: `/tools/jobs/${job.jobId}` })).json.job.finishedAt !== undefined);
+    const ended = (await call({ url: `/tools/jobs/${job.jobId}` })).json.job as ToolJob;
+    expect(ended.status).toBe("cancelled");
+    expect.soft(ended.startedAt).toBe(first);
+    expect.soft(ended.finishedAt).toBe(third);
+  });
+
   it("publishes its progress as job.progress events of kind tool", async () => {
     const worker = stubWorker();
     await start({ worker, autoStartWorker: false });
