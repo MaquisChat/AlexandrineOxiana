@@ -55,7 +55,7 @@ export function withoutTheSwitch(files: string[], read: (file: string) => string
   return files.map((file) => ({ file, lacks: REQUIRED.filter((r) => !read(file).includes(r)) })).filter((x) => x.lacks.length > 0);
 }
 
-/** The runner's own environment, as a spread. Put together so that this file's text does not hold it. */
+/** The runner's own environment, as a spread: the text the look below searches for. The join is not needed: this file's own text holds the spread too, and the look is run only over the files that start the service, of which this file is none. */
 const RUNNER_ENV = ["...", "process", ".env"].join("");
 
 /**

@@ -631,7 +631,7 @@ export async function runMutation<T>(
         // (`putManifest`) reads its own write here: in its place goes the time the file had just before that write, so
         // that the stamp moves only when the manifest was the recorded one until then. A change that wrote none keeps
         // this reading: when the manifest was rewritten from outside before its time was read here, the stamp does not
-        // move; when after that, until the reading after the commit has read the time, it moves with it (FR-1220 (3)).
+        // move; when after that, until the reading after the commit has read the time, it moves and takes the rewritten manifest's time (FR-1220 (3)).
         if (stampBefore?.mode === "changes" && stampBefore.mtimeMs !== undefined && tx.manifestBefore !== undefined) stampBefore = { ...stampBefore, mtimeMs: tx.manifestBefore };
       }
       await appendChanges(core.abs(`${st.rel}/changes`), tx.changes, seal, seal ? undefined : CHANGE_LOG_MODE, onPlan, () => core.keepsLock());
