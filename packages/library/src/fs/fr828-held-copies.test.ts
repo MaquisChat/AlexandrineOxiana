@@ -244,6 +244,20 @@ describe("FR-828 Part 0: holdTreeForOverwriteSync (the opens inside the lock)", 
     expect(readdirSync(join(dir, "w")).sort()).toEqual(["in", "out"]); // nothing removed here (the caller removes)
   });
 
+  it("FR-891: `root` is the folder the walk STARTED at, never a folder below it; a file not held in a sub-folder is listed with its own path", () => {
+    const w = join(dir, "w");
+    mkdirSync(join(w, "in"), { recursive: true });
+    mkdirSync(join(w, "out", "deep"), { recursive: true });
+    writeFileSync(join(w, "in", "copy.m4a"), "INPUT");
+    writeFileSync(join(w, "out", "deep", "b.txt"), "B");
+    const r = holdTreeForOverwriteSync(w, 0);
+    expect(r.root).toEqual(folderId(w));
+    for (const below of [join(w, "in"), join(w, "out"), join(w, "out", "deep")]) expect(r.root).not.toEqual(folderId(below));
+    expect(r.plain).toBe(2);
+    expect(byPath(r.notHeld)).toEqual(byPath([idOf(join(w, "in", "copy.m4a")), idOf(join(w, "out", "deep", "b.txt"))]));
+    expect(stillNamedSync(w, r.root, r.notHeld)).toBe(2);
+  });
+
   it("F2: the LARGEST files first, up to the cap, whatever the directory's order; the rest counted as plain", () => {
     const w = join(dir, "w");
     mkdirSync(w);
@@ -443,6 +457,15 @@ describe("FR-891: stillNamedSync (which of the files not held the removal left u
     renameSync(a, join(dir, "moved-away"));
     writeFileSync(a, "AAAA");
     expect(stillNamedSync(w, root, notHeld)).toBe(1); // only `b`
+  });
+
+  it("the identity is compared on its own: an item with the change time of the file under its name but another file's number (or device) counts nothing", () => {
+    const { w, a, b, root } = listed();
+    const ia = idOf(a);
+    expect(stillNamedSync(w, root, [ia])).toBe(1); // the item as the walk saw it
+    expect(idOf(b).ino).not.toBe(ia.ino);
+    expect(stillNamedSync(w, root, [{ ...ia, ino: idOf(b).ino }])).toBe(0);
+    expect(stillNamedSync(w, root, [{ ...ia, dev: ia.dev + 1n }])).toBe(0);
   });
 
   it("the same file touched since the walk (its change time moved) is not taken for untouched", async () => {

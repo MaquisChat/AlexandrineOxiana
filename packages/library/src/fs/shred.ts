@@ -232,6 +232,7 @@ export function holdTreeForOverwriteSync(path: string, cap: number): { fds: numb
     }
     return { fds, plain, notHeld, root };
   } catch {
+    // Not reached as the code stands (the walk and the guarded open catch their own errors), and not tested.
     for (const fd of fds.splice(0)) {
       try {
         closeSync(fd);
@@ -255,6 +256,9 @@ export function holdTreeForOverwriteSync(path: string, cap: number): { fds: numb
  * never throws. Cost: nothing when every file was held or there is no root; else one `lstat` of `path`, and one per
  * listed file only when the folder is still there (the removal failed or left something). That look is not bounded in
  * the number of files (measured: about 41 ms for 19 936 files over a cap of 64, beside 75 to 110 ms for the hold itself).
+ * Limits, where a file left stays counted as deleted (as before FR-891, never the other way): a file with two names
+ * INSIDE the folder, of which the removal took one (taking a name moves the file's change time); a file with a second
+ * name outside whose outside name went; a file touched since the walk; a work path that is a single file.
  */
 export function stillNamedSync(path: string, root: FileId | undefined, notHeld: readonly NotHeldFile[]): number {
   if (root === undefined || notHeld.length === 0) return 0;

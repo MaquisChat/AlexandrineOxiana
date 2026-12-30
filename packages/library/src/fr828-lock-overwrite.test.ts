@@ -284,6 +284,23 @@ describe("FR-828 Part 0: lock-overwrites (the one call that holds, removes and o
       expect(entryCount()).toBe(0);
     });
 
+    it("the refused file lies in a SUB-FOLDER of the work folder and the removal fails at once: still there, so no line (the folder compared is the work folder)", async () => {
+      const path = join(scratch, "w");
+      mkdirSync(join(path, "in"), { recursive: true });
+      const file = join(path, "in", "copy");
+      writeFileSync(file, "MARK-IN;".repeat(10));
+      linkSync(file, join(scratch, "second-name"));
+      const fails = () => {
+        throw new Error("a removal that fails at once");
+      };
+      expect(() => holdRemoveAndOwn(path, fails, meta("P1", { at: Date.now() - 300 }))).not.toThrow();
+      expect(await overwritesSettled("P1", Date.now() + 5_000)).toEqual({ pending: 0 });
+      expect(lines).toEqual([]);
+      expect(readFileSync(file, "utf8")).toBe("MARK-IN;".repeat(10));
+      expect(heldCount()).toBe(0);
+      expect(entryCount()).toBe(0);
+    });
+
     it("the same folder held twice with a removal that fails both times (the owner's second hold): still no line", async () => {
       const { path, files } = refusedFirst();
       const other = readFd(files[1]!);
