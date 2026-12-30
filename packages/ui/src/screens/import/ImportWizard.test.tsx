@@ -481,6 +481,34 @@ describe("Bulk Import wizard", () => {
     expect((await screen.findByRole("alert")).textContent).toBe("The folder did not answer. Try again when it is reachable.");
   });
 
+  it.each([
+    [
+      "an interrupted change",
+      "This project takes no changes until an interrupted change is resolved. The warning on the library's main screen says what to do.",
+      "This cannot be done in the import's current state. This project takes no changes until an interrupted change is resolved. The warning on the library's main screen says what to do.",
+    ],
+    [
+      "held until the library is opened again",
+      "This project takes no changes until the library is opened again. The warning on the library's main screen says why.",
+      "This cannot be done in the import's current state. This project takes no changes until the library is opened again. The warning on the library's main screen says why.",
+    ],
+  ])("FR-1314 (2): a Zotero web scan refused for a project with an unfinished recovery (%s) says so under the source, and the wizard stays on its first step", async (_what, message, whole) => {
+    const { http, HttpResponse } = await import("msw");
+    const { m, user } = setup({
+      extra: [http.post("http://127.0.0.1:4100/projects/:id/import/dry-run", () => HttpResponse.json({ error: { code: "CONFLICT", message } }, { status: 409 }))],
+    });
+    await screen.findByRole("option", { name: "Thesis" });
+    await user.click(screen.getByRole("radio", { name: "Zotero (web)" }));
+    await user.type(screen.getByRole("textbox", { name: "Library ID" }), "42");
+    await user.click(screen.getByRole("button", { name: "Scan" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(whole);
+    // Still the first step: the source and its Scan button, no scan results.
+    expect(screen.queryByRole("heading", { name: "Scan results" })).toBeNull();
+    expect(screen.getByRole("radio", { name: "Zotero (web)" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Scan" })).toBeTruthy();
+    expect(m.bodies(`POST /projects/${P1}/import`)).toHaveLength(0);
+  });
+
   describe("the scanned choice (R115 I2)", () => {
     it("source inputs are disabled while the scan runs", async () => {
       const { user } = setup({ dryRunDelayMs: 150 });

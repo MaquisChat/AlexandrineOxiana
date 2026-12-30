@@ -1125,6 +1125,28 @@ describe("the scheduler in the service", () => {
     expect(z.requests.filter((r) => /\/items/u.test(r.path))).toEqual([]);
   }, 180_000);
 
+  it("FR-1313, TODAY (not repaired): an automatic run the project's rules refuse has asked Zotero about the key first, at every run", async () => {
+    await openLibrary();
+    const made = await call({ method: "POST", url: "/projects", body: { name: "Denied", governanceYaml: `${GOV}captureMethods: [downloader]\n`, encryption: { enabled: false } } });
+    expect(made.status, made.body).toBe(200);
+    const pid = made.json.project.id as string;
+    addItems(U, 2);
+    const libId = svc.state.session!.lib.id;
+    await saveSettings([linkOf(U, pid)], { everyMinutes: 30 });
+    const n = z.requests.length;
+    await ticks(2);
+    await ticks(30);
+    const runs = await readZoteroSyncHistory(deps.appConfigDir, libId);
+    expect(runs.map((r) => [r.trigger, r.outcome, r.reason, r.batchId])).toEqual([
+      ["automatic", "failed", "rules-denied", undefined],
+      ["automatic", "failed", "rules-denied", undefined],
+    ]);
+    expect(await sourceCount(pid)).toBe(0);
+    // The fault (FR-1313): the key check's two requests in each run, before the rules were asked. A repair changes this line only.
+    const keyCheck = ["/keys/current", "/users/42/groups?limit=100&start=0"];
+    expect(z.requests.slice(n).map((r) => r.path)).toEqual([...keyCheck, ...keyCheck]);
+  }, 180_000);
+
   it("the key is never read by the scheduler (R78): passes that start nothing ask the password store nothing", async () => {
     await openLibrary();
     const pid = await newProject();
