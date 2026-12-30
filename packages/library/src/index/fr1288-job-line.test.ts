@@ -6,7 +6,8 @@
  * the refresh of the project's job rows. Now the row's payload carries `error` only when it is a non-empty text.
  * The line stays in the file byte for byte and stays a record for every reader (it is NOT left out, unlike the
  * review line of FR-1263: the newest line of a job wins, so leaving it out would put an older line back in force).
- * R1 to R5 are the repair; G1 to G6 hold behaviour that was there before it and must stay.
+ * R1 to R5 are the repair; G1 to G6 hold behaviour that was there before it and must stay. R3 also holds that the
+ * records the refresh hands back keep their `error` as written (only the row differs).
  * The deep value is never compared, printed or turned into text here: that overflows the stack in the test itself.
  * Helpers as in `fr1263-review-line.test.ts` (which took them from `fr913-fr916-stamps.test.ts`).
  */
@@ -225,6 +226,19 @@ describe("FR-1288 (7): a job line whose error is no text stops no rebuild and pu
       { id: good, kind: "audio.transcribe", status: "failed", payload_json: '{"error":"FAILED"}' },
       { id: deep, kind: "audio.transcribe", status: "failed", payload_json: "{}" },
     ]);
+    // What the refresh hands back is what every other reader goes on with: writing the rows took nothing from the records.
+    expect((journal.records.get(good) as { error?: unknown } | undefined)?.error).toBe("FAILED");
+    const depth = depthOf((journal.records.get(deep) as { error?: unknown } | undefined)?.error);
+    expect(depth).toBe(DEPTH);
+  });
+
+  it.each(NOT_TEXT)("R3: error: %s: the refresh writes an empty payload and hands the record back with that value", async (text, value) => {
+    const app = await openAsTheApp();
+    const id = newId();
+    await byHand(app, pid, lineOf(id, text));
+    const journal = await refreshJobRows(() => app.h.db, lib.root, folderOf(app, pid), pid, null);
+    expect(jobRows(app.h, pid)).toEqual([{ id, kind: "audio.transcribe", status: "failed", payload_json: "{}" }]);
+    expect((journal.records.get(id) as { error?: unknown } | undefined)?.error).toEqual(value);
   });
 
   it.each(NOT_TEXT)("R4: error: %s: the row's payload is empty, nothing of the value is in the index", async (text) => {
@@ -271,11 +285,13 @@ describe("FR-1288 (7), guards: what was so before the repair and stays", () => {
 
   it("G2: an error that is a text is written as it is; none, or an empty one, gives an empty payload", async () => {
     const app = await openAsTheApp();
-    const [a, b, c, d] = [newId(), newId(), newId(), newId()].sort() as [string, string, string, string];
+    const [a, b, c, d, e] = [newId(), newId(), newId(), newId(), newId()].sort() as [string, string, string, string, string];
     await byHand(app, pid, lineOf(a, '"FAILED"'));
     await byHand(app, pid, lineOf(b, undefined));
     await byHand(app, pid, lineOf(c, '""'));
     await byHand(app, pid, lineOf(d, '"some text"'));
+    // Not only a failed record: a job that a lock cancelled keeps its code in the row.
+    await byHand(app, pid, lineOf(e, '"PROJECT_LOCKED"', { status: "cancelled" }));
     const result = await rebuildIndex(app.h, ring, lib);
     expect(result.errors).toEqual([]);
     expect(jobRows(app.h, pid).map((r) => [r.id, r.payload_json])).toEqual([
@@ -283,6 +299,7 @@ describe("FR-1288 (7), guards: what was so before the repair and stays", () => {
       [b, "{}"],
       [c, "{}"],
       [d, '{"error":"some text"}'],
+      [e, '{"error":"PROJECT_LOCKED"}'],
     ]);
   });
 
