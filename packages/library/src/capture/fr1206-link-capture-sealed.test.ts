@@ -24,9 +24,25 @@
  *
  * A second limit: between two seams only `writeFile` is watched. A clear file that another call (a stream, a copy, a
  * rename) puts into the capture's folder and takes away or seals before the next seam is not seen; the worker client's
- * hand-over is looked at after each file is in place, not while it is written. The two other files the capture writes
- * there, `refresh.platform-metadata.json` (a refresh of a post) and `rest.platform-metadata.json` (a post saved in
- * part), are not met by these runs: they go through the same `writeSnapshot`, and no test reads them.
+ * hand-over is looked at after each file is in place, not while it is written.
+ *
+ * FR-1251 point (3): the two other files the capture writes there itself, through the same `writeSnapshot`:
+ * `refresh.platform-metadata.json` (a link that is already in the project, saved again as a refresh) and
+ * `rest.platform-metadata.json` (a post saved in part whose missing files come). S4 and S5 are those two runs in an
+ * encrypted project, S6 is their control in a plain one. What is read of the two files: the bytes given to their
+ * write, and the file in place at the next removal in the capture's folder (the folder's own for the refresh, which
+ * removes nothing itself; the file's own for the rest). What is still not read: these two runs do not enter
+ * `createSourcePreAuthorized`, so there is no `store` seam in them and no look as the store is entered; between the
+ * write and that removal only the write's own bytes are read. The setup saves before each run (the first save of the
+ * link, the save in part) are not looked at here; S1 holds a first save. The post's caption is no marker: its first
+ * line is the post's title, which the library keeps in paths (see `KEEPS_NAMES`); the markers of that post are a
+ * tagged person and a second author, which the stripped details keep and no path holds.
+ *
+ * S5 takes one way through the rest of a post: asked without a refresh, the post comes whole, its details hold a place.
+ * S7 and S8 take the others, and S9 is their control in a plain project: the post is still in part at the second try;
+ * the rest is asked for as a refresh; the details hold no place (a post of two videos, of which the last did not come),
+ * for the rest and for a refresh. That post's marker is the second line of its caption (the first is its title).
+ * Still not read for: the first line of a caption, which is a title; and in S7 to S9 nothing but the two details files.
  */
 import { basename, delimiter, join, relative, sep } from "node:path";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -104,6 +120,16 @@ const TITLE = "Market day in Kumasi: a walk through the stalls";
 /** A channel, not a TikTok profile: TikTok gives no comments. */
 const YT_PROFILE = "https://www.youtube.com/@fake.dancer?si=trackme";
 const YT_POST = "fakeDance01";
+/** A post of three pictures; with `FAKE_TOOL_MODE=missingmedia` the second does not come (a post saved in part). */
+const IG = "https://www.instagram.com/p/CfAkEcArO01/?igsh=abcdef";
+const IG_POST = "CfAkEcArO01";
+/** In the Instagram post's stripped details and in none of its paths: the tagged person, the second author. */
+const IG_WORDS = ["fake_tagged_person", "fake_second_author"] as const;
+/** A post of two videos without a place; with `FAKE_TOOL_MODE=partial` the last does not come. */
+const IG_TWO = "https://www.instagram.com/reel/CrEeLmany0z/";
+const IG_TWO_POST = "CrEeLmany0z";
+/** In that post's stripped details and in none of its paths: the second line of its caption. */
+const TWO_WORDS = "second line of a synthetic caption";
 
 /** The channel item's own words: its caption, which is its title. */
 const ITEM_WORDS = "Dance number 1";
@@ -117,11 +143,11 @@ const KEEPS_NAMES = /^(Projects\/[^/]+\/manifest\.json|library\.sqlite(-wal|-shm
 
 /** What the stand-in tools write, by class. `signIn` is taken out of every details file before it is handed over, in a plain project too. */
 const MARKS = {
-  media: ["fake video bytes ", "fake profile video "],
+  media: ["fake video bytes ", "fake profile video ", "fake jpeg "],
   thumbnail: [" fake thumbnail"],
   captions: ["platform caption words"],
-  /** The single link's title, and the channel item's own words (its caption, which is its title). */
-  details: [TITLE, ITEM_WORDS],
+  /** The single link's title, the channel item's own words (its caption, which is its title), two names in the Instagram post's details, and the second line of the two videos' caption. */
+  details: [TITLE, ITEM_WORDS, ...IG_WORDS, TWO_WORDS],
   comments: ["commenter_one", "commenter_two", "Where is this?", "Lovely!"],
   transcript: ["Welcome to the market."],
   /** What the channel says of itself: in the listing that a channel's capture downloads first. */
@@ -307,6 +333,51 @@ async function storedOf(projectId: string, postId: string, encrypted: boolean): 
 const link = () => createLinkCapture({ repo, worker: client, index: handle });
 const linkOpts = { transcribe: true, transcribeModel: "tiny" } as const;
 
+/** What the write seam read in the clear, as `<class>: <file name>`. */
+const clearWrites = (looks: Look[]) => looks.filter((l) => l.seam.startsWith("write ")).flatMap((l) => l.inTmp.map((f) => `${f.split(":")[0]}: ${basename(f)}`));
+/** What the looks at seams of that name found in the clear in a capture's own folder, as `<class>: <file name>`. */
+const clearAt = (looks: Look[], seam: string) => looks.filter((l) => l.seam === seam).flatMap((l) => l.inTmp.filter((f) => /^[a-zA-Z]+: capture-[^/]+\//u.test(f)).map((f) => `${f.split(":")[0]}: ${basename(f)}`));
+/** The Instagram post saved in part (its second picture does not come); afterwards the tool brings the whole post. */
+async function savedInPart(projectId: string): Promise<void> {
+  process.env.FAKE_TOOL_MODE = "missingmedia";
+  expect(await link().captureUrl(projectId, IG, { transcribe: false })).toMatchObject({ status: "incomplete" });
+  delete process.env.FAKE_TOOL_MODE;
+}
+/** The post of two videos saved in part (its last video does not come); afterwards the tool brings the whole post. */
+async function twoInPart(projectId: string): Promise<void> {
+  process.env.FAKE_TOOL_MODE = "partial";
+  expect(await link().captureUrl(projectId, IG_TWO, { transcribe: false })).toMatchObject({ status: "incomplete" });
+  delete process.env.FAKE_TOOL_MODE;
+}
+/** One save with fresh seams: the looks belong to it alone. What became of it is given, not thrown, so that what was readable is said first. */
+async function watched(projectId: string, url: string, opts: { refreshIfExists?: boolean } = {}): Promise<{ looks: Look[]; out: unknown }> {
+  const { looks, look } = recorder();
+  const out = await link().captureUrl(projectId, url, { transcribe: false, ...opts }).catch((err: unknown) => err);
+  await look("end");
+  return { looks, out };
+}
+const REST = "rest.platform-metadata.json";
+const REFRESH = "refresh.platform-metadata.json";
+/** In an encrypted project: nothing readable at any seam of that save; the details file was written, and lay in the capture's folder at that removal. */
+function expectSealed(looks: Look[], file: string, removal: string): void {
+  expect(found(looks, "inTmp")).toEqual([]);
+  expect(found(looks, "inLibrary")).toEqual([]);
+  expect(found(looks, "signIns")).toEqual([]);
+  const all = seams(looks);
+  expect(all).toContain(`write ${file}`);
+  expect(all).toContain(removal);
+  expect(all).not.toContain("store");
+  expect(all.at(-1)).toBe("end");
+  expect(looks.some((l) => l.seam === removal && l.names.includes(file))).toBe(true);
+}
+/** In a plain project: the details file was read in the clear as it was written and as it lay in the capture's folder at that removal. */
+function expectClear(looks: Look[], file: string, removal: string): void {
+  expect(clearWrites(looks)).toContain(`details: ${file}`);
+  expect(clearAt(looks, removal)).toContain(`details: ${file}`);
+  expect(found(looks, "signIns")).toEqual([]);
+  expect(seams(looks)).not.toContain("store");
+}
+
 describe("FR-1206 (5): a link capture's own folder and an encrypted project", () => {
   it("S1. one link with its transcription into an ENCRYPTED, unlocked project: at every seam no file under the library's .tmp holds a marker, no file under the library holds content; the seams saw the recording, the picture, a caption, the info file, the stripped details and the transcript; the stored originals decrypt to the markers", async () => {
     const p = await project(GOV, true);
@@ -413,6 +484,159 @@ describe("FR-1206 (5): a link capture's own folder and an encrypted project", ()
     const commentFiles = new Set(two.looks.flatMap((l) => l.inTmp.filter((f) => f.startsWith("comments: capture-")).map((f) => basename(f))));
     expect([...commentFiles].sort()).toEqual([`${YT_POST}.comments.json`, "comments-0.platform-comments.json"].sort());
     expect(seams(two.looks)).toEqual(expect.arrayContaining([`publish ${YT_POST}.comments.json`, `rm ${YT_POST}.comments.json`, "store", "end"]));
+    expect(await leftInTmp()).toEqual([]);
+  }, SLOW);
+
+  it("S4. FR-1251 (3): a refresh of a saved link in an ENCRYPTED, unlocked project: the details written for the refresh are sealed as they are written and as they lie in the capture's folder; nothing readable at any seam; both stored details decrypt to the title", async () => {
+    const p = await project(GOV, true);
+    expect(await link().captureUrl(p.id, YT, { transcribe: false })).toMatchObject({ status: "created" });
+    // From here on: the looks belong to the refresh alone.
+    const { looks, look } = recorder();
+    const out = await link().captureUrl(p.id, YT, { transcribe: false, refreshIfExists: true }).catch((err: unknown) => err);
+    await look("end");
+    expect(found(looks, "inTmp")).toEqual([]);
+    expect(found(looks, "inLibrary")).toEqual([]);
+    expect(found(looks, "signIns")).toEqual([]);
+    expect(out).toMatchObject({ status: "refreshed" });
+    expect(await leftInTmp()).toEqual([]);
+
+    // The seams were met, and the file was there to be read: a refresh removes nothing itself, the folder goes at the end.
+    const all = seams(looks);
+    expect(all).toContain("write refresh.platform-metadata.json");
+    expect(all).toContain("rm the folder");
+    expect(all).not.toContain("store");
+    expect(all.at(-1)).toBe("end");
+    expect(saw(looks, /^rm the folder$/u, /^refresh\.platform-metadata\.json$/u)).toBe(true);
+
+    // The marker is the right one: the details of the first save and of the refresh, both sealed, both hold the title.
+    const stored = await storedOf(p.id, "aoTest00001", true);
+    expect(stored.every((a) => a.encrypted)).toBe(true);
+    const details = stored.filter((a) => a.kind === "platform-metadata");
+    expect(details).toHaveLength(2);
+    expect(details.every((a) => a.text.includes(TITLE))).toBe(true);
+  }, SLOW);
+
+  it("S5. FR-1251 (3): the rest of a post saved in part, in an ENCRYPTED, unlocked project: the details written for the rest are sealed as they are written and as they lie in the capture's folder until their removal; nothing readable at any seam; the five stored originals decrypt to the pictures and the post's names", async () => {
+    const p = await project(GOV, true);
+    await savedInPart(p.id);
+    // From here on: the looks belong to the completion alone.
+    const { looks, look } = recorder();
+    const out = await link().captureUrl(p.id, IG, { transcribe: false }).catch((err: unknown) => err);
+    await look("end");
+    expect(found(looks, "inTmp")).toEqual([]);
+    expect(found(looks, "inLibrary")).toEqual([]);
+    expect(found(looks, "signIns")).toEqual([]);
+    expect(out).toMatchObject({ status: "refreshed" });
+    expect(await leftInTmp()).toEqual([]);
+
+    // The seams were met, and the file was there to be read: it is removed, by its name, once it is stored.
+    const all = seams(looks);
+    expect(all).toContain("write rest.platform-metadata.json");
+    expect(all).toContain("rm rest.platform-metadata.json");
+    expect(all).toContain("rm the folder");
+    expect(all).not.toContain("store");
+    expect(all.at(-1)).toBe("end");
+    expect(saw(looks, /^rm rest\.platform-metadata\.json$/u, /^rest\.platform-metadata\.json$/u)).toBe(true);
+
+    // The markers are the right ones: three pictures and the details of both times, all sealed.
+    const stored = await storedOf(p.id, IG_POST, true);
+    expect(stored).toHaveLength(5);
+    expect(stored.every((a) => a.encrypted)).toBe(true);
+    expect(stored.filter((a) => a.text.includes("fake jpeg "))).toHaveLength(3);
+    const details = stored.filter((a) => a.kind === "platform-metadata");
+    expect(details).toHaveLength(2);
+    for (const w of IG_WORDS) expect(details.every((a) => a.text.includes(w))).toBe(true);
+  }, SLOW);
+
+  it("S6. FR-1251 (3), the control: the same two runs into a PLAIN project read each of the two details files in the clear, as it is written and as it lies in the capture's own folder, and the sign-ins nowhere under the library", async () => {
+    const plain = await project(GOV, false);
+    expect(await link().captureUrl(plain.id, YT, { transcribe: false })).toMatchObject({ status: "created" });
+    const one = recorder();
+    expect(await link().captureUrl(plain.id, YT, { transcribe: false, refreshIfExists: true })).toMatchObject({ status: "refreshed" });
+    await one.look("end");
+    expect(clearWrites(one.looks)).toContain("details: refresh.platform-metadata.json");
+    expect(clearAt(one.looks, "rm the folder")).toContain("details: refresh.platform-metadata.json");
+    expect(found(one.looks, "signIns")).toEqual([]);
+    expect(seams(one.looks)).not.toContain("store");
+
+    await savedInPart(plain.id);
+    const two = recorder();
+    expect(await link().captureUrl(plain.id, IG, { transcribe: false })).toMatchObject({ status: "refreshed" });
+    await two.look("end");
+    expect(clearWrites(two.looks)).toContain("details: rest.platform-metadata.json");
+    expect(clearAt(two.looks, "rm rest.platform-metadata.json")).toContain("details: rest.platform-metadata.json");
+    // The pictures' marker is the right one too: the picture that came now lay in the capture's folder.
+    expect(classesInCapture(two.looks)).toEqual(expect.arrayContaining(["media", "details"]));
+    expect(found(two.looks, "signIns")).toEqual([]);
+    expect(seams(two.looks)).not.toContain("store");
+    // Each of the post's two names is in the stored details of both times: the markers are spelt as the details hold them.
+    const details = (await storedOf(plain.id, IG_POST, false)).filter((a) => a.kind === "platform-metadata");
+    expect(details).toHaveLength(2);
+    for (const w of IG_WORDS) expect(details.every((a) => a.text.includes(w))).toBe(true);
+    expect(await leftInTmp()).toEqual([]);
+  }, SLOW);
+
+  it("S7. FR-1251 (3): in an ENCRYPTED, unlocked project the details written for the rest are sealed too when the post is still in part at the second try, and when the rest is asked for as a refresh", async () => {
+    const p = await project(GOV, true);
+    await savedInPart(p.id);
+    process.env.FAKE_TOOL_MODE = "missingmedia";
+    const still = await watched(p.id, IG);
+    delete process.env.FAKE_TOOL_MODE;
+    expectSealed(still.looks, REST, `rm ${REST}`);
+    expect(still.out).toMatchObject({ status: "incomplete" });
+
+    const whole = await watched(p.id, IG, { refreshIfExists: true });
+    expectSealed(whole.looks, REST, `rm ${REST}`);
+    expect(whole.out).toMatchObject({ status: "refreshed" });
+    expect(await leftInTmp()).toEqual([]);
+
+    const stored = await storedOf(p.id, IG_POST, true);
+    expect(stored.every((a) => a.encrypted)).toBe(true);
+    expect(stored.filter((a) => a.text.includes("fake jpeg "))).toHaveLength(3);
+    const details = stored.filter((a) => a.kind === "platform-metadata");
+    expect(details.length).toBeGreaterThanOrEqual(2);
+    for (const w of IG_WORDS) expect(details.every((a) => a.text.includes(w))).toBe(true);
+  }, SLOW);
+
+  it("S8. FR-1251 (3): in an ENCRYPTED, unlocked project the details of a post without a place are sealed too, written for the rest and written for a refresh", async () => {
+    const p = await project(GOV, true);
+    await twoInPart(p.id);
+    const rest = await watched(p.id, IG_TWO);
+    expectSealed(rest.looks, REST, `rm ${REST}`);
+    expect(rest.out).toMatchObject({ status: "refreshed" });
+
+    const again = await watched(p.id, IG_TWO, { refreshIfExists: true });
+    expectSealed(again.looks, REFRESH, "rm the folder");
+    expect(again.out).toMatchObject({ status: "refreshed" });
+    expect(await leftInTmp()).toEqual([]);
+
+    // The marker is the right one: the details of the three times, all sealed, hold it.
+    const stored = await storedOf(p.id, IG_TWO_POST, true);
+    expect(stored.every((a) => a.encrypted)).toBe(true);
+    const details = stored.filter((a) => a.kind === "platform-metadata");
+    expect(details).toHaveLength(3);
+    expect(details.every((a) => a.text.includes(TWO_WORDS))).toBe(true);
+  }, SLOW);
+
+  it("S9. FR-1251 (3), the control of S7 and S8: the same four runs into a PLAIN project read each details file in the clear, as it is written and as it lies in the capture's own folder", async () => {
+    const plain = await project(GOV, false);
+    await savedInPart(plain.id);
+    process.env.FAKE_TOOL_MODE = "missingmedia";
+    const still = await watched(plain.id, IG);
+    delete process.env.FAKE_TOOL_MODE;
+    expect(still.out).toMatchObject({ status: "incomplete" });
+    expectClear(still.looks, REST, `rm ${REST}`);
+    const whole = await watched(plain.id, IG, { refreshIfExists: true });
+    expect(whole.out).toMatchObject({ status: "refreshed" });
+    expectClear(whole.looks, REST, `rm ${REST}`);
+
+    await twoInPart(plain.id);
+    const rest = await watched(plain.id, IG_TWO);
+    expect(rest.out).toMatchObject({ status: "refreshed" });
+    expectClear(rest.looks, REST, `rm ${REST}`);
+    const again = await watched(plain.id, IG_TWO, { refreshIfExists: true });
+    expect(again.out).toMatchObject({ status: "refreshed" });
+    expectClear(again.looks, REFRESH, "rm the folder");
     expect(await leftInTmp()).toEqual([]);
   }, SLOW);
 });
