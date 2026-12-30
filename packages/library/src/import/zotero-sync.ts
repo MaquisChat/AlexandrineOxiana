@@ -21,9 +21,14 @@
  *      of the library without it (started by hand) is never adopted: it blocks while active (1.), else is ignored.
  *   4. Otherwise, when `fullDone` and the project's remembered version (`since`) are both known: ONE request
  *      (zoteroLibraryUnchanged). 304 → `up-to-date`, and nothing at all is written to the library.
- *   5. Otherwise the key is checked (checkZoteroKey: two GETs) — what it may read decides `files`, and a library the
- *      key can no longer read is `library-gone` before any batch — and a batch is started: full until `fullDone`,
- *      with the link's options, `includeDeleted: false`, the default auto-accept threshold.
+ *   5. Otherwise the project's rules are asked, by the very check a batch's start makes (preflightBatchRules,
+ *      FR-1312): a project whose rules refuse the import is `rules-denied` here, with the start's one audited deny,
+ *      before the key is checked — the key and the account's number are not sent to Zotero for a sync that may not
+ *      run. (The cheap question of 4. still comes first: a refused project whose Zotero library has not changed is
+ *      `up-to-date`, after that one request.) Then the key is checked (checkZoteroKey: two GETs) — what it may read
+ *      decides `files`, and a library the key can no longer read is `library-gone` before any batch — and a batch is
+ *      started (its start asks the rules again): full until `fullDone`, with the link's options,
+ *      `includeDeleted: false`, the default auto-accept threshold.
  *   6. The run waits for the batch, which ends through finishZoteroWebRun (Z2): the ONE function that records the
  *      library version, for started and resumed batches alike (R212, R214, R215). The runner records nothing in the
  *      library itself. `fullDone` becomes true only when this batch recorded a version after a full read
@@ -58,7 +63,7 @@ import { PolicyDeniedError, ProjectLockedError, isLockedRefusal } from "../repo/
 import { projectEncrypted, repoLibrary, type Repo } from "../repo/repo.js";
 import { SecretStoreUnavailableError, getSecret } from "../secrets.js";
 import { BOOKKEEPING, activeBatches, batchDirs, countOutcomes, findBatch, latestByKey, readBatchAt, readJournal, unsavedStops, writeBatchRecord, type BatchRecord, type JournalEntry } from "./bulk/batch.js";
-import { BatchRefusedError, REASONS as BULK_REASONS, isBatchActive, resumeBatch, startBatch, type BatchCounts, type BatchHandle, type BatchResult, type BulkImportDeps } from "./bulk/run.js";
+import { BatchRefusedError, REASONS as BULK_REASONS, isBatchActive, preflightBatchRules, resumeBatch, startBatch, type BatchCounts, type BatchHandle, type BatchResult, type BulkImportDeps } from "./bulk/run.js";
 import { DISK_FULL_NOTE } from "./bulk/space.js";
 import { ZoteroAccountError, checkZoteroKey, zoteroLibraryUnchanged, type ZoteroAccountReason } from "./zotero-web-account.js";
 import { ZOTERO_WEB_FILE_NOTES, ZOTERO_WEB_NOTES, ZOTERO_WEB_REASONS, finishZoteroWebRun, zoteroWebAdapter, zoteroWebSince, type ZoteroWebAdapter } from "./zotero-web.js";
@@ -511,7 +516,12 @@ export async function syncZoteroLibrary(deps: ZoteroSyncDeps, link: ZoteroSyncLi
         if (u.unchanged) throw new Ending("up-to-date");
       }
       checkStop();
-      // 5. What the key may read, then the batch.
+      // 5. The project's rules, by the batch's own start check (FR-1312): a project they refuse is refused here, with
+      // the start's refusal and its one audited deny, before Zotero is asked about the key.
+      const options = { structure: current.options.structure, duplicates: current.options.duplicates, includeDeleted: false };
+      await preflightBatchRules(deps.repo, link.projectId, "zotero-web", options);
+      checkStop();
+      // Then what the key may read, and the batch (whose start asks the rules again: they may have changed).
       const access = await accountCall(() => checkZoteroKey({ signal: callStop, ...seams }));
       ask(access.backoffUntil);
       const readable = type === "user" ? access.userId === id && access.personal.library : access.groups.some((g) => g.ref === link.ref);
@@ -525,7 +535,6 @@ export async function syncZoteroLibrary(deps: ZoteroSyncDeps, link: ZoteroSyncLi
         files: type === "user" ? access.personal.files : true,
         ...seams,
       });
-      const options = { structure: current.options.structure, duplicates: current.options.duplicates, includeDeleted: false };
       // The hint first (M9): a batch may exist only while the stored link says one may.
       await setHint("unknown");
       handle = finishZoteroWebRun(deps, link.projectId, adapter, await startBatch(deps, link.projectId, adapter, options, { origin: "zotero-sync" }), full ? undefined : since);
