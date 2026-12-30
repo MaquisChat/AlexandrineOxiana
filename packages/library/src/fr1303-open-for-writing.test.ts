@@ -10,7 +10,7 @@
  * The real path is watched and made to fail through `node:fs/promises`, mocked with the real function as the default.
  * The temp folder is named by its real path, so that a claim made at a readable opening has the text `resolve` gives.
  */
-import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -174,6 +174,53 @@ describe("FR-1303: whether this process has the folder open for writing, asked b
     }) as unknown as typeof fsp.realpath);
     await lib.close();
     expect(during).toEqual([false]);
+    expect(await openForWriting(dotted())).toBe(false);
+  });
+
+  /**
+   * Two writing openings of the one folder: the lock file of the first is taken away from outside, so the second takes
+   * the lock and its claim keeps the first one's below it. Gives what `openForWriting` says while `closing` gives the
+   * lock back (asked as in the test above: at the giving back's own ask for the real path, the claim no longer held).
+   */
+  const askedWhileGivingBack = async (closing: Library): Promise<boolean[]> => {
+    const during: boolean[] = [];
+    let asking = false;
+    vi.mocked(fsp.realpath).mockImplementation((async (p: unknown) => {
+      if (!asking && during.length === 0) {
+        asking = true;
+        during.push(await openForWriting(dotted()));
+        asking = false;
+      }
+      throw Object.assign(new Error("i/o error"), { code: "EIO", path: String(p) });
+    }) as unknown as typeof fsp.realpath);
+    await closing.close();
+    vi.mocked(fsp.realpath).mockImplementation(real.realpath as typeof fsp.realpath);
+    return during;
+  };
+  const twoWritingOpenings = async (): Promise<[Library, Library]> => {
+    const first = keep(await openLibrary(root, mkDeps()));
+    await unlink(join(root, ".lock"));
+    const second = keep(await openLibrary(root, mkDeps()));
+    expect({ first: first.mode, second: second.mode }).toEqual({ first: "read-write", second: "read-write" });
+    expect(await openForWriting(dotted())).toBe(true);
+    return [first, second];
+  };
+
+  it("an opening that took the claim over gives the lock back while the one below it still holds: the folder stays open for writing", async () => {
+    const [first, second] = await twoWritingOpenings();
+    // At that moment the upper claim is not held and the one below it is.
+    expect(await askedWhileGivingBack(second)).toEqual([true]);
+    expect(await openForWriting(dotted())).toBe(true);
+    await first.close();
+    expect(await openForWriting(dotted())).toBe(false);
+  });
+
+  it("an opening that took the claim over gives the lock back after the one below it has ended: the folder is no longer open for writing", async () => {
+    const [first, second] = await twoWritingOpenings();
+    await first.close();
+    expect(await openForWriting(dotted())).toBe(true);
+    // At that moment the upper claim is not held, and the one below it is still there and not held either.
+    expect(await askedWhileGivingBack(second)).toEqual([false]);
     expect(await openForWriting(dotted())).toBe(false);
   });
 

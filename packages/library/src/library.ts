@@ -231,6 +231,8 @@ export async function keepLockFile(root: string, deps: Pick<Deps, "deviceId">): 
 /**
  * FR-1188, package-internal: a handle of this process has the folder's lock (a lock file that names us can be a leftover).
  * FR-1303: the key is made as the opening makes it for its claim, also where the folder's real path cannot be read.
+ * A caller hands over an absolute path: a relative one (or an empty one) is read against the working directory of the
+ * moment of the question, which need not be that of the opening.
  */
 export async function openForWriting(root: string): Promise<boolean> {
   return !!nearestHeld(claims.get(await realpath(root).catch(() => resolve(root))));
