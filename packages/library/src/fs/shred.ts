@@ -29,7 +29,7 @@
  * (`holdTreeForOverwriteSync`) and zeroes them after it has answered (`overwriteDetached`); only a file no name reaches
  * is written.
  */
-import { closeSync, constants, fstat, fstatSync, fsync, fsyncSync, lstatSync, openSync, readdirSync, write, writeSync } from "node:fs";
+import { closeSync, constants, fstat, fstatSync, fsync, fsyncSync, lstatSync, openSync, readdirSync, write, writeSync, type BigIntStats } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -164,6 +164,12 @@ export function overwriteDetachedSync(fd: number): boolean {
 /** How many folders below its start a lock's walk goes down (a deeper folder is not walked: counted as plain). */
 const HOLD_DEPTH = 16;
 
+/** FR-891: a regular file a lock's hold did not hold, as the walk's own `lstat` saw it (its identity and change time). */
+export interface NotHeldFile extends FileId {
+  path: string;
+  ctimeNs: bigint;
+}
+
 /**
  * FR-828 Part 0 (Ruling R882): inside a lock, BEFORE the names are removed, the regular files under `path` are opened
  * through the guarded open (`openForOverwriteSync`: no link followed, the file checked is the file opened, one name only),
@@ -171,15 +177,20 @@ const HOLD_DEPTH = 16;
  * walk never follows a symbolic link (`lstat`); a link, a FIFO or a socket is skipped (the removal takes it). `plain`
  * counts the regular files not held (refused by the open, or over the cap) and the folders too deep to walk. Synchronous;
  * never throws (a descriptor already opened is closed when something fails). On Windows nothing is opened (B19).
+ * FR-891: `notHeld` lists every regular FILE counted in `plain` (never a folder too deep: seeing that folder again says
+ * nothing of the files below it), and `root` is the identity of `path` when the walk found a folder there (undefined
+ * for a single file or a missing path). With them the caller can see, after its removal, which of those files the
+ * removal LEFT under their names (`stillNamedSync`): such a file was not deleted and is not counted as deleted.
  * The walk is not bounded in the number of entries: it reads every entry of the folder to sort by size, also beyond the
  * cap (measured: about 126 ms more for 20 000 files; listed for later). A folder inside the work folder that another
  * program of the same user swaps for a link, between the walk and the open, can make the hold open a file outside the
  * work folder; that file is never written (its link count is not 0 at the write) and is closed at the bound.
  */
-export function holdTreeForOverwriteSync(path: string, cap: number): { fds: number[]; plain: number } {
-  if (process.platform === "win32") return { fds: [], plain: 0 };
-  const files: Array<{ path: string; size: bigint }> = [];
+export function holdTreeForOverwriteSync(path: string, cap: number): { fds: number[]; plain: number; notHeld: NotHeldFile[]; root?: FileId } {
+  if (process.platform === "win32") return { fds: [], plain: 0, notHeld: [] };
+  const files: Array<NotHeldFile & { size: bigint }> = [];
   let plain = 0;
+  let root: FileId | undefined;
   const walk = (p: string, depth: number): void => {
     let st;
     try {
@@ -189,10 +200,11 @@ export function holdTreeForOverwriteSync(path: string, cap: number): { fds: numb
     }
     if (st === undefined) return;
     if (st.isFile()) {
-      files.push({ path: p, size: st.size });
+      files.push({ path: p, size: st.size, dev: st.dev, ino: st.ino, ctimeNs: st.ctimeNs });
       return;
     }
     if (!st.isDirectory()) return;
+    if (depth === 0) root = { dev: st.dev, ino: st.ino };
     if (depth > HOLD_DEPTH) {
       plain++;
       return;
@@ -205,17 +217,22 @@ export function holdTreeForOverwriteSync(path: string, cap: number): { fds: numb
     }
     for (const name of names) walk(join(p, name), depth + 1);
   };
+  const listed = (f: NotHeldFile): NotHeldFile => ({ path: f.path, dev: f.dev, ino: f.ino, ctimeNs: f.ctimeNs });
   const fds: number[] = [];
+  const notHeld: NotHeldFile[] = [];
   try {
     walk(path, 0);
     files.sort((a, b) => (a.size === b.size ? 0 : a.size > b.size ? -1 : 1));
     for (const f of files) {
       const fd = fds.length < cap ? openForOverwriteSync(f.path) : undefined;
-      if (fd === undefined) plain++;
-      else fds.push(fd);
+      if (fd === undefined) {
+        plain++;
+        notHeld.push(listed(f));
+      } else fds.push(fd);
     }
-    return { fds, plain };
+    return { fds, plain, notHeld, root };
   } catch {
+    // Not reached as the code stands (the walk and the guarded open catch their own errors), and not tested.
     for (const fd of fds.splice(0)) {
       try {
         closeSync(fd);
@@ -223,27 +240,113 @@ export function holdTreeForOverwriteSync(path: string, cap: number): { fds: numb
         // nothing was written through it
       }
     }
-    return { fds: [], plain: plain + files.length };
+    return { fds: [], plain: plain + files.length, notHeld: files.map(listed), root };
   }
+}
+
+/**
+ * FR-891: how many of the files a lock's hold did not hold (`notHeld`, with the folder `root` it walked at `path`) are
+ * STILL THERE after the caller's removal. A file counts only when it is positively seen: `path` is still the same
+ * folder, and the file's own path answers a regular file with the identity AND the change time the walk saw. Anything
+ * else counts nothing (so the caller goes on counting it as deleted): absent, an `lstat` that throws, another file under
+ * the name, the same file changed since, a work path that is now a file or another folder, no root. A work path that
+ * was a single file is never looked at: a file removed and an empty one made at once at the same path gets the same
+ * inode number (measured on ext4), and that is exactly what the lock's held place does. The change time guards the same
+ * inside a folder that stays; it is not proof (the system's clock for it is coarse, a few milliseconds). Synchronous;
+ * never throws. Cost: nothing when every file was held or there is no root; else one `lstat` of `path`, and one per
+ * listed file only when the folder is still there (the removal failed or left something). That look is not bounded in
+ * the number of files (measured: about 41 ms for 19 936 files over a cap of 64, beside 75 to 110 ms for the hold itself).
+ * Limits, where a file left stays counted as deleted (as before FR-891, never the other way): a file with two names
+ * INSIDE the folder, of which the removal took one (taking a name moves the file's change time); a file with a second
+ * name outside whose outside name went; a file touched since the walk; a work path that is a single file.
+ */
+export function stillNamedSync(path: string, root: FileId | undefined, notHeld: readonly NotHeldFile[]): number {
+  if (root === undefined || notHeld.length === 0) return 0;
+  try {
+    const top = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    if (top === undefined || !top.isDirectory() || !sameFile(top, root)) return 0;
+  } catch {
+    return 0;
+  }
+  let still = 0;
+  for (const f of notHeld) {
+    try {
+      const st = lstatSync(f.path, { bigint: true, throwIfNoEntry: false });
+      if (st !== undefined && st.isFile() && sameFile(st, f) && st.ctimeNs === f.ctimeNs) still++;
+    } catch {
+      // not seen: stays counted as deleted
+    }
+  }
+  return still;
 }
 
 const fstatAsync = promisify(fstat);
 const writeAsync = promisify(write);
 const fsyncAsync = promisify(fsync);
 
+/** FR-886: a file with holes was not zeroed, because the disk has no room for the blocks the zeros would take. */
+export class NoRoomToZero extends Error {
+  override name = "NoRoomToZero";
+}
+
+/**
+ * FR-886: the room kept free beyond what the zeros would newly take (64 MB), so that the library's other writes on
+ * that disk go on while the zeros are written.
+ */
+export const ZERO_ROOM_MARGIN = 64 * 1024 * 1024;
+
+/**
+ * FR-886: whether zeros over the whole size of the file `st` describes fit on its disk. What the zeros would newly
+ * take is the size less what the file holds now (`blocks`, in units of 512 bytes); a file that holds its whole size
+ * already (no holes, or its room reserved ahead) fits without the question. `free` is asked only otherwise; a question
+ * that fails or answers no number, or a number below zero (no disk has that), counts as "cannot tell", and that fits
+ * (as Infinity does).
+ */
+async function roomToZero(st: BigIntStats, free: () => Promise<number>): Promise<boolean> {
+  const growth = st.size - st.blocks * 512n;
+  if (growth <= 0n) return true;
+  let room: unknown;
+  try {
+    room = await free();
+  } catch {
+    return true;
+  }
+  if (typeof room !== "number" || Number.isNaN(room) || room < 0) return true;
+  return Number(growth) + ZERO_ROOM_MARGIN <= room;
+}
+
 /**
  * FR-828 Part 0: the asynchronous twin of `overwriteDetachedSync` (a decrypted recording can be gigabytes: the zeros go
  * through the thread pool in 1 MB writes, never blocking the service). Zeros over the size found NOW, then fsync, only
  * when no name reaches the file (link count 0): true when written, false when a name still reaches it (nothing written).
- * Does not close `fd`. An I/O error is thrown (the caller counts it). The zeros are written over the file's whole size,
- * so a sparse file takes real space while it is zeroed (a full disk is counted as a failed overwrite; listed for later).
+ * Does not close `fd`. An I/O error is thrown (the caller counts it).
+ *
+ * FR-886: the zeros are written over the file's whole size, so a file with holes takes real space while it is zeroed.
+ * With `free` (the free bytes of the disk the file is on; Infinity when that cannot be told), a file whose holes, plus
+ * ZERO_ROOM_MARGIN, do not fit in the free space is left un-overwritten: nothing is written and `NoRoomToZero` is
+ * thrown (the caller counts it as only deleted; its name is gone, its blocks are freed at the close, their content
+ * stays on the disk until reused, as for a file over the hold's cap). Before it refuses it syncs the file and looks a
+ * second time (a file system that allots blocks late can report too few for a file just written); a file that fits at
+ * the first look is not synced before its zeros. Without `free` nothing is compared. Limits: the free space is read
+ * just before the zeros, so another writer can still take the room (then the write fails, as before). Any file system
+ * that reports fewer blocks than a file's size for a file without holes (one that compresses, keeps small files inside
+ * the inode, counts blocks late even after a sync, or reports none) makes that file look sparse: there, and only when
+ * less than the file's size plus the margin is free, a file that would have been zeroed is left un-overwritten. A file
+ * system that copies on write may need new room even for a file without holes; that is not looked at.
+ *
  * On macOS Node's fsync asks for F_FULLFSYNC (the drive's own cache is flushed too); where the file system refuses
  * that, it falls back to F_BARRIERFSYNC and then to a plain fsync, after which the zeros can stay in the drive's cache
  * for a moment.
  */
-export async function overwriteDetached(fd: number): Promise<boolean> {
-  const st = await fstatAsync(fd, { bigint: true });
+export async function overwriteDetached(fd: number, free?: () => Promise<number>): Promise<boolean> {
+  let st = await fstatAsync(fd, { bigint: true });
   if (st.nlink !== 0n) return false;
+  if (free && !(await roomToZero(st, free))) {
+    await fsyncAsync(fd);
+    st = await fstatAsync(fd, { bigint: true });
+    if (st.nlink !== 0n) return false;
+    if (!(await roomToZero(st, free))) throw new NoRoomToZero("no room for the zeros");
+  }
   const size = Number(st.size);
   const zeros = Buffer.alloc(Math.min(CHUNK, Math.max(size, 1)));
   for (let off = 0; off < size; ) {
