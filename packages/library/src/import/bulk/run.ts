@@ -2910,7 +2910,7 @@ class Run {
     // R236 a (fix round 2): a field Zotero cleared is kept here (noted once, counted) by BOTH Zotero importers; the
     // conflicts above are the account sync's alone, as the plan says.
     const keepCleared = this.zoteroWeb || this.rec.source.kind === "zotero-local";
-    const pre = planUpdate(target, ref, evSource, new Date().toISOString(), { conflicts, keepCleared });
+    const pre = planUpdate(target, ref, evSource, repoClock(this.repo)().toISOString(), { conflicts, keepCleared });
     const preAnn = this.annotationPlan(item, target, prep, "");
     this.projectTags ??= await projectCollectionsAndTags(this.repo, this.projectId);
     const known = this.projectTags.tags;
