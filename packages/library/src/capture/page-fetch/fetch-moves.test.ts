@@ -19,10 +19,10 @@ const script = (code: string) => `<script>${code}</script>`;
 const loaded = (code: string, ms: number) => script(`addEventListener("load",()=>setTimeout(()=>{${code}},${ms}))`);
 
 /** Serves the pages by path and opens the first of them. */
-async function visit(pages: Record<string, Answer>, first = Object.keys(pages)[0]!) {
+async function visit(pages: Record<string, Answer>, first = Object.keys(pages)[0]!, maxHeaderSize?: number) {
   const dir = mkdtempSync(join(tmpdir(), "moving page "));
   const seen: string[] = [];
-  const site = createServer((req, res) => {
+  const site = createServer({ maxHeaderSize }, (req, res) => {
     seen.push(req.url!);
     const answer = pages[req.url!];
     if (answer) answer(res, req); else res.writeHead(404).end();
@@ -311,12 +311,46 @@ describe.skipIf(!process.env.AO_PAGE_BROWSER_BIN || process.env.AO_TEST_PAGE_LOO
     expect(await run()).toMatchObject({ title: "Article", status: 200 });
   });
 
-  it.each<[string, Answer]>([
-    ["loads once more", html("Checking", script("location.reload()"))], ["leads on", res => res.writeHead(302, { Location: "/next" }).end()],
-  ])("saves no refusal of the proxy as the site's page: 17 KB of cookies on a page that %s", async (_, first) => {
-    const cookies = Array.from({ length: 24 }, (_, i) => `c${i}=${"x".repeat(720)}`);
-    const { run } = await visit({ "/article": (res, req) => { res.setHeader("Set-Cookie", cookies); first(res, req); }, "/next": html("Next") });
+  // FR-1190: the browser sends the cookies back in every later request to the site, in one line of over 17 KB.
+  const manyCookies = Array.from({ length: 24 }, (_, i) => `c${i}=${"x".repeat(720)}`);
+
+  it("follows a page with 17 KB of cookies that leads on, and sends the cookies along (FR-1190)", async () => {
+    const sent: number[] = [];
+    const { base, run } = await visit({
+      "/article": res => res.writeHead(302, { Location: "/next", "Set-Cookie": manyCookies }).end(),
+      "/next": (res, req) => { sent.push(req.headers.cookie?.length ?? 0); html("Next")(res, req); },
+    }, "/article", 64 * 1024);
+    expect(await run()).toMatchObject({ finalUrl: base + "/next", title: "Next", status: 200, redirects: 1, notes: [] });
+    expect(sent[0]).toBeGreaterThan(17_000);
+  });
+
+  it("follows a cookie check with 17 KB of cookies that loads the page once more (FR-1190)", async () => {
+    const sent: number[] = [];
+    const { base, run } = await visit({ "/article": (res, req) => {
+      sent.push(req.headers.cookie?.length ?? 0);
+      (req.headers.cookie ? html("Article") : html("Checking", script("location.reload()"), { "Set-Cookie": manyCookies }))(res, req);
+    } }, "/article", 64 * 1024);
+    expect(await run()).toMatchObject({ finalUrl: base + "/article", title: "Article", status: 200, redirects: 1, notes: [] });
+    expect(sent[0]).toBe(0);
+    expect(sent[1]).toBeGreaterThan(17_000);
+  });
+
+  it("saves the site's own refusal of 17 KB of cookies as the site showed it (FR-1190)", async () => {
+    // This site reads 16 KB of a request's head, as Node does, and answers a longer one with 431 itself, without a text.
+    const { base, seen, run } = await visit({
+      "/article": res => res.writeHead(302, { Location: "/next", "Set-Cookie": manyCookies }).end(), "/next": html("Next"),
+    });
+    expect(await run()).toMatchObject({ finalUrl: base + "/next", title: "", status: 431, redirects: 1, notes: ["error-status", "looks-blocked"] });
+    expect(seen).not.toContain("/next");
+  });
+
+  it("saves no refusal of the proxy as the site's page: over 256 KB of cookies on a page that leads on (FR-1077, FR-1190)", async () => {
+    const { seen, run } = await visit({
+      "/article": html("Article", script('for(let i=0;i<80;i++)document.cookie="c"+i+"="+"x".repeat(4000);location.assign("/next")')),
+      "/next": html("Next"),
+    }, "/article", 1024 * 1024);
     // The browser sends the cookies back, which is more than the proxy reads of a request.
     await expect(run()).rejects.toMatchObject({ end: "no-answer" });
+    expect(seen).not.toContain("/next");
   });
 });

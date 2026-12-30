@@ -73,6 +73,8 @@ interface Target {
 
 /** The header lines of a site's plain http answer, together: as much as the browser itself takes (Node's own limit is 16 KB). */
 const ANSWER_HEADER_BYTES = 256 * 1024;
+/** The head of a browser's request: as much, since the browser sends back in one request the cookies a site set in one answer (FR-1190). */
+const REQUEST_HEADER_BYTES = ANSWER_HEADER_BYTES;
 
 const REASON_403 = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const REASON_407 = 'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="page"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n';
@@ -475,6 +477,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
   }
 
   const server = http.createServer({
+    maxHeaderSize: REQUEST_HEADER_BYTES,
     // A header block that never ends is cut (R855, M3); Node checks its connections against it this often.
     headersTimeout: headerMs,
     connectionsCheckingInterval: Math.max(1, Math.floor(headerMs / 10)),
@@ -483,7 +486,7 @@ export async function startFetchProxy(o: FetchProxyOptions): Promise<FetchProxy>
   server.on("timeout", (s: net.Socket) => shield(() => s.destroy(), () => s.destroy())());
   server.on("connection", (s: net.Socket) => shield(() => s.destroy(), () => track(s))());
   // A request the parser cannot read: the fixed refusal, nothing recorded (its credentials are unknown).
-  // One with more header lines than Node reads (16 KB; many cookies) is a browser's own and gets no answer at all:
+  // One with more header lines than the proxy reads (REQUEST_HEADER_BYTES; very many cookies) is a browser's own and gets no answer at all:
   // the browser would show the refusal as the site's page (FR-1077).
   // With an answer pending or half sent on that connection nothing is written, the connection is only ended (FR-830, R872).
   server.on("clientError", (err: NodeJS.ErrnoException, s: net.Socket) =>

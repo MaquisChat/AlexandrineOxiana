@@ -128,11 +128,11 @@ function get(p: FetchProxy, url: string, extra = "", withAuth = true): Promise<s
 }
 
 /** A WebSocket handshake sent to the proxy as plain http. */
-function ws(p: FetchProxy, url: string): Promise<string> {
+function ws(p: FetchProxy, url: string, extra = ""): Promise<string> {
   const host = new URL(url).host;
   return exchange(
     p,
-    `GET ${url} HTTP/1.1\r\nHost: ${host}\r\n${auth(p)}Upgrade: websocket\r\nConnection: Upgrade\r\n` +
+    `GET ${url} HTTP/1.1\r\nHost: ${host}\r\n${auth(p)}${extra}Upgrade: websocket\r\nConnection: Upgrade\r\n` +
       "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
   );
 }
@@ -1741,9 +1741,77 @@ describe("two test gaps of the second look (R865, M5)", () => {
     }
   });
 
-  it("cuts a request with more header lines than it reads, without an answer that could pass for the site's (R1170)", async () => {
-    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: async () => ["93.184.216.34"], testOnlyConnect: () => new net.Socket() });
-    expect(await get(p, "http://site.example/", `Cookie: ${"x".repeat(20_000)}\r\n`)).toBe("");
+  /** An upstream that keeps the head of each request it received and answers it (101 for an upgrade, else an empty 200). */
+  async function keepingUpstream(): Promise<TcpFixture & { heads: string[] }> {
+    const heads: string[] = [];
+    const up = await tcpFixture((s) => {
+      let got = "";
+      const onData = (d: Buffer): void => {
+        got += d.toString("latin1");
+        if (!got.includes("\r\n\r\n")) return;
+        s.off("data", onData);
+        heads.push(got);
+        s.end(/^upgrade:/im.test(got)
+          ? "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+          : "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      };
+      s.on("data", onData);
+    });
+    return Object.assign(up, { heads });
+  }
+  /** The cookies a browser sends back, in its shape: one long line. */
+  const cookieLine = (bytes: number): string => `Cookie: ${"x".repeat(bytes)}\r\n`;
+  const cookieOf = (head: string | undefined): string => /^cookie: (.*)\r$/im.exec(head ?? "")?.[1] ?? "";
+
+  it.each([20_000, 200 * 1024])("passes on a request whose head has %d bytes of cookies, whole, plain, upgrade and CONNECT (R1170, FR-1190)", async (size) => {
+    const up = await keepingUpstream();
+    const p = await proxyOf({ allowLoopback: false, ...LIMITS, resolve: async () => ["127.0.0.1"], testOnlyPublicLoopbackPorts: [up.port] });
+    expect(statusOf(await get(p, `http://site.example:${up.port}/plain`, cookieLine(size)))).toBe(200);
+    expect(up.heads[0]).toMatch(/^GET \/plain HTTP\/1\.1\r\n/);
+    expect(cookieOf(up.heads[0])).toBe("x".repeat(size));
+    expect(statusOf(await ws(p, `http://site.example:${up.port}/ws`, cookieLine(size)))).toBe(101);
+    expect(up.heads[1]).toMatch(/^GET \/ws HTTP\/1\.1\r\n/);
+    expect(cookieOf(up.heads[1])).toBe("x".repeat(size));
+    // As many lines of 1 KB as make the same size.
+    const lines = Array.from({ length: Math.floor(size / 1024) }, (_, i) => `X-Line-${i}: ${"y".repeat(1_000)}\r\n`).join("");
+    expect(statusOf(await get(p, `http://site.example:${up.port}/lines`, lines))).toBe(200);
+    expect(up.heads[2]?.match(/^x-line-\d+: y{1000}\r$/gim)?.length).toBe(Math.floor(size / 1024));
+    // A tunnel's own head is read by the proxy and not passed on.
+    const connect = await exchange(p, `CONNECT site.example:${up.port} HTTP/1.1\r\nHost: site.example:${up.port}\r\n${auth(p)}${cookieLine(size)}\r\nGET / HTTP/1.1\r\n\r\n`);
+    expect(statusOf(connect)).toBe(200);
+    expect(up.connections).toBe(4);
+    expect(p.stats().refused).toEqual([]);
+  });
+
+  it("cuts a request whose head is over 256 KB, without an answer that could pass for the site's: plain, upgrade and CONNECT (R1170, FR-1190)", async () => {
+    const up = await keepingUpstream();
+    const asked: string[] = [];
+    const p = await proxyOf({
+      allowLoopback: false, ...LIMITS, resolve: async (h) => (asked.push(h), ["127.0.0.1"]), testOnlyPublicLoopbackPorts: [up.port],
+    });
+    const long = cookieLine(300 * 1024);
+    expect(await get(p, `http://site.example:${up.port}/plain`, long)).toBe("");
+    expect(await ws(p, `http://site.example:${up.port}/ws`, long)).toBe("");
+    expect(await exchange(p, `CONNECT site.example:${up.port} HTTP/1.1\r\nHost: site.example:${up.port}\r\n${auth(p)}${long}\r\n`)).toBe("");
+    expect(asked).toEqual([]);
+    expect(up.connections).toBe(0);
+    expect(p.stats().refused).toEqual([]);
+    // The proxy still works, and the same request with a head it reads is answered.
+    expect(statusOf(await get(p, `http://site.example:${up.port}/plain`, cookieLine(1_000)))).toBe(200);
+  });
+
+  it("counts a long request head towards the limit of bytes before the site is reached (FR-1190)", async () => {
+    const up = await keepingUpstream();
+    const asked: string[] = [];
+    const p = await proxyOf({
+      allowLoopback: false, maxBytes: 100 * 1024, maxRequests: LIMITS.maxRequests,
+      resolve: async (h) => (asked.push(h), ["127.0.0.1"]), testOnlyPublicLoopbackPorts: [up.port],
+    });
+    expect(await get(p, `http://site.example:${up.port}/plain`, cookieLine(150 * 1024))).toBe("");
+    expect(p.stats().refused).toEqual([{ reason: "too-much-data", mainFrame: false }]);
+    expect(p.stats().bytes).toBeGreaterThanOrEqual(150 * 1024);
+    expect(up.connections).toBe(0);
+    expect(asked).toEqual([]);
   });
 
   it("an upstream 407 WITHOUT Proxy-Authenticate gets the fixed 502, plain and upgrade", async () => {
