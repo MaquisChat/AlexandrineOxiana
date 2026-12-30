@@ -228,9 +228,12 @@ export async function keepLockFile(root: string, deps: Pick<Deps, "deviceId">): 
   };
 }
 
-/** FR-1188, package-internal: a handle of this process has the folder's lock (a lock file that names us can be a leftover). */
+/**
+ * FR-1188, package-internal: a handle of this process has the folder's lock (a lock file that names us can be a leftover).
+ * FR-1303: the key is made as the opening makes it for its claim, also where the folder's real path cannot be read.
+ */
 export async function openForWriting(root: string): Promise<boolean> {
-  return !!nearestHeld(claims.get(await realpath(root).catch(() => root)));
+  return !!nearestHeld(claims.get(await realpath(root).catch(() => resolve(root))));
 }
 
 export class AlreadyALibraryError extends Error {
