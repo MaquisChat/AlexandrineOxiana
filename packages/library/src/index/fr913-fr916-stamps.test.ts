@@ -12,6 +12,7 @@
  * A locked copy too: its rows first, then its stamp, and the index holds it as locked (L1, L2); an error is noted
  * whatever its code, ENOENT (L2, E1) or none (L3).
  * FR-1008: a restored copy's review entries are written into the index with its sources, before its stamp (V1 to V4).
+ * FR-1264: the index row of a review entry in an encrypted project holds a duplicate's id, never the reason given for it (V2b, V2c).
  * FR-1239: what the index holds of a project that is locked afterwards (L1b), and a locked write that meets an unlock's load (L4).
  * Helpers as in `fr897-outside-change.test.ts`.
  */
@@ -26,9 +27,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeyRing } from "../crypto/keys.js";
 import type { Deps } from "../deps.js";
 import { backupProject, restoreBackup } from "../export/backup.js";
+import { listProjectReview } from "../import/bulk/review.js";
 import { createLibrary, openLibrary, type Library } from "../library.js";
 import type { LocationEnv } from "../location.js";
 import type { IndexSink, Repo } from "../repo/index.js";
+import { reviewRow, type ReviewEntry } from "../repo/review.js";
 import { openTestRepo } from "../repo/testing.js";
 import { changeLogLines, changeLogReads, newestProjectChangeId } from "./changes.js";
 import { INDEX_FILE, IndexHandle, createIndexSink, getMeta, isIndexStale, openIndexChecked, rebuildIndex, rebuildIndexIfNeeded, search } from "./index.js";
@@ -752,6 +755,80 @@ describe("FR-924: a restore whose index was written only in part does not count 
       await rebuildIndex(app.h, ring, lib);
       expect(reviewRows(app.h, copy)).toEqual(rows);
       expect(reviewRows(app.h, s)).toEqual(original);
+    });
+
+    /** A reason for a duplicate as a hand or another program could write it: a sentence that names someone. */
+    const DUP = "Same interview as the one with Ama Test";
+    const dupItem = (existing: string) => ({ kind: "import" as const, fields: { "/title": "unverified" }, reasons: [REASON], confidence: 0.5, method: "filename", duplicateOf: { sourceId: existing, reason: DUP } });
+
+    it("V2b (FR-1264): an encrypted project's row holds the duplicate's id and not the reason given for it, on a write, after a rebuild and in a restored copy; the sealed file keeps the reason; a plain project's row is as it was", async () => {
+      const app = await openAsTheApp();
+      const made = (await app.repo.createProject({ name: "S", governanceYaml: OPEN_GOV, encryption: { enabled: true, passphrase: "pw" } })).project;
+      const s = made.id;
+      const existing = (await app.repo.createSource(s, draft("Interview, first copy"), files(), { provenance: prov() })).source.id;
+      const second = (await app.repo.createSource(s, draft("Interview, second copy"), files(), { provenance: prov(), reviewItem: dupItem(existing) })).source.id;
+      // Step 3: the row an ordinary write makes.
+      const original = reviewRows(app.h, s);
+      expect.soft(original).toHaveLength(1);
+      expect.soft(original[0]?.source_id).toBe(second);
+      expect.soft(JSON.parse(original[0]?.payload_json ?? "null"), "step 3: the payload").toEqual({ fields: { "/title": "unverified" }, confidence: 0.5, method: "filename", duplicateOf: { sourceId: existing } });
+      expect.soft(original[0]?.payload_json, "step 3: the key order").toBe(JSON.stringify({ fields: { "/title": "unverified" }, confidence: 0.5, method: "filename", duplicateOf: { sourceId: existing } }));
+      expect.soft(original.filter((r) => r.payload_json.includes(DUP) || r.payload_json.includes("reason")), "step 3: no reason in the row").toEqual([]);
+      // Step 4: the sealed file has the whole entry, which is what the queue reads.
+      const listed = await listProjectReview(app.repo, s);
+      expect.soft(listed.items.map((e) => ({ sourceId: e.sourceId, duplicateOf: e.duplicateOf, reasons: e.reasons })), "step 4: the file's entry").toEqual([{ sourceId: second, duplicateOf: { sourceId: existing, reason: DUP }, reasons: [REASON] }]);
+      expect.soft(await readFile(join(lib.root, made.folder, "review", "pending.jsonl"), "utf8"), "step 4: sealed").not.toContain(DUP);
+      // Step 5: a rebuild writes the same rows.
+      await rebuildIndex(app.h, ring, lib);
+      expect.soft(reviewRows(app.h, s), "step 5: after a rebuild").toEqual(original);
+      // Step 6: a restored copy.
+      const b = await backupProject(app.repo, s, { locationEnv: onDisk() });
+      const copy = (await restoreBackup(app.repo, b.path, { locationEnv: onDisk() })).projectId;
+      expect.soft(app.repo.indexErrors).toEqual([]);
+      const rows = reviewRows(app.h, copy);
+      expect.soft(rows).toHaveLength(1);
+      const dup = (JSON.parse(rows[0]?.payload_json ?? "{}") as { duplicateOf?: Record<string, unknown> }).duplicateOf ?? {};
+      expect.soft(Object.keys(dup), "step 6: one key").toEqual(["sourceId"]);
+      expect.soft(rows.filter((r) => r.payload_json.includes(DUP) || r.payload_json.includes("reason")), "step 6: no reason in the copy's row").toEqual([]);
+      const sources = app.repo.listSourceIds(copy);
+      expect.soft(sources, "step 6: the id is a source of the copy").toContain(dup["sourceId"]);
+      expect.soft([existing, second], "step 6: not a source of the original").not.toContain(dup["sourceId"]);
+      expect.soft(dup["sourceId"], "step 6: the other source of the copy").not.toBe(rows[0]?.source_id);
+      expect.soft((await listProjectReview(app.repo, copy)).items.map((e) => e.duplicateOf), "step 6: the copy's file").toEqual([{ sourceId: dup["sourceId"], reason: DUP }]);
+      await rebuildIndex(app.h, ring, lib);
+      expect.soft(reviewRows(app.h, copy), "step 6: a rebuild changes none of the copy's rows").toEqual(rows);
+      expect.soft(reviewRows(app.h, s), "step 6: nor the original's").toEqual(original);
+      // Step 7: the plain project's row is whole.
+      const plain = (await app.repo.createSource(pid, draft("Plain second copy"), files(), { provenance: prov(), reviewItem: dupItem(first) })).source.id;
+      const plainRows = reviewRows(app.h, pid);
+      expect.soft(plainRows.map((r) => r.source_id), "step 7").toEqual([plain]);
+      expect.soft(plainRows[0]?.payload_json, "step 7: the plain payload as text").toBe(JSON.stringify({ fields: { "/title": "unverified" }, confidence: 0.5, method: "filename", duplicateOf: { sourceId: first, reason: DUP }, reasons: [REASON] }));
+    });
+
+    it("V2c (FR-1264): a line made outside the app whose duplicate is not an id as a text: the encrypted row has no duplicate at all, the plain row has it as given", () => {
+      const base: ReviewEntry = { id: "r1", projectId: "p1", sourceId: "s1", kind: "import", status: "pending", fields: { "/title": "unverified" }, reasons: [REASON], createdAt: NOW };
+      const odd = (duplicateOf: unknown): ReviewEntry => ({ ...base, duplicateOf: duplicateOf as ReviewEntry["duplicateOf"] });
+      const shapes: unknown[] = [{ sourceId: { note: DUP }, reason: DUP }, { sourceId: 7, reason: DUP }, { reason: DUP }, DUP, [DUP]];
+      for (const d of shapes) {
+        expect.soft(reviewRow(odd(d), true).payload, JSON.stringify(d)).toEqual({ fields: { "/title": "unverified" } });
+        expect.soft(reviewRow(odd(d), false).payload, JSON.stringify(d)).toEqual({ fields: { "/title": "unverified" }, duplicateOf: d, reasons: [REASON] });
+      }
+      // The ordinary shape, and one with more than the two keys: the id alone.
+      expect.soft(reviewRow(odd({ sourceId: "s0", reason: DUP, note: DUP }), true).payload).toEqual({ fields: { "/title": "unverified" }, duplicateOf: { sourceId: "s0" } });
+      expect.soft(reviewRow(base, true).payload).toEqual({ fields: { "/title": "unverified" } });
+      // Neither the entry's status nor its kind brings the reason back: a decided entry and one of the other kind.
+      const whole = { sourceId: "s0", reason: DUP };
+      const others: [string, ReviewEntry][] = [["resolved", { ...base, status: "resolved", resolvedAt: NOW, duplicateOf: whole }], ["verification", { ...base, kind: "verification", duplicateOf: whole }], ["both", { ...base, kind: "verification", status: "resolved", duplicateOf: whole }]];
+      for (const [name, e] of others) {
+        expect.soft(reviewRow(e, true).payload, name).toEqual({ fields: { "/title": "unverified" }, duplicateOf: { sourceId: "s0" } });
+        expect.soft(JSON.stringify(reviewRow(e, true).payload), name).not.toContain("reason");
+        expect.soft(reviewRow(e, false).payload, name).toEqual({ fields: { "/title": "unverified" }, duplicateOf: whole, reasons: [REASON] });
+      }
+      // A duplicate that is there but empty (null, an empty text, 0): no `duplicateOf` key in either row, as before.
+      for (const d of [null, "", 0]) {
+        expect.soft(JSON.stringify(reviewRow(odd(d), true).payload), `encrypted ${JSON.stringify(d)}`).toBe(JSON.stringify({ fields: { "/title": "unverified" } }));
+        expect.soft(JSON.stringify(reviewRow(odd(d), false).payload), `plain ${JSON.stringify(d)}`).toBe(JSON.stringify({ fields: { "/title": "unverified" }, reasons: [REASON] }));
+      }
     });
 
     it("V3: a review row of the copy cannot be written: the error is noted, the copy has no stamp, the index counts as behind, and the app's next open holds both rows", async () => {
