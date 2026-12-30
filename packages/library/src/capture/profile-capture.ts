@@ -88,6 +88,7 @@ import {
   projectDataKey,
   projectPolicy,
   pseudonymCodeFor,
+  repoClock,
   repoLibrary,
   repoTz,
   updateSourceRechecked,
@@ -1060,7 +1061,7 @@ export function createProfileCapture(core: CaptureCore) {
         record = kept;
       }
     }
-    const at = new Date().toISOString();
+    const at = repoClock(repo)().toISOString(); // the repository's clock, as every other capture reads it (FR-807)
     const batchId = newId();
     report.batchId = batchId;
     const createdSourceIds: string[] = [];
@@ -1441,7 +1442,7 @@ export function createProfileCapture(core: CaptureCore) {
           // The earlier availability (e.g. incomplete) is kept, to be restored if the post returns.
           knownPosts[id] = { ...knownPosts[id]!, previousAvailability: sf.source.availability };
           await save(recordFiles());
-          await repo.updateSource(projectId, sid, { availability: { status: "unavailable-on-platform", firstNoticedAt: new Date().toISOString() } });
+          await repo.updateSource(projectId, sid, { availability: { status: "unavailable-on-platform", firstNoticedAt: repoClock(repo)().toISOString() } });
           report.newlyUnavailable++;
         }
       }
@@ -1456,7 +1457,7 @@ export function createProfileCapture(core: CaptureCore) {
     report.listComplete = whole && report.status === "completed";
     // FR-1035: an error ended an Instagram list part-way (one reel the platform refuses ends it there, at every run): not plainly finished.
     if (tool === "gallery-dl" && report.status === "completed" && results.some((r) => r.partialCode)) Object.assign(report, { errorCode: "LIST_INCOMPLETE", reason: plainReason("LIST_INCOMPLETE") });
-    const finishedAt = new Date().toISOString();
+    const finishedAt = repoClock(repo)().toISOString();
     rec.lastCapturedAt = finishedAt;
     const reportName = datedFileName("capture", new Date(finishedAt), "md", repoTz(repo));
     // Every end but a failure is a pause of the batch: a later run continues it.
@@ -1754,7 +1755,7 @@ export function createProfileCapture(core: CaptureCore) {
     if (!(await core.stillAllowed(projectId, platform))) return "policy-changed";
     check();
 
-    const at = new Date().toISOString();
+    const at = repoClock(repo)().toISOString();
     const { work, done } = await core.makeWork();
     try {
       const key = projectDataKey(repo, projectId);
