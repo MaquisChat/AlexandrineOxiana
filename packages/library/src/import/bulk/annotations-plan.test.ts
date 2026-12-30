@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { Annotation, newId, type SourceFile } from "@ao/core";
 import type { ScanAnnotation } from "./scan.js";
 import { annotationHash, unedited } from "./merge.js";
-import { planAnnotations, planBackfill, toAnnotation } from "./update.js";
+import { planAnnotations, planBackfill, toAnnotation, withSortIndex } from "./update.js";
 
 const SORT = "00000|000100|00200";
 const ASSET = { id: newId(), sha256: "a".repeat(64) } as never;
@@ -162,5 +162,93 @@ describe("planAnnotations", () => {
     expect(plan.backfilled).toEqual([]);
     expect(plan.updated).toHaveLength(1);
     expect(plan.updated[0]!.after.anchors[0]).toMatchObject({ sortIndex: SORT });
+  });
+});
+
+describe("an EPUB highlight's sort index (FR-1125)", () => {
+  const ESORT = "00003|00000120";
+  const CFI = "epubcfi(/6/8!/4/2,/1:0,/1:12)";
+  const BOOK = { id: newId(), sha256: "b".repeat(64) } as never;
+  const inBook = (over: Partial<ScanAnnotation> = {}): ScanAnnotation => ({
+    key: "zotero:EPUB0001",
+    kind: "highlight",
+    quote: "a crowded street",
+    color: "#ffd400",
+    createdAt: "2024-05-03T09:00:00.000Z",
+    file: "b.epub",
+    anchor: { kind: "epub-cfi", cfi: CFI, sortIndex: ESORT },
+    ...over,
+  });
+  const makeIn = (a: ScanAnnotation) => toAnnotation(a, SOURCE_ID, "importer", (file) => (file === "b.epub" ? BOOK : ASSET));
+  const before = () => makeIn(inBook({ anchor: { kind: "epub-cfi", cfi: CFI } }));
+  const source = (annotations: Annotation[]) => fileWith(annotations, { source: { id: SOURCE_ID } } as never);
+
+  it("is stored with the anchor, and only when there is one", () => {
+    const stored = makeIn(inBook());
+    expect(stored.anchors).toEqual([{ kind: "epub-cfi", id: stored.anchors[0]!.id, assetId: (BOOK as { id: string }).id, cfi: CFI, sortIndex: ESORT }]);
+    expect(Object.keys(before().anchors[0]!)).not.toContain("sortIndex"); // no key with the value undefined
+  });
+
+  it("is not content: the hash is the same with and without it", () => {
+    expect(makeIn(inBook()).externalHash).toBe(before().externalHash);
+    expect(unedited({ ...before(), anchors: makeIn(inBook()).anchors })).toBe(true);
+  });
+
+  it("a re-import back-fills an unchanged, unedited one and reports no change", () => {
+    const ex = before();
+    const plan = planAnnotations(fileWith([ex]), [inBook()], makeIn);
+    expect(plan).toMatchObject({ added: [], updated: [], kept: [] });
+    expect(plan.backfilled).toEqual([{ before: ex, after: { ...ex, anchors: [{ ...ex.anchors[0]!, sortIndex: ESORT }] } }]);
+    expect(planBackfill(source([ex]), [inBook()])).toEqual(plan.backfilled);
+  });
+
+  it("not one edited here, nor one whose place differs, nor one that has an index already", () => {
+    const ex = before();
+    for (const changed of [{ ...ex, colorName: "green" as const }, { ...ex, body: "mine" }]) {
+      expect(planAnnotations(fileWith([changed]), [inBook()], makeIn)).toMatchObject({ backfilled: [], updated: [] });
+      expect(planBackfill(source([changed]), [inBook()])).toEqual([]);
+    }
+    // Another place in the book is a change at the source: it comes in as an update, not as a back-fill.
+    const moved = inBook({ anchor: { kind: "epub-cfi", cfi: "epubcfi(/6/10!/4/2,/1:0,/1:12)", sortIndex: "00004|00000001" } });
+    const plan = planAnnotations(fileWith([ex]), [moved], makeIn);
+    expect(plan.backfilled).toEqual([]);
+    expect(plan.updated.map((u) => u.after.anchors[0])).toMatchObject([{ cfi: "epubcfi(/6/10!/4/2,/1:0,/1:12)", sortIndex: "00004|00000001" }]);
+    expect(planBackfill(source([ex]), [moved])).toEqual([]);
+    // A newer index is not written.
+    const has = makeIn(inBook());
+    const newer = inBook({ anchor: { kind: "epub-cfi", cfi: CFI, sortIndex: "00003|00000999" } });
+    expect(planAnnotations(fileWith([has]), [newer], makeIn)).toMatchObject({ updated: [], backfilled: [], kept: [] });
+    expect(planBackfill(source([has]), [newer])).toEqual([]);
+    // Nothing scanned to give: nothing.
+    expect(planBackfill(source([ex]), [inBook({ anchor: { kind: "epub-cfi", cfi: CFI } })])).toEqual([]);
+  });
+
+  it("the index goes only to an anchor of its own kind, at the same place", () => {
+    const ex = before();
+    const [home] = ex.anchors;
+    const next = (anchor: object) => ({ ...ex, anchors: [{ ...home!, ...anchor }] }) as Annotation;
+    expect(withSortIndex(ex, next({ sortIndex: ESORT }))?.anchors[0]).toMatchObject({ cfi: CFI, sortIndex: ESORT });
+    expect(withSortIndex(ex, next({ cfi: "epubcfi(/6/10!/4/2,/1:0,/1:12)", sortIndex: ESORT }))).toBeUndefined();
+    expect(withSortIndex(ex, next({}))).toBeUndefined();
+    expect(withSortIndex(next({ sortIndex: "00001|00000001" }), next({ sortIndex: ESORT }))).toBeUndefined();
+    // Never across kinds, either way.
+    const page = storedBefore();
+    expect(withSortIndex(ex, { ...ex, anchors: [{ ...page.anchors[0]!, sortIndex: SORT }] } as Annotation)).toBeUndefined();
+    expect(withSortIndex(page, { ...page, anchors: [{ ...home!, sortIndex: ESORT }] } as Annotation)).toBeUndefined();
+  });
+
+  it("a source with a PDF and an EPUB annotation back-fills each into its own anchor", () => {
+    const [page, book] = [storedBefore(), before()];
+    const want = [
+      { before: page, after: { ...page, anchors: [{ ...page.anchors[0]!, sortIndex: SORT }] } },
+      { before: book, after: { ...book, anchors: [{ ...book.anchors[0]!, sortIndex: ESORT }] } },
+    ];
+    expect(planBackfill(source([page, book]), [highlight(), inBook()])).toEqual(want);
+    expect(planAnnotations(fileWith([page, book]), [highlight(), inBook()], makeIn).backfilled).toEqual(want);
+    // Each of them alone, with the other already filled.
+    expect(planBackfill(source([want[0]!.after, book]), [highlight(), inBook()])).toEqual([want[1]]);
+    expect(planBackfill(source([page, want[1]!.after]), [highlight(), inBook()])).toEqual([want[0]]);
+    // The asset is the one the stored anchor is in, not a guess.
+    expect((planBackfill(source([page, book]), [highlight(), inBook()])[1]!.after.anchors[0] as { assetId: string }).assetId).toBe((BOOK as { id: string }).id);
   });
 });

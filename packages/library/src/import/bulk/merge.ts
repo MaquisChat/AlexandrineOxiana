@@ -378,9 +378,9 @@ export function revertMerge(
     else keptAnnotations.push(a.id);
   }
   const restore = new Map<string, Annotation>();
-  // Taking back only a back-filled sort index (R196) is not a modification of the source.
+  // Taking back only a back-filled sort index (R196; of a place in a PDF or in an EPUB, FR-1125) is not a modification of the source.
   let contentRestored = false;
-  const withoutSortIndex = (a: Annotation) => ({ ...a, anchors: a.anchors.map((x) => (x.kind === "pdf" ? { ...x, sortIndex: undefined } : x)) });
+  const withoutSortIndex = (a: Annotation) => ({ ...a, anchors: a.anchors.map((x) => (x.kind === "pdf" || x.kind === "epub-cfi" ? { ...x, sortIndex: undefined } : x)) });
   for (const u of rec.updatedAnnotations ?? []) {
     const now = cur.annotations.find((a) => a.id === u.after.id);
     if (!now) continue;

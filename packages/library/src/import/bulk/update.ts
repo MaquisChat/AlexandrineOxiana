@@ -193,7 +193,7 @@ export function toAnnotation(
   const asset = a.file ? assetFor(a.file) : a.assetSha256 && assetBySha ? assetBySha(a.assetSha256) : undefined;
   const anchors =
     asset && a.anchor
-      ? [a.anchor.kind === "pdf" ? { kind: "pdf" as const, id: newId(), assetId: asset.id, page: a.anchor.page, rects: a.anchor.rects, ...(a.anchor.sortIndex ? { sortIndex: a.anchor.sortIndex } : {}) } : { kind: "epub-cfi" as const, id: newId(), assetId: asset.id, cfi: a.anchor.cfi }]
+      ? [a.anchor.kind === "pdf" ? { kind: "pdf" as const, id: newId(), assetId: asset.id, page: a.anchor.page, rects: a.anchor.rects, ...(a.anchor.sortIndex ? { sortIndex: a.anchor.sortIndex } : {}) } : { kind: "epub-cfi" as const, id: newId(), assetId: asset.id, cfi: a.anchor.cfi, ...(a.anchor.sortIndex ? { sortIndex: a.anchor.sortIndex } : {}) }]
       : [];
   // A page number with no asset to anchor in is kept as the label.
   const pageLabel = a.pageLabel ?? (a.anchor?.kind === "pdf" && !anchors.length ? String(a.anchor.page) : undefined);
@@ -258,15 +258,24 @@ export interface AnnotationPlan {
   deletedHere: number;
 }
 
-/** `ex` with the sort index of `next`'s anchors where it has none (same place, same rectangles); undefined when there is nothing to add. */
-function withSortIndex(ex: Annotation, next: Annotation): Annotation | undefined {
+/**
+ * `ex` with the sort index of `next`'s anchors where it has none: a PDF anchor from a PDF anchor on the same page, an
+ * EPUB anchor from an EPUB anchor at the same place (FR-1125), never across kinds; undefined when there is nothing to add.
+ */
+export function withSortIndex(ex: Annotation, next: Annotation): Annotation | undefined {
   if (ex.anchors.length !== next.anchors.length) return undefined;
   let any = false;
   const anchors = ex.anchors.map((x, i) => {
     const n = next.anchors[i]!;
-    if (x.kind !== "pdf" || n.kind !== "pdf" || x.sortIndex || !n.sortIndex || x.page !== n.page) return x;
-    any = true;
-    return { ...x, sortIndex: n.sortIndex };
+    if (x.kind === "pdf" && n.kind === "pdf" && !x.sortIndex && n.sortIndex && x.page === n.page) {
+      any = true;
+      return { ...x, sortIndex: n.sortIndex };
+    }
+    if (x.kind === "epub-cfi" && n.kind === "epub-cfi" && !x.sortIndex && n.sortIndex && x.cfi === n.cfi) {
+      any = true;
+      return { ...x, sortIndex: n.sortIndex };
+    }
+    return x;
   });
   return any ? { ...ex, anchors } : undefined;
 }
@@ -359,20 +368,22 @@ export function planAnnotations(sf: SourceFile, scanned: ScanAnnotation[], make:
  * The sort-index back-fills alone (R196), for an item Zotero did not change: no files are read or hashed.
  * Only an annotation that has no index yet, is as last imported and whose scanned content (anchored in the
  * asset it is already anchored in) hashes the same is touched; a source with none costs one pass over its list.
+ * A place in a PDF and a place in an EPUB alike (FR-1125): the index goes to the stored anchor of the scanned one's kind.
  */
 export function planBackfill(sf: SourceFile, scanned: ScanAnnotation[]): Array<{ before: Annotation; after: Annotation }> {
   const out: Array<{ before: Annotation; after: Annotation }> = [];
   const byKey = new Map<string, Annotation>();
   for (const a of sf.annotations) {
-    if (a.externalKey && a.externalHash && a.anchors.some((x) => x.kind === "pdf" && !x.sortIndex)) byKey.set(a.externalKey, a);
+    if (a.externalKey && a.externalHash && a.anchors.some((x) => (x.kind === "pdf" || x.kind === "epub-cfi") && !x.sortIndex)) byKey.set(a.externalKey, a);
   }
   if (!byKey.size) return out;
   const seen = new Set<string>();
   for (const s of scanned) {
     const ex = byKey.get(s.key);
-    if (!ex || seen.has(s.key) || s.anchor?.kind !== "pdf" || !s.anchor.sortIndex) continue;
+    if (!ex || seen.has(s.key) || !s.anchor?.sortIndex) continue;
     seen.add(s.key);
-    const home = ex.anchors.find((x) => x.kind === "pdf");
+    const kind = s.anchor.kind;
+    const home = ex.anchors.find((x) => x.kind === kind);
     if (!home || !unedited(ex)) continue;
     const inHome = () => ({ id: home.assetId }) as Asset;
     const next = asStored(ex, toAnnotation(s, sf.source.id, "", inHome, inHome), s);

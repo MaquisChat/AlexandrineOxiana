@@ -8,6 +8,8 @@ import {
   LibraryRelativePath,
   LinkedRelativePath,
   BIBLIO_FIELDS,
+  EPUB_SORT_INDEX_PATTERN,
+  SORT_INDEX_PATTERN,
   Source,
   SourceDraft,
   SourceFile,
@@ -365,6 +367,30 @@ describe("Anchor / Annotation", () => {
     for (const bad of ["", "1|2|3", "00001|000123|0045", "00001-000123-00456", "00001|000123|00456 ", "0000a|000123|00456"]) {
       expect(Anchor.safeParse({ ...base, sortIndex: bad }).success, bad).toBe(false);
     }
+  });
+
+  it("an epub-cfi anchor takes Zotero's EPUB sort index and refuses a malformed one (FR-1125)", () => {
+    const base = { id: newId(), assetId: newId(), kind: "epub-cfi", cfi: "epubcfi(/6/8!/4/2,/1:0,/1:12)" };
+    expect(Anchor.parse(base)).not.toHaveProperty("sortIndex");
+    expect(Anchor.parse({ ...base, sortIndex: "00001|00000123" })).toEqual({ ...base, sortIndex: "00001|00000123" });
+    for (const bad of ["", "1|2", "00001|000123|00456", "00001|0000123", "00001|000000123", "00001|00000123 ", "0000a|00000123"]) {
+      expect(Anchor.safeParse({ ...base, sortIndex: bad }).success, bad).toBe(false);
+    }
+    // And a pdf anchor does not take the EPUB form.
+    const pdf = { id: newId(), assetId: newId(), kind: "pdf", page: 2, rects: [{ x: 0, y: 0, w: 1, h: 1 }] };
+    expect(Anchor.safeParse({ ...pdf, sortIndex: "00001|00000123" }).success).toBe(false);
+  });
+
+  it("the stored anchors take exactly what the two exported patterns take", () => {
+    const pdf = { id: newId(), assetId: newId(), kind: "pdf", page: 2, rects: [{ x: 0, y: 0, w: 1, h: 1 }] };
+    const epub = { id: newId(), assetId: newId(), kind: "epub-cfi", cfi: "epubcfi(/6/8)" };
+    const samples = ["", "00001|000123|00456", "00001|00000123", "00001|0000123", "00001|000000123", "000001|00000123", "0001|00000123", "00001|000123|0045", "00001|000123|004567", "00001|00000123\n", " 00001|00000123", "00001|000123|00456\n", "0000a|00000123", "00001|00000123|", "00001-00000123", "٠٠٠٠١|00000123"];
+    for (const s of samples) {
+      expect(Anchor.safeParse({ ...pdf, sortIndex: s }).success, `pdf ${JSON.stringify(s)}`).toBe(SORT_INDEX_PATTERN.test(s));
+      expect(Anchor.safeParse({ ...epub, sortIndex: s }).success, `epub ${JSON.stringify(s)}`).toBe(EPUB_SORT_INDEX_PATTERN.test(s));
+    }
+    expect(samples.filter((s) => SORT_INDEX_PATTERN.test(s))).toEqual(["00001|000123|00456"]);
+    expect(samples.filter((s) => EPUB_SORT_INDEX_PATTERN.test(s))).toEqual(["00001|00000123"]);
   });
 
   it("an annotation takes colorName, modifiedAt and modifiedBy; a source file takes deletedAnnotationKeys", () => {

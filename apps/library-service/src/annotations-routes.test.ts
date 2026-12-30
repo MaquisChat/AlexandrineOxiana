@@ -485,6 +485,87 @@ describe("annotation routes (Task R4)", () => {
     expect((await call({ method: "PATCH", url: `${f.base}/${pn.id}`, body: { body: "" } })).json.error.message).toBe("Write the note first.");
   });
 
+  it("FR-1125: EPUB highlights are listed book by book, in the order of the book when each has Zotero's index, after the PDF documents and before those with no place", async () => {
+    const pr = await call({ method: "POST", url: "/projects", body: { name: "Books", governanceYaml: GOV, encryption: { enabled: false } } });
+    const pid = pr.json.project.id as string;
+    const dir = join(tmp, "in", newId());
+    await mkdir(dir, { recursive: true });
+    const files: Array<{ path: string; role: "original"; handling: "copy" }> = [];
+    for (const name of ["paper.pdf", "one.epub", "two.epub"]) {
+      const path = join(dir, name);
+      await writeFile(path, name.endsWith(".pdf") ? await buildPdf({ title: "Paper", author: "X", lines: ["p"] }) : Buffer.from(`synthetic book ${name}`));
+      files.push({ path, role: "original", handling: "copy" });
+    }
+    const T = (n: number) => `2026-01-01T00:00:${String(n).padStart(2, "0")}.000Z`;
+    type Seeded = { quote: string; at: number; place?: { asset: 0 | 1 | 2; index?: string; kind?: "pdf" | "time-range"; also?: { asset: 1 | 2; index: string } } };
+    const sourceWith = async (title: string, seeded: Seeded[]) => {
+      const sf = await svc.state.session!.repo.createSource(
+        pid,
+        { projectIds: [pid], type: "book", title: { variants: [{ lang: "en", kind: "original", value: title }] }, creators: [], identifiers: {}, caseAttributes: {}, availability: { status: "available" }, collectionIds: [], tagIds: [], participantIds: [] },
+        files,
+        {
+          provenance: { captureMethod: "manual_upload", capturedAt: new Date().toISOString(), tool: { name: "t", version: "1" }, fileHashes: {}, legal: { status: "public" }, identifiable: false },
+          annotations: (sid: string, assets: Array<{ id: string }>, actor: string) =>
+            seeded.map(({ quote, at, place }) => {
+              const assetId = place ? assets[place.asset]!.id : "";
+              const anchors = !place
+                ? []
+                : place.kind === "pdf"
+                  ? [{ id: newId(), kind: "pdf" as const, assetId, page: 1, rects: [{ x: 50, y: 500, w: 50, h: 10 }] }]
+                  : place.kind === "time-range"
+                    ? [{ id: newId(), kind: "time-range" as const, assetId, startMs: 0, endMs: 5 }]
+                    : [
+                        { id: newId(), kind: "epub-cfi" as const, assetId, cfi: `epubcfi(/6/${at * 2}!/4/2,/1:0,/1:5)`, ...(place.index ? { sortIndex: place.index } : {}) },
+                        ...(place.also ? [{ id: newId(), kind: "epub-cfi" as const, assetId: assets[place.also.asset]!.id, cfi: `epubcfi(/6/${at * 2}!/4/4,/1:0,/1:5)`, sortIndex: place.also.index }] : []),
+                      ];
+              return { id: newId(), sourceId: sid, kind: "highlight" as const, anchors, quote, author: actor, createdAt: T(at) };
+            }),
+        },
+      );
+      const list = (await call({ url: `/projects/${pid}/sources/${sf.source.id}/annotations` })).json as AnnotationListResponse;
+      expect(list.count).toBe(seeded.length);
+      return list.annotations;
+    };
+
+    // Stored in the order of their making; the second book's highlights were made first.
+    const listed = await sourceWith("A paper and two books", [
+      { quote: "adrift", at: 1 },
+      { quote: "timed", at: 2, place: { asset: 1, kind: "time-range" } },
+      { quote: "two-late", at: 3, place: { asset: 2, index: "00007|00000001" } },
+      { quote: "one-c", at: 4, place: { asset: 1, index: "00004|00000010" } },
+      { quote: "two-early", at: 5, place: { asset: 2, index: "00001|00000300" } },
+      { quote: "one-a", at: 6, place: { asset: 1, index: "00001|00000900" } },
+      { quote: "one-b", at: 7, place: { asset: 1, index: "00001|00001000" } },
+      { quote: "paper", at: 8, place: { asset: 0, kind: "pdf" } },
+    ]);
+    expect(listed.map((a) => a.quote)).toEqual(["paper", "two-early", "two-late", "one-a", "one-b", "one-c", "adrift", "timed"]);
+    // What the list says of such a highlight is as before: its kind of place, and nothing of the index.
+    const oneA = listed.find((a) => a.quote === "one-a")!;
+    expect(oneA).toMatchObject({ pdfAnchors: [], otherAnchorKinds: ["epub-cfi"] });
+    expect(JSON.stringify(listed)).not.toContain("00001|00000900");
+    expect(listed.find((a) => a.quote === "timed")).toMatchObject({ pdfAnchors: [], otherAnchorKinds: ["time-range"] });
+
+    // A book where one highlight has no index: the whole book in the order of their making; the other book by its indexes.
+    const mixed = await sourceWith("One without an index", [
+      { quote: "one-c", at: 1, place: { asset: 1, index: "00004|00000010" } },
+      { quote: "two-late", at: 2, place: { asset: 2, index: "00007|00000001" } },
+      { quote: "one-plain", at: 3, place: { asset: 1 } },
+      { quote: "one-a", at: 4, place: { asset: 1, index: "00001|00000900" } },
+      { quote: "two-early", at: 5, place: { asset: 2, index: "00001|00000300" } },
+    ]);
+    expect(mixed.map((a) => a.quote)).toEqual(["one-c", "one-plain", "one-a", "two-early", "two-late"]);
+
+    // A highlight with places in two books (no import makes one) is listed with the book of its first place. The indexes
+    // of two books are never compared, so that book falls back to the order of making; the other book keeps its indexes.
+    const twoBooks = await sourceWith("One highlight in two books", [
+      { quote: "both", at: 1, place: { asset: 1, index: "00009|00000001", also: { asset: 2, index: "00009|00000002" } } },
+      { quote: "two-late", at: 2, place: { asset: 2, index: "00007|00000001" } },
+      { quote: "two-early", at: 3, place: { asset: 2, index: "00001|00000300" } },
+      { quote: "one-a", at: 4, place: { asset: 1, index: "00001|00000900" } },
+    ]);
+    expect(twoBooks.map((a) => a.quote)).toEqual(["both", "one-a", "two-early", "two-late"]);
+  });
+
   it("a source with two PDFs: listed document by document, in reading order within each (A4); documents in the order they first appear; anchorless last", async () => {
     const pr = await call({ method: "POST", url: "/projects", body: { name: "Two", governanceYaml: GOV, encryption: { enabled: false } } });
     const pid = pr.json.project.id as string;

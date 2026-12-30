@@ -6,7 +6,7 @@ import Database from "better-sqlite3";
 import { MockAgent } from "undici";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { newId, type Annotation, type AuditEvent, type Project, type SourceFile } from "@ao/core";
-import { buildCameraTiff, buildPdf } from "../../../../tests/fixtures/generate.mjs";
+import { buildCameraTiff, buildPdf, buildZip } from "../../../../tests/fixtures/generate.mjs";
 import { NOTE_HTML, buildZoteroFixture } from "../../tests/fixtures/zotero/build-fixture.mjs";
 import { recordFields, zoteroCreator } from "./zotero-common.js";
 import { KeyRing } from "../crypto/keys.js";
@@ -229,6 +229,20 @@ describe("zoteroAnnotation", () => {
       expect(a?.anchor, String(bad)).toMatchObject({ kind: "pdf", page: 5 });
       expect(a?.anchor).not.toHaveProperty("sortIndex");
     }
+  });
+
+  it("FR-1125: an EPUB highlight carries its own form of the sort index; another form is dropped silently", () => {
+    const cfi = "epubcfi(/6/8!/4/2,/1:0,/1:12)";
+    const place = JSON.stringify({ type: "FragmentSelector", conformsTo: "http://www.idpf.org/epub/linking/cfi/epub-cfi.html", value: cfi });
+    expect(zoteroAnnotation(row(1, place, { sortIndex: "00003|00000120" }), "/b.epub")?.anchor).toEqual({ kind: "epub-cfi", cfi, sortIndex: "00003|00000120" });
+    for (const bad of ["00004|000120|00300", "3|120", "00003|0000120", "00003|000000120", "00003|00000120 ", "x".repeat(40), "", null, undefined]) {
+      expect(zoteroAnnotation(row(1, place, { sortIndex: bad }), "/b.epub")?.anchor, String(bad)).toEqual({ kind: "epub-cfi", cfi });
+    }
+    // The EPUB form on a place in a PDF is no index of that page.
+    const rects = JSON.stringify({ pageIndex: 4, rects: [[10, 20, 30, 50]] });
+    const onPdf = zoteroAnnotation(row(1, rects, { sortIndex: "00003|00000120" }), "/f.pdf")?.anchor;
+    expect(onPdf).toMatchObject({ kind: "pdf", page: 5 });
+    expect(onPdf).not.toHaveProperty("sortIndex");
   });
 
   describe("a comment (FR-1022)", () => {
@@ -1124,6 +1138,124 @@ processing:
     expect(withIndex(a2)).toBe(0);
     expect(a2.source.modifiedAt).toBe(before.source.modifiedAt);
     expect(a2.annotations).toEqual(before.annotations);
+  });
+
+  /** FR-1125: AAAA1111 gets a second file in Zotero, a small synthetic EPUB, with two highlights made out of the order of the book. */
+  const EPUB_PLACES = { EPUBAN01: { cfi: "epubcfi(/6/4!/4/4,/1:0,/1:14)", index: "00001|00000040", added: "2024-05-04 09:00:00" }, EPUBAN02: { cfi: "epubcfi(/6/4!/4/2,/1:0,/1:9)", index: "00001|00000007", added: "2024-05-04 09:05:00" } };
+  const addEpub = async (parentItemId = 1) => {
+    await mkdir(join(dataDir, "storage", "ATTEPUB1"), { recursive: true });
+    const book = buildZip([
+      { name: "mimetype", data: "application/epub+zip", store: true },
+      { name: "META-INF/container.xml", data: '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>' },
+      { name: "content.opf", data: '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">urn:uuid:00000000-0000-4000-8000-000000001125</dc:identifier><dc:title>A Synthetic Book</dc:title><dc:language>en</dc:language></metadata><manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>' },
+      { name: "c1.xhtml", data: '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>One</title></head><body><p>A market at dawn.</p><p>The traders arrive early.</p></body></html>' },
+    ]);
+    await writeFile(join(dataDir, "storage", "ATTEPUB1", "book.epub"), book);
+    zoteroEdit((db) => {
+      const item = db.prepare("INSERT INTO items (itemID, itemTypeID, libraryID, key, version, dateAdded, dateModified, clientDateModified) VALUES (?, (SELECT itemTypeID FROM itemTypes WHERE typeName = ?), 1, ?, 1, ?, ?, ?)");
+      item.run(60, "attachment", "ATTEPUB1", "2024-05-01 10:00:00", "2024-05-01 10:00:00", "2024-05-01 10:00:00");
+      db.prepare("INSERT INTO itemAttachments (itemID, parentItemID, linkMode, contentType, path) VALUES (60, ?, 0, 'application/epub+zip', 'storage:book.epub')").run(parentItemId);
+      let id = 61;
+      for (const [key, v] of Object.entries(EPUB_PLACES)) {
+        item.run(id, "annotation", key, v.added, v.added, v.added);
+        db.prepare(
+          "INSERT INTO itemAnnotations (itemID, parentItemID, type, authorName, text, comment, color, pageLabel, sortIndex, position, isExternal) VALUES (?, 60, 1, '', ?, '', '#ffd400', '', ?, ?, 0)",
+        ).run(id++, `words of ${key}`, v.index, JSON.stringify({ type: "FragmentSelector", conformsTo: "http://www.idpf.org/epub/linking/cfi/epub-cfi.html", value: v.cfi }));
+      }
+    });
+  };
+  /** The EPUB anchors as an import before FR-1125 stored them: the place alone. The PDF anchors are left as they are. */
+  const stripEpubIndexes = (p: Project, sourceId: string) =>
+    changeAnnotations(p, sourceId, (sf) => ({
+      ...sf,
+      annotations: sf.annotations.map((a) => ({ ...a, anchors: a.anchors.map((x) => (x.kind === "epub-cfi" ? { id: x.id, kind: x.kind, assetId: x.assetId, cfi: x.cfi } : x)) })),
+    }));
+  const epubIndexes = (sf: SourceFile) =>
+    Object.fromEntries(sf.annotations.flatMap((a) => a.anchors.flatMap((x) => (x.kind === "epub-cfi" ? [[a.externalKey, x.sortIndex ?? null] as const] : []))));
+
+  it("FR-1125: an EPUB highlight keeps Zotero's index; a re-import with Zotero untouched gives it to one imported before, once, without marking the source modified; undo restores it", async () => {
+    await addEpub();
+    const p = await project();
+    const bulk = bulkImport();
+    const first = await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done;
+    expect(first.counts).toMatchObject({ failed: 0 });
+    const a0 = byZoteroKey(await sources(p), "AAAA1111");
+    const bookAsset = a0.assets.find((x) => x.path.endsWith(".epub"))!;
+    expect(bookAsset).toBeDefined();
+    // A fresh import stores the place and the index, in the book's own file.
+    const filled = { "zotero:EPUBAN01": "00001|00000040", "zotero:EPUBAN02": "00001|00000007" };
+    expect(epubIndexes(a0)).toEqual(filled);
+    const stored = a0.annotations.find((x) => x.externalKey === "zotero:EPUBAN02")!;
+    expect(stored.anchors).toEqual([{ kind: "epub-cfi", id: stored.anchors[0]!.id, assetId: bookAsset.id, cfi: EPUB_PLACES.EPUBAN02.cfi, sortIndex: "00001|00000007" }]);
+
+    await stripEpubIndexes(p, a0.source.id);
+    const before = byZoteroKey(await sources(p), "AAAA1111");
+    expect(epubIndexes(before)).toEqual({ "zotero:EPUBAN01": null, "zotero:EPUBAN02": null });
+    expect(withIndex(before)).toBe(2); // the PDF's own are untouched: only the book's are to fill
+    const sourceEvents = async () => (await auditEvents(p)).filter((e) => e.entity?.id === a0.source.id).length;
+    const eventsBefore = await sourceEvents();
+
+    const h = await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve()); // Zotero untouched
+    const r = await h.done;
+    expect(r.counts).toMatchObject({ updated: 0, created: 0, failed: 0, unchanged: 5 });
+    const a1 = byZoteroKey(await sources(p), "AAAA1111");
+    expect(epubIndexes(a1)).toEqual(filled);
+    expect(a1.source.modifiedAt).toBe(before.source.modifiedAt);
+    expect(a1.source.modifiedBy).toBe(before.source.modifiedBy);
+    expect(a1.annotations.map((a) => a.externalHash)).toEqual(before.annotations.map((a) => a.externalHash));
+    expect(a1.annotations.map((a) => [a.id, a.modifiedAt])).toEqual(before.annotations.map((a) => [a.id, undefined]));
+    expect((await bulk.batchReport(p.id, h.batchId)).keptFields).toEqual([]);
+    // One change of this source: one audit event, one journal line that undo reads.
+    expect(await sourceEvents()).toBe(eventsBefore + 1);
+    const journal = (await readJournal(repo, p.id, "imports/batch-0002")).filter((e) => e.mergedInto === a0.source.id && e.merge?.updatedAnnotations?.length);
+    expect(journal).toHaveLength(1);
+    expect(journal[0]!.merge!.updatedAnnotations!.map((u) => u.after.externalKey).sort()).toEqual(["zotero:EPUBAN01", "zotero:EPUBAN02"]);
+
+    // A second re-import writes nothing for it.
+    const stamps = await fileStamps(a1);
+    await new Promise((res) => setTimeout(res, 30));
+    const r2 = await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done;
+    expect(r2.counts).toMatchObject({ updated: 0, unchanged: 5 });
+    expect(await fileStamps(a1)).toEqual(stamps);
+
+    // The run's own undo puts the earlier anchors back exactly, and does not stamp the source either.
+    await bulk.undoBatch(p.id, h.batchId);
+    const a2 = byZoteroKey(await sources(p), "AAAA1111");
+    expect(epubIndexes(a2)).toEqual({ "zotero:EPUBAN01": null, "zotero:EPUBAN02": null });
+    expect(a2.source.modifiedAt).toBe(before.source.modifiedAt);
+    expect(a2.source.modifiedBy).toBe(before.source.modifiedBy);
+    expect(a2.annotations).toEqual(before.annotations);
+  });
+
+  it("FR-1125: an item whose only highlights are in an EPUB book is given the index too", async () => {
+    await addEpub(3); // CCCC3333 has no other file and no other highlight
+    const p = await project();
+    const bulk = bulkImport();
+    await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done;
+    const c0 = byZoteroKey(await sources(p), "CCCC3333");
+    expect(c0.annotations.map((a) => a.anchors.map((x) => x.kind))).toEqual([["epub-cfi"], ["epub-cfi"]]);
+    await stripEpubIndexes(p, c0.source.id);
+    const before = byZoteroKey(await sources(p), "CCCC3333");
+    const r = await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done; // Zotero untouched
+    expect(r.counts).toMatchObject({ updated: 0, created: 0, failed: 0, unchanged: 5 });
+    const c1 = byZoteroKey(await sources(p), "CCCC3333");
+    expect(epubIndexes(c1)).toEqual({ "zotero:EPUBAN01": "00001|00000040", "zotero:EPUBAN02": "00001|00000007" });
+    expect(c1.source.modifiedAt).toBe(before.source.modifiedAt);
+  });
+
+  it("FR-1125: an EPUB highlight edited here is not given the index, and stays as edited", async () => {
+    await addEpub();
+    const p = await project();
+    const bulk = bulkImport();
+    await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done;
+    const a0 = byZoteroKey(await sources(p), "AAAA1111");
+    await stripEpubIndexes(p, a0.source.id);
+    await changeAnnotations(p, a0.source.id, (sf) => ({ ...sf, annotations: sf.annotations.map((a) => (a.externalKey === "zotero:EPUBAN01" ? { ...a, colorName: "green" as const } : a)) }));
+    const r = await (await bulk.startBatch(p.id, zoteroLocalAdapter(dataDir), approve())).done;
+    expect(r.counts).toMatchObject({ updated: 0, failed: 0, unchanged: 5 });
+    const a1 = byZoteroKey(await sources(p), "AAAA1111");
+    expect(epubIndexes(a1)).toEqual({ "zotero:EPUBAN01": null, "zotero:EPUBAN02": "00001|00000007" });
+    expect(a1.annotations.find((x) => x.externalKey === "zotero:EPUBAN01")).toMatchObject({ colorName: "green" });
   });
 
   // The crash is armed from inside the back-fill's own governed change (when it makes its snapshot folder), so

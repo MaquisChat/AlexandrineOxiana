@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Annotation } from "../model/annotation.js";
-import type { PdfAnchor } from "../model/anchor.js";
+import type { Anchor, PdfAnchor } from "../model/anchor.js";
 import {
   HIGHLIGHT_COLOURS,
   HIGHLIGHT_COLOUR_LABELS,
@@ -9,7 +9,7 @@ import {
   highlightColourOf,
   nearestHighlightColour,
 } from "./highlightColours.js";
-import { SORT_INDEX_PATTERN, pdfSortIndex, sortAnnotations } from "./sortIndex.js";
+import { EPUB_SORT_INDEX_PATTERN, SORT_INDEX_PATTERN, pdfSortIndex, sortAnnotations } from "./sortIndex.js";
 import { matchAnnotations } from "./match.js";
 import { cjkRuns, latinWords } from "./words.js";
 
@@ -143,6 +143,53 @@ describe("sortAnnotations", () => {
     expect(l.map((a) => a.id)).toEqual(["b", "a"]);
     const rects = Array.from({ length: 400_000 }, (_, i) => ({ x: 0, y: i % 700, w: 1, h: 1 }));
     expect(ids([ann({ id: "big", anchors: [pdf({ rects })] }), at("a", 1, 5)])).toHaveLength(2);
+  });
+
+  describe("EPUB highlights (FR-1125)", () => {
+    const cfi = (assetId: string, sortIndex?: string, n = 2): Anchor => ({ id: `x${n}`, kind: "epub-cfi", assetId, cfi: `epubcfi(/6/${n}!/4/2,/1:0,/1:5)`, ...(sortIndex ? { sortIndex } : {}) });
+    const ep = (id: string, createdAt: string, sortIndex?: string, assetId = "book1") => ann({ id, createdAt, anchors: [cfi(assetId, sortIndex)] });
+    const T = (n: number) => `2026-01-01T00:00:0${n}.000Z`;
+
+    it("the form of the index is five digits, a bar, eight digits", () => {
+      expect("00001|00000123").toMatch(EPUB_SORT_INDEX_PATTERN);
+      for (const bad of ["", "00001|000123|00456", "00001|0000123", "00001|000000123", "0001|00000123", "00001|00000123 ", "x00001|00000123"]) expect(bad, bad).not.toMatch(EPUB_SORT_INDEX_PATTERN);
+    });
+
+    it("of one file, each with a stored index: in the order of the book, not of their making", () => {
+      const l = [ep("c", T(1), "00004|00000010"), ep("a", T(2), "00001|00000900"), ep("b", T(3), "00001|00001000")];
+      expect(ids(l)).toEqual(["a", "b", "c"]);
+    });
+
+    it("one of them without an index: the whole set by creation time, never the two mixed", () => {
+      const l = [ep("c", T(1), "00004|00000010"), ep("a", T(3), "00001|00000900"), ep("plain", T(2))];
+      expect(ids(l)).toEqual(["c", "plain", "a"]);
+      // An annotation with no anchor at all, or with another kind of anchor, has no index either.
+      expect(ids([ep("c", T(2), "00004|00000010"), ep("a", T(3), "00001|00000900"), ann({ id: "note", createdAt: T(1), anchors: [] })])).toEqual(["note", "c", "a"]);
+      const timed = ann({ id: "timed", createdAt: T(1), anchors: [{ id: "t", kind: "time-range", assetId: "book1", startMs: 0, endMs: 5 }] });
+      expect(ids([ep("c", T(2), "00004|00000010"), ep("a", T(3), "00001|00000900"), timed])).toEqual(["timed", "c", "a"]);
+    });
+
+    it("two files in one call: by creation time, the numbers of two books are never compared", () => {
+      const l = [ep("c", T(1), "00004|00000010", "book1"), ep("a", T(3), "00001|00000900", "book2"), ep("b", T(2), "00002|00000001", "book1")];
+      expect(ids(l)).toEqual(["c", "b", "a"]);
+      // One annotation with places in two books does the same to its set.
+      const both = ann({ id: "both", createdAt: T(4), anchors: [cfi("book1", "00000|00000001"), cfi("book2", "00000|00000002", 4)] });
+      expect(ids([ep("c", T(1), "00004|00000010"), ep("a", T(3), "00001|00000900"), both])).toEqual(["c", "a", "both"]);
+      expect(ids([ep("c", T(1), "00004|00000010", "book2"), ep("a", T(3), "00001|00000900", "book2"), both])).toEqual(["c", "a", "both"]);
+    });
+
+    it("equal indexes fall to creation time, then id; several places in one book: the earliest counts", () => {
+      const same = "00002|00000050";
+      expect(ids([ep("late", T(5), same), ep("z", T(1), same), ep("y", T(1), same), ep("first", T(9), "00001|00000001")])).toEqual(["first", "y", "z", "late"]);
+      const two = ann({ id: "two", createdAt: T(1), anchors: [cfi("book1", "00009|00000001"), cfi("book1", "00001|00000001", 4)] });
+      expect(ids([ep("mid", T(2), "00003|00000001"), two])).toEqual(["two", "mid"]);
+    });
+
+    it("a PDF annotation still precedes them, and one that has a PDF place is put by it alone", () => {
+      const mixed = ann({ id: "mixed", createdAt: T(1), anchors: [cfi("book1", "00009|00000001"), pdf({ page: 7 })] });
+      const l = [ep("b", T(1), "00002|00000001"), at("p9", 9, 10), ep("a", T(2), "00001|00000001"), mixed];
+      expect(ids(l)).toEqual(["mixed", "p9", "a", "b"]);
+    });
   });
 });
 
