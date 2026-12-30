@@ -64,6 +64,7 @@ jobs:
       - name: Restore the pinned test fixtures
         id: fixtures-cache
         uses: actions/cache/restore@v4
+        timeout-minutes: 5
         with:
           path: tests/fixtures/downloaded
           key: test-fixtures-${{ hashFiles('scripts/fetch-fixtures.mjs') }}
@@ -74,6 +75,7 @@ jobs:
       - name: Save the pinned test fixtures (straight after fetching them)
         if: steps.fixtures-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
+        timeout-minutes: 5
         with:
           path: tests/fixtures/downloaded
           key: ${{ steps.fixtures-cache.outputs.cache-primary-key }}
@@ -351,6 +353,7 @@ jobs:
       - name: Restore the pinned test fixtures
         id: fixtures-cache
         uses: actions/cache/restore@v4
+        timeout-minutes: 5
         with:
           path: tests/fixtures/downloaded
           key: test-fixtures-${{ hashFiles('scripts/fetch-fixtures.mjs') }}
@@ -361,6 +364,7 @@ jobs:
       - name: Save the pinned test fixtures (straight after fetching them)
         if: steps.fixtures-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
+        timeout-minutes: 5
         with:
           path: tests/fixtures/downloaded
           key: ${{ steps.fixtures-cache.outputs.cache-primary-key }}

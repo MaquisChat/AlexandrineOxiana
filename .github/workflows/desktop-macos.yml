@@ -29,8 +29,9 @@ name: Desktop (macOS)
 #     checks (5-10), the launch check (4-6).
 #   warm (tauri-cli, the Rust build, the worker venv and the Node archive cached): about 30-45 min on
 #     Apple Silicon, 35-55 on Intel (LTO relinks everything; Homebrew's tools are not cached).
-#   Billed: about 10x those minutes. The caches are saved even when a later step fails, so a failed
-#   attempt does not make the next one cold.
+#   Billed: about 10x those minutes. The Rust build and the build caches are saved even when the build
+#   or a later step fails, and tauri-cli as soon as it is installed, so a failed attempt does not make
+#   the next one cold (how each cache is keyed and saved: at the restore steps below).
 #
 # Every run that passes plan also builds the browser extension on Linux (job `extension`, Task 65),
 # independent of the Mac job, and uploads it beside the Mac download (a few Linux minutes).
@@ -152,11 +153,15 @@ jobs:
           rustup default 1.97.0
           rustc --version
 
-      # Caches: restored here, saved by the "Save …" steps below even when a later step failed
-      # (actions/cache's own post step saves only after a successful job). Each run saves under its own
-      # key (the content key plus the run id and attempt) and restores the newest entry with the
-      # content key as prefix, so a complete run always supersedes a partial cache that a failed run
-      # saved. Old entries are removed by GitHub's own cache limits (least recently used first).
+      # Caches: restored here and below. Three (the Rust build, the build caches, the speech model) are
+      # saved by their "Save …" step even when a step after their restore failed (actions/cache's own
+      # post step saves only after a successful job), but not after a cancellation. Each run saves
+      # them under its own key (the content key plus the run id and attempt) and restores the newest
+      # entry with the content key as prefix, so a complete run always supersedes a partial cache that
+      # a failed run saved. Two (tauri-cli, the pinned test files) are keyed by what they hold alone
+      # and saved once under that key, straight after their own step and only when it succeeded, so
+      # no partial entry of theirs exists. Old entries are removed by GitHub's own cache limits (least
+      # recently used first).
       - name: Restore the Rust build cache (crates and the shell's target folder, without the bundles)
         id: rust-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0

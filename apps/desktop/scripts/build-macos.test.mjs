@@ -4,6 +4,7 @@
 // disk image's arguments. Only local temporary files; no network, no macOS tool.
 import assert from "node:assert/strict";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { delimiter, join } from "node:path";
@@ -461,6 +462,16 @@ describe("the Mac workflow (.github/workflows/desktop-macos.yml)", () => {
     const end = lines.findIndex((l, i) => i > start && /^[A-Za-z]/.test(l));
     return lines.slice(start, end < 0 ? undefined : end).filter((l) => l.trim() && !/^\s*#/.test(l));
   };
+
+  it("is YAML that GitHub can read: no line of a comment has lost its '#' (FR-1329)", () => {
+    // The tests below read the file as text and skip what they do not look for. This one reads it as GitHub does,
+    // with the yaml package of packages/core (the desktop package needs none of its own; pnpm install puts it there).
+    const { parseDocument } = createRequire(join(DESKTOP, "..", "..", "packages", "core", "package.json"))("yaml");
+    const doc = parseDocument(wf);
+    assert.deepEqual([...doc.errors, ...doc.warnings].map((e) => e.message), []);
+    assert.deepEqual(Object.keys(doc.toJS()), ["name", "on", "permissions", "concurrency", "jobs"]);
+    assert.deepEqual(Object.keys(doc.toJS().jobs), ["plan", "build", "extension"]);
+  });
 
   it("starts only by hand, on a version tag, or on a branch push that changed the build-request file (R168); never on a pull request or a schedule", () => {
     const on = block("on").join("\n");

@@ -331,7 +331,8 @@ short first job on Linux decides which downloads to build and refuses a tag that
 of the app (`scripts/mac-targets.mjs`). For each architecture it:
 
 1. installs the pinned tools: Node.js (the release in `macos/pins.json`), pnpm, Python 3.13.17 (exactly: it ships in the worker),
-   Rust 1.97 and tauri-cli (`pins.json`), with caches keyed on the lock files;
+   Rust 1.97 and tauri-cli (`pins.json`), with caches keyed on what they are built from (the lock
+   files, the pins, the shell's sources);
 2. runs `scripts/build-macos.mjs --debug-app`: the pinned Node.js release (downloaded from
    nodejs.org and checked against the SHA-256 in `pins.json` before use), the library service folder
    (built by that Node, with darwin native modules), the packaged worker (each Mac on its own
@@ -344,7 +345,9 @@ of the app (`scripts/mac-targets.mjs`). For each architecture it:
    `dist-macos/Alexandrine-Oxiana-<version>-<apple-silicon|intel>.dmg` with its `.sha256`
    (`hdiutil` is tried up to three times: it fails now and then with "Resource busy");
 3. uploads the disk image and its SHA-256 as the run's artefacts at once, so a check that fails
-   afterwards never costs the download; the caches are saved even when a step failed;
+   afterwards never costs the download; the Rust build and the build caches are saved even when the
+   build or a check failed, tauri-cli and the checks' pinned test files only straight after their
+   own step succeeded;
 4. checks it on the runner: the packaged worker's smoke test (with Homebrew's ffmpeg and tesseract,
    which the app itself does not ship), the launch check A–D on the debug build of the app (the same
    bundle layout; only a debug build reports what the check reads), and check R on the release app
