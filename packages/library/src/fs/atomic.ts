@@ -92,6 +92,17 @@ interface AsyncWriteGuard {
   [beforePlace]?: () => Promise<void>;
   [checkWrite]?: () => void;
 }
+/**
+ * Package-internal (FR-1291 (1)): a synchronous check for the writers of one small file, called once the temporary
+ * file is written, synced and closed. Nothing is awaited between its return and the start of the rename, so a
+ * comparison made in it is as late as a comparison can be made without a lock. A throw leaves the place as it was,
+ * removes the temporary file and comes out of the save as it is. Where the rename is tried again (Windows) it is
+ * called before each attempt; the rename is not synchronous there, so more time stays open after it.
+ */
+export const beforePlaceSync = Symbol("beforePlaceSync");
+interface SyncPlaceGuard {
+  [beforePlaceSync]?: () => void;
+}
 
 export async function renameWithRetry(from: string, to: string, check?: () => void): Promise<void> {
   await withHeldFileRetry(() => {
@@ -133,9 +144,17 @@ export interface WriteOptions {
 export async function writeFileAtomic(
   path: string,
   data: Uint8Array | string,
-  opts: WriteOptions & AsyncWriteGuard = {},
+  opts: WriteOptions & AsyncWriteGuard & SyncPlaceGuard = {},
 ): Promise<void> {
   const check = opts[checkWrite];
+  const place = opts[beforePlaceSync];
+  // Before each attempt of the rename: the writer's own check first, then the check of the place (FR-1291 (1)).
+  const atRename = place
+    ? () => {
+        check?.();
+        place();
+      }
+    : check;
   const tmp = tempPathFor(path);
   // If the exclusive open fails, the temp path is not ours: never unlink it.
   check?.();
@@ -150,7 +169,7 @@ export async function writeFileAtomic(
       await fh.close();
     }
     await opts[beforePlace]?.();
-    await commit(tmp, path, check);
+    await commit(tmp, path, atRename);
   } catch (err) {
     await removeQuietly(tmp);
     throw err;
@@ -162,7 +181,7 @@ export async function writeFileAtomic(
  * transaction (the write-ahead marker), where a thread-pool round trip per call costs more than the
  * write itself. Same guarantees: temp file, fsync, rename, directory fsync (best effort).
  */
-export function writeFileAtomicSync(path: string, data: Uint8Array | string, opts: WriteOptions = {}): void {
+export function writeFileAtomicSync(path: string, data: Uint8Array | string, opts: WriteOptions & SyncPlaceGuard = {}): void {
   const tmp = tempPathFor(path);
   const fd = fs.openSync(tmp, "wx", opts.mode);
   try {
@@ -177,6 +196,7 @@ export function writeFileAtomicSync(path: string, data: Uint8Array | string, opt
       // The Windows retry needs to wait between attempts: keep the asynchronous path's behaviour.
       throw new SyncRenameUnavailable();
     }
+    opts[beforePlaceSync]?.();
     fs.renameSync(tmp, path);
   } catch (err) {
     if (err instanceof SyncRenameUnavailable) throw err;
@@ -205,7 +225,7 @@ class SyncRenameUnavailable extends Error {}
  * Writes `path` atomically, synchronously where the platform allows (see writeFileAtomicSync),
  * else through writeFileAtomic (Windows: rename retries).
  */
-export async function writeSmallFileAtomic(path: string, data: Uint8Array | string, opts: WriteOptions & AsyncWriteGuard = {}): Promise<void> {
+export async function writeSmallFileAtomic(path: string, data: Uint8Array | string, opts: WriteOptions & AsyncWriteGuard & SyncPlaceGuard = {}): Promise<void> {
   if (process.platform === "win32" || _renameRetry.force) return writeFileAtomic(path, data, opts);
   await opts[beforePlace]?.();
   writeFileAtomicSync(path, data, opts);

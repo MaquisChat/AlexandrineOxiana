@@ -164,10 +164,11 @@ export function overwriteDetachedSync(fd: number): boolean {
 /** How many folders below its start a lock's walk goes down (a deeper folder is not walked: counted as plain). */
 const HOLD_DEPTH = 16;
 
-/** FR-891: a regular file a lock's hold did not hold, as the walk's own `lstat` saw it (its identity and change time). */
+/** FR-891: a regular file a lock's hold did not hold, as the walk's own `lstat` saw it (its identity, change time and size). */
 export interface NotHeldFile extends FileId {
   path: string;
   ctimeNs: bigint;
+  size: bigint;
 }
 
 /**
@@ -188,7 +189,7 @@ export interface NotHeldFile extends FileId {
  */
 export function holdTreeForOverwriteSync(path: string, cap: number): { fds: number[]; plain: number; notHeld: NotHeldFile[]; root?: FileId } {
   if (process.platform === "win32") return { fds: [], plain: 0, notHeld: [] };
-  const files: Array<NotHeldFile & { size: bigint }> = [];
+  const files: NotHeldFile[] = [];
   let plain = 0;
   let root: FileId | undefined;
   const walk = (p: string, depth: number): void => {
@@ -217,7 +218,7 @@ export function holdTreeForOverwriteSync(path: string, cap: number): { fds: numb
     }
     for (const name of names) walk(join(p, name), depth + 1);
   };
-  const listed = (f: NotHeldFile): NotHeldFile => ({ path: f.path, dev: f.dev, ino: f.ino, ctimeNs: f.ctimeNs });
+  const listed = (f: NotHeldFile): NotHeldFile => ({ path: f.path, dev: f.dev, ino: f.ino, ctimeNs: f.ctimeNs, size: f.size });
   const fds: number[] = [];
   const notHeld: NotHeldFile[] = [];
   try {
@@ -247,12 +248,14 @@ export function holdTreeForOverwriteSync(path: string, cap: number): { fds: numb
 /**
  * FR-891: how many of the files a lock's hold did not hold (`notHeld`, with the folder `root` it walked at `path`) are
  * STILL THERE after the caller's removal. A file counts only when it is positively seen: `path` is still the same
- * folder, and the file's own path answers a regular file with the identity AND the change time the walk saw. Anything
+ * folder, and the file's own path answers a regular file with the identity, the change time AND the size the walk saw
+ * (FR-1310 (3): the size comes from the same `lstat`, no further call). Anything
  * else counts nothing (so the caller goes on counting it as deleted): absent, an `lstat` that throws, another file under
  * the name, the same file changed since, a work path that is now a file or another folder, no root. A work path that
  * was a single file is never looked at: a file removed and an empty one made at once at the same path gets the same
- * inode number (measured on ext4), and that is exactly what the lock's held place does. The change time guards the same
- * inside a folder that stays; it is not proof (the system's clock for it is coarse, a few milliseconds). Synchronous;
+ * inode number (measured on ext4), and that is exactly what the lock's held place does. The change time and the size
+ * guard the same inside a folder that stays; they are not proof (the system's clock for the change time is coarse, a few
+ * milliseconds, and a file made again inside one tick with the same size is not told apart). Synchronous;
  * never throws. Cost: nothing when every file was held or there is no root; else one `lstat` of `path`, and one per
  * listed file only when the folder is still there (the removal failed or left something). That look is not bounded in
  * the number of files (measured: about 41 ms for 19 936 files over a cap of 64, beside 75 to 110 ms for the hold itself).
@@ -272,7 +275,7 @@ export function stillNamedSync(path: string, root: FileId | undefined, notHeld: 
   for (const f of notHeld) {
     try {
       const st = lstatSync(f.path, { bigint: true, throwIfNoEntry: false });
-      if (st !== undefined && st.isFile() && sameFile(st, f) && st.ctimeNs === f.ctimeNs) still++;
+      if (st !== undefined && st.isFile() && sameFile(st, f) && st.ctimeNs === f.ctimeNs && st.size === f.size) still++;
     } catch {
       // not seen: stays counted as deleted
     }

@@ -5,7 +5,7 @@
  * fresh store is written, and a device-level notice says so. Reading stays as it was: anything it
  * cannot read approves nothing (an import then asks again), and reading never writes.
  */
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,12 +15,42 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  * `failRead`: reads of a file whose name ends so are refused. `afterRead` (FR-518): while a test has armed it, it is
  * called after every attempt to read the approved-folders file, a refused one included, with the number of the
  * attempt; it plays another program that saves the file in between. A test disarms it before it reads the file itself.
+ * `inSave` (FR-1291 (1)): the save compares once more, with a synchronous read, directly before its rename. While a
+ * test has armed it, every synchronous read of the approved-folders file is counted in `inSaveReads` (a count of its
+ * own, apart from `attempts`), `before` is called before the read (the other program saved while this save wrote and
+ * synced its temporary file) and `after` after it (the other program saved after the last comparison). Not armed, the
+ * read is the real one: the tests themselves look at the file through `node:fs`. `failRead` holds for both kinds of
+ * read: a file that cannot be read cannot be read either way.
+ * `failPlace`: while a test has set it, the rename that puts a file in the approved-folders file's place fails with
+ * it (the synchronous rename, and the one the path Windows takes uses): a save that fails for a reason of its own.
  */
 const io = vi.hoisted(() => ({
   failRead: undefined as string | undefined,
   afterRead: undefined as ((attempt: number) => void | Promise<void>) | undefined,
   attempts: 0,
+  inSave: undefined as { before?: (read: number) => void; after?: (read: number) => void } | undefined,
+  inSaveReads: 0,
+  failPlace: undefined as Error | undefined,
 }));
+vi.mock("node:fs", async (orig) => {
+  const real = await orig<typeof import("node:fs")>();
+  const readFileSync = ((p: unknown, ...rest: unknown[]) => {
+    const steps = String(p).endsWith("approved-import-folders.json") ? io.inSave : undefined;
+    const read = steps ? ++io.inSaveReads : 0;
+    steps?.before?.(read);
+    try {
+      if (io.failRead && String(p).endsWith(io.failRead)) throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+      return (real.readFileSync as (...a: unknown[]) => unknown)(p, ...rest);
+    } finally {
+      steps?.after?.(read);
+    }
+  }) as typeof real.readFileSync;
+  const renameSync = ((from: unknown, to: unknown) => {
+    if (io.failPlace && String(to).endsWith("approved-import-folders.json")) throw io.failPlace;
+    return (real.renameSync as (...a: unknown[]) => void)(from, to);
+  }) as typeof real.renameSync;
+  return { ...real, default: { ...real, readFileSync, renameSync }, readFileSync, renameSync };
+});
 vi.mock("node:fs/promises", async (orig) => {
   const real = await orig<typeof import("node:fs/promises")>();
   const readFile = (async (p: unknown, ...rest: unknown[]) => {
@@ -39,7 +69,11 @@ vi.mock("node:fs/promises", async (orig) => {
     if (failed) throw failed;
     return got;
   }) as typeof real.readFile;
-  return { ...real, default: { ...real, readFile }, readFile };
+  const rename = (async (from: unknown, to: unknown) => {
+    if (io.failPlace && String(to).endsWith("approved-import-folders.json")) throw io.failPlace;
+    return (real.rename as (...a: unknown[]) => Promise<void>)(from, to);
+  }) as typeof real.rename;
+  return { ...real, default: { ...real, readFile, rename }, readFile, rename };
 });
 
 import { deviceNoticesIdle, readDeviceNotices } from "../device-notices.js";
@@ -56,6 +90,9 @@ beforeEach(async () => {
   io.failRead = undefined;
   io.afterRead = undefined;
   io.attempts = 0;
+  io.inSave = undefined;
+  io.inSaveReads = 0;
+  io.failPlace = undefined;
   dir = await mkdtemp(join(tmpdir(), "ao-approved-"));
   await mkdir(join(dir, "config"));
   a = join(dir, "A");
@@ -66,6 +103,8 @@ beforeEach(async () => {
 afterEach(async () => {
   io.failRead = undefined;
   io.afterRead = undefined;
+  io.inSave = undefined;
+  io.failPlace = undefined;
   await deviceNoticesIdle();
   await rm(dir, { recursive: true, force: true });
 });
@@ -561,5 +600,282 @@ describe("FR-518: what another program saves in the file between a change's read
     expect(await run({ 1: () => rm(cfg(FILE)) }, () => rememberApprovedFolders(at("L1"), [a]))).toBe(1);
     expect(onDisk()).toEqual({ L1: [real] });
     await quiet();
+  });
+});
+
+/**
+ * FR-1291 (1): the save compares the file once more, synchronously, when its temporary file is written and synced,
+ * directly before the rename. What another program saved while this save wrote is then kept: nothing is renamed over
+ * it, the temporary file is removed and the change is made again. It narrows the loss between two programs; it does
+ * not end it (the last test of this group holds the time that stays open).
+ */
+describe("FR-1291 (1): what another program saves while a change's save writes its temporary file is kept", () => {
+  const config = () => join(dir, "config");
+  const at = (id: string) => ({ id, appConfigDir: config() });
+  const onDisk = () => (existsSync(cfg(FILE)) ? (JSON.parse(readFileSync(cfg(FILE), "utf8")) as Record<string, string[]>) : undefined);
+  const put = (content: Record<string, string[]>) => writeFile(cfg(FILE), JSON.stringify(content, null, 2));
+  /** The other program's save, at once (the in-save comparison awaits nothing). */
+  const putNow = (content: Record<string, string[]>) => writeFileSync(cfg(FILE), JSON.stringify(content, null, 2));
+  type Steps = Record<number, () => void | Promise<void>>;
+  /**
+   * Runs a change with both stand-ins armed and disarms them before the test looks at the file. `before[n]` plays the
+   * other program before the n-th in-save read, `after[n]` after it; `reads[n]` after the n-th asynchronous attempt.
+   */
+  const during = async <T>(steps: { before?: Record<number, () => void>; after?: Record<number, () => void>; reads?: Steps }, change: () => Promise<T>): Promise<T> => {
+    io.attempts = 0;
+    io.inSaveReads = 0;
+    io.afterRead = (attempt) => steps.reads?.[attempt]?.();
+    io.inSave = { before: (n) => steps.before?.[n]?.(), after: (n) => steps.after?.[n]?.() };
+    try {
+      return await change();
+    } finally {
+      io.afterRead = undefined;
+      io.inSave = undefined;
+    }
+  };
+  const quiet = async () => {
+    expect((await readdir(config())).filter((n) => n.includes(".corrupt-"))).toEqual([]);
+    await deviceNoticesIdle();
+    expect(await readDeviceNotices(config())).toEqual([]);
+  };
+  const noTemp = async () => expect((await readdir(config())).filter((n) => n.includes(".tmp-"))).toEqual([]);
+
+  it("remembering for one library while another program saves an approval for another during the save: both are in the file", async () => {
+    const real = await realpath(a);
+    await put({ Other: ["/x/y"] });
+    expect(await during({ before: { 1: () => putNow({ Other: ["/x/y"], B: ["/b/c"] }) } }, () => rememberApprovedFolders(at("A"), [a]))).toBe(1);
+    expect(onDisk()).toEqual({ Other: ["/x/y"], B: ["/b/c"], A: [real] });
+    // Refused once, saved at the second try: two in-save reads; read, comparison, read, comparison.
+    expect(io.inSaveReads).toBe(2);
+    expect(io.attempts).toBe(4);
+    await noTemp();
+    await quiet();
+  });
+
+  it("two first writers (no file at the read, one there at the save): both lists are in the file", async () => {
+    const real = await realpath(a);
+    expect(await during({ before: { 1: () => putNow({ B: ["/b/c"] }) } }, () => rememberApprovedFolders(at("A"), [a]))).toBe(1);
+    expect(onDisk()).toEqual({ B: ["/b/c"], A: [real] });
+    await noTemp();
+  });
+
+  it("a copy while another program saves an approval under another library during the save: it survives, and the answer is the list written", async () => {
+    await put({ L1: ["/a", "/b"] });
+    const carried = await during({ before: { 1: () => putNow({ L1: ["/a", "/b"], Other: ["/x/y"] }) } }, () => carryApprovedFolders(config(), "L1", "R1"));
+    expect(carried).toEqual(["/a", "/b"]);
+    expect(onDisk()).toEqual({ L1: ["/a", "/b"], Other: ["/x/y"], R1: ["/a", "/b"] });
+    await noTemp();
+  });
+
+  it("a copy while another program adds a folder to the list copied during the save: the copy is made again, and says what it wrote", async () => {
+    await put({ L1: ["/a"] });
+    const carried = await during({ before: { 1: () => putNow({ L1: ["/a", "/b"] }) } }, () => carryApprovedFolders(config(), "L1", "R1"));
+    // Not the first try's answer: the move takes back exactly the list it is told was written.
+    expect(carried).toEqual(["/a", "/b"]);
+    expect(onDisk()).toEqual({ L1: ["/a", "/b"], R1: ["/a", "/b"] });
+    await noTemp();
+  });
+
+  it("a taking back while another program saves another library's list during the save: that list survives and the copy is gone", async () => {
+    await put({ L1: ["/a", "/b"], R1: ["/a", "/b"] });
+    await during({ before: { 1: () => putNow({ L1: ["/a", "/b"], R1: ["/a", "/b"], Other: ["/x/y"] }) } }, () => dropCarriedApprovedFolders(config(), "R1", ["/a", "/b"]));
+    expect(onDisk()).toEqual({ L1: ["/a", "/b"], Other: ["/x/y"] });
+    await noTemp();
+  });
+
+  it("a taking back while another program changes the list under the new number during the save: the list stays, no byte is written", async () => {
+    await put({ L1: ["/a", "/b"], R1: ["/a", "/b"] });
+    let ino = 0;
+    await during(
+      {
+        before: {
+          1: () => {
+            putNow({ L1: ["/a", "/b"], R1: ["/a", "/b", "/c"] });
+            ino = statSync(cfg(FILE)).ino;
+          },
+        },
+      },
+      () => dropCarriedApprovedFolders(config(), "R1", ["/a", "/b"]),
+    );
+    expect(onDisk()).toEqual({ L1: ["/a", "/b"], R1: ["/a", "/b", "/c"] });
+    if (process.platform !== "win32") expect(statSync(cfg(FILE)).ino).toBe(ino);
+    await noTemp();
+  });
+
+  // G25 (4) is with the owner and not answered: the answer (and with it Bulk Import's audit line and its `added`) stays
+  // what it was before this comparison existed. Then, this save went over the other program's and answered 1. Now
+  // nothing is written, and the answer is still 1. (For the earlier moment, before the first comparison, the answer
+  // is 0: the test of FR-518 above. Two moments, two answers, until the owner answers.)
+  it("remembering a folder another program adds for the same library during the save: nothing is written, the answer stays 1 (G25 (4))", async () => {
+    const real = await realpath(a);
+    await put({ Other: ["/x/y"] });
+    let ino = 0;
+    const added = await during(
+      {
+        before: {
+          1: () => {
+            putNow({ Other: ["/x/y"], L1: [real] });
+            ino = statSync(cfg(FILE)).ino;
+          },
+        },
+      },
+      () => rememberApprovedFolders(at("L1"), [a]),
+    );
+    expect(added).toBe(1);
+    expect(onDisk()).toEqual({ Other: ["/x/y"], L1: [real] });
+    // The same file still lies there (not a new one renamed over it); a number Windows does not keep steady.
+    if (process.platform !== "win32") expect(statSync(cfg(FILE)).ino).toBe(ino);
+    await noTemp();
+  });
+
+  it("the tries end: another program saves during every save; the fifth try saves all the same, built on its own read", async () => {
+    const real = await realpath(a);
+    await put({ Other: ["/n/0"] });
+    const each = (n: number) => () => putNow({ Other: [`/n/${n}`] });
+    const added = await during({ before: { 1: each(1), 2: each(2), 3: each(3), 4: each(4), 5: each(5) } }, () => rememberApprovedFolders(at("L1"), [a]));
+    expect(added).toBe(1);
+    // Four in-save comparisons, not five: the last try saves without one. Five reads and four comparisons before the saves.
+    expect(io.inSaveReads).toBe(4);
+    expect(io.attempts).toBe(9);
+    expect(onDisk()).toEqual({ Other: ["/n/4"], L1: [real] });
+    await noTemp();
+  });
+
+  it("the in-save comparison cannot read the file: the save goes on, nothing is refused", async () => {
+    const real = await realpath(a);
+    await put({ Other: ["/x/y"] });
+    const added = await during(
+      {
+        before: {
+          1: () => {
+            putNow({ Other: ["/x/y"], Else: ["/e/f"] });
+            io.failRead = FILE;
+          },
+        },
+      },
+      () => rememberApprovedFolders(at("L1"), [a]),
+    );
+    io.failRead = undefined;
+    expect(added).toBe(1);
+    expect(io.inSaveReads).toBe(1);
+    expect(io.attempts).toBe(2);
+    // The other program's change is lost, as it was before this comparison.
+    expect(onDisk()).toEqual({ Other: ["/x/y"], L1: [real] });
+    await noTemp();
+    await quiet();
+  });
+
+  it("the file is removed during the save: saved at the first try, with the other libraries' lists as they were read", async () => {
+    const real = await realpath(a);
+    await put({ Other: ["/x/y"] });
+    expect(await during({ before: { 1: () => rmSync(cfg(FILE)) } }, () => rememberApprovedFolders(at("L1"), [a]))).toBe(1);
+    expect(onDisk()).toEqual({ Other: ["/x/y"], L1: [real] });
+    // One in-save read and no second try.
+    expect(io.inSaveReads).toBe(1);
+    expect(io.attempts).toBe(2);
+    await noTemp();
+    await quiet();
+  });
+
+  const writers: Array<[string, Record<string, string[]>, () => Promise<unknown>, unknown, (real: string) => Record<string, string[]>]> = [
+    ["remembering", { Other: ["/x/y"] }, () => rememberApprovedFolders(at("L1"), [a]), 1, (real) => ({ Other: ["/x/y"], L1: [real] })],
+    ["a copy", { L1: ["/a"] }, () => carryApprovedFolders(config(), "L1", "R1"), ["/a"], () => ({ L1: ["/a"], R1: ["/a"] })],
+    ["a taking back", { L1: ["/a"], R1: ["/a"] }, () => dropCarriedApprovedFolders(config(), "R1", ["/a"]), undefined, () => ({ L1: ["/a"] })],
+  ];
+  for (const [what, start, change, answer, end] of writers) {
+    it(`${what}, and the file is damaged by another program during the save: the next try saves the first try's result over it, nothing set aside, no notice`, async () => {
+      const real = await realpath(a);
+      await put(start);
+      const got = await during({ before: { 1: () => writeFileSync(cfg(FILE), "{ nope") } }, change);
+      expect(got).toEqual(answer);
+      expect(onDisk()).toEqual(end(real));
+      // Refused once; the second try's read found it damaged and saved without a comparison.
+      expect(io.inSaveReads).toBe(1);
+      expect(io.attempts).toBe(3);
+      await noTemp();
+      await quiet();
+    });
+  }
+
+  it("refused during the first save with the answer 2, changed again before the second try's comparison, damaged at the third: the answer stays 2 (G25 (4))", async () => {
+    const realA = await realpath(a);
+    const realB = await realpath(b);
+    await put({ Other: ["/x/y"] });
+    let damagedIt = false;
+    const added = await during(
+      {
+        // The other program adds one of the two folders while the first save writes.
+        before: { 1: () => putNow({ Other: ["/x/y"], L1: [realA] }) },
+        // Attempts: 1 read, 2 comparison, (the save refused), 3 the second try's read, 4 its comparison, 5 the third try's read.
+        reads: {
+          3: () => put({ Other: ["/x/y"], L1: [realA], Else: ["/e/f"] }),
+          4: async () => {
+            await writeFile(cfg(FILE), "{ nope");
+            damagedIt = true;
+          },
+        },
+      },
+      () => rememberApprovedFolders(at("L1"), [a, b]),
+    );
+    expect(damagedIt).toBe(true);
+    expect(added).toBe(2);
+    // The second try's store (one folder new by then), saved over the damaged file.
+    expect(onDisk()).toEqual({ Other: ["/x/y"], L1: [realA, realB] });
+    expect(io.inSaveReads).toBe(1);
+    await noTemp();
+    await quiet();
+  });
+
+  // The kept answer is the first refusal's, not the last one's: at that moment, before the in-save comparison
+  // existed, the save went over the other program's file and answered 2 (G25 (4)).
+  it("refused during the first save with the answer 2 and during the second with the answer 1: the answer stays 2 (G25 (4))", async () => {
+    const realA = await realpath(a);
+    const realB = await realpath(b);
+    await put({ Other: ["/x/y"] });
+    const added = await during(
+      {
+        before: {
+          // The other program adds one of the two folders while the first save writes,
+          1: () => putNow({ Other: ["/x/y"], L1: [realA] }),
+          // and saves again while the second save writes (one folder new by then).
+          2: () => putNow({ Other: ["/x/y"], L1: [realA], Else: ["/e/f"] }),
+        },
+      },
+      () => rememberApprovedFolders(at("L1"), [a, b]),
+    );
+    expect(added).toBe(2);
+    expect(io.inSaveReads).toBe(3);
+    expect(onDisk()).toEqual({ Other: ["/x/y"], L1: [realA, realB], Else: ["/e/f"] });
+    await noTemp();
+    await quiet();
+  });
+
+  // Only a save refused by the in-save comparison is made again. A save that fails for a reason of its own (a full
+  // disk, no permission) comes out at once, as before the comparison existed: no further read, write or sync.
+  for (const [what, start, change] of writers) {
+    it(`${what}, and the save itself fails at the first try: that error comes out at once, nothing is tried again, no temporary file stays`, async () => {
+      await put(start);
+      const before = readFileSync(cfg(FILE), "utf8");
+      const full = Object.assign(new Error("ENOSPC: no space left on device, rename"), { code: "ENOSPC" });
+      io.failPlace = full;
+      await expect(during({}, change)).rejects.toBe(full);
+      io.failPlace = undefined;
+      // One read and one comparison before the save, one comparison in it; no second try.
+      expect(io.attempts).toBe(2);
+      expect(io.inSaveReads).toBe(1);
+      expect(readFileSync(cfg(FILE), "utf8")).toBe(before);
+      await noTemp();
+      await quiet();
+    });
+  }
+
+  it("the limit, held on purpose: what another program saves after the in-save comparison's read is lost", async () => {
+    const real = await realpath(a);
+    await put({ Other: ["/x/y"] });
+    expect(await during({ after: { 1: () => putNow({ Other: ["/x/y"], B: ["/b/c"] }) } }, () => rememberApprovedFolders(at("A"), [a]))).toBe(1);
+    // No lock is held between programs: the time from that read to the rename stays open (FR-1291 (1), narrowed, not closed).
+    expect(onDisk()).toEqual({ Other: ["/x/y"], A: [real] });
+    expect(io.inSaveReads).toBe(1);
+    await noTemp();
   });
 });

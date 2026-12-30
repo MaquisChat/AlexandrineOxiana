@@ -56,10 +56,10 @@ function fdsOn(ino: bigint): string[] {
   }
   return out;
 }
-/** FR-891: what the hold's list says of the file at `p` now (its path, identity and change time). */
+/** FR-891: what the hold's list says of the file at `p` now (its path, identity, change time and size). */
 const idOf = (p: string) => {
   const st = lstatSync(p, { bigint: true });
-  return { path: p, dev: st.dev, ino: st.ino, ctimeNs: st.ctimeNs };
+  return { path: p, dev: st.dev, ino: st.ino, ctimeNs: st.ctimeNs, size: st.size };
 };
 const folderId = (p: string) => {
   const st = lstatSync(p, { bigint: true });
@@ -466,6 +466,21 @@ describe("FR-891: stillNamedSync (which of the files not held the removal left u
     expect(idOf(b).ino).not.toBe(ia.ino);
     expect(stillNamedSync(w, root, [{ ...ia, ino: idOf(b).ino }])).toBe(0);
     expect(stillNamedSync(w, root, [{ ...ia, dev: ia.dev + 1n }])).toBe(0);
+  });
+
+  it("FR-1310 (3): the size is compared on its own: an item with the number and change time of the file under its name but another size counts nothing", () => {
+    const { w, a, root } = listed();
+    const ia = idOf(a);
+    expect(ia.size).toBe(4n); // "AAAA": so 0n below is another size
+    expect(stillNamedSync(w, root, [ia])).toBe(1); // the item as the walk saw it
+    expect(stillNamedSync(w, root, [{ ...ia, size: ia.size + 1n }])).toBe(0);
+    expect(stillNamedSync(w, root, [{ ...ia, size: 0n }])).toBe(0);
+    // Only the size differed: the file under the name is the same file, with the change time the item carries.
+    const now = lstatSync(a, { bigint: true });
+    expect(now.dev).toBe(ia.dev);
+    expect(now.ino).toBe(ia.ino);
+    expect(now.ctimeNs).toBe(ia.ctimeNs);
+    expect(now.size).toBe(ia.size);
   });
 
   it("the same file touched since the walk (its change time moved) is not taken for untouched", async () => {
