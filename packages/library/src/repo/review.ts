@@ -502,26 +502,51 @@ async function writeReviewLine(core: RepoCore, tx: Tx, entry: ReviewEntry): Prom
   tx.index((sink) => sink.indexReviewItem?.(row));
 }
 
+const KINDS: ReadonlySet<unknown> = new Set<ReviewEntry["kind"]>(["verification", "import"]);
+const STATUSES: ReadonlySet<unknown> = new Set<ReviewEntry["status"]>(["pending", "resolved"]);
+/** An id the entry may lack (absent, null, empty); when it has one, it is a text. */
+const textOrNone = (v: unknown): boolean => !v || typeof v === "string";
+
+/**
+ * Whether a line of this project's file is a review entry: what the index's table demands of its row (FR-1263;
+ * `index/migrations/0001.sql`, `review_items`: a kind and a status of the known words, a date), and ids that can be
+ * written there (`reviewRow` passes `sourceId` and `batchId` on as they are). A line without these would stop every
+ * rebuild of the index, and would be listed half. The date must be a text although the table would take a number: the
+ * type says so, and it is read as a date text (`import/look-again.ts`). Nothing else is asked: entries older builds
+ * wrote and fields newer builds add are read as they are.
+ */
+function isReviewEntry(e: ReviewEntry): boolean {
+  return KINDS.has(e.kind) && STATUSES.has(e.status) && typeof e.createdAt === "string" && textOrNone(e.sourceId) && textOrNone(e.batchId);
+}
+
 /**
  * Reads a review file's text: the newest entry per id. `key` opens sealed lines (encrypted
- * projects); unreadable lines are skipped and counted.
+ * projects); unreadable lines (not JSON, no id, another project's) are skipped and counted in `skipped`.
+ * A readable line of this project that is no review entry (`isReviewEntry`, FR-1263) is left out too and counted apart,
+ * in `notEntries`: it stays in the file, no reader sees it, and it does not replace an entry of the same id. It is not
+ * added to `skipped`, which a rebuild reports as a folder that could not be read.
  */
-export function parseReviewFile(text: string, projectId: string, key: Uint8Array | null): { entries: ReviewEntry[]; skipped: number } {
+export function parseReviewFile(text: string, projectId: string, key: Uint8Array | null): { entries: ReviewEntry[]; skipped: number; notEntries: number } {
   const byId = new Map<string, ReviewEntry>();
   let skipped = 0;
+  let notEntries = 0;
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     try {
       const json = key ? openLine(key, projectId, line, PURPOSE) : line;
       const e = JSON.parse(json) as ReviewEntry;
       if (typeof e?.id !== "string" || e.projectId !== projectId) throw new Error("not a review entry of this project");
+      if (!isReviewEntry(e)) {
+        notEntries++;
+        continue;
+      }
       byId.set(e.id, e);
     } catch (err) {
       if (err instanceof KeyNotAvailableError) throw err; // a wiped key: locked, not a skipped line (R386 a)
       skipped++;
     }
   }
-  return { entries: [...byId.values()], skipped };
+  return { entries: [...byId.values()], skipped, notEntries };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
