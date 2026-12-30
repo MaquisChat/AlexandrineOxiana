@@ -10,7 +10,6 @@ import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { ZOTERO_SYNC_REASON_TEXT, ZOTERO_SYNC_SENTENCES, zoteroSyncStatusLine, zoteroSyncsAgainLine, type ZoteroSyncRun as SharedRun } from "@ao/shared";
 import {
@@ -29,11 +28,11 @@ import { useMemorySecrets, useNoSecretStore } from "../../../../packages/library
 import { setSecret } from "../../../../packages/library/src/secrets.js";
 import { FakeZotero, guardNetwork } from "../../../../packages/library/tests/zotero/fake-zotero.js";
 import { InvalidArgumentError, Option, type CommanderError } from "commander";
+import { aoNodeArgs } from "../../tests/ao-child.js";
 import { buildProgram, run } from "../index.js";
 import { hasEnvPassphrase } from "../prompt.js";
 import { openSession } from "../session.js";
 
-const ENTRY = fileURLToPath(new URL("../index.ts", import.meta.url));
 const PASS = "correct horse battery staple";
 
 /** A recognisable key: looked for in every output, every error and every file. */
@@ -111,7 +110,7 @@ function spawnAo(args: string[]): Promise<Result> {
   const env: NodeJS.ProcessEnv = { ...process.env, AO_CONFIG_DIR: config, AO_LIBRARY: libPath };
   delete env.AO_PASSPHRASE;
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, ["--import", "tsx", ENTRY, ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [...aoNodeArgs(), ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d: Buffer) => (stdout += d.toString("utf8")));

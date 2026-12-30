@@ -79,7 +79,7 @@ describe("the built folder's launcher", () => {
       const dir = folder({});
       writeFileSync(join(dir, "main.mjs"), `import { register } from ${JSON.stringify(pathToFileURL(tsxApi).href)};\nregister();\nawait import(${JSON.stringify(main)});\n`);
       const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !["NODE_OPTIONS", "NODE_PATH", "NAPI_RS_NATIVE_LIBRARY_PATH", "UV_THREADPOOL_SIZE"].includes(k) && !k.toUpperCase().startsWith("AO_")));
-      Object.assign(env, { AO_SERVICE_PORT: "0", AO_CONFIG_DIR: join(dir, "config"), AO_NO_WORKER: "1" }, given ? { UV_THREADPOOL_SIZE: given } : {});
+      Object.assign(env, { NODE_ENV: "test", AO_SECRETS: "memory", AO_SERVICE_PORT: "0", AO_CONFIG_DIR: join(dir, "config"), AO_NO_WORKER: "1" }, given ? { UV_THREADPOOL_SIZE: given } : {});
       const child = spawn(process.execPath, ["service.mjs"], { cwd: dir, env, stdio: ["pipe", "pipe", "pipe"] });
       try {
         child.stdin.write("threadpool-token-0123456789abcdefghijklmnopqrstuvwxyz\n");
@@ -131,7 +131,7 @@ describe("the built folder's launcher", () => {
       const dir = mkdtempSync(join(tmpdir(), "ao-start-"));
       dirs.push(dir);
       const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !["NODE_OPTIONS", "UV_THREADPOOL_SIZE"].includes(k) && !k.toUpperCase().startsWith("AO_")));
-      Object.assign(env, { AO_SERVICE_PORT: "0", AO_CONFIG_DIR: join(dir, "config"), AO_NO_WORKER: "1" }, given ? { UV_THREADPOOL_SIZE: given } : {});
+      Object.assign(env, { NODE_ENV: "test", AO_SECRETS: "memory", AO_SERVICE_PORT: "0", AO_CONFIG_DIR: join(dir, "config"), AO_NO_WORKER: "1" }, given ? { UV_THREADPOOL_SIZE: given } : {});
       const child = spawn("sh", ["-c", pkg.scripts.start], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
       try {
         child.stdin.write("threadpool-token-0123456789abcdefghijklmnopqrstuvwxyz\n");

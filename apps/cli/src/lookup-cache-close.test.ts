@@ -20,6 +20,7 @@ import { setSecret } from "../../../packages/library/src/secrets.js";
 import { useMemorySecrets } from "../../../packages/library/src/secrets-testing.js";
 import { FakeZotero } from "../../../packages/library/tests/zotero/fake-zotero.js";
 import { buildPdf } from "../../../tests/fixtures/generate.mjs";
+import { aoNodeArgs } from "../tests/ao-child.js";
 import { run } from "./index.js";
 import { openSession, openSessions } from "./session.js";
 
@@ -30,7 +31,6 @@ vi.mock("node:fs/promises", async (original) => {
   return { ...fs, rename: (...args: Parameters<Rename>) => (tap.rename ?? fs.rename)(...args) };
 });
 
-const ENTRY = fileURLToPath(new URL("./index.ts", import.meta.url));
 const PRELOAD = pathToFileURL(fileURLToPath(new URL("../tests/held-cache-write.mjs", import.meta.url))).href;
 const ZOTERO_HELD = pathToFileURL(fileURLToPath(new URL("../tests/zotero-held.mts", import.meta.url))).href;
 const LOOKUP_HOSTS = ["https://api.crossref.org", "https://api.openalex.org"];
@@ -260,7 +260,7 @@ describe("ao import", () => {
   });
 
   it("Ctrl+C to the program itself: it exits 130 only once the write in progress has ended under the lock", async () => {
-    const child = spawn(process.execPath, ["--import", "tsx", "--import", PRELOAD, ENTRY, "--json", "import", await pdfFolder(), "--project", "Study"], { env: process.env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
+    const child = spawn(process.execPath, [...aoNodeArgs(PRELOAD), "--json", "import", await pdfFolder(), "--project", "Study"], { env: process.env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
     let stdout = "";
     let stderr = "";
     const cancelled = signal();
@@ -530,7 +530,7 @@ describe("ao zotero sync", () => {
     // A spawned `ao zotero sync` with its own stand-in Zotero (tests/zotero-held.mts: one article, no host reached).
     const children: Array<ReturnType<typeof spawn>> = [];
     const start = (hold: boolean) => {
-      const child = spawn(process.execPath, ["--import", "tsx", "--import", ZOTERO_HELD, ENTRY, "zotero", "sync"], {
+      const child = spawn(process.execPath, [...aoNodeArgs(ZOTERO_HELD), "zotero", "sync"], {
         env: hold ? { ...process.env, AO_TEST_ZOTERO_HOLD: "listing" } : process.env,
         stdio: ["ignore", "pipe", "pipe", "ipc"],
       });
