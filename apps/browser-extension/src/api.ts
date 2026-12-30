@@ -52,6 +52,8 @@ export class ApiError extends Error {
  * FR-414: what answers on the port may be another program on this computer, and its error text is shown in
  * the popup (as text) and kept with links that were not sent. So that text is cut to this many UTF-16 units,
  * far above any sentence of the desktop app. A bare cut: nothing is added where it was cut.
+ * The bound is per field: an error's message and its reason are cut each on its own, so a sentence that
+ * joins the two can be about twice this long.
  */
 const SAID_MAX = 4000;
 function cut(s: string): string {

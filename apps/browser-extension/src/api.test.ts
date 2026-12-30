@@ -239,6 +239,28 @@ describe("pairing", () => {
     expect(err2.reason).toBe(`${"a".repeat(3998)}\u{1F600}`);
   });
 
+  it("cuts whatever the status and the code are, and keeps white space at the cut (FR-414)", async () => {
+    const cases = [
+      { status: 409, code: "CONFLICT" },
+      { status: 400, code: "INVALID_INPUT" },
+      { status: 404, code: "NOT_FOUND" },
+    ];
+    for (const { status, code } of cases) {
+      // Units 3,999 and 4,000 are spaces: the first 4,000 units are kept as they are, the spaces too.
+      const message = `${"m".repeat(3998)}  ${"x".repeat(5000)}`;
+      const reason = `${"r".repeat(3998)}  ${"y".repeat(5000)}`;
+      const { fn } = fakeFetch((url) => (url.endsWith("/links") ? { status, body: { error: { code, message, reason } } } : service(url)));
+      const api = createApi({ fetch: fn, storage: memoryStorage() });
+      await api.pair("48123", "123456");
+      const err = (await api.queueLinks("p1", ["https://www.tiktok.com/@a/video/12345"]).catch((e: unknown) => e)) as ApiError;
+      expect(err, code).toMatchObject({ code, status, serviceShaped: true });
+      expect(err.message.length, code).toBe(4000);
+      expect(err.message, code).toBe(`${"m".repeat(3998)}  `);
+      expect(err.reason?.length, code).toBe(4000);
+      expect(err.reason, code).toBe(`${"r".repeat(3998)}  `);
+    }
+  });
+
   it("accepts only a token of at least 32 base64url characters", async () => {
     for (const token of ["short", "a".repeat(31), `${"a".repeat(40)}+/`, `${"a".repeat(40)}=`, `${"a".repeat(40)} `]) {
       const storage = memoryStorage();
