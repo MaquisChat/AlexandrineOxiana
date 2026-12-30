@@ -3,7 +3,8 @@
  * append-only. A later line with the same id supersedes an earlier one (e.g. `status: resolved`).
  * In encrypted projects every line is sealed with the project key (like the change log), so field
  * reasons, which quote titles and names, never sit in plaintext. The index's `review_items` table
- * is a cache of this file; for encrypted projects it holds only field names and statuses.
+ * is a cache of this file; for encrypted projects it holds only the entry's `fields` (field names and statuses), the
+ * confidence, the method and the id of a source it may duplicate (FR-1264), not the reasons, candidates or hints.
  */
 import { auditedReasonIn } from "./audit-reasons.js";
 import { REQUIRED_FIELDS, eventDay, newId, type AcquiredFrom, type Asset } from "@ao/core";
@@ -412,7 +413,7 @@ export interface ReviewInput {
   leftOut?: LeftOutLookup[];
 }
 
-/** A `review_items` row; `payload` is safe for the persistent index (nothing identifying when `encrypted`). */
+/** A `review_items` row; `payload` is what the persistent index may hold (when `encrypted`: no reasons, candidates or hints, and of a duplicate its id alone). */
 export interface ReviewItemRow {
   id: string;
   projectId: string;
@@ -425,11 +426,16 @@ export interface ReviewItemRow {
 }
 
 export function reviewRow(e: ReviewEntry, encrypted: boolean): ReviewItemRow {
+  // FR-1264: the reason given for a duplicate is a text of any content (a line of the file may come from a hand or
+  // another program), so an encrypted project's row holds the duplicate's id alone, and no duplicate at all when
+  // that id is not a text. The file's sealed line keeps the whole of it; a plain project's row is as it was.
+  const dupId: unknown = e.duplicateOf?.sourceId;
+  const dup = !e.duplicateOf ? {} : !encrypted ? { duplicateOf: e.duplicateOf } : typeof dupId === "string" ? { duplicateOf: { sourceId: dupId } } : {};
   const safe = {
     fields: e.fields,
     ...(e.confidence !== undefined ? { confidence: e.confidence } : {}),
     ...(e.method ? { method: e.method } : {}),
-    ...(e.duplicateOf ? { duplicateOf: e.duplicateOf } : {}),
+    ...dup,
   };
   return {
     id: e.id,
