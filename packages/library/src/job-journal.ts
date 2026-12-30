@@ -634,14 +634,14 @@ export async function refreshJobRows(
 
 // ---- the cache -----------------------------------------------------------------------------------
 
-/** Writes a job's cache row from its record (nothing identifying: see the module comment). The lists' records have none. */
+/** Writes a job's cache row from its record (nothing identifying: see the module comment; an `error` that is no text is not written, FR-1288). The lists' records have none. */
 export function upsertJobRow(db: IndexDb, rec: JobRecord): void {
   if (isListKind(rec.kind)) return;
   db.prepare(
     `INSERT INTO jobs (id, project_id, kind, status, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, kind = excluded.kind, status = excluded.status,
        payload_json = excluded.payload_json, created_at = excluded.created_at`,
-  ).run(rec.id, rec.projectId, rec.kind, rec.status, rec.error ? JSON.stringify({ error: rec.error }) : "{}", rec.createdAt);
+  ).run(rec.id, rec.projectId, rec.kind, rec.status, typeof rec.error === "string" && rec.error ? JSON.stringify({ error: rec.error }) : "{}", rec.createdAt);
 }
 
 /** Makes the project's job rows match its journal (the file wins). The lists' records are never cached. */
