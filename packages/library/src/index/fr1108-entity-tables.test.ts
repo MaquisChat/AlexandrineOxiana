@@ -375,7 +375,8 @@ describe("FR-1108 (2): the in-memory half is as it was", () => {
     const none = () => ({ collections: [], tags: [], participants: [], sessions: [], consents: [] });
     const one = (project: string) => ({
       collections: [{ id: newId(), projectId: project, name: "c" }],
-      tags: [{ id: newId(), scope: project, name: "own tag" }],
+      // a tag of the 'workspace' scope: the row is kept under the project that lists it, not under its scope
+      tags: [{ id: newId(), scope: "workspace", name: "listed tag" }],
       participants: [{ id: newId(), projectId: project, code: "P-1", consentIds: [] }],
       sessions: [{ id: newId(), projectId: project, date: "2026-01-01", participantIds: [] }],
       consents: [{ id: newId(), projectId: project, participantId: newId(), scope: "s", date: "2026-01-01" }],
