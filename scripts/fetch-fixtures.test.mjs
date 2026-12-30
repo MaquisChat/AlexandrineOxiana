@@ -13,6 +13,8 @@ const offline = async () => {
   throw new TypeError("fetch failed");
 };
 const answers = (body) => async () => new Response(body);
+// The pause between two tries of one file (FR-088), not slept through here.
+const noWait = async () => {};
 
 function places(t) {
   const tmp = mkdtempSync(join(tmpdir(), "ao-fixtures-"));
@@ -41,8 +43,8 @@ test("other bytes are never taken, neither from the second copy nor from the net
   const { out, cache } = places(t);
   mkdirSync(cache, { recursive: true });
   writeFileSync(join(cache, f.name), "cut off");
-  assert.match(await fetchOne(f, { out, cache, get: offline }), /^SKIP invented\.bin: download failed/);
-  assert.match(await fetchOne(f, { out, cache, get: answers("something else") }), /^SKIP invented\.bin: sha256 mismatch/);
+  assert.match(await fetchOne(f, { out, cache, get: offline, wait: noWait }), /^SKIP invented\.bin: download failed/);
+  assert.match(await fetchOne(f, { out, cache, get: answers("something else"), wait: noWait }), /^SKIP invented\.bin: sha256 mismatch/);
   assert.equal(existsSync(join(out, f.name)), false);
   assert.match(await fetchOne(f, { out, cache, get: answers(BYTES) }), /^ok invented\.bin/);
   assert.deepEqual(readFileSync(join(cache, f.name)), BYTES);
@@ -53,7 +55,7 @@ test("other bytes in the worktree's own folder are never taken; the right file t
   const { out, cache } = places(t);
   mkdirSync(out, { recursive: true });
   writeFileSync(join(out, f.name), "a spoiled restore");
-  assert.match(await fetchOne(f, { out, cache, get: offline }), /^SKIP invented\.bin: download failed/);
+  assert.match(await fetchOne(f, { out, cache, get: offline, wait: noWait }), /^SKIP invented\.bin: download failed/);
   assert.equal(existsSync(join(cache, f.name)), false);
   assert.equal(await fetchOne(f, { out, cache, get: answers(BYTES) }), `ok ${f.name} (${BYTES.length} bytes)`);
   assert.deepEqual(readFileSync(join(out, f.name)), BYTES);
@@ -66,6 +68,127 @@ test("other bytes in the worktree's own folder are never taken; the right file t
   // No second copy either: the file in the folder alone must do.
   assert.equal(await fetchOne(f, { out, cache: join(cache, "absent"), get: counted }), `ok (cached) ${f.name}`);
   assert.equal(calls, 0);
+});
+
+// A failed request is tried again (FR-088): at most 3 tries, pauses of 1 s and 2 s, one clock for all tries of a file.
+// Each step answers one call of `get`; the last one answers every later call too. `wait` records and does not sleep.
+function tries(...steps) {
+  const seen = { calls: 0, pauses: [], signals: new Set() };
+  seen.get = async (_url, opts) => (seen.signals.add(opts.signal), steps[Math.min(seen.calls++, steps.length - 1)](opts));
+  seen.wait = async (ms) => void seen.pauses.push(ms);
+  return seen;
+}
+const thrown = () => {
+  throw new TypeError("fetch failed");
+};
+const right = () => new Response(BYTES);
+const wrong = () => new Response("something else");
+const status = (n) => () => new Response("no", { status: n });
+const unreadable = (err) => () => new Response(new ReadableStream({ start: (c) => c.error(err) }));
+const OK = `ok ${f.name} (${BYTES.length} bytes)`;
+const OFFLINE = "SKIP invented.bin: download failed (offline?): fetch failed";
+const MISMATCH = `SKIP invented.bin: sha256 mismatch (got ${createHash("sha256").update("something else").digest("hex")}); file not saved`;
+
+test("a request that fails once is tried again after the first pause, and the file is kept twice", async (t) => {
+  for (const first of [thrown, status(503), status(429), wrong]) {
+    const { out, cache } = places(t);
+    const dir = join(out, String(first));
+    const copy = join(cache, String(first));
+    // Nothing with other bytes was ever in the folder: looked at when the second request is made.
+    const s = tries(first, () => (assert.equal(existsSync(join(dir, f.name)), false), right()));
+    assert.equal(await fetchOne(f, { out: dir, cache: copy, get: s.get, wait: s.wait }), OK);
+    assert.deepEqual([s.calls, s.pauses], [2, [1000]]);
+    assert.deepEqual([readFileSync(join(dir, f.name)), readFileSync(join(copy, f.name))], [BYTES, BYTES]);
+    assert.deepEqual(readdirSync(dir), [f.name]);
+  }
+});
+
+test("an answer that is tried again has its body given back first", async (t) => {
+  const { out, cache } = places(t);
+  let cancelled = 0;
+  const busy = () => new Response(new ReadableStream({ cancel: () => void cancelled++ }), { status: 503 });
+  const s = tries(busy, right);
+  assert.equal(await fetchOne(f, { out, cache, get: s.get, wait: s.wait }), OK);
+  assert.equal(cancelled, 1);
+});
+
+test("a request that keeps failing is made 3 times with pauses of 1 s and 2 s, and the line is the one of a single try", async (t) => {
+  for (const [step, line] of [
+    [thrown, OFFLINE],
+    [status(503), "SKIP invented.bin: HTTP 503"],
+    [status(429), "SKIP invented.bin: HTTP 429"],
+    [wrong, MISMATCH],
+  ]) {
+    const { out, cache } = places(t);
+    const s = tries(step);
+    assert.equal(await fetchOne(f, { out, cache, get: s.get, wait: s.wait }), line);
+    assert.deepEqual([s.calls, s.pauses], [3, [1000, 2000]]);
+    // One clock for the three: with one each, a site that hangs would take three minutes for a file, not one.
+    assert.equal(s.signals.size, 1);
+    assert.ok([...s.signals][0] instanceof AbortSignal);
+    assert.equal(existsSync(join(out, f.name)), false);
+    assert.equal(existsSync(join(cache, f.name)), false);
+  }
+});
+
+test("an answer that will not change is asked once, without a pause", async (t) => {
+  for (const n of [404, 403, 410, 400]) {
+    const { out, cache } = places(t);
+    const s = tries(status(n));
+    assert.equal(await fetchOne(f, { out, cache, get: s.get, wait: s.wait }), `SKIP invented.bin: HTTP ${n}`);
+    assert.deepEqual([s.calls, s.pauses], [1, []]);
+  }
+});
+
+test("a body that cannot be read is tried again; when every try ends so, the error is thrown as before", async (t) => {
+  const { out, cache } = places(t);
+  const cut = new Error("the body was cut off");
+  const once = tries(unreadable(cut), right);
+  assert.equal(await fetchOne(f, { out, cache, get: once.get, wait: once.wait }), OK);
+  assert.deepEqual([once.calls, once.pauses], [2, [1000]]);
+  const always = tries(unreadable(cut));
+  await assert.rejects(
+    fetchOne(f, { out: `${out}-2`, cache: `${cache}-2`, get: always.get, wait: always.wait }),
+    (err) => err === cut,
+  );
+  assert.deepEqual([always.calls, always.pauses], [3, [1000, 2000]]);
+});
+
+test("no new try begins once the file's clock has fired; the line is the one of the try that failed", async (t) => {
+  const { out, cache } = places(t);
+  const s = tries(thrown);
+  const slow = async (ms) => {
+    s.pauses.push(ms);
+    await new Promise((done) => setTimeout(done, 20));
+  };
+  assert.equal(await fetchOne(f, { out, cache, get: s.get, wait: slow, limit: 1 }), OFFLINE);
+  assert.equal(s.calls, 1);
+});
+
+// On the code without `limit` this one waits a minute; the limit of the test ends it there.
+test("a request that hangs is ended by the file's clock and made once", { timeout: 5_000 }, async (t) => {
+  const { out, cache } = places(t);
+  // The clock of AbortSignal.timeout does not keep the process alive; a real request does, this invented one must.
+  const awake = setTimeout(() => {}, 4_000);
+  t.after(() => clearTimeout(awake));
+  const hangs = ({ signal }) => new Promise((_, no) => signal.addEventListener("abort", () => no(signal.reason)));
+  const s = tries(hangs);
+  const line = await fetchOne(f, { out, cache, get: s.get, wait: s.wait, limit: 20 });
+  assert.equal(line, "SKIP invented.bin: download failed (offline?): The operation was aborted due to timeout");
+  assert.deepEqual([s.calls, s.pauses], [1, []]);
+});
+
+test("a later try that ends in an unreadable body leaves the line of the earlier try, not an error", async (t) => {
+  for (const [first, line] of [
+    [wrong, MISMATCH],
+    [status(503), "SKIP invented.bin: HTTP 503"],
+    [thrown, OFFLINE],
+  ]) {
+    const { out, cache } = places(t);
+    const s = tries(first, unreadable(new Error("the body was cut off")));
+    assert.equal(await fetchOne(f, { out, cache, get: s.get, wait: s.wait }), line);
+    assert.deepEqual([s.calls, s.pauses], [3, [1000, 2000]]);
+  }
 });
 
 // The steps of ci.yml and desktop-macos.yml that keep the folder between runs (FR-1311), read as text: nothing else

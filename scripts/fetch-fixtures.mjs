@@ -2,7 +2,8 @@
 // Downloads pinned third-party test fixtures into tests/fixtures/downloaded/ (gitignored).
 // Each file is pinned by URL and sha256; a file that is already present with the right hash is
 // kept. A copy of each stays in ~/.cache/ao-test-fixtures (or AO_TEST_FIXTURES), so a fresh worktree
-// needs no network. Offline (or any download failure) skips that file with a reason and exits 0, so tests
+// needs no network. A request that fails is tried again twice within the same minute. Offline (or any download
+// failure that lasts) skips that file with a reason and exits 0, so tests
 // that need it skip too (with CI=true it exits 1 instead). Licenses and sources: tests/fixtures/ATTRIBUTION.md.
 // Later tasks add entries to FIXTURES.
 import { createHash } from "node:crypto";
@@ -62,7 +63,11 @@ function put(dir, name, buf) {
   renameSync(tmp, join(dir, name));
 }
 
-export async function fetchOne(f, { out = outDir, cache = cacheDir, get = fetch } = {}) {
+/** The pauses between the tries of one file: at most 3 tries, all within the one minute a file may take. */
+const PAUSES = [1_000, 2_000];
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+export async function fetchOne(f, { out = outDir, cache = cacheDir, get = fetch, wait = sleep, limit = 60_000 } = {}) {
   const has = (dir) => {
     const path = join(dir, f.name);
     const buf = existsSync(path) ? readFileSync(path) : undefined;
@@ -83,19 +88,48 @@ export async function fetchOne(f, { out = outDir, cache = cacheDir, get = fetch 
     keep(kept);
     return `ok (cached) ${f.name}`;
   }
-  let res;
-  try {
-    res = await get(f.url, { signal: AbortSignal.timeout(60_000) });
-  } catch (err) {
-    return `SKIP ${f.name}: download failed (offline?): ${err?.cause?.code ?? err?.message ?? err}`;
+  // One clock for all tries of this file: a request that hangs is made once, as before.
+  const signal = AbortSignal.timeout(limit);
+  /** One request: the right bytes, or today's line and whether another try may help, or the error of a body that broke. */
+  const once = async () => {
+    let res;
+    try {
+      res = await get(f.url, { signal });
+    } catch (err) {
+      return { line: `SKIP ${f.name}: download failed (offline?): ${err?.cause?.code ?? err?.message ?? err}`, again: true };
+    }
+    if (!res.ok) {
+      const again = res.status === 429 || (res.status >= 500 && res.status <= 599);
+      if (again) await res.body?.cancel().catch(() => {});
+      return { line: `SKIP ${f.name}: HTTP ${res.status}`, again };
+    }
+    let buf;
+    try {
+      buf = Buffer.from(await res.arrayBuffer());
+    } catch (error) {
+      return { error, again: true };
+    }
+    const got = sha256(buf);
+    if (got !== f.sha256) return { line: `SKIP ${f.name}: sha256 mismatch (got ${got}); file not saved`, again: true };
+    return { buf };
+  };
+  let line;
+  for (let n = 0; ; n++) {
+    const r = await once();
+    if (r.buf) {
+      put(out, f.name, r.buf);
+      keep(r.buf);
+      return `ok ${f.name} (${r.buf.length} bytes)`;
+    }
+    line = r.line ?? line;
+    const again = r.again && n < PAUSES.length && !signal.aborted;
+    if (again) await wait(PAUSES[n]);
+    if (!again || signal.aborted) {
+      // The latest line of any try; an error only where no try gave a line, as a single try did before.
+      if (line === undefined) throw r.error;
+      return line;
+    }
   }
-  if (!res.ok) return `SKIP ${f.name}: HTTP ${res.status}`;
-  const buf = Buffer.from(await res.arrayBuffer());
-  const got = sha256(buf);
-  if (got !== f.sha256) return `SKIP ${f.name}: sha256 mismatch (got ${got}); file not saved`;
-  put(out, f.name, buf);
-  keep(buf);
-  return `ok ${f.name} (${buf.length} bytes)`;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
