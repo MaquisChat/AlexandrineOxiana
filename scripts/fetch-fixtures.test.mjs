@@ -68,6 +68,46 @@ test("other bytes in the worktree's own folder are never taken; the right file t
   assert.equal(calls, 0);
 });
 
+// The steps of ci.yml that keep the folder between runs (FR-1311), read as text: nothing else in the repository
+// would notice a later edit that lets a partly filled folder be saved or a missing file pass.
+function workflowSteps(text) {
+  const steps = [];
+  let cur;
+  for (const line of text.split("\n")) {
+    if (/^ {6}- /.test(line)) steps.push((cur = [line.slice(8)]));
+    else if (cur && /^ {8}\S/.test(line)) cur.push(line.slice(8));
+    else if (cur && /^ {9,}\S/.test(line)) cur[cur.length - 1] += `\n${line.slice(8)}`;
+    else cur = undefined;
+  }
+  return steps.map((lines) => Object.fromEntries(lines.map((l) => [l.slice(0, l.indexOf(":")), l.slice(l.indexOf(":") + 1).replace(/^ /, "")])));
+}
+
+test("ci.yml: in both jobs the folder is restored, then fetched and checked, then saved only after a fetch that succeeded (FR-1311)", () => {
+  const steps = workflowSteps(readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8"));
+  const at = steps.flatMap((s, i) => (s.name === "Pinned test fixtures" ? [i] : []));
+  assert.equal(at.length, 2);
+  const folder = "path: tests/fixtures/downloaded";
+  for (const i of at) {
+    const [restore, fetch, save] = steps.slice(i - 1, i + 2);
+    // The fetch step alone decides: no "continue-on-error", no "if".
+    assert.deepEqual(Object.keys(fetch), ["name", "run"]);
+    assert.match(fetch.run, /^(pnpm fetch-fixtures|node scripts\/fetch-fixtures\.mjs)$/);
+    assert.deepEqual(restore, {
+      name: "Restore the pinned test fixtures",
+      id: "fixtures-cache",
+      uses: "actions/cache/restore@v4",
+      with: `\n  ${folder}\n  key: test-fixtures-\${{ hashFiles('scripts/fetch-fixtures.mjs') }}\n  restore-keys: |\n    test-fixtures-`,
+    });
+    // An "if" without a status function runs only when every step before it succeeded.
+    assert.deepEqual(save, {
+      name: "Save the pinned test fixtures (straight after fetching them)",
+      if: "steps.fixtures-cache.outputs.cache-hit != 'true'",
+      uses: "actions/cache/save@v4",
+      with: `\n  ${folder}\n  key: \${{ steps.fixtures-cache.outputs.cache-primary-key }}`,
+    });
+  }
+});
+
 test("no room for the second copy is no failure", async (t) => {
   const { out, cache } = places(t);
   writeFileSync(cache, "a file where the folder should be");
