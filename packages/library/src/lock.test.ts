@@ -858,6 +858,8 @@ describe("FR-1199 (3): a removal of the lock file still under way, and a take of
     expect(asked).toEqual([spelled(), root]);
     // FR-1302 (1): the key the register was given, whole: who (device, process) and the folder as `resolve` gives it; no
     // coarser key and no other case would be this string. (`root` is absolute and tidy, so `resolve` leaves it as it is.)
+    // A wrong key that the watch does not know (`isRemovalKey`: it must begin with `["` and hold the temporary folder's
+    // name as made) is not noted at all: this line then fails with an empty list, not with two strings that differ.
     expect(register.entered).toEqual([JSON.stringify([deps.deviceId, deps.pid, root])]);
   });
 
