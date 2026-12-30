@@ -169,6 +169,14 @@ describe("Bulk Import wizard", () => {
     await waitFor(() => expect(screen.getByRole("status").textContent).toBe("0 of 5 items"));
     expect(bar.getAttribute("max")).toBe("5");
     expect(bar.getAttribute("value")).toBe("0");
+    // A count that reaches its total fills the bar: the maximum is the total itself, not one more.
+    await act(async () => m.emit("import.progress", { batchId: B1, projectId: P1, state: "running", done: 5, total: 5 }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("5 of 5 items"));
+    expect(bar.getAttribute("max")).toBe("5");
+    expect(bar.getAttribute("value")).toBe("5");
+    // The bar carries its numbers in value and max only; no ARIA copy of them is added.
+    expect(bar.hasAttribute("aria-valuemax")).toBe(false);
+    expect(bar.hasAttribute("aria-valuenow")).toBe(false);
   });
 
   it("FR-693: while the source reads its list the line says so, with the entries read so far; the total then takes over", async () => {
