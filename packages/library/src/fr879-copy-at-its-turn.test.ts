@@ -24,6 +24,14 @@
  *
  * Tests 45 and 46 (FR-1252 (1), after its review): the same for a work folder left in place to a destruction, and for a
  * step that throws `undefined`. Test 39 also asks the client's sweep whether the job's mark has gone.
+ *
+ * Tests 47 to 51 (FR-1284): the job's last step and the end of the run have guards between their own lines too. A throw
+ * in the last step skips nothing behind it and does not take the place of an error kept from an earlier step; a throw at
+ * the end of the run leaves the run settled and out of the client's hand (a lock's answer does not wait for it).
+ *
+ * Tests 52 and 53 (FR-1284, after its review): a job with a second registration (its result goes into its own folder):
+ * after a throw of the first registration's leave the second is left all the same, and when that throws too the caller
+ * gets the first error. And the last line of the job's last step throwing alone: the caller gets that error.
  */
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -105,6 +113,11 @@ vi.mock("./fs/shred.js", async (orig) => {
 
 /** `renameSync` fails with EPERM for a source path this matches (a work folder that cannot be moved aside). */
 const renameSeam = vi.hoisted(() => ({ fails: undefined as undefined | ((from: string) => boolean), refused: 0 }));
+/**
+ * FR-1284 (1): `close` (the asynchronous one) of a descriptor on the file with inode `ino` does the real close, then
+ * throws `error`, once (it disarms itself). The file is told by its inode: other closes of the process pass untouched.
+ */
+const closeSeam = vi.hoisted(() => ({ ino: undefined as undefined | bigint, error: undefined as unknown, thrown: 0 }));
 vi.mock("node:fs", async (orig) => {
   const real = await orig<typeof import("node:fs")>();
   const renameSync = ((from: unknown, to: unknown) => {
@@ -114,7 +127,69 @@ vi.mock("node:fs", async (orig) => {
     }
     return real.renameSync(from as string, to as string);
   }) as typeof real.renameSync;
-  return { ...real, default: { ...real, renameSync }, renameSync };
+  const close = ((fd: number, cb?: (err?: NodeJS.ErrnoException | null) => void) => {
+    let hit = false;
+    if (closeSeam.ino !== undefined) {
+      try {
+        hit = real.fstatSync(fd, { bigint: true }).ino === closeSeam.ino;
+      } catch {
+        // not a descriptor the seam can ask about: closed as it is
+      }
+    }
+    real.close(fd, cb);
+    if (hit) {
+      closeSeam.ino = undefined;
+      closeSeam.thrown++;
+      throw closeSeam.error;
+    }
+  }) as typeof real.close;
+  return { ...real, default: { ...real, renameSync, close }, renameSync, close };
+});
+
+/**
+ * FR-1284 (2): the `leave` of a job's registration (the one without a folder of its own) does the real `leave`, whole,
+ * then throws what is armed, once (it disarms itself). In a box, so that `undefined` can be asked for.
+ * `armedFolder`: the same for the job's second registration (the one with a folder). `log`: every leave and every
+ * planted throw, in their order ("plain", "folder", "plain threw", "folder threw").
+ */
+const leaveSeam = vi.hoisted(() => ({
+  armed: undefined as undefined | { value: unknown },
+  armedFolder: undefined as undefined | { value: unknown },
+  thrown: 0,
+  thrownFolder: 0,
+  log: [] as string[],
+}));
+vi.mock("./destroy-jobs.js", async (orig) => {
+  const real = await orig<typeof import("./destroy-jobs.js")>();
+  return {
+    ...real,
+    enterJob: (j: Parameters<typeof real.enterJob>[0]) => {
+      const handle = real.enterJob(j);
+      if (!handle) return handle;
+      return {
+        ...handle,
+        leave: () => {
+          handle.leave();
+          if ("folder" in j) {
+            leaveSeam.log.push("folder");
+            const armedFolder = leaveSeam.armedFolder;
+            if (armedFolder === undefined) return;
+            leaveSeam.armedFolder = undefined;
+            leaveSeam.thrownFolder++;
+            leaveSeam.log.push("folder threw");
+            throw armedFolder.value;
+          }
+          leaveSeam.log.push("plain");
+          const armed = leaveSeam.armed;
+          if (armed === undefined) return;
+          leaveSeam.armed = undefined;
+          leaveSeam.thrown++;
+          leaveSeam.log.push("plain threw");
+          throw armed.value;
+        },
+      };
+    },
+  };
 });
 
 /** Test seam before a removal (`rm` of node:fs/promises): for a path it answers with a promise, the removal begins only once that has settled. */
@@ -460,6 +535,14 @@ afterEach(async () => {
   }
   renameSeam.fails = undefined;
   renameSeam.refused = 0;
+  closeSeam.ino = undefined;
+  closeSeam.error = undefined;
+  closeSeam.thrown = 0;
+  leaveSeam.armed = undefined;
+  leaveSeam.armedFolder = undefined;
+  leaveSeam.thrown = 0;
+  leaveSeam.thrownFolder = 0;
+  leaveSeam.log.length = 0;
   rmSeam.before = undefined;
   jobProcessSeams.beforeSpawn = undefined;
   jobProcessSeams.afterSpawn = undefined;
@@ -1023,10 +1106,27 @@ describe("FR-879: an encrypted recording gets its unencrypted copy only when its
 });
 
 /** A first transcription of an encrypted project, held in its finish step: its process has exited, its copy's name is gone. */
-async function heldInFinish(opts: { finishFails?: boolean; atCopy?: (dest: string) => void; throwAtEndsFirstStep?: boolean } = {}) {
+async function heldInFinish(
+  opts: {
+    finishFails?: boolean;
+    atCopy?: (dest: string) => void;
+    throwAtEndsFirstStep?: boolean;
+    atLastRemovalToo?: boolean;
+    /** FR-1284 (1), after its review: only the removal of the job's plain listener throws (not the first step). */
+    atLastRemovalOnly?: boolean;
+    onLockSignal?: (signal: AbortSignal) => void;
+    /** FR-1284 (2), after its review: the job's result goes into the job's own folder (it has a second registration). */
+    ownFolder?: boolean;
+  } = {},
+) {
   const { p, input } = await encrypted();
   // FR-1252 (1): put on before the job is submitted, so that the job's own listeners are seen as they are put on.
-  const plant = opts.throwAtEndsFirstStep ? throwAtEndsFirstStep(kit.repo.lockStopOf(p.id)) : undefined;
+  const plant =
+    opts.throwAtEndsFirstStep || opts.atLastRemovalOnly
+      ? throwAtEndsFirstStep(kit.repo.lockStopOf(p.id), undefined, opts.atLastRemovalToo || opts.atLastRemovalOnly, opts.atLastRemovalOnly)
+      : undefined;
+  // FR-1284: the project's lock signal, handed out before the job is submitted (for a test's own watch on it).
+  opts.onLockSignal?.(kit.repo.lockStopOf(p.id));
   const launcher = fakeLauncher();
   const { c, offers } = newClient(launcher);
   let letFinish!: () => void;
@@ -1040,7 +1140,9 @@ async function heldInFinish(opts: { finishFails?: boolean; atCopy?: (dest: strin
     fd = readFd(dest); // opened while the copy has its name
     opts.atCopy?.(dest);
   };
+  const id = randomUUID();
   const job = tjob(input, true, {
+    ...(opts.ownFolder ? { id, output: join(kit.lib.root, ".tmp", `worker-${id}`, "transcript") } : {}),
     finish: async () => {
       finishing = true;
       await held;
@@ -1061,7 +1163,7 @@ async function heldInFinish(opts: { finishFails?: boolean; atCopy?: (dest: strin
     coverPlan(d, [{ sourceId: "s1", assetId: "a1", path: relative(kit.lib.root, input).split(sep).join("/") }]);
     return d;
   };
-  return { p, input, c, offers, t, fd, ino, copy: () => copy, letFinish, destruction, plant };
+  return { p, input, c, offers, t, fd, ino, copy: () => copy, letFinish, destruction, plant, launcher };
 }
 /** On Linux: this process holds no descriptor on the file but the test's own (`fd`). True elsewhere (not checked). */
 const onlyTheTests = (ino: bigint, fd: number) => !linux || (fdsOn(ino).length === 1 && fdsOn(ino)[0] === fd);
@@ -1528,28 +1630,44 @@ function throwAtJobsEnd(name: string) {
  * which of their names were in use, so that a test can show that the throw came before the work folder's removal.
  * A cleanup removes what a test that fails would leave of the job (the sets of names are shared by the file's tests).
  * `instead`: what is thrown in place of an Error (in a box, so that `undefined` can be asked for).
+ * `atLastRemovalToo` (FR-1284 (1)): the removal of the job's other listener for a lock (the plain one, put on right
+ * before; the last line of the job's last step) throws once as well, `plantedLast`, after doing its work. Both throws
+ * stand in this one plant: a second spy on the same method would take the place of the first.
+ * `notAtFirst` (after the review of FR-1284): the first step does not throw; with `atLastRemovalToo`, only the last line does.
  */
-function throwAtEndsFirstStep(signal: AbortSignal, instead?: { value: unknown }) {
+function throwAtEndsFirstStep(signal: AbortSignal, instead?: { value: unknown }, atLastRemovalToo = false, notAtFirst = false) {
   const planted: unknown = instead ? instead.value : new Error("planted: the first step of the job's end threw");
+  const plantedLast = new Error("planted: the last line of the job's last step threw");
   const jobs = new Set<unknown>();
+  const plains = new Set<unknown>();
+  let lastPlain: unknown;
+  let thrownLast = 0;
   let lastWasPlain = false;
   let thrown = 0;
   const at = { dirs: [] as string[], inUse: [] as boolean[] };
   const add = vi.spyOn(signal, "addEventListener").mockImplementation(function (this: AbortSignal, ...a: unknown[]) {
     if (a[0] === "abort") {
       const once = (a[2] as { once?: boolean } | undefined)?.once === true;
-      if (once && lastWasPlain) jobs.add(a[1]);
+      if (once && lastWasPlain) {
+        jobs.add(a[1]);
+        plains.add(lastPlain);
+      }
       lastWasPlain = !once;
+      if (!once) lastPlain = a[1];
     }
     return (EventTarget.prototype.addEventListener as (...x: unknown[]) => void).apply(this, a);
   });
   const remove = vi.spyOn(signal, "removeEventListener").mockImplementation(function (this: AbortSignal, ...a: unknown[]) {
     (EventTarget.prototype.removeEventListener as (...x: unknown[]) => void).apply(this, a);
-    if (a[0] === "abort" && jobs.has(a[1]) && thrown === 0) {
+    if (!notAtFirst && a[0] === "abort" && jobs.has(a[1]) && thrown === 0) {
       thrown++;
       at.dirs = workPaths();
       at.inUse = at.dirs.map((d) => activeTemp.has(basename(d)));
       throw planted;
+    }
+    if (atLastRemovalToo && a[0] === "abort" && plains.has(a[1]) && thrownLast === 0) {
+      thrownLast++;
+      throw plantedLast;
     }
   });
   cleanups.push(() => {
@@ -1561,7 +1679,49 @@ function throwAtEndsFirstStep(signal: AbortSignal, instead?: { value: unknown })
       heldTemp.delete(basename(d));
     }
   });
-  return { planted, thrown: () => thrown, at };
+  return { planted, thrown: () => thrown, at, plantedLast, thrownLast: () => thrownLast };
+}
+
+/**
+ * FR-1284 (1): a watch on a project's lock signal, put on before the job is submitted: `left` is every `abort` listener
+ * put on it and not taken off since (test 40's count). `throwAtNextOnce(err)`: the next `abort` listener put on with
+ * `once` is not put on; the call throws `err` instead, once.
+ */
+function watchLockSignal(signal: AbortSignal) {
+  const left = new Map<unknown, number>();
+  let next: { error: unknown } | undefined;
+  let thrown = 0;
+  const add = vi.spyOn(signal, "addEventListener").mockImplementation(function (this: AbortSignal, ...a: unknown[]) {
+    if (a[0] === "abort") {
+      if (next && (a[2] as { once?: boolean } | undefined)?.once === true) {
+        const { error } = next;
+        next = undefined;
+        thrown++;
+        throw error;
+      }
+      left.set(a[1], (left.get(a[1]) ?? 0) + 1);
+    }
+    return (EventTarget.prototype.addEventListener as (...x: unknown[]) => void).apply(this, a);
+  });
+  const remove = vi.spyOn(signal, "removeEventListener").mockImplementation(function (this: AbortSignal, ...a: unknown[]) {
+    if (a[0] === "abort" && left.has(a[1])) left.delete(a[1]);
+    return (EventTarget.prototype.removeEventListener as (...x: unknown[]) => void).apply(this, a);
+  });
+  cleanups.push(() => (add.mockRestore(), remove.mockRestore()));
+  return { left: () => [...left.keys()].map((l) => (l as { name?: string }).name), throwAtNextOnce: (error: unknown) => void (next = { error }), thrown: () => thrown };
+}
+
+/**
+ * FR-1284 (2): whether every run of the project the client has in hand is settled already. No clock is read: the wait
+ * (`settledFor`, with a bound far off) must be over within one turn of the event loop, which it is when no run is left
+ * unsettled in the client's hand, and is not when one is (it would end at the bound only).
+ */
+async function settledAtOnce(c: WorkerClient, projectId: string): Promise<boolean> {
+  let over = false;
+  void c.settledFor(projectId, Date.now() + 5_000).then(() => (over = true));
+  await new Promise<void>((r) => setImmediate(r));
+  await new Promise<void>((r) => setImmediate(r));
+  return over;
 }
 
 describe("FR-1210, after its review: lines that no test held", () => {
@@ -1997,5 +2157,174 @@ describe("FR-1210, after its review: lines that no test held", () => {
     expect(await slotFree()).toBe(true);
     expect(c.heldKeys).toBe(0);
     expect(await plainFiles()).toEqual([]);
+  });
+
+  it("47. FR-1284 (1): the first step of the job's end throws and so does the last line of its last step: the caller gets the first error, not the last step's", async () => {
+    const h = await heldInFinish({ throwAtEndsFirstStep: true, atLastRemovalToo: true });
+    const plant = h.plant!;
+    const [dir] = workPaths();
+    const name = basename(dir!);
+    h.letFinish();
+    expect(await within(h.t.run, 5_000)).toBe(plant.planted);
+    expect(plant.thrown()).toBe(1);
+    expect(plant.thrownLast()).toBe(1); // the last step ran to its last line
+    expect(existsSync(dir!)).toBe(false);
+    expect(activeTemp.has(name)).toBe(false);
+    expect(heldTemp.has(name)).toBe(false);
+    expect(h.c.heldKeys).toBe(0);
+    await until(() => onlyTheTests(h.ino, h.fd), 2_000).catch(() => {});
+    expect(onlyTheTests(h.ino, h.fd)).toBe(true);
+    expect(detachedOn(h.ino)).toBe(0);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    expect(workPaths()).toEqual([]);
+  });
+
+  it("48. FR-1284 (1): the close of the job's descriptor throws in its last step (no destruction, no lock): the caller gets that error, and nothing the job put on the project's lock signal is left there", async () => {
+    let watch!: ReturnType<typeof watchLockSignal>;
+    const h = await heldInFinish({ onLockSignal: (signal) => void (watch = watchLockSignal(signal)) });
+    expect(watch.left().length).toBeGreaterThan(0); // the job listens for a lock while it runs
+    const planted = new Error("planted: the close in the job's last step threw");
+    closeSeam.error = planted;
+    closeSeam.ino = h.ino;
+    h.letFinish();
+    expect(await within(h.t.run, 5_000)).toBe(planted);
+    expect(closeSeam.thrown).toBe(1);
+    expect(watch.left()).toEqual([]);
+    await until(() => onlyTheTests(h.ino, h.fd), 2_000).catch(() => {});
+    expect(onlyTheTests(h.ino, h.fd)).toBe(true); // the real close was done before the throw
+    expect(detachedOn(h.ino)).toBe(0);
+    expect(readAll(h.fd).toString("utf8")).toBe(`audio bytes ${IN_MARK} of E`);
+    expect(h.c.heldKeys).toBe(0);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    expect(workPaths()).toEqual([]);
+  });
+
+  it("49. FR-1284 (2): the registration's leave throws at the end of the run: the caller gets that error, the run is settled and out of the client's hand at once, and a second job of the project runs and ends", async () => {
+    const h = await heldInFinish();
+    const planted = new Error("planted: the registration's leave threw at the end of the run");
+    leaveSeam.armed = { value: planted };
+    h.letFinish();
+    expect(await within(h.t.run, 5_000)).toBe(planted);
+    expect(leaveSeam.thrown).toBe(1);
+    expect(await settledAtOnce(h.c, h.p.id)).toBe(true);
+    expect(h.c.heldKeys).toBe(0);
+    expect(workPaths()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    const second = track(h.c.submit(h.p.id, tjob(h.input, true)));
+    await until(() => second.settled || h.launcher.procs.length === 2);
+    h.launcher.procs[1]!.finish();
+    expect(await within(second.run, 5_000)).toMatchObject({ type: "audio.transcribe", encrypted: true });
+    expect(await settledAtOnce(h.c, h.p.id)).toBe(true);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    expect(workPaths()).toEqual([]);
+  });
+
+  it("50. FR-1284 (2): the registration's leave throws `undefined` at the end of the run: it counts as an error all the same (the run is rejected with it), and the run is settled", async () => {
+    const { p, input } = await encrypted();
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    const run = c.submit(p.id, tjob(input, true)).then(
+      () => ["resolved"],
+      (e: unknown) => ["rejected", e],
+    );
+    await until(() => launcher.procs.length === 1);
+    leaveSeam.armed = { value: undefined };
+    launcher.procs[0]!.finish();
+    expect(await within(run, 5_000)).toEqual(["rejected", undefined]);
+    expect(leaveSeam.thrown).toBe(1);
+    expect(await settledAtOnce(c, p.id)).toBe(true);
+    expect(workPaths()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    expect(c.heldKeys).toBe(0);
+    expect(await plainFiles()).toEqual([]);
+  });
+
+  it("51. FR-1284 (1): the wait for the zeroing throws in the job's last step (a destruction came during the job's end): the caller gets that error, nothing the job put on the lock signal is left there, and the zeroing goes on by itself: the copy's bytes are zeros, the descriptor closed", async () => {
+    let watch!: ReturnType<typeof watchLockSignal>;
+    const h = await heldInFinish({ onLockSignal: (signal) => void (watch = watchLockSignal(signal)) });
+    const [dir] = workPaths();
+    let letRm!: () => void;
+    const held = new Promise<void>((r) => (letRm = r));
+    cleanups.push(() => letRm());
+    let atRm = false;
+    rmSeam.before = (path) => {
+      if (path !== dir) return undefined;
+      atRm = true;
+      return held;
+    };
+    h.letFinish();
+    await until(() => atRm, 3_000);
+    expect(h.c.heldKeys).toBe(0); // the job is in its `finally`
+    const d = h.destruction();
+    const ending = endJobsOn(d, LOCK_CANCEL_BOUND_MS);
+    await pause(100);
+    expect(h.t.settled).toBe(false);
+    expect(detachedOn(h.ino)).toBe(0);
+    // The next listener put on the lock signal with `once` is the wait's own (the job's end puts on no other from here).
+    const planted = new Error("planted: the wait for the zeroing threw in the job's last step");
+    watch.throwAtNextOnce(planted);
+    letRm();
+    expect(await within(h.t.run, 5_000)).toBe(planted);
+    expect(watch.thrown()).toBe(1);
+    expect(watch.left()).toEqual([]);
+    expect(detachedOn(h.ino)).toBe(1); // the zeroing had begun: the throw came at the wait for it
+    await until(() => zeros(h.fd), 5_000).catch(() => {});
+    expect(zeros(h.fd)).toBe(true);
+    expect(await within(ending, 5_000)).not.toBe("late");
+    expect(await within(endDestruction(d, false, LOCK_CANCEL_BOUND_MS), 5_000)).not.toBe("late");
+    await until(() => onlyTheTests(h.ino, h.fd), 2_000).catch(() => {});
+    expect(onlyTheTests(h.ino, h.fd)).toBe(true);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    await until(() => workPaths().length === 0 && heldTemp.size === 0, 5_000).catch(() => {});
+    expect(workPaths()).toEqual([]);
+    expect(heldTemp.size).toBe(0);
+  });
+
+  it("52. FR-1284 (2), after its review: a job with a second registration (its result goes into its own folder): the first registration's leave throws at the end of the run and the second's throws too: the second is left all the same, once, the caller gets the first error, and the run is settled", async () => {
+    const h = await heldInFinish({ ownFolder: true });
+    const planted = new Error("planted: the first registration's leave threw at the end of the run");
+    const plantedSecond = new Error("planted: the second registration's leave threw at the end of the run");
+    leaveSeam.armed = { value: planted };
+    leaveSeam.armedFolder = { value: plantedSecond };
+    h.letFinish();
+    expect(await within(h.t.run, 5_000)).toBe(planted);
+    expect(leaveSeam.thrown).toBe(1);
+    // From the first throw on: the second registration is left, once, and nothing else.
+    expect(leaveSeam.log.slice(leaveSeam.log.indexOf("plain threw"))).toEqual(["plain threw", "folder", "folder threw"]);
+    expect(await settledAtOnce(h.c, h.p.id)).toBe(true);
+    expect(h.c.heldKeys).toBe(0);
+    expect(workPaths()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    expect(await plainFiles()).toEqual([]);
+    // Nothing left held: a second job of the project, with a folder of its own as well, runs and ends.
+    const again = randomUUID();
+    const second = track(h.c.submit(h.p.id, tjob(h.input, true, { id: again, output: join(kit.lib.root, ".tmp", `worker-${again}`, "transcript") })));
+    await until(() => second.settled || h.launcher.procs.length === 2);
+    h.launcher.procs[1]!.finish();
+    expect(await within(second.run, 5_000)).toMatchObject({ type: "audio.transcribe", encrypted: true });
+    expect(await settledAtOnce(h.c, h.p.id)).toBe(true);
+    expect(workPaths()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+  });
+
+  it("53. FR-1284 (1), after its review: only the last line of the job's last step throws (the removal of its plain listener for a lock): the caller gets that error, and the line did its work before", async () => {
+    const h = await heldInFinish({ atLastRemovalOnly: true });
+    const plant = h.plant!;
+    h.letFinish();
+    expect(await within(h.t.run, 5_000)).toBe(plant.plantedLast);
+    expect(plant.thrown()).toBe(0);
+    expect(plant.thrownLast()).toBe(1);
+    expect(h.c.heldKeys).toBe(0);
+    await until(() => onlyTheTests(h.ino, h.fd), 2_000).catch(() => {});
+    expect(onlyTheTests(h.ino, h.fd)).toBe(true);
+    expect(detachedOn(h.ino)).toBe(0);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    expect(workPaths()).toEqual([]);
+    expect(await settledAtOnce(h.c, h.p.id)).toBe(true);
   });
 });

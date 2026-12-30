@@ -755,14 +755,43 @@ export class WorkerClient {
       throw err;
     } finally {
       if (runSeams.beforeEnd && process.env.NODE_ENV === "test") await runSeams.beforeEnd().catch(() => {});
-      claimed.delete(id);
-      ending.leave();
-      sealing?.leave();
-      // FR-825 (R857 3): a job a lock cut, ended with its place freed: its project's pending jobs are offered again (an
-      // unlock meanwhile found it still running here and passed it over).
-      if (life.cutEnded) this.reofferIfFree(projectId);
-      this.runs.delete(run);
-      settle();
+      // FR-1284 (2): every line of the run's end runs whatever an earlier one did (the run always leaves the client's
+      // hand, settled); the first error is thrown at the end, in place of the job's outcome as any error of an end.
+      let runEndError: { thrown: unknown } | undefined;
+      const keepRunEnd = (e: unknown) => void (runEndError ??= { thrown: e });
+      try {
+        claimed.delete(id);
+      } catch (e) {
+        keepRunEnd(e);
+      }
+      try {
+        ending.leave();
+      } catch (e) {
+        keepRunEnd(e);
+      }
+      try {
+        sealing?.leave();
+      } catch (e) {
+        keepRunEnd(e);
+      }
+      try {
+        // FR-825 (R857 3): a job a lock cut, ended with its place freed: its project's pending jobs are offered again (an
+        // unlock meanwhile found it still running here and passed it over).
+        if (life.cutEnded) this.reofferIfFree(projectId);
+      } catch (e) {
+        keepRunEnd(e);
+      }
+      try {
+        this.runs.delete(run);
+      } catch (e) {
+        keepRunEnd(e);
+      }
+      try {
+        settle();
+      } catch (e) {
+        keepRunEnd(e);
+      }
+      if (runEndError) throw runEndError.thrown;
     }
   }
 
@@ -1205,10 +1234,11 @@ export class WorkerClient {
       }
       throw err;
     } finally {
+      // FR-1252 (1): every step of the job's end runs whatever an earlier one did; the first error is thrown at the end.
+      // FR-1284 (1): declared above both blocks, so that the last step keeps its errors in the same box.
+      let endError: { thrown: unknown } | undefined;
+      const keep = (e: unknown) => void (endError ??= { thrown: e });
       try {
-        // FR-1252 (1): every step of the job's end runs whatever an earlier one did; the first error is thrown at the end.
-        let endError: { thrown: unknown } | undefined;
-        const keep = (e: unknown) => void (endError ??= { thrown: e });
         try {
           lockStop?.removeEventListener("abort", onLock);
         } catch (e) {
@@ -1334,10 +1364,29 @@ export class WorkerClient {
         // the client's close ends the wait at once (the lock's answer waits for this `finally`, and never for a zeroing);
         // a zeroing not finished then goes on by itself and closes its descriptor. No destruction: closed, nothing written.
         // FR-1222 (7): the step stands in a `finally` of its own, so that nothing before it in the job's end can skip it.
-        if (destroyStop.aborted) zeroHeld();
-        if (zeroing !== undefined) await settledOrStopped(zeroing, zeroingAt + LOCK_CANCEL_BOUND_MS, [lockStop, this.ending.signal]);
-        letGo();
-        lockStop?.removeEventListener("abort", letGo);
+        // FR-1284 (1): each line of the step has a guard of its own, so that a throw at one skips none behind it; an error
+        // kept from an earlier step stays the one thrown (the same value again), else the step's own first error is.
+        try {
+          if (destroyStop.aborted) zeroHeld();
+        } catch (e) {
+          keep(e);
+        }
+        try {
+          if (zeroing !== undefined) await settledOrStopped(zeroing, zeroingAt + LOCK_CANCEL_BOUND_MS, [lockStop, this.ending.signal]);
+        } catch (e) {
+          keep(e);
+        }
+        try {
+          letGo();
+        } catch (e) {
+          keep(e);
+        }
+        try {
+          lockStop?.removeEventListener("abort", letGo);
+        } catch (e) {
+          keep(e);
+        }
+        if (endError) throw endError.thrown;
       }
     }
   }
