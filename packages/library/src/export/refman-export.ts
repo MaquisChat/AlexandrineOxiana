@@ -130,6 +130,11 @@ interface Ref extends Biblio {
   url?: string;
   arxiv?: string;
   tags: string[];
+  /**
+   * Internal, written to no file: the name rule changed the page value, so a hyphen in it may belong to a
+   * participant's code ("P-001") and is not read as a page range (FR-690).
+   */
+  pageRewritten?: true;
 }
 
 /** Collapses line breaks, tabs and control characters into single spaces. */
@@ -269,9 +274,12 @@ function toRis(refs: Ref[]): string {
     add("VL", r.volume);
     add("IS", r.issue);
     if (r.page) {
-      // Split at an en dash or "--" first, so "A-1–A-9" is A-1 to A-9; else at the first hyphen.
+      // Split at an en dash or "--" first, so "A-1–A-9" is A-1 to A-9; else at the first hyphen. A value the name
+      // rule rewrote is split only at an en dash or "--": its hyphen may be a participant's code's ("X P-001 page"),
+      // so it is written whole as the start page. The price: a range before the name ("12-19 (P-001)") stays whole
+      // too, and a code that itself holds an en dash or "--" is still split there (FR-690).
       const p = r.page.trim();
-      const m = /^(.+?)\s*(?:–|--+)\s*(.+)$/u.exec(p) ?? /^([^-]+)-(.+)$/u.exec(p);
+      const m = /^(.+?)\s*(?:–|--+)\s*(.+)$/u.exec(p) ?? (r.pageRewritten ? null : /^([^-]+)-(.+)$/u.exec(p));
       add("SP", m ? m[1]!.trim() : p);
       if (m) add("EP", m[2]!.trim());
     }
@@ -369,6 +377,7 @@ function scrubbedRef(ref: Omit<Ref, "key">, rule: ReturnType<typeof nameRule>, c
     const v = out[k];
     if (typeof v === "string" && v) out[k] = rule.scrub(v);
   }
+  if (out.page !== ref.page) out.pageRewritten = true;
   for (const k of ["doi", "issn", "url", "arxiv"] as const) if (out[k] && rule.names(out[k])) delete out[k];
   return out;
 }

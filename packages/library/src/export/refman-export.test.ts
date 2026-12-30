@@ -287,6 +287,15 @@ describe("escaping", () => {
     expect(text).toContain("SP  - S12\nEP  - S19");
   });
 
+  it("FR-690: in a plain project a hyphenated page is split at its first hyphen (P-12, 12-19)", async () => {
+    const p = await project();
+    const a = await addSource(p, { ...REFS[0]!, citationKey: "h1", biblio: { page: "P-12" } });
+    const b = await addSource(p, { ...REFS[0]!, citationKey: "h2", biblio: { page: "12-19" } });
+    const { text } = await exportRefman(repo, p.id, [a, b], "ris");
+    expect(text).toContain("SP  - P\nEP  - 12\n");
+    expect(text).toContain("SP  - 12\nEP  - 19\n");
+  });
+
   it("R88 minor: a report's number is its BibTeX number (a techreport), not a series number", async () => {
     const p = await project();
     const id = await addSource(p, REFS[3]!);

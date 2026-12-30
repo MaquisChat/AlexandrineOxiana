@@ -175,8 +175,9 @@ export function StepRun({ client, api, projectId, batchId, onEnded, focusOnArriv
       </p>
       <label className="ao-import__progress">
         <span>Import progress</span>
-        {/* R392: with a total, a bar of that maximum; without one, an open-ended bar (no value, no maximum). */}
-        <progress {...(total !== undefined ? { value: done, max: total } : {})} />
+        {/* R392: with a total, a bar of that maximum; without one, an open-ended bar (no value, no maximum).
+            FR-694: a told total of 0 still gets a maximum of 1, since max must be above 0. */}
+        <progress {...(total !== undefined ? { value: done, max: Math.max(total, 1) } : {})} />
       </label>
       <p role="status">
         {paused ? "Paused. " : ""}
