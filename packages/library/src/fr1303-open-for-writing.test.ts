@@ -224,6 +224,42 @@ describe("FR-1303: whether this process has the folder open for writing, asked b
     expect(await openForWriting(dotted())).toBe(false);
   });
 
+  /**
+   * Three writing openings of the one folder, each taking the claim over from the one before (its lock file taken away
+   * from outside each time): the third's claim keeps the second's below it, and that one the first's. The two tests
+   * with it ask through `askedWhileGivingBack`, so they lean, as the two above do, on the giving back asking for the
+   * real path after its claim is no longer held and before the claim is put back or removed.
+   */
+  const threeWritingOpenings = async (): Promise<[Library, Library, Library]> => {
+    const [first, second] = await twoWritingOpenings();
+    await unlink(join(root, ".lock"));
+    const third = keep(await openLibrary(root, mkDeps()));
+    expect(third.mode).toBe("read-write");
+    expect(await openForWriting(dotted())).toBe(true);
+    return [first, second, third];
+  };
+
+  it("three openings stacked, the middle one ended: the top one gives the lock back while only the lowest still holds, and the folder stays open for writing", async () => {
+    const [first, second, third] = await threeWritingOpenings();
+    await second.close();
+    expect(await openForWriting(dotted())).toBe(true);
+    // At that moment neither the top claim nor the one below it is held; the lowest, two steps down, is.
+    expect(await askedWhileGivingBack(third)).toEqual([true]);
+    expect(await openForWriting(dotted())).toBe(true);
+    await first.close();
+    expect(await openForWriting(dotted())).toBe(false);
+  });
+
+  it("three openings stacked, the middle and the lowest ended: the top one gives the lock back, and the folder is no longer open for writing", async () => {
+    const [first, second, third] = await threeWritingOpenings();
+    await second.close();
+    await first.close();
+    expect(await openForWriting(dotted())).toBe(true);
+    // At that moment none of the three claims is held, and all three are still there.
+    expect(await askedWhileGivingBack(third)).toEqual([false]);
+    expect(await openForWriting(dotted())).toBe(false);
+  });
+
   it("the real path can be read: it is asked first, once per question, so a symbolic link to the folder finds the opening", async () => {
     const link = join(tmp, "Link");
     await symlink(root, link);
