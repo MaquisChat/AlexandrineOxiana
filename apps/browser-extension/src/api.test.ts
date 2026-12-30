@@ -61,6 +61,22 @@ describe("capture result", () => {
   });
 });
 
+describe("capture result: over-long notes", () => {
+  it("cuts the answer's two notes to 4,000 units each and adds nothing (FR-414)", async () => {
+    const htmlNote = `H${"h".repeat(9000)}`;
+    const legalNote = `L${"l".repeat(9000)}`;
+    const { fn } = fakeFetch((url) => (url.endsWith("/capture/browser") ? { status: 200, body: { sourceId: "s1", status: "created", htmlNote, legalNote } } : service(url)));
+    const api = createApi({ fetch: fn, storage: memoryStorage() });
+    await api.pair("48123", "123456");
+    const url = "https://example.org/article";
+    const result = await api.captureBrowser({ projectId: "p1", url, extracted: { platform: "web", kind: "page", canonicalUrl: url, mediaUrls: [] }, alsoDownload: false });
+    const own = "n".repeat(5000);
+    expect(captureMessage(result, [own])).toBe(`Captured: saved to your library. ${own} ${htmlNote.slice(0, 4000)} ${legalNote.slice(0, 4000)}`);
+    // A value that is not text goes on as before (the answer is not checked here).
+    expect(captureMessage({ sourceId: "s1", status: "created", htmlNote: 7 as unknown as string }, [])).toBe("Captured: saved to your library. 7");
+  });
+});
+
 describe("pairing", () => {
   it("posts the code to the port the user typed, stores the token in storage.local, never in a URL", async () => {
     const storage = memoryStorage();

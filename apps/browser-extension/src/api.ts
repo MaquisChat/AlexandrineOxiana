@@ -15,7 +15,9 @@ import type { BrowserCaptureBody, BrowserCaptureResult, ProjectChoice } from "./
 
 export function captureMessage(result: BrowserCaptureResult, notes: readonly string[]): string {
   const outcome = result.status === "merged" ? "added to the downloaded source" : "saved to your library";
-  return [`Captured: ${outcome}.`, ...notes, result.htmlNote, result.legalNote].filter(Boolean).join(" ");
+  // FR-414: the answer's two notes are taken as they came, so they are cut like an error's text.
+  const said = (v: string | undefined): string | undefined => (typeof v === "string" ? cut(v) : v);
+  return [`Captured: ${outcome}.`, ...notes, said(result.htmlNote), said(result.legalNote)].filter(Boolean).join(" ");
 }
 
 /** The part of storage.local this module uses (a stand-in in tests). */
