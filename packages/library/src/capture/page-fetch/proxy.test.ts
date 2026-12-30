@@ -1800,14 +1800,20 @@ describe("two test gaps of the second look (R865, M5)", () => {
     expect(statusOf(await get(p, `http://site.example:${up.port}/plain`, cookieLine(1_000)))).toBe(200);
   });
 
-  it("counts a long request head towards the limit of bytes before the site is reached (FR-1190)", async () => {
+  // Each shape has its own handler in the proxy, and each must count the head before anything else.
+  it.each(["plain", "upgrade", "CONNECT"] as const)("counts a long request head towards the limit of bytes before the site is reached: %s (FR-1190)", async (shape) => {
     const up = await keepingUpstream();
     const asked: string[] = [];
     const p = await proxyOf({
       allowLoopback: false, maxBytes: 100 * 1024, maxRequests: LIMITS.maxRequests,
       resolve: async (h) => (asked.push(h), ["127.0.0.1"]), testOnlyPublicLoopbackPorts: [up.port],
     });
-    expect(await get(p, `http://site.example:${up.port}/plain`, cookieLine(150 * 1024))).toBe("");
+    const long = cookieLine(150 * 1024);
+    const answer =
+      shape === "plain" ? get(p, `http://site.example:${up.port}/plain`, long)
+      : shape === "upgrade" ? ws(p, `http://site.example:${up.port}/ws`, long)
+      : exchange(p, `CONNECT site.example:${up.port} HTTP/1.1\r\nHost: site.example:${up.port}\r\n${auth(p)}${long}\r\n`);
+    expect(await answer).toBe("");
     expect(p.stats().refused).toEqual([{ reason: "too-much-data", mainFrame: false }]);
     expect(p.stats().bytes).toBeGreaterThanOrEqual(150 * 1024);
     expect(up.connections).toBe(0);
