@@ -9,6 +9,7 @@ import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeAll, expect, it } from "vitest";
+import { aoNodeArgs } from "../tests/ao-child.js";
 import { OPEN_GOV, PASS, addSource, makeKit, makeProject, scratchFile, type Kit } from "../../../packages/library/src/export/test-kit.js";
 
 const REPO_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
@@ -45,7 +46,7 @@ afterAll(() => kit.close());
 const ao = (...args: string[]) => aoWith([], ...args);
 /** The same, with these modules loaded first. */
 function aoWith(first: string[], ...args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
-  const child = spawn(process.execPath, ["--import", "tsx", ...first.flatMap((m) => ["--import", m]), join(REPO_ROOT, "apps/cli/src/index.ts"), "--library", kit.lib.root, ...args], { cwd: REPO_ROOT, env, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [...aoNodeArgs(...first), "--library", kit.lib.root, ...args], { cwd: REPO_ROOT, env, stdio: ["ignore", "pipe", "pipe"] });
   const text = { stdout: "", stderr: "" };
   child.stdout.on("data", (d: Buffer) => (text.stdout += d.toString("utf8")));
   child.stderr.on("data", (d: Buffer) => (text.stderr += d.toString("utf8")));

@@ -10,12 +10,12 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { devWorkerPython, openLibrary } from "@ao/library";
+import { ZOTERO_WEB_REASONS, devWorkerPython, openLibrary } from "@ao/library";
 import { IN_LIBRARY_TEXT } from "@ao/shared";
 import { buildPdf } from "../../../tests/fixtures/generate.mjs";
+import { aoNodeArgs } from "../tests/ao-child.js";
 
 const REPO_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
-const ENTRY = join(REPO_ROOT, "apps/cli/src/index.ts");
 const FAKE_TOOLS = join(REPO_ROOT, "packages/library/tests/fixtures/fake-tools");
 const HAVE_WORKER = existsSync(devWorkerPython()) || !!process.env.AO_WORKER_BIN;
 
@@ -34,7 +34,7 @@ interface Result {
 }
 
 function start(args: string[], env: NodeJS.ProcessEnv = {}): { child: ChildProcess; done: Promise<Result> } {
-  const child = spawn(process.execPath, ["--import", "tsx", ENTRY, ...args], {
+  const child = spawn(process.execPath, [...aoNodeArgs(), ...args], {
     cwd: REPO_ROOT,
     env: { ...baseEnv, ...env },
     stdio: ["ignore", "pipe", "pipe"],
@@ -777,11 +777,16 @@ syncBuiltinESMExports();
     expect(opt.code).toBe(1);
     expect(opt.stdout + opt.stderr).not.toContain(SECRET);
 
+    // The spawned command line keeps its keys in its own memory (tests/ao-child.ts, FR-1270): saved, and gone with it.
     const env = await run(["--json", "secrets", "set", "zotero-api-key"], { AO_ZOTERO_API_KEY: SECRET });
-    // This test machine has no keyring (no Secret Service): refused, nothing stored anywhere.
-    expect([0, 1]).toContain(env.code);
+    expect(env.code, env.stderr).toBe(0);
+    expect(json(env)).toEqual({ name: "zotero-api-key", saved: true });
     expect(env.stdout + env.stderr).not.toContain(SECRET);
-    if (env.code === 1) expect(env.stderr).toContain("No secure key store");
+    // A computer without a password store: refused, nothing stored anywhere.
+    const none = await run(["--json", "secrets", "set", "zotero-api-key"], { AO_ZOTERO_API_KEY: SECRET, AO_TEST_SECRET_STORE: "none" });
+    expect(none.code, none.stderr).toBe(1);
+    expect(none.stdout + none.stderr).not.toContain(SECRET);
+    expect(none.stderr).toContain("No secure key store");
     for (const f of await readdir(join(tmp, "config"))) expect(await readFile(join(tmp, "config", f), "utf8").catch(() => "")).not.toContain(SECRET);
 
     const unknown = await run(["secrets", "set", "github-token"], { AO_ZOTERO_API_KEY: SECRET });
@@ -897,9 +902,14 @@ syncBuiltinESMExports();
     expect(zoteroOnly.code).toBe(1);
     expect(zoteroOnly.stderr).toContain("only with `import zotero`");
     const webDry = await run(["import", "zotero", "--project", "Imp", "--web", "user:42", "--dry-run"]);
-    // No keyring on this test machine: a plain message about reading the key (not about saving it).
-    expect([1, 4]).toContain(webDry.code);
+    // No key in the child's (empty, in-memory) store: save one first, exit 4.
+    expect(webDry.code, webDry.stderr).toBe(4);
     expect(webDry.stderr).not.toMatch(/was not saved/u);
+    // A computer without a password store: a plain message about reading the key (not about saving it).
+    const webDryNoStore = await run(["import", "zotero", "--project", "Imp", "--web", "user:42", "--dry-run"], { AO_TEST_SECRET_STORE: "none" });
+    expect(webDryNoStore.code, webDryNoStore.stderr).toBe(1);
+    expect(webDryNoStore.stderr).toContain(ZOTERO_WEB_REASONS.noStore);
+    expect(webDryNoStore.stderr).not.toMatch(/was not saved/u);
   }, 120_000);
 
   it("R379 (FR-A14): export --output inside the library is refused (exit 1, the sentence); the rules file is unchanged", async () => {
