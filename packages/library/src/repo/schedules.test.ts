@@ -513,8 +513,13 @@ describe("schedules inside the project", () => {
     expect((await listSchedules(kit.repo, p.id)).map((x) => x.id)).toEqual([s.id, "other-id"]);
     for (const [what, body] of cases) {
       await writeFile(fileOf(p), body);
-      await expect(listSchedules(kit.repo, p.id), what).rejects.toThrow("The scheduled checks of this project could not be read");
-      await expect(setSchedule(kit.repo, p.id, input({ every: "daily" })), what).rejects.toThrow("The scheduled checks of this project could not be read");
+      // The result is caught and judged with the row's label: a resolved promise under ".rejects" prints no label.
+      const read = await listSchedules(kit.repo, p.id).catch((e: unknown) => e);
+      expect(read, `${what}: the read`).toBeInstanceOf(Error);
+      expect((read as Error).message, `${what}: the read`).toContain("The scheduled checks of this project could not be read");
+      const set = await setSchedule(kit.repo, p.id, input({ every: "daily" })).catch((e: unknown) => e);
+      expect(set, `${what}: the set on top`).toBeInstanceOf(Error);
+      expect((set as Error).message, `${what}: the set on top`).toContain("The scheduled checks of this project could not be read");
       expect(await readFile(fileOf(p), "utf8"), what).toBe(body);
     }
   });
