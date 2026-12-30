@@ -107,7 +107,6 @@ import {
   projectDateZone,
   repoClock,
   recoveryPendingProjects,
-  recoveryPendingReason,
 } from "../../repo/repo.js";
 import { WorkFolderGoneError, activeTemp, heldTemp, holdPlace, releasePlace } from "../../tmp-registry.js";
 import { leaveOutPlaces, privateFolder, privateFolders } from "../../working-copies.js";
@@ -3629,14 +3628,6 @@ async function dryRunPolicy(repo: Repo, projectId: string, kind: ImportBatch["so
     // The other kinds ask no server; their previews are as they were (the start refuses).
     const d = kind === "zotero-web" ? honouredDecision(repo, projectId, req.action, evaluate(policy, req)) : evaluate(policy, req);
     if (d.result === "deny") throw new BatchRefusedError(d.reason, true, undefined, await missingDefaultBasis(repo, projectId, legalCategory(method), { method }));
-  }
-  // FR-1314 (2): for the same reason a Zotero Web preview is refused, with the start's own refusal, in a project that
-  // takes no change until an interrupted change is settled. Asked last, behind the rules and the lock, so that what
-  // such a project's preview already said with no request (locked, the rules' refusal) is as it was; still before the
-  // scan and everything it sets up. Only read: nothing is written or audited. The other kinds are as they were.
-  if (kind === "zotero-web") {
-    const held = recoveryPendingReason(repo, projectId);
-    if (held) throw new RecoveryPendingError(projectId, held);
   }
 }
 

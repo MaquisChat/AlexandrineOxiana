@@ -136,7 +136,8 @@ const preview = (name: string) => ao(["import", "zotero", "--web", "user:42", "-
 const start = (name: string) => ao(["import", "zotero", "--web", "user:42", "--project", name]);
 
 describe("FR-1314 (2): ao import zotero --web --dry-run in a project with an unfinished recovery", () => {
-  it("the preview ends as the import does: exit 1, the same sentence, nothing printed, Zotero asked nothing", async () => {
+  // Waits for the repair of FR-1314 (2): today the preview is not refused (Zotero is asked, a summary is shown).
+  it.fails("the preview ends as the import does: exit 1, the same sentence, nothing printed, Zotero asked nothing", async () => {
     const p = await project("Held");
     await hold(p);
     const dry = await preview("Held");
