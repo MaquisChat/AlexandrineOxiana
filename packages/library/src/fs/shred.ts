@@ -29,7 +29,7 @@
  * (`holdTreeForOverwriteSync`) and zeroes them after it has answered (`overwriteDetached`); only a file no name reaches
  * is written.
  */
-import { closeSync, constants, fstat, fstatSync, fsync, fsyncSync, lstatSync, openSync, readdirSync, write, writeSync } from "node:fs";
+import { closeSync, constants, fstat, fstatSync, fsync, fsyncSync, lstatSync, openSync, readdirSync, write, writeSync, type BigIntStats } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -231,19 +231,68 @@ const fstatAsync = promisify(fstat);
 const writeAsync = promisify(write);
 const fsyncAsync = promisify(fsync);
 
+/** FR-886: a file with holes was not zeroed, because the disk has no room for the blocks the zeros would take. */
+export class NoRoomToZero extends Error {
+  override name = "NoRoomToZero";
+}
+
+/**
+ * FR-886: the room kept free beyond what the zeros would newly take (64 MB), so that the library's other writes on
+ * that disk go on while the zeros are written.
+ */
+export const ZERO_ROOM_MARGIN = 64 * 1024 * 1024;
+
+/**
+ * FR-886: whether zeros over the whole size of the file `st` describes fit on its disk. What the zeros would newly
+ * take is the size less what the file holds now (`blocks`, in units of 512 bytes); a file that holds its whole size
+ * already (no holes, or its room reserved ahead) fits without the question. `free` is asked only otherwise; a question
+ * that fails or answers no number counts as "cannot tell", and that fits (as Infinity does).
+ */
+async function roomToZero(st: BigIntStats, free: () => Promise<number>): Promise<boolean> {
+  const growth = st.size - st.blocks * 512n;
+  if (growth <= 0n) return true;
+  let room: unknown;
+  try {
+    room = await free();
+  } catch {
+    return true;
+  }
+  if (typeof room !== "number" || Number.isNaN(room)) return true;
+  return Number(growth) + ZERO_ROOM_MARGIN <= room;
+}
+
 /**
  * FR-828 Part 0: the asynchronous twin of `overwriteDetachedSync` (a decrypted recording can be gigabytes: the zeros go
  * through the thread pool in 1 MB writes, never blocking the service). Zeros over the size found NOW, then fsync, only
  * when no name reaches the file (link count 0): true when written, false when a name still reaches it (nothing written).
- * Does not close `fd`. An I/O error is thrown (the caller counts it). The zeros are written over the file's whole size,
- * so a sparse file takes real space while it is zeroed (a full disk is counted as a failed overwrite; listed for later).
+ * Does not close `fd`. An I/O error is thrown (the caller counts it).
+ *
+ * FR-886: the zeros are written over the file's whole size, so a file with holes takes real space while it is zeroed.
+ * With `free` (the free bytes of the disk the file is on; Infinity when that cannot be told), a file whose holes, plus
+ * ZERO_ROOM_MARGIN, do not fit in the free space is left un-overwritten: nothing is written and `NoRoomToZero` is
+ * thrown (the caller counts it as only deleted; its name is gone, its blocks are freed at the close, their content
+ * stays on the disk until reused, as for a file over the hold's cap). Before it refuses it syncs the file and looks a
+ * second time (a file system that allots blocks late can report too few for a file just written); a file that fits at
+ * the first look is not synced before its zeros. Without `free` nothing is compared. Limits: the free space is read
+ * just before the zeros, so another writer can still take the room (then the write fails, as before). Any file system
+ * that reports fewer blocks than a file's size for a file without holes (one that compresses, keeps small files inside
+ * the inode, counts blocks late even after a sync, or reports none) makes that file look sparse: there, and only when
+ * less than the file's size plus the margin is free, a file that would have been zeroed is left un-overwritten. A file
+ * system that copies on write may need new room even for a file without holes; that is not looked at.
+ *
  * On macOS Node's fsync asks for F_FULLFSYNC (the drive's own cache is flushed too); where the file system refuses
  * that, it falls back to F_BARRIERFSYNC and then to a plain fsync, after which the zeros can stay in the drive's cache
  * for a moment.
  */
-export async function overwriteDetached(fd: number): Promise<boolean> {
-  const st = await fstatAsync(fd, { bigint: true });
+export async function overwriteDetached(fd: number, free?: () => Promise<number>): Promise<boolean> {
+  let st = await fstatAsync(fd, { bigint: true });
   if (st.nlink !== 0n) return false;
+  if (free && !(await roomToZero(st, free))) {
+    await fsyncAsync(fd);
+    st = await fstatAsync(fd, { bigint: true });
+    if (st.nlink !== 0n) return false;
+    if (!(await roomToZero(st, free))) throw new NoRoomToZero("no room for the zeros");
+  }
   const size = Number(st.size);
   const zeros = Buffer.alloc(Math.min(CHUNK, Math.max(size, 1)));
   for (let off = 0; off < size; ) {

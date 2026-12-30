@@ -7,7 +7,8 @@
  * that call the real functions (the spies keep the real functions' own properties, so that `promisify` treats them
  * alike). A close is counted of either kind, the callback `close` and the synchronous `closeSync`.
  *
- * Only the modules vitest transforms (this file, lock-overwrites.ts, fs/shred.ts) get these spies; Node's own
+ * Only the modules vitest transforms (this file, lock-overwrites.ts, fs/shred.ts, and import/sqlite-copy.ts, which
+ * lock-overwrites.ts imports for the free space and which calls none of the four) get these spies; Node's own
  * `writeFileSync` and `rmSync` close through Node's internal functions, and vitest's own file access gets the real
  * `node:fs`. Between the clearing of the spies and the end of the zeroing the only other callers of the spied
  * `closeSync` are the hold's refusals and its error path (shred.ts) and `giveUp` (lock-overwrites.ts). Here none of them

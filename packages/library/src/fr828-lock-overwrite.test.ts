@@ -12,7 +12,7 @@
  * registry of held copies is empty (checked loudly).
  */
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, ftruncateSync, linkSync, mkdirSync, openSync, readSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -129,6 +129,7 @@ afterEach(async (ctx) => {
   lockOverwriteSeams.onHold = undefined;
   lockOverwriteSeams.capPerFolder = undefined;
   lockOverwriteSeams.capTotal = undefined;
+  lockOverwriteSeams.freeSpace = undefined;
   // Every entry a test made has ended (zeroed or counted, its descriptors closed); a test that leaves one fails here,
   // by its own name, after the registry has been settled (so that the tests after it start clean).
   const left = await within(until(() => entryCount() === 0 && heldCount() === 0, 10_000), 11_000).catch(() => "late");
@@ -253,6 +254,63 @@ describe("FR-828 Part 0: lock-overwrites (the one call that holds, removes and o
     } finally {
       write.mockRestore();
     }
+  });
+
+  /** FR-886: a work folder with one dense file (`f-0`) and one file of `size` bytes that is a hole but for a marker. */
+  function withSparse(size: number): { path: string; dense: number; sparse: number; holes: boolean } {
+    const { path, files } = folder("w", 1);
+    const p = join(path, "holes.bin");
+    const fd = openSync(p, "w+");
+    try {
+      ftruncateSync(fd, size);
+      writeSync(fd, "SPARSE-MARKER", 0);
+    } finally {
+      closeSync(fd);
+    }
+    const st = statSync(p, { bigint: true });
+    return { path, dense: readFd(files[0]!), sparse: readFd(p), holes: st.blocks * 512n < st.size };
+  }
+
+  it("FR-886: a sparse working file the disk has no room for is not zeroed: counted as only deleted, not as failed; the dense one is zeroed; the free space asked is the work folder's parent's", async (ctx) => {
+    const w = withSparse(8 * 1024 * 1024);
+    if (!w.holes) return ctx.skip(); // a file system without holes cannot show this
+    const asked: string[] = [];
+    lockOverwriteSeams.freeSpace = async (d) => (asked.push(d), 1024 * 1024);
+    const root = join(scratch, "library-root");
+    mkdirSync(root);
+    holdRemoveAndOwn(w.path, removal(w.path), meta("P1", { root, at: Date.now() - 300 }));
+    expect(heldCount()).toBe(2);
+    expect(await overwritesSettled("P1", Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/\b1 working files\b/);
+    expect(lines[0]).toMatch(/\b0 overwrites\b/);
+    expect(zeros(w.dense)).toBe(true);
+    expect(readAll(w.sparse).subarray(0, 13).toString()).toBe("SPARSE-MARKER");
+    expect(fstatSync(w.sparse, { bigint: true }).blocks * 512n).toBeLessThan(8n * 1024n * 1024n);
+    expect(asked.length).toBeGreaterThan(0);
+    expect(new Set(asked)).toEqual(new Set([scratch])); // not the work folder (gone), not the library's folder
+    expect(heldCount()).toBe(0);
+    expect(entryCount()).toBe(0);
+  });
+
+  it("FR-886: when the free space cannot be told, the sparse file is zeroed like the dense one, and nothing is reported", async () => {
+    const w = withSparse(8 * 1024 * 1024);
+    lockOverwriteSeams.freeSpace = async () => Number.POSITIVE_INFINITY;
+    holdRemoveAndOwn(w.path, removal(w.path), meta("P1", { at: Date.now() - 300 }));
+    expect(await overwritesSettled("P1", Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect([zeros(w.dense), zeros(w.sparse)]).toEqual([true, true]);
+    expect(fstatSync(w.sparse).size).toBe(8 * 1024 * 1024);
+    expect(lines).toEqual([]);
+    expect(heldCount()).toBe(0);
+  });
+
+  it("FR-886: without the seam (the real free space of the temporary folder) a small sparse file is zeroed", async () => {
+    // Needs 1 MB and the margin free where the temporary folder lies. It shows that the default does not refuse.
+    const w = withSparse(1024 * 1024);
+    holdRemoveAndOwn(w.path, removal(w.path), meta("P1", { at: Date.now() - 300 }));
+    expect(await overwritesSettled("P1", Date.now() + 5_000)).toEqual({ pending: 0 });
+    expect([zeros(w.dense), zeros(w.sparse)]).toEqual([true, true]);
+    expect(lines).toEqual([]);
   });
 
   it("P0-8: the wait is keyed by the project's id alone: another root's entry of the same id is waited for; another project's is not; bounded", async () => {

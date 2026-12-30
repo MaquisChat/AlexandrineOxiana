@@ -7,12 +7,12 @@
  * Every descriptor a test gets is closed by the test (afterEach checks that none is left open on the test's files).
  */
 import { execFileSync } from "node:child_process";
-import { closeSync, fstatSync, linkSync, mkdirSync, openSync, readSync, readdirSync, readlinkSync, statSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, fstatSync, ftruncateSync, linkSync, mkdirSync, openSync, readSync, readdirSync, readlinkSync, statSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { holdTreeForOverwriteSync, overwriteDetached, shredSeams } from "./shred.js";
+import { NoRoomToZero, ZERO_ROOM_MARGIN, holdTreeForOverwriteSync, overwriteDetached, shredSeams } from "./shred.js";
 
 let dir: string;
 const opened: number[] = [];
@@ -100,6 +100,114 @@ describe("FR-828 Part 0: overwriteDetached (the asynchronous overwrite through a
     const fd = openSync(p, "r+");
     closeSync(fd);
     await expect(overwriteDetached(fd)).rejects.toThrow();
+  });
+});
+
+const MB = 1024 * 1024;
+const MARKER = "SPARSE-MARKER-0001";
+/** A file of `size` bytes that is one hole but for a marker at its start; a write descriptor and a reader on it. */
+function sparse(name: string, size = 8 * MB): { p: string; fd: number; reader: number } {
+  const p = join(dir, name);
+  const fd = keep([openSync(p, "w+")])[0]!;
+  ftruncateSync(fd, size);
+  writeSync(fd, MARKER, 0);
+  return { p, fd, reader: readFd(p) };
+}
+/** The bytes the file would newly take if it were zeroed over its whole size (its size less what it holds now). */
+function growthOf(fd: number): number {
+  const st = fstatSync(fd, { bigint: true });
+  const g = st.size - st.blocks * 512n;
+  return g > 0n ? Number(g) : 0;
+}
+const blocksOf = (fd: number) => fstatSync(fd, { bigint: true }).blocks;
+const marker = (fd: number) => {
+  const b = Buffer.alloc(MARKER.length);
+  readSync(fd, b, 0, b.length, 0);
+  return b.toString();
+};
+
+describe("FR-886: overwriteDetached does not zero a sparse file the disk has no room for", () => {
+  it("sparse, no name, 1 MB free: refused with NoRoomToZero, nothing written, the file takes no more room; the free space is asked twice (the second look), not again", async (ctx) => {
+    const f = sparse("holes.bin");
+    if (growthOf(f.fd) === 0) return ctx.skip(); // a file system without holes cannot show this
+    unlinkSync(f.p);
+    const before = blocksOf(f.fd);
+    let asked = 0;
+    const free = async () => (asked++, 1 * MB);
+    await expect(overwriteDetached(f.fd, free)).rejects.toBeInstanceOf(NoRoomToZero);
+    expect(asked).toBe(2);
+    expect(marker(f.reader)).toBe(MARKER);
+    expect(blocksOf(f.fd)).toBe(before);
+    expect(fstatSync(f.fd).size).toBe(8 * MB);
+  });
+
+  it("the margin's two edges: one byte less than the growth plus the margin is refused; exactly that much is zeroed", async (ctx) => {
+    expect(ZERO_ROOM_MARGIN).toBeGreaterThan(0);
+    const a = sparse("edge-under.bin");
+    if (growthOf(a.fd) === 0) return ctx.skip(); // no holes on this file system
+    unlinkSync(a.p);
+    const under = growthOf(a.fd) + ZERO_ROOM_MARGIN - 1;
+    await expect(overwriteDetached(a.fd, async () => under)).rejects.toBeInstanceOf(NoRoomToZero);
+    expect(marker(a.reader)).toBe(MARKER);
+
+    const b = sparse("edge-fits.bin");
+    unlinkSync(b.p);
+    const fits = growthOf(b.fd) + ZERO_ROOM_MARGIN;
+    expect(await overwriteDetached(b.fd, async () => fits)).toBe(true);
+    expect(fstatSync(b.reader).size).toBe(8 * MB);
+    expect(zeros(b.reader)).toBe(true);
+  });
+
+  it("sparse, the free space cannot be told (Infinity): zeroed over the whole size", async () => {
+    const f = sparse("holes.bin");
+    unlinkSync(f.p);
+    expect(await overwriteDetached(f.fd, async () => Number.POSITIVE_INFINITY)).toBe(true);
+    expect(fstatSync(f.reader).size).toBe(8 * MB);
+    expect(zeros(f.reader)).toBe(true);
+  });
+
+  it("a dense file never asks for the free space: zeroed even when none is free", async (ctx) => {
+    const p = join(dir, "dense.bin");
+    writeFileSync(p, Buffer.alloc(2 * MB, 7));
+    const fd = keep([openSync(p, "r+")])[0]!;
+    const reader = readFd(p);
+    if (growthOf(fd) !== 0) return ctx.skip(); // a file system that counts blocks late, or compresses: the file looks sparse
+    unlinkSync(p);
+    let asked = 0;
+    expect(await overwriteDetached(fd, async () => (asked++, 0))).toBe(true);
+    expect(asked).toBe(0);
+    expect(zeros(reader)).toBe(true);
+  });
+
+  it("without the second argument a sparse file is zeroed as before (the other caller)", async () => {
+    const f = sparse("holes.bin");
+    unlinkSync(f.p);
+    expect(await overwriteDetached(f.fd)).toBe(true);
+    expect(fstatSync(f.reader).size).toBe(8 * MB);
+    expect(zeros(f.reader)).toBe(true);
+  });
+
+  it("a sparse file a name still reaches: false, nothing written, the free space not asked (the link count comes first)", async () => {
+    const f = sparse("named.bin");
+    let asked = 0;
+    expect(await overwriteDetached(f.fd, async () => (asked++, 0))).toBe(false);
+    expect(asked).toBe(0);
+    expect(marker(f.reader)).toBe(MARKER);
+  });
+
+  it("the question fails, or answers no number: the file is zeroed (the overwrite never fails over the question)", async () => {
+    const a = sparse("ask-throws.bin");
+    unlinkSync(a.p);
+    expect(await overwriteDetached(a.fd, () => Promise.reject(new Error("statfs failed")))).toBe(true);
+    expect(zeros(a.reader)).toBe(true);
+    const b = sparse("ask-nan.bin");
+    unlinkSync(b.p);
+    expect(await overwriteDetached(b.fd, async () => Number.NaN)).toBe(true);
+    expect(zeros(b.reader)).toBe(true);
+    const c = sparse("ask-nothing.bin");
+    unlinkSync(c.p);
+    expect(await overwriteDetached(c.fd, (async () => undefined) as unknown as () => Promise<number>)).toBe(true);
+    expect(zeros(c.reader)).toBe(true);
   });
 });
 
