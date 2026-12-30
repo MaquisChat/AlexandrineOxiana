@@ -90,10 +90,12 @@ const OFFLINE = "SKIP invented.bin: download failed (offline?): fetch failed";
 const MISMATCH = `SKIP invented.bin: sha256 mismatch (got ${createHash("sha256").update("something else").digest("hex")}); file not saved`;
 
 test("a request that fails once is tried again after the first pause, and the file is kept twice", async (t) => {
-  for (const first of [thrown, status(503), status(429), wrong]) {
+  // Every status from 500 to 599 is one that may pass; the edges and the common ones are asked here.
+  const firsts = [thrown, wrong, ...[429, 500, 502, 503, 504, 599].map(status)];
+  for (const [i, first] of firsts.entries()) {
     const { out, cache } = places(t);
-    const dir = join(out, String(first));
-    const copy = join(cache, String(first));
+    const dir = join(out, String(i));
+    const copy = join(cache, String(i));
     // Nothing with other bytes was ever in the folder: looked at when the second request is made.
     const s = tries(first, () => (assert.equal(existsSync(join(dir, f.name)), false), right()));
     assert.equal(await fetchOne(f, { out: dir, cache: copy, get: s.get, wait: s.wait }), OK);
@@ -131,8 +133,33 @@ test("a request that keeps failing is made 3 times with pauses of 1 s and 2 s, a
   }
 });
 
+test("after tries that failed in different ways the line is the one of the latest", async (t) => {
+  for (const [steps, line] of [
+    [[status(503), wrong], MISMATCH],
+    [[wrong, status(503)], "SKIP invented.bin: HTTP 503"],
+    [[thrown, status(503), wrong], MISMATCH],
+    [[wrong, status(503), thrown], OFFLINE],
+  ]) {
+    const { out, cache } = places(t);
+    const s = tries(...steps);
+    assert.equal(await fetchOne(f, { out, cache, get: s.get, wait: s.wait }), line);
+    assert.deepEqual([s.calls, s.pauses], [3, [1000, 2000]]);
+    assert.equal(existsSync(join(out, f.name)), false);
+  }
+});
+
+test("a request that failed below names the code of its cause before its own message", async (t) => {
+  const { out, cache } = places(t);
+  const reset = () => {
+    throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } });
+  };
+  const s = tries(reset);
+  assert.equal(await fetchOne(f, { out, cache, get: s.get, wait: s.wait }), "SKIP invented.bin: download failed (offline?): ECONNRESET");
+  assert.equal(s.calls, 3);
+});
+
 test("an answer that will not change is asked once, without a pause", async (t) => {
-  for (const n of [404, 403, 410, 400]) {
+  for (const n of [404, 403, 410, 400, 499]) {
     const { out, cache } = places(t);
     const s = tries(status(n));
     assert.equal(await fetchOne(f, { out, cache, get: s.get, wait: s.wait }), `SKIP invented.bin: HTTP ${n}`);
