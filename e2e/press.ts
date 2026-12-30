@@ -1,6 +1,7 @@
 /**
  * Pressing a deciding control of the review queue by mouse, as a researcher does (R322, R323, R327): shared by the
- * specs of the found files (find-copies.spec.ts) and of the queue's panel (review-queue.spec.ts).
+ * specs of the found files (find-copies.spec.ts), of the queue's panel (review-queue.spec.ts) and of the Bulk Import
+ * wizard (import.spec.ts).
  */
 import { expect, type Page } from "./fixtures.js";
 

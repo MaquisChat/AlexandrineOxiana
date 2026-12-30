@@ -5,6 +5,10 @@
  *     project dialog; the recovery code shown once and not to be left before "I have saved it"
  *     (R134); the project encrypted on disk and its creation audited; locked, then unlocked with the
  *     passphrase and, separately, with the recovery code captured from the page.
+ *  -  (FR-1092, not of Task 37's list) A project made by the New project dialog with its usual settings
+ *     (identifiable data, encrypted) and a default legal basis typed there: the stored rules hold the
+ *     basis, a file added by its path is stored with it, a fieldwork session with a date only is stored,
+ *     and each is audited. Copying a citation there is not covered (it waits for C4 and D8).
  *  2. A PDF carrying a DOI attached by typing its path into the drop area; the source titled from the
  *     recorded Crossref answer; an APA citation copied from the cite panel equals what POST /cite
  *     returns; the stored source's evidence says where the title came from.
@@ -24,6 +28,8 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { buildDoiPdf, buildPdf } from "../tests/fixtures/generate.mjs";
+import { parseGovernance } from "../packages/core/src/governance/schema.js";
+import { FILES_BASIS_LABEL } from "../packages/shared/src/api/governance.js";
 import { APP_ORIGIN, expect, gotoWhenQuiet, libraryWithProject, test, type AppHarness, type Page } from "./fixtures.js";
 
 // ---------- shared ----------
@@ -37,7 +43,12 @@ interface SourceList {
 }
 /** source.json as GET /projects/:id/sources/:sid returns it (the parts read here). */
 interface StoredSource {
-  source: { id: string; title: { variants: Array<{ value: string }> }; identifiers?: { doi?: string } };
+  source: {
+    id: string;
+    title: { variants: Array<{ value: string }> };
+    identifiers?: { doi?: string };
+    provenance?: { captureMethod?: string; legal?: { basis?: string } };
+  };
   fieldEvidence: Array<{ field: string; value: unknown; source: { kind: string; provider?: string; ref?: string } }>;
 }
 
@@ -255,6 +266,117 @@ test("scenario 1: a library and an IRB + GDPR project with encryption; the recov
     const events = (await app.api<{ events: Array<{ action: string; entity?: { type: string; id: string } }> }>("GET", `/projects/${project!.id}/audit?limit=1000`)).body.events;
     expect(events.filter((e) => e.action === "key.unlock" && e.entity?.id === project!.id), JSON.stringify(events.map((e) => e.action))).toHaveLength(2);
     expect((await app.api<{ ok: boolean }>("GET", `/projects/${project!.id}/audit/verify`)).body).toMatchObject({ ok: true });
+  });
+});
+
+// ---------- a file and a session in a project made by the New project dialog (FR-1092) ----------
+
+const NP_LIBRARY = "Valley library";
+const NP_PROJECT = "Mill town interviews";
+/** Typed into the dialog's field for the default legal basis. Synthetic; no space at either end (the dialog trims). */
+const NP_BASIS = "Consent recorded on paper (synthetic test basis)";
+const NP_PDF_TITLE = "Notes on a Mill Town Archive";
+const NP_SESSION_DATE = "2026-03-14";
+
+interface AuditEvents {
+  events: Array<{ seq: number; action: string; details?: Record<string, unknown> }>;
+}
+
+// FR-1092. The joint this holds: the dialog's field → the rules text it writes → the service that stores them → the
+// import of a file in an encrypted project about people. Nothing here writes rules by hand or makes the project
+// through the service. Left out on purpose until the owner has answered (B1, C4, C9, D8): the words under the field
+// and of any refusal, participant codes, the stored folder's name, the session's place and notes, and "Copy citation".
+test("a project made by New project with its usual settings and a legal basis typed there: an added file is stored with that basis, and a session with a date only", async ({ page, app }) => {
+  let projectId = "";
+  let sourceId = "";
+  const pdf = join(app.root, "sources", "mill-town-notes.pdf");
+
+  await test.step("create a library at a typed folder", async () => {
+    await createLibraryInChooser(app, page, NP_LIBRARY);
+  });
+
+  await test.step("the New project dialog as it comes, with a default legal basis for added files and the passphrase twice", async () => {
+    await page.getByRole("button", { name: "New project" }).click();
+    const dialog = page.getByRole("dialog", { name: "New project" });
+    await dialog.getByRole("textbox", { name: "Project name" }).fill(NP_PROJECT);
+    await expect(dialog.getByRole("checkbox", { name: "This project holds identifiable information about people" })).toBeChecked();
+    await dialog.getByRole("textbox", { name: FILES_BASIS_LABEL, exact: true }).fill(NP_BASIS);
+    await dialog.getByLabel("Passphrase", { exact: true }).fill(PASSPHRASE);
+    await dialog.getByLabel("Passphrase again", { exact: true }).fill(PASSPHRASE);
+    await dialog.getByRole("button", { name: "Create project" }).click();
+  });
+
+  await test.step("the recovery code is confirmed as saved; the project is listed and selected", async () => {
+    const dialog = page.getByRole("dialog", { name: "Save the recovery code" });
+    // scrypt key wrapping (passphrase and recovery code) runs in the service: a generous, explicit wait.
+    await expect(dialog).toBeVisible({ timeout: 30_000 });
+    await dialog.getByRole("checkbox", { name: "I have saved the recovery code" }).check();
+    await dialog.getByRole("button", { name: "Done" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByRole("navigation", { name: "Projects" }).getByRole("button", { name: NP_PROJECT })).toHaveAttribute("aria-current", "true");
+  });
+
+  await test.step("what the service persisted: an encrypted, unlocked project whose rules hold the typed basis", async () => {
+    const listed = (await app.api<ProjectList>("GET", "/projects")).body.projects;
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).toMatchObject({ name: NP_PROJECT, encrypted: true, unlocked: true });
+    projectId = listed[0]!.id;
+    const rules = parseGovernance((await app.api<{ yaml: string }>("GET", `/projects/${projectId}/governance`)).body.yaml);
+    // The one line that tells something about the dialog: the parser fills in the two below for an empty text too.
+    expect(rules.consent.defaultLegalBasis["manual-upload"]).toBe(NP_BASIS);
+    expect(rules.identifiability.containsIdentifiable, "the usual settings: data about people").toBe(true);
+    expect(rules.encryption.atRest, "the usual settings: encryption required").toBe("required");
+  });
+
+  await test.step("attach a PDF with a title only (no author, no identifier) by typing its path", async () => {
+    mkdirSync(join(app.root, "sources"), { recursive: true });
+    writeFileSync(pdf, await buildPdf({ title: NP_PDF_TITLE, extra: "fr1092-new-project-file" }));
+    await expect(page.getByRole("region", { name: `Attach files to ${NP_PROJECT}` })).toBeVisible();
+    await attachByTyping(page, [pdf]);
+  });
+
+  await test.step("the file is stored as a source, added by hand, with the basis typed in the dialog", async () => {
+    // A refused file makes a line in "Attached files" as well: what was stored is read from the service.
+    await expect.poll(async () => (await app.api<SourceList>("GET", `/projects/${projectId}/sources`)).body.total, { timeout: 30_000 }).toBe(1);
+    sourceId = (await app.api<SourceList>("GET", `/projects/${projectId}/sources`)).body.items[0]!.id;
+    const stored = (await app.api<StoredSource>("GET", `/projects/${projectId}/sources/${sourceId}`)).body;
+    expect(stored.source.provenance?.captureMethod).toBe("manual_upload");
+    expect(stored.source.provenance?.legal?.basis).toBe(NP_BASIS);
+  });
+
+  await test.step("to Fieldwork by the page's own links, the project still unlocked", async () => {
+    await page.getByRole("link", { name: "Governance and records" }).click();
+    await expect(page.getByRole("heading", { level: 1, name: "Governance" })).toBeVisible();
+    await page.getByRole("navigation", { name: "Governance and library" }).getByRole("link", { name: "Fieldwork" }).click();
+    await expect(page.getByRole("heading", { level: 1, name: "Fieldwork" })).toBeVisible();
+    expect((await app.api<ProjectList>("GET", "/projects")).body.projects[0]).toMatchObject({ encrypted: true, unlocked: true });
+  });
+
+  await test.step("add a session with a date only: no place, no notes, no participant", async () => {
+    const sessions = page.getByRole("region", { name: "Sessions" });
+    await sessions.getByLabel("Date", { exact: true }).fill(NP_SESSION_DATE);
+    await sessions.getByRole("button", { name: "Add session" }).click();
+  });
+
+  await test.step("the session is stored with its date, no participant, no place and no notes", async () => {
+    type Stored = { sessions: Array<{ id: string; date: string; participantIds: string[]; place?: string; notes?: string }> };
+    const read = async () => (await app.api<Stored>("GET", `/projects/${projectId}/sessions`)).body.sessions;
+    await expect.poll(async () => (await read()).length, { timeout: 30_000 }).toBe(1);
+    const session = (await read())[0]!;
+    expect(session.date).toBe(NP_SESSION_DATE);
+    expect(session.participantIds).toEqual([]);
+    expect(session).not.toHaveProperty("place");
+    expect(session).not.toHaveProperty("notes");
+  });
+
+  await test.step("both are in the audit log (the source captured, then stored; the session stored), and the log verifies", async () => {
+    // The log is read newest first; put in the order written, so "captured, then stored" is what is compared.
+    const events = (await app.api<AuditEvents>("GET", `/projects/${projectId}/audit?limit=1000`)).body.events.sort((x, y) => x.seq - y.seq);
+    const ops = JSON.stringify(events.map((e) => [e.action, e.details?.op]));
+    expect(events.filter((e) => e.details?.op === "source.create").map((e) => e.action), ops).toEqual(["capture", "store"]);
+    expect(events.filter((e) => e.details?.op === "session.create").map((e) => e.action), ops).toEqual(["store"]);
+    const verified = await app.api<{ ok: boolean }>("GET", `/projects/${projectId}/audit/verify`);
+    expect(verified.body, JSON.stringify(verified.body)).toMatchObject({ ok: true });
   });
 });
 
