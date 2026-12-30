@@ -1306,7 +1306,7 @@ class Run {
     // saved in the same change as the journal lines that part brought in.
     const ro = this.adapter.resumeOptions;
     if (ro && Object.keys(ro).length) this.rec.adapterOptions = JSON.parse(JSON.stringify(ro)) as BatchRecord["adapterOptions"];
-    if (finished) this.rec.finishedAt = new Date().toISOString();
+    if (finished) this.rec.finishedAt = repoClock(this.repo)().toISOString();
     const lines = this.pending;
     await saveRecord(this.repo, this.projectId, this.rec, lines);
     this.pending = this.pending.slice(lines.length);
@@ -2911,7 +2911,7 @@ class Run {
     // R236 a (fix round 2): a field Zotero cleared is kept here (noted once, counted) by BOTH Zotero importers; the
     // conflicts above are the account sync's alone, as the plan says.
     const keepCleared = this.zoteroWeb || this.rec.source.kind === "zotero-local";
-    const pre = planUpdate(target, ref, evSource, new Date().toISOString(), { conflicts, keepCleared });
+    const pre = planUpdate(target, ref, evSource, repoClock(this.repo)().toISOString(), { conflicts, keepCleared });
     const preAnn = this.annotationPlan(item, target, prep, "");
     this.projectTags ??= await projectCollectionsAndTags(this.repo, this.projectId);
     const known = this.projectTags.tags;
@@ -3378,7 +3378,7 @@ export async function startBatch(
       number,
       source: { kind: adapter.kind, location: adapter.location },
       options,
-      startedAt: new Date().toISOString(),
+      startedAt: repoClock(deps.repo)().toISOString(),
       counts: { created: 0, merged: 0, skipped: 0, failed: 0, needsReview: 0 },
       state: "running",
       dir: `imports/batch-${String(number).padStart(4, "0")}`,
@@ -3563,7 +3563,7 @@ export async function cancelSavedBatch(deps: BulkImportDeps, projectId: string, 
     rec.state = "cancelled";
     recordCounts(rec, latest, createdIdsOf(rec, latest));
     endNotes(rec, latest, []);
-    rec.finishedAt = new Date().toISOString();
+    rec.finishedAt = repoClock(repo)().toISOString();
     await saveRecord(repo, projectId, rec);
     unsavedStops.delete(batchId);
     try {
