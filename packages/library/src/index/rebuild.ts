@@ -13,7 +13,7 @@ import { setAsideFiles } from "../repo/joined-annotations.js";
 import { projectsAsOpened, type Manifest, type ProjectsAsOpened } from "../repo/state.js";
 import { computeStamps, listProjectEntries, newestChangeId, projectKey, stampStands, type Stamps } from "./changes.js";
 import {
-  ANNOTATIONS_UNREAD, INDEX_FILE, IndexHandle, deleteMeta, getMeta, holdsAnnotationsOf, indexLockedSource, indexProject, indexProjectEntities, indexSource, openIndexAt, setMeta, upsertReviewItem,
+  ANNOTATIONS_UNREAD, INDEX_FILE, IndexHandle, deleteMeta, getMeta, holdsAnnotationsOf, indexLockedSource, indexProject, indexSource, openIndexAt, setMeta, upsertReviewItem,
   type IndexDb,
 } from "./db.js";
 import { readIndexTexts, readSource } from "./load.js";
@@ -677,7 +677,6 @@ async function populate(
     // only; its content is loaded into memory after the new file is in place (R30).
     const prot = k !== null;
     if (prot) walkedWithKey.push({ id: project.id, rel: e.rel });
-    if (!prot) indexProjectEntities(db, data, false);
     let names: string[] = [];
     try {
       names = await fsp.readdir(join(root, e.rel, "Sources"));

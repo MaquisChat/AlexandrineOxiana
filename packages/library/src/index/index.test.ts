@@ -134,16 +134,18 @@ afterEach(async () => {
 describe("schema", () => {
   it("uses WAL, records the latest schemaVersion and creates the required tables", () => {
     expect(handle.db.pragma("journal_mode", { simple: true })).toBe("wal");
-    expect(getMeta(handle.db, "schemaVersion")).toBe("5");
+    expect(getMeta(handle.db, "schemaVersion")).toBe("6");
     const names = (handle.db.prepare("SELECT name FROM sqlite_master").all() as Array<{ name: string }>).map((r) => r.name);
     for (const t of [
-      "projects", "sources", "assets", "collections", "tags", "source_collections", "source_tags", "participants",
-      "sessions", "consents", "review_items", "jobs", "meta", "source_text", "source_hashes", "comment_text", "comment_chunks",
+      "projects", "sources", "assets", "source_collections", "source_tags",
+      "review_items", "jobs", "meta", "source_text", "source_hashes", "comment_text", "comment_chunks",
     ]) expect(names).toContain(t);
     expect(names).not.toContain("import_batches"); // never written; dropped by migration 0003
+    // written only by a whole rebuild and read by nothing; dropped by migration 0006 (FR-1108 (2))
+    for (const t of ["collections", "tags", "participants", "sessions", "consents"]) expect(names).not.toContain(t);
     // reopening does not re-run migrations
     handle.reopen();
-    expect(getMeta(handle.db, "schemaVersion")).toBe("5");
+    expect(getMeta(handle.db, "schemaVersion")).toBe("6");
   });
 });
 
@@ -855,8 +857,8 @@ describe("fix round 2", () => {
       sessions: [{ id: newId(), projectId: project, date: "2026-01-01", participantIds: [] }],
       consents: [{ id: newId(), projectId: project, participantId: newId(), scope: "s", date: "2026-01-01" }],
     });
-    indexProjectEntities(handle.db, mk(pid), true);
-    indexProjectEntities(handle.db, mk(other), true);
+    indexProjectEntities(handle.db, mk(pid));
+    indexProjectEntities(handle.db, mk(other));
     purgeProject(handle.db, pid);
     expect(handle.db.prepare("SELECT project_id FROM temp.t_tags ORDER BY name").all()).toEqual([
       { project_id: other },
@@ -872,9 +874,9 @@ describe("fix round 2", () => {
     const b = await encProject("E2", "B");
     const tag = { id: newId(), scope: "workspace" as const, name: "shared" };
     const data = (pid: string) => ({ project: { id: pid }, collections: [], tags: [tag], participants: [], sessions: [], consents: [] });
-    indexProjectEntities(handle.db, data(a.pid), true);
-    indexProjectEntities(handle.db, data(b.pid), true);
-    const visible = () => handle.db.prepare("SELECT id FROM v_tags WHERE id = ?").all(tag.id).length;
+    indexProjectEntities(handle.db, data(a.pid));
+    indexProjectEntities(handle.db, data(b.pid));
+    const visible = () => handle.db.prepare("SELECT DISTINCT id FROM temp.t_tags WHERE id = ?").all(tag.id).length;
     expect(visible()).toBe(1); // one tag, not two
     repo.lockProject(a.pid);
     expect(visible()).toBe(1);
@@ -1177,7 +1179,7 @@ describe("annotation text (Task 58, R74)", () => {
     await setAnnotations(pid, sf.source.id, () => [ann(sf.source.id, { quote: "pangolinquote" })]);
     await oldIndex(sf, pid);
     handle.reopen();
-    expect(getMeta(handle.db, "schemaVersion")).toBe("5");
+    expect(getMeta(handle.db, "schemaVersion")).toBe("6");
     // The old rows still answer, and the answer says the index is incomplete.
     const kept = search(handle.db, { text: "kept" });
     expect(kept.items.map((i) => i.id)).toEqual([sf.source.id]);

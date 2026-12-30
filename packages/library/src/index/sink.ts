@@ -57,7 +57,7 @@ export async function indexUnlockedProject(
   };
   purgeProject(db, projectId, note);
   indexProject(db, { ...entry.data.project, folder: entry.rel });
-  if (still()) indexProjectEntities(db, entry.data, true);
+  if (still()) indexProjectEntities(db, entry.data);
   let names: string[] = [];
   try {
     names = await fsp.readdir(join(root, entry.rel, "Sources"));
@@ -133,8 +133,8 @@ function mayStamp(db: IndexDb, projectId: string, beganEmpty: boolean): boolean 
 
 /**
  * FR-913: whether the index holds a row of a project other than `projectId`. Every row of a project in the index is in
- * one of these tables or comes with a row in one of them: `projects` (every project the sink or a rebuild indexes, with
- * its collections, tags and fieldwork rows), `sources` (every source, a locked or encrypted one as its manifest row, with
+ * one of these tables or comes with a row in one of them: `projects` (every project the sink or a rebuild indexes; its
+ * collections, tags and fieldwork records are not in the file, FR-1108 (2)), `sources` (every source, a locked or encrypted one as its manifest row, with
  * its text, assets, hashes and memberships), and the two kinds of row written for a project alone, `review_items` (the
  * sink's `indexReviewItem`) and `jobs` (the worker and the job journal; a job with no project belongs to none).
  */
