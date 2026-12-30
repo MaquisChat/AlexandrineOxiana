@@ -21,6 +21,9 @@
  *
  * Tests 39 and 41 to 44 (FR-1252 (1)): nor does it skip any other step of the job's end (the work folder and its names
  * go, the turn is given back, the place is released), and the first error thrown is the one the caller gets.
+ *
+ * Tests 45 and 46 (FR-1252 (1), after its review): the same for a work folder left in place to a destruction, and for a
+ * step that throws `undefined`. Test 39 also asks the client's sweep whether the job's mark has gone.
  */
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -1524,9 +1527,10 @@ function throwAtJobsEnd(name: string) {
  * being the one its end takes off first). `at` is what stood at the moment of the throw: the work folders there, and
  * which of their names were in use, so that a test can show that the throw came before the work folder's removal.
  * A cleanup removes what a test that fails would leave of the job (the sets of names are shared by the file's tests).
+ * `instead`: what is thrown in place of an Error (in a box, so that `undefined` can be asked for).
  */
-function throwAtEndsFirstStep(signal: AbortSignal) {
-  const planted = new Error("planted: the first step of the job's end threw");
+function throwAtEndsFirstStep(signal: AbortSignal, instead?: { value: unknown }) {
+  const planted: unknown = instead ? instead.value : new Error("planted: the first step of the job's end threw");
   const jobs = new Set<unknown>();
   let lastWasPlain = false;
   let thrown = 0;
@@ -1778,6 +1782,13 @@ describe("FR-1210, after its review: lines that no test held", () => {
     expect(await plainFiles()).toEqual([]);
     expect(await slotFree()).toBe(true);
     expect(workPaths()).toEqual([]);
+    // After its review: the job's mark has left the client too. Asked without a cast: the client's sweep of stale work
+    // folders (at the start of `resumePending`) passes over a folder named after a job it still has marked as running.
+    const stale = join(kit.lib.root, ".tmp", name);
+    mkdirSync(stale, { recursive: true });
+    cleanups.push(() => rmSync(stale, { recursive: true, force: true }));
+    await h.c.resumePending(undefined, { shouldStop: () => true });
+    expect(existsSync(stale)).toBe(false);
   });
 
   it("40. FR-1210 (2), from the review of FR-1222 (7): when a job has ended, nothing it put on the project's lock signal is left there", async () => {
@@ -1927,6 +1938,63 @@ describe("FR-1210, after its review: lines that no test held", () => {
     expect(workPaths()).toEqual([]);
     expect(activeTemp.has(basename(dir))).toBe(false);
     expect(heldTemp.has(basename(dir))).toBe(false);
+    expect(c.heldKeys).toBe(0);
+    expect(await plainFiles()).toEqual([]);
+  });
+
+  it("45. FR-1252 (1), after its review: the first step of the job's end throws, of a job a destruction cut as it was granted its turn, its work folder left in place (it cannot be moved aside): the caller gets that error, the turn is given back, and the place is released once the destruction has overwritten the folder", async () => {
+    const give = await holdSlot();
+    const { p, input } = await encrypted();
+    const plant = throwAtEndsFirstStep(kit.repo.lockStopOf(p.id));
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    const t = track(c.submit(p.id, tjob(input, true)));
+    await until(() => t.settled || withTmp().length === 1);
+    await pause(50);
+    const [dir] = workPaths();
+    const name = basename(dir!);
+    renameSeam.fails = (from) => from === dir;
+    const d = beginDestruction(kit.lib.root, p.id);
+    coverPlan(d, [{ sourceId: "s1", assetId: "a1", path: relative(kit.lib.root, input).split(sep).join("/") }]);
+    // As test 12: the turn is granted, then the destruction ends the job (its stop is aborted before the job goes on).
+    give();
+    const ending = endJobsOn(d, 2_000);
+    expect(renameSeam.refused).toBe(1); // cut already, and left in place
+    expect(heldTemp.has(name)).toBe(true); // its place is held from the cut on
+    expect(await within(t.run, 5_000)).toBe(plant.planted);
+    expect(plant.thrown()).toBe(1);
+    expect(plant.at).toEqual({ dirs: [dir], inUse: [true] }); // the throw came with the folder there, under its own name
+    expect(await within(ending, 5_000)).not.toBe("late");
+    expect(await within(endDestruction(d, false, 2_000), 5_000)).not.toBe("late");
+    expect(copySeam.asked).toEqual([]);
+    expect(launcher.procs).toHaveLength(0);
+    expect(await plainFiles()).toEqual([]);
+    expect(await slotFree()).toBe(true);
+    await until(() => workPaths().length === 0 && !heldTemp.has(name), 5_000).catch(() => {});
+    expect(workPaths()).toEqual([]);
+    expect(heldTemp.has(name)).toBe(false);
+    expect(activeTemp.has(name)).toBe(false);
+    expect(c.heldKeys).toBe(0);
+  });
+
+  it("46. FR-1252 (1), after its review: the first step of the job's end throws `undefined`: it counts as an error all the same (the run is rejected with it), and nothing is left", async () => {
+    const { p, input } = await encrypted();
+    const plant = throwAtEndsFirstStep(kit.repo.lockStopOf(p.id), { value: undefined });
+    const launcher = fakeLauncher();
+    const { c } = newClient(launcher);
+    const run = c.submit(p.id, tjob(input, true)).then(
+      () => ["resolved"],
+      (e: unknown) => ["rejected", e],
+    );
+    await until(() => launcher.procs.length === 1);
+    launcher.procs[0]!.finish();
+    expect(await within(run, 5_000)).toEqual(["rejected", undefined]);
+    expect(plant.thrown()).toBe(1);
+    expect(plant.at.inUse).toEqual([true]);
+    expect(workPaths()).toEqual([]);
+    expect(activeTemp.has(basename(plant.at.dirs[0]!))).toBe(false);
+    expect(heldTemp.has(basename(plant.at.dirs[0]!))).toBe(false);
+    expect(await slotFree()).toBe(true);
     expect(c.heldKeys).toBe(0);
     expect(await plainFiles()).toEqual([]);
   });
