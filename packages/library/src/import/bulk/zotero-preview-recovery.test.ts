@@ -236,8 +236,7 @@ const recovery = async (what: Promise<unknown>): Promise<RecoveryPendingError> =
 const saidHeld = (e: RecoveryPendingError) => ({ name: e.name, message: e.message, projectId: e.projectId, reason: e.reason });
 
 describe("FR-1314 (2): a Zotero Web preview in a project with an unfinished recovery is refused as its start is, before any request", () => {
-  // Waits for the repair of FR-1314 (2): today the preview is not refused (Zotero is asked, a summary is shown).
-  it.fails("no request, no audit entry, nothing written; the start gives the same refusal", async () => {
+  it("no request, no audit entry, nothing written; the start gives the same refusal", async () => {
     const p = await held();
     const audited = (await auditEvents(p)).length;
     const since = async () => (await auditEvents(p)).slice(audited).map((e) => [e.action, e.decision?.result, e.decision?.reason, e.details?.op]);
@@ -258,8 +257,7 @@ describe("FR-1314 (2): a Zotero Web preview in a project with an unfinished reco
     expect(repo.listSourceIds(p.id)).toEqual([]);
   });
 
-  // Waits for the repair of FR-1314 (2): today the preview is not refused (Zotero is asked, a summary is shown).
-  it.fails("the source is never asked, and the refusal comes before the work of the scan is set up (no lock listener)", async () => {
+  it("the source is never asked, and the refusal comes before the work of the scan is set up (no lock listener)", async () => {
     const p = await held();
     const s = spy("zotero-web");
     const added = vi.spyOn(repo.lockStopOf(p.id), "addEventListener");
@@ -272,16 +270,14 @@ describe("FR-1314 (2): a Zotero Web preview in a project with an unfinished reco
     }
   });
 
-  // Waits for the repair of FR-1314 (2): today the preview is not refused (Zotero is asked, a summary is shown).
-  it.fails("the preview of only what changed since the last import is refused too, with no request", async () => {
+  it("the preview of only what changed since the last import is refused too, with no request", async () => {
     const p = await held();
     const e = await recovery(bulk.dryRun(p.id, zoteroWebAdapter({ ...web(), since: 1 })));
     expect(saidHeld(e)).toEqual({ name: "RecoveryPendingError", message: heldMessage(p.id), projectId: p.id, reason: "interrupted-change" });
     expect(z.requests).toEqual([]);
   });
 
-  // Waits for the repair of FR-1314 (2): today the preview is not refused (Zotero is asked, a summary is shown).
-  it.fails("a project held until the library is opened again: the refusal carries that reason, as the start's does", async () => {
+  it("a project held until the library is opened again: the refusal carries that reason, as the start's does", async () => {
     const p = await project(ALLOWING);
     // The anchor this computer keeps disagrees, so the opening appends an event to the project's log; that fails.
     const anchors = join(tmp, "config", "audit-anchors.json");

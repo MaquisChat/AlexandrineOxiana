@@ -115,8 +115,7 @@ async function heldProject(): Promise<{ id: string; folder: string }> {
 const auditOf = async (p: { folder: string }) => readFile(join(tmp, "Lib", p.folder, "audit", "0001.jsonl"), "utf8");
 
 describe("FR-1314 (2): the preview route of a Zotero Web import in a project with an unfinished recovery", () => {
-  // Waits for the repair of FR-1314 (2): today the preview is not refused (Zotero is asked, a summary is shown).
-  it.fails("the preview answers what the start answers, 409 CONFLICT with the recovery's sentence; Zotero is asked nothing", async () => {
+  it("the preview answers what the start answers, 409 CONFLICT with the recovery's sentence; Zotero is asked nothing", async () => {
     const p = await heldProject();
     const audit = await auditOf(p);
 
@@ -132,8 +131,7 @@ describe("FR-1314 (2): the preview route of a Zotero Web import in a project wit
     expect((await call({ url: `/projects/${p.id}/imports` })).json).toEqual({ batches: [] });
   });
 
-  // Waits for the repair of FR-1314 (2): today the preview is not refused (Zotero is asked, a summary is shown).
-  it.fails("with no key saved the preview says the recovery's sentence and the start the key's; nothing is sent", async () => {
+  it("with no key saved the preview says the recovery's sentence and the start the key's; nothing is sent", async () => {
     const p = await heldProject();
     secrets.restore();
     secrets = useMemorySecrets();
