@@ -48,6 +48,26 @@ test("other bytes are never taken, neither from the second copy nor from the net
   assert.deepEqual(readFileSync(join(cache, f.name)), BYTES);
 });
 
+// What a folder kept between runs on GitHub leans on (FR-1311): the worktree's own folder is checked like the second copy.
+test("other bytes in the worktree's own folder are never taken; the right file there needs no request", async (t) => {
+  const { out, cache } = places(t);
+  mkdirSync(out, { recursive: true });
+  writeFileSync(join(out, f.name), "a spoiled restore");
+  assert.match(await fetchOne(f, { out, cache, get: offline }), /^SKIP invented\.bin: download failed/);
+  assert.equal(existsSync(join(cache, f.name)), false);
+  assert.equal(await fetchOne(f, { out, cache, get: answers(BYTES) }), `ok ${f.name} (${BYTES.length} bytes)`);
+  assert.deepEqual(readFileSync(join(out, f.name)), BYTES);
+  assert.deepEqual(readdirSync(out), [f.name]);
+  let calls = 0;
+  const counted = async () => {
+    calls++;
+    throw new TypeError("fetch failed");
+  };
+  // No second copy either: the file in the folder alone must do.
+  assert.equal(await fetchOne(f, { out, cache: join(cache, "absent"), get: counted }), `ok (cached) ${f.name}`);
+  assert.equal(calls, 0);
+});
+
 test("no room for the second copy is no failure", async (t) => {
   const { out, cache } = places(t);
   writeFileSync(cache, "a file where the folder should be");
