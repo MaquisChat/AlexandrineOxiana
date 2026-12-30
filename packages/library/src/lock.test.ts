@@ -10,7 +10,7 @@
  */
 import { mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, relative } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("node:fs/promises", async (orig) => {
@@ -830,18 +830,22 @@ describe("FR-1199 (3): a removal of the lock file still under way, and a take of
   // FR-1254 (2): this pins today's fallback only: where the folder's real path cannot be read, the key is made from
   // `resolve(root)`, so spellings that `resolve` alone brings together still meet. It does not hold the open case of
   // FR-1219 (3): spellings that only the real path brings together (through a symbolic link) do not meet then.
+  // The relative case is the one that holds the fallback against a tidying that does not make the path absolute, and
+  // its other failure (not a refusal) against a fallback for one kind of failure only.
   it.each([
-    ["a dotted path", () => `${root}/.`],
-    ["a path that goes up and comes back", () => `${tmp}/Other/../Lib`],
-  ])("FR-1254 (2): the folder's real path cannot be read: a removal through %s still holds up a take through the folder's own path", async (_, spelled) => {
+    ["a dotted path", () => `${root}/.`, "EACCES"],
+    ["a path that goes up and comes back", () => `${tmp}/Other/../Lib`, "EACCES"],
+    ["a relative path", () => relative(process.cwd(), root), "EIO"],
+  ])("FR-1254 (2): the folder's real path cannot be read: a removal through %s still holds up a take through the folder's own path", async (_, spelled, code) => {
     await real.mkdir(join(tmp, "Other"));
     const deps = await taken();
     const asked: string[] = [];
     vi.mocked(fsp.realpath).mockImplementation((async (p: unknown) => {
       asked.push(String(p));
-      throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+      throw Object.assign(new Error(code === "EIO" ? "i/o error" : "permission denied"), { code });
     }) as unknown as typeof fsp.realpath);
-    const [h] = heldRemovals(1);
+    // The lock file as the giving back spells it (the relative spelling stays relative there).
+    const [h] = heldRemovals(1, undefined, join(spelled(), ".lock"));
     const giving = releaseLock(spelled(), deps);
     // If the giving back fails before it reaches the removal, the test fails here by that error and does not wait.
     await Promise.race([h!.there, giving]);
@@ -852,6 +856,31 @@ describe("FR-1199 (3): a removal of the lock file still under way, and a take of
     expect({ early, got: await soFar(taking, 2_000), lock: await onDisk() }).toEqual({ early: "waits", got: { acquired: true }, lock: 200 });
     // Both keys were made without the real path, each from its own spelling.
     expect(asked).toEqual([spelled(), root]);
+  });
+
+  it("FR-1254 (2): the folder's real path cannot be read: another process, and a take in another folder of the same name, are not held up", async () => {
+    // The fallback key is no coarser than the real one: it still says who (device and process) and which folder in full.
+    const other = join(tmp, "Other", "Lib");
+    await real.mkdir(other, { recursive: true });
+    const deps = await taken();
+    const asked: string[] = [];
+    vi.mocked(fsp.realpath).mockImplementation((async (p: unknown) => {
+      asked.push(String(p));
+      throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    }) as unknown as typeof fsp.realpath);
+    const [h] = heldRemovals(1);
+    const giving = releaseLock(root, deps);
+    await Promise.race([h!.there, giving]);
+    const mine = JSON.parse(await readFile(lockFile(), "utf8")) as LockInfo;
+    const process2 = acquireLock(root, mkDeps({ pid: 201 }));
+    const elsewhere = acquireLock(other, deps);
+    const early = { process2: await soFar(process2), elsewhere: await soFar(elsewhere) };
+    h!.go();
+    await giving;
+    await Promise.all([process2, elsewhere]);
+    expect(early).toEqual({ process2: { acquired: false, holder: mine }, elsewhere: { acquired: true } });
+    // All three keys were made without the real path.
+    expect(asked).toEqual([root, root, other]);
   });
 
   it("another computer, and another process of this one, are not held up by it", async () => {
