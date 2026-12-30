@@ -13,6 +13,20 @@ import { creatorNameTexts, likelyPairs, mergeHits, scrubNames, type Hit } from "
 
 const bytes = (s: string) => new TextEncoder().encode(s).length;
 
+/**
+ * This thread's processor time in milliseconds, as packages/library/tests/thread-cpu.ts counts it (see its header
+ * for why neither elapsed time nor `process.cpuUsage()` will do on a shared machine). Written here again because
+ * that helper lies in another package. The time limits below count it, so that a busy machine does not turn them
+ * red (FR-1279).
+ */
+function threadCpu(): () => number {
+  const start = process.threadCpuUsage();
+  return () => {
+    const spent = process.threadCpuUsage(start);
+    return (spent.user + spent.system) / 1000;
+  };
+}
+
 describe("sourceFolderName", () => {
   it("formats year, creator, title and short id", () => {
     expect(
@@ -437,12 +451,12 @@ describe("pseudonymize: linear in the text (FR-A10)", () => {
     }
     const chunk = "Lopez maria and Given7 the 王小明访谈录 FAMILY12, given12 annual ";
     const title = chunk.repeat(Math.ceil(100_000 / chunk.length)).slice(0, 100_000);
-    const t = performance.now();
+    const spent = threadCpu();
     const out = pseudonymize(title, map);
-    expect(performance.now() - t).toBeLessThan(1000);
+    expect(spent()).toBeLessThan(1000);
     expect(out).toContain("P-012");
     expect(out).not.toMatch(/family12/iu);
-  });
+  }, 120_000);
 });
 
 describe("pseudonymize: Korean particles and honorifics (R380)", () => {
@@ -482,12 +496,12 @@ describe("pseudonymize: linear with Hangul names (R380)", () => {
     map.set("김민수", "P-999");
     const run = "김민수의대화".repeat(Math.ceil(50_000 / 6)).slice(0, 50_000);
     const words = "김민수씨와의 대화 ".repeat(Math.ceil(50_000 / 10)).slice(0, 50_000);
-    const t = performance.now();
+    const spent = threadCpu();
     const out = pseudonymize(run + " " + words, map);
-    expect(performance.now() - t).toBeLessThan(1000);
+    expect(spent()).toBeLessThan(1000);
     expect(out.startsWith("P-999의대화김민수의대화")).toBe(true);
     expect(out).toContain(" P-999씨와의 대화");
-  });
+  }, 120_000);
 });
 
 describe("R387 (a): a name with an invisible character inside it (C1 of the FR-A10 review)", () => {
@@ -612,9 +626,9 @@ describe("R387 (f): minor points of the FR-A10 review", () => {
     const map = new Map<string, string>();
     for (let i = 0; i < 5_000; i++) map.set(`Given${i} Middle${i} Family${i}`, `P-${i}`);
     pseudonymize("warm up", map);
-    const t = performance.now();
+    const spent = threadCpu();
     for (let i = 0; i < 20; i++) expect(pseudonymize(`Interview ${i} with Middle${i} Family${i}`, map)).toBe(`Interview ${i} with P-${i}`);
-    expect(performance.now() - t).toBeLessThan(1000);
+    expect(spent()).toBeLessThan(1000);
     // The time limit covers the one build of the map's forms (the warm-up), timed apart from the calls.
   }, 120_000);
 
