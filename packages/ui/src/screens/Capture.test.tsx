@@ -1375,6 +1375,24 @@ describe("Capture screen — the estimate before a profile is captured (whole ch
       expect((profileBox() as HTMLInputElement).value).toBe(YT_CHANNEL);
     });
 
+    it("leaving the screen during the listing cancels the request, and its late answer is dropped without a complaint (FR-1175)", async () => {
+      const errors = vi.spyOn(console, "error");
+      const gate = held();
+      const { m, user, view } = await setup({ estimateHold: gate.p });
+      await user.type(profileBox(), YT_CHANNEL);
+      await user.click(screen.getByRole("button", { name: "Capture profile" }));
+      await screen.findByText(LISTING);
+      await waitFor(() => expect(m.estimateRequests()).toHaveLength(1));
+      const request = m.estimateRequests()[0]!;
+      expect(request.signal.aborted).toBe(false);
+      view.unmount();
+      expect(request.signal.aborted).toBe(true);
+      await act(async () => gate.release());
+      await waitFor(() => expect(m.settled(`POST /projects/${P1}/capture-estimate`)).toBe(1));
+      await act(async () => {});
+      expect(errors).not.toHaveBeenCalled();
+    });
+
     it("once the first-read limit has passed with no list, the status says it is still asking", async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
       onTestFinished(() => {
