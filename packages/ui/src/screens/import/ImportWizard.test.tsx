@@ -151,6 +151,26 @@ describe("Bulk Import wizard", () => {
     expect(bar.getAttribute("value")).toBe("97");
   });
 
+  it("FR-694: a told total of 0 gives a bar of maximum 1 (max must be above 0); the line still says 0, and a later total takes over", async () => {
+    const { m, user } = setup();
+    await scanFolder(user);
+    await toOptions(user);
+    await user.click(screen.getByRole("button", { name: "Start import" }));
+    await screen.findByRole("heading", { name: "Run" });
+    await waitFor(() => expect(m.calls.some((c) => c.path === "/events")).toBe(true));
+    const bar = await screen.findByRole("progressbar", { name: "Import progress" });
+    await act(async () => m.emit("import.progress", { batchId: B1, projectId: P1, state: "running", done: 0, total: 0 }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("0 of 0 items"));
+    // The attribute, not the property: the property already answers 1 for an invalid maximum.
+    expect(bar.getAttribute("max")).toBe("1");
+    expect(bar.getAttribute("value")).toBe("0");
+    // The guard does not stick: a real total is the maximum again.
+    await act(async () => m.emit("import.progress", { batchId: B1, projectId: P1, state: "running", done: 0, total: 5 }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("0 of 5 items"));
+    expect(bar.getAttribute("max")).toBe("5");
+    expect(bar.getAttribute("value")).toBe("0");
+  });
+
   it("FR-693: while the source reads its list the line says so, with the entries read so far; the total then takes over", async () => {
     const { m, user } = setup();
     await scanFolder(user);
