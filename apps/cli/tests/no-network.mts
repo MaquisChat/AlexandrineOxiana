@@ -1,5 +1,5 @@
 /**
- * Preloaded (`--import`) into a spawned command line by cli-spawn-secrets.test.ts (FR-1270), for its two reading
+ * Preloaded (`--import`) into a spawned command line by cli-spawn-secrets.test.ts (FR-1270), for its reading
  * runs only: every request through the global dispatcher is refused, so that child reaches no host whatever key
  * its store holds. It writes and prints nothing.
  */
