@@ -115,24 +115,25 @@ describe("StatusBanner", () => {
 
   it.each([
     // Review M6: the button is on the project's Governance screen, and the sentence names it so.
-    ["backup-failed", /^The last automatic backup of Dissertation failed\. Your sources are unchanged; the backup is tried again tomorrow, or make one now with “Back up now” on the project's Governance screen\.$/],
-    ["deleted-records-unreadable", /record of deleted items in Dissertation could not be read/],
-    ["annotations-unreadable", /annotations in Dissertation could not be read/],
-    ["destroy-incomplete", /destruction of raw data in Dissertation did not finish/],
-    ["retention-due", /Dissertation has reached its retention date/],
-    ["recovery-code-unshown", /new recovery code for Dissertation was issued, but the app stopped before it could be shown.*New recovery code…/],
-    ["anchor-missing", /audit log may have been changed outside the app/],
-    ["audit-unrecorded", /A change to Dissertation is not recorded in its audit log yet.*recorded the next time the library is opened with write access.*audit screen/],
-    ["audit-unrecorded-blocked", /A change to Dissertation is not recorded in its audit log, and it cannot be while that log does not verify or a problem reported for Dissertation is unresolved.*set it aside/],
-    ["attention-unreadable", /An unrecognised item is in the attention folder of Dissertation.*set it aside/],
-    ["audit-waiting", /kept on this computer.*another computer had the library open.*next opens the library with write access/],
-    ["permissions-not-set", /restored to Dissertation could not be made private to you.*tried again.*set it aside/],
+    ["backup-failed", "The last automatic backup of Dissertation failed. Your sources are unchanged; the backup is tried again tomorrow, or make one now with “Back up now” on the project's Governance screen."],
+    ["deleted-records-unreadable", "The record of deleted items in Dissertation could not be read. It was set aside; deleting still works, but re-importing from Zotero is paused until the record is reset."],
+    ["annotations-unreadable", "Some annotations in Dissertation could not be read. The sources still open; the annotations that could not be read are not shown."],
+    ["destroy-incomplete", "A destruction of raw data in Dissertation did not finish: some files could not be overwritten yet. They are kept out of the project and overwriting is tried again each time the library opens."],
+    ["retention-due", "Dissertation has reached its retention date. Review which raw data must now be destroyed or kept."],
+    ["recovery-code-unshown", "A new recovery code for Dissertation was issued, but the app stopped before it could be shown, so no one has it. The earlier recovery code no longer unlocks it in the app; the passphrase still does. Unlock Dissertation and choose “New recovery code…” to get one you can save."],
+    ["anchor-missing", "The audit log may have been changed outside the app (Dissertation): this computer has no record to check it against. It is checked from now on."],
+    ["audit-unrecorded", "A change to Dissertation is not recorded in its audit log yet. The change was kept; it is recorded the next time the library is opened with write access. You can review it on the audit screen."],
+    ["audit-unrecorded-blocked", "A change to Dissertation is not recorded in its audit log, and it cannot be while that log does not verify or a problem reported for Dissertation is unresolved. The change was kept. Review it on the audit screen, where you can set it aside with a reason."],
+    ["attention-unreadable", "An unrecognised item is in the attention folder of Dissertation. It is kept and never opened. Review it on the audit screen, where you can set it aside with a reason."],
+    ["audit-waiting", "A change to Dissertation made here is kept on this computer because another computer had the library open. It is recorded when this computer next opens the library with write access."],
+    ["permissions-not-set", "A file restored to Dissertation could not be made private to you on this disk. The file was kept; making it private is tried again each time the library opens. If this disk cannot do it, set it aside on the audit screen with a reason."],
     // FR-1109: the owner's sentence (decision A3 (a) of 25 December), held word for word.
-    ["audit-recorded-late", /^Changes to Dissertation that could not be recorded at the time were recorded in the audit log of Dissertation now\. They are marked as recorded late\.$/],
-    ["refusal-unrecorded", /refused request could not be recorded in the library's audit log. Nothing was changed/],
+    ["audit-recorded-late", "Changes to Dissertation that could not be recorded at the time were recorded in the audit log of Dissertation now. They are marked as recorded late."],
+    ["refusal-unrecorded", "A refused request could not be recorded in the library's audit log. Nothing was changed."],
   ])("warning %s in plain language", (warning, text) => {
     render(<StatusBanner variant={{ kind: "warning", warning, project: "Dissertation" }} />);
-    expect(screen.getByRole("status").textContent).toMatch(text);
+    // FR-1274: the whole sentence, written out here; nothing before it and nothing after it.
+    expect(screen.getByRole("status").textContent).toBe(text);
     // never the raw code
     expect(screen.getByRole("status").textContent).not.toContain(warning);
   });

@@ -122,7 +122,7 @@ export function registerTools(app: FastifyInstance, ctx: Ctx) {
   }
 
   function start(tools: WorkerToolsClient, toolId: ToolId, action: ToolAction): ToolJob {
-    const job: ToolJob = { jobId: randomUUID(), toolId, action, status: "running", progress: 0, startedAt: new Date().toISOString() };
+    const job: ToolJob = { jobId: randomUUID(), toolId, action, status: "running", progress: 0, startedAt: state.opts.now().toISOString() };
     const entry: Entry = { job, ac: new AbortController() };
     jobs.set(job.jobId, entry);
     prune();
@@ -164,7 +164,7 @@ export function registerTools(app: FastifyInstance, ctx: Ctx) {
       )
       .finally(() => {
         if (job.finishedAt) return;
-        job.finishedAt = new Date().toISOString();
+        job.finishedAt = state.opts.now().toISOString();
         publish(job);
       });
     return job;
