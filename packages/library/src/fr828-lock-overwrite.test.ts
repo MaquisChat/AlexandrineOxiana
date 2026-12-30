@@ -12,7 +12,7 @@
  * registry of held copies is empty (checked loudly).
  */
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, fstatSync, ftruncateSync, linkSync, mkdirSync, openSync, readSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, ftruncateSync, linkSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -254,6 +254,140 @@ describe("FR-828 Part 0: lock-overwrites (the one call that holds, removes and o
     } finally {
       write.mockRestore();
     }
+  });
+
+  describe("FR-891: a file the hold did not hold and the removal LEFT under its name is not counted as deleted", () => {
+    const ONE = "A lock deleted 1 working files of a job without overwriting them, and 0 overwrites of working files failed (FR-828).";
+    /** `f-0` gets a second name outside the work folder: the guarded open refuses it (never held), and its inode stays alive. */
+    function refusedFirst(): { path: string; files: string[] } {
+      const w = folder("w", 2);
+      linkSync(w.files[0]!, join(scratch, "second-name"));
+      return w;
+    }
+    /** A removal that fails part-way: `f-1`'s name goes, then it throws (the refused `f-0` keeps its name). */
+    const partWay = (files: string[]) => () => {
+      rmSync(files[1]!, { force: true });
+      throw new Error("a removal that fails part-way");
+    };
+
+    it("a removal that fails part-way: the refused file is still there, so no line; the other file is zeroed; nothing stays held", async () => {
+      const { path, files } = refusedFirst();
+      const other = readFd(files[1]!);
+      expect(() => holdRemoveAndOwn(path, partWay(files), meta("P1", { at: Date.now() - 300 }))).not.toThrow();
+      expect(heldCount()).toBe(1);
+      expect(await overwritesSettled("P1", Date.now() + 5_000)).toEqual({ pending: 0 });
+      expect(lines).toEqual([]);
+      expect(readFileSync(files[0]!, "utf8")).toBe("MARK-0;".repeat(10));
+      expect(existsSync(files[1]!)).toBe(false);
+      expect(zeros(other)).toBe(true);
+      expect(heldCount()).toBe(0);
+      expect(entryCount()).toBe(0);
+    });
+
+    it("the same folder held twice with a removal that fails both times (the owner's second hold): still no line", async () => {
+      const { path, files } = refusedFirst();
+      const other = readFd(files[1]!);
+      holdRemoveAndOwn(path, partWay(files), meta("P1", { at: Date.now() - 300 }));
+      holdRemoveAndOwn(path, partWay(files), meta("P1", { at: Date.now() - 300 }));
+      expect(await overwritesSettled("P1", Date.now() + 5_000)).toEqual({ pending: 0 });
+      expect(lines).toEqual([]);
+      expect(readFileSync(files[0]!, "utf8")).toBe("MARK-0;".repeat(10));
+      expect(zeros(other)).toBe(true);
+      expect(heldCount()).toBe(0);
+      expect(entryCount()).toBe(0);
+    });
+
+    it("a removal that does not throw but leaves a file (over the cap, not refused): only the file that went is counted", () => {
+      lockOverwriteSeams.capPerFolder = 0;
+      const { path, files } = folder("w", 2);
+      holdRemoveAndOwn(path, () => unlinkSync(files[1]!), meta("P1"));
+      expect(lines).toEqual([ONE]);
+      expect(readFileSync(files[0]!, "utf8")).toBe("MARK-0;".repeat(10));
+      expect(heldCount()).toBe(0);
+      expect(entryCount()).toBe(0);
+    });
+
+    it("the list of files not held is kept when the hold's seam throws: a file the removal left is still not counted", () => {
+      lockOverwriteSeams.capPerFolder = 0;
+      const { path, files } = folder("w", 2);
+      lockOverwriteSeams.onHold = () => {
+        throw new Error("a hold that fails");
+      };
+      expect(() => holdRemoveAndOwn(path, () => unlinkSync(files[1]!), meta("P1"))).not.toThrow();
+      expect(lines).toEqual([ONE]);
+    });
+
+    it("guard: the refused file's name really goes (the removal works): it is counted, one line of 1", async () => {
+      const { path, files } = refusedFirst();
+      const other = readFd(files[1]!);
+      holdRemoveAndOwn(path, removal(path), meta("P1", { at: Date.now() - 300 }));
+      expect(existsSync(path)).toBe(false);
+      expect(await overwritesSettled("P1", Date.now() + 5_000)).toEqual({ pending: 0 });
+      expect(lines).toEqual([ONE]);
+      expect(zeros(other)).toBe(true);
+    });
+
+    it("guard: the removal takes the folder and ANOTHER file comes under the refused file's path: still counted", async () => {
+      const { path, files } = refusedFirst();
+      const was = inoOf(files[0]!);
+      holdRemoveAndOwn(
+        path,
+        () => {
+          rmSync(path, { recursive: true, force: true });
+          mkdirSync(path);
+          writeFileSync(files[0]!, "MARK-0;".repeat(10));
+        },
+        meta("P1", { at: Date.now() - 300 }),
+      );
+      expect(inoOf(files[0]!)).not.toBe(was); // the second name keeps the first file's inode alive
+      expect(await overwritesSettled("P1", Date.now() + 5_000)).toEqual({ pending: 0 });
+      expect(lines).toEqual([ONE]);
+    });
+
+    it("guard: the removal takes the folder and leaves an empty file at its place (as the held place): still counted", async () => {
+      const { path } = refusedFirst();
+      holdRemoveAndOwn(
+        path,
+        () => {
+          rmSync(path, { recursive: true, force: true });
+          writeFileSync(path, "", { flag: "wx", mode: 0o600 });
+        },
+        meta("P1", { at: Date.now() - 300 }),
+      );
+      expect(await overwritesSettled("P1", Date.now() + 5_000)).toEqual({ pending: 0 });
+      expect(lines).toEqual([ONE]);
+    });
+
+    it("guard: the work path is ONE file over the cap, removed and an empty file put there (the inode number may be the same): still counted", () => {
+      lockOverwriteSeams.capPerFolder = 0;
+      const path = join(scratch, "single");
+      writeFileSync(path, "MARK-single");
+      holdRemoveAndOwn(
+        path,
+        () => {
+          rmSync(path, { recursive: true, force: true });
+          writeFileSync(path, "", { flag: "wx", mode: 0o600 });
+        },
+        meta("P1"),
+      );
+      expect(lines).toEqual([ONE]);
+    });
+
+    it("guard: a folder too deep to walk stays counted when the removal fails (what lies below it was not looked at)", () => {
+      const path = join(scratch, "w");
+      const deep = join(path, ...Array.from({ length: 17 }, (_, i) => `d${i + 1}`));
+      mkdirSync(deep, { recursive: true });
+      writeFileSync(join(deep, "at17"), "AT17");
+      holdRemoveAndOwn(
+        path,
+        () => {
+          throw new Error("a removal that fails");
+        },
+        meta("P1"),
+      );
+      expect(lines).toEqual([ONE]);
+      expect(existsSync(join(deep, "at17"))).toBe(true);
+    });
   });
 
   /** FR-886: a work folder with one dense file (`f-0`) and one file of `size` bytes that is a hole but for a marker. */

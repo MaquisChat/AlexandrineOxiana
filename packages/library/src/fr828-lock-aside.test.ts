@@ -1561,6 +1561,47 @@ describe("FR-828 Part 0 (M-3): a try whose folder in place the lock took ends qu
     expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
     expect(unhandled).toEqual([]);
   });
+
+  it("(iii-b) FR-891: the lock's own removal FAILS and leaves the refused file under its name; the owner's second hold removes it: the log counts that file ONCE, not at both holds", async () => {
+    const lines: string[] = [];
+    lockOverwriteSeams.log = (l) => void lines.push(l);
+    const p = await encryptedProject();
+    const lockStop = kit.repo.lockStopOf(p.id);
+    refuseFirstAlways();
+    const { id, place, input } = await inPlace(["a.txt", "b.txt"]);
+    const h = job(p.id, place, input, { leaveAtCut: true });
+    const d = destruction(p.id, id, endsFor(lockStop));
+    const holds: string[] = [];
+    lockOverwriteSeams.onHold = (q) => void holds.push(q);
+    let failed = false;
+    hooks.rmSyncFails = (q) => {
+      if (q !== place || failed) return false;
+      failed = true;
+      return true;
+    };
+    const hold = holdFolderCheck(id, 3, place);
+    const ending = endJobsOn(d, B).then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    await hold.reached();
+    await kit.repo.lockProject(p.id);
+    expect(failed).toBe(true);
+    expect(isFolder(place)).toBe(true);
+    const linesAtLock = [...lines];
+    hold.release();
+    expect(await ending).toBeInstanceOf(Error);
+    await endDestruction(d, false, B);
+    expect(await within(h.shredded, 1_000)).not.toBe("late");
+    expect(holds).toEqual([place, place]);
+    expect(isEmptyFile(place)).toBe(true);
+    expect(await overwritesSettled(p.id, Date.now() + 5_000)).toEqual({ pending: 0 });
+    // The first hold's removal failed: its refused file was still there, so that hold says nothing of it.
+    expect(linesAtLock).toEqual([]);
+    expect(lines).toEqual(["A lock deleted 1 working files of a job without overwriting them, and 0 overwrites of working files failed (FR-828)."]);
+    expect(retrySeams.held()).toEqual([]);
+    expect(unhandled).toEqual([]);
+  });
 });
 
 describe("FR-828 Part 0 (M-4): the bound of the lock's zeroing of a set-aside folder", () => {

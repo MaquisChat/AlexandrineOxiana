@@ -164,6 +164,12 @@ export function overwriteDetachedSync(fd: number): boolean {
 /** How many folders below its start a lock's walk goes down (a deeper folder is not walked: counted as plain). */
 const HOLD_DEPTH = 16;
 
+/** FR-891: a regular file a lock's hold did not hold, as the walk's own `lstat` saw it (its identity and change time). */
+export interface NotHeldFile extends FileId {
+  path: string;
+  ctimeNs: bigint;
+}
+
 /**
  * FR-828 Part 0 (Ruling R882): inside a lock, BEFORE the names are removed, the regular files under `path` are opened
  * through the guarded open (`openForOverwriteSync`: no link followed, the file checked is the file opened, one name only),
@@ -171,15 +177,20 @@ const HOLD_DEPTH = 16;
  * walk never follows a symbolic link (`lstat`); a link, a FIFO or a socket is skipped (the removal takes it). `plain`
  * counts the regular files not held (refused by the open, or over the cap) and the folders too deep to walk. Synchronous;
  * never throws (a descriptor already opened is closed when something fails). On Windows nothing is opened (B19).
+ * FR-891: `notHeld` lists every regular FILE counted in `plain` (never a folder too deep: seeing that folder again says
+ * nothing of the files below it), and `root` is the identity of `path` when the walk found a folder there (undefined
+ * for a single file or a missing path). With them the caller can see, after its removal, which of those files the
+ * removal LEFT under their names (`stillNamedSync`): such a file was not deleted and is not counted as deleted.
  * The walk is not bounded in the number of entries: it reads every entry of the folder to sort by size, also beyond the
  * cap (measured: about 126 ms more for 20 000 files; listed for later). A folder inside the work folder that another
  * program of the same user swaps for a link, between the walk and the open, can make the hold open a file outside the
  * work folder; that file is never written (its link count is not 0 at the write) and is closed at the bound.
  */
-export function holdTreeForOverwriteSync(path: string, cap: number): { fds: number[]; plain: number } {
-  if (process.platform === "win32") return { fds: [], plain: 0 };
-  const files: Array<{ path: string; size: bigint }> = [];
+export function holdTreeForOverwriteSync(path: string, cap: number): { fds: number[]; plain: number; notHeld: NotHeldFile[]; root?: FileId } {
+  if (process.platform === "win32") return { fds: [], plain: 0, notHeld: [] };
+  const files: Array<NotHeldFile & { size: bigint }> = [];
   let plain = 0;
+  let root: FileId | undefined;
   const walk = (p: string, depth: number): void => {
     let st;
     try {
@@ -189,10 +200,11 @@ export function holdTreeForOverwriteSync(path: string, cap: number): { fds: numb
     }
     if (st === undefined) return;
     if (st.isFile()) {
-      files.push({ path: p, size: st.size });
+      files.push({ path: p, size: st.size, dev: st.dev, ino: st.ino, ctimeNs: st.ctimeNs });
       return;
     }
     if (!st.isDirectory()) return;
+    if (depth === 0) root = { dev: st.dev, ino: st.ino };
     if (depth > HOLD_DEPTH) {
       plain++;
       return;
@@ -205,16 +217,20 @@ export function holdTreeForOverwriteSync(path: string, cap: number): { fds: numb
     }
     for (const name of names) walk(join(p, name), depth + 1);
   };
+  const listed = (f: NotHeldFile): NotHeldFile => ({ path: f.path, dev: f.dev, ino: f.ino, ctimeNs: f.ctimeNs });
   const fds: number[] = [];
+  const notHeld: NotHeldFile[] = [];
   try {
     walk(path, 0);
     files.sort((a, b) => (a.size === b.size ? 0 : a.size > b.size ? -1 : 1));
     for (const f of files) {
       const fd = fds.length < cap ? openForOverwriteSync(f.path) : undefined;
-      if (fd === undefined) plain++;
-      else fds.push(fd);
+      if (fd === undefined) {
+        plain++;
+        notHeld.push(listed(f));
+      } else fds.push(fd);
     }
-    return { fds, plain };
+    return { fds, plain, notHeld, root };
   } catch {
     for (const fd of fds.splice(0)) {
       try {
@@ -223,8 +239,40 @@ export function holdTreeForOverwriteSync(path: string, cap: number): { fds: numb
         // nothing was written through it
       }
     }
-    return { fds: [], plain: plain + files.length };
+    return { fds: [], plain: plain + files.length, notHeld: files.map(listed), root };
   }
+}
+
+/**
+ * FR-891: how many of the files a lock's hold did not hold (`notHeld`, with the folder `root` it walked at `path`) are
+ * STILL THERE after the caller's removal. A file counts only when it is positively seen: `path` is still the same
+ * folder, and the file's own path answers a regular file with the identity AND the change time the walk saw. Anything
+ * else counts nothing (so the caller goes on counting it as deleted): absent, an `lstat` that throws, another file under
+ * the name, the same file changed since, a work path that is now a file or another folder, no root. A work path that
+ * was a single file is never looked at: a file removed and an empty one made at once at the same path gets the same
+ * inode number (measured on ext4), and that is exactly what the lock's held place does. The change time guards the same
+ * inside a folder that stays; it is not proof (the system's clock for it is coarse, a few milliseconds). Synchronous;
+ * never throws. Cost: nothing when every file was held or there is no root; else one `lstat` of `path`, and one per
+ * listed file only when the folder is still there (the removal failed or left something).
+ */
+export function stillNamedSync(path: string, root: FileId | undefined, notHeld: readonly NotHeldFile[]): number {
+  if (root === undefined || notHeld.length === 0) return 0;
+  try {
+    const top = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    if (top === undefined || !top.isDirectory() || !sameFile(top, root)) return 0;
+  } catch {
+    return 0;
+  }
+  let still = 0;
+  for (const f of notHeld) {
+    try {
+      const st = lstatSync(f.path, { bigint: true, throwIfNoEntry: false });
+      if (st !== undefined && st.isFile() && sameFile(st, f) && st.ctimeNs === f.ctimeNs) still++;
+    } catch {
+      // not seen: stays counted as deleted
+    }
+  }
+  return still;
 }
 
 const fstatAsync = promisify(fstat);

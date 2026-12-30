@@ -7,12 +7,12 @@
  * Every descriptor a test gets is closed by the test (afterEach checks that none is left open on the test's files).
  */
 import { execFileSync } from "node:child_process";
-import { closeSync, fstatSync, ftruncateSync, linkSync, mkdirSync, openSync, readSync, readdirSync, readlinkSync, statSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, fstatSync, ftruncateSync, linkSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { NoRoomToZero, ZERO_ROOM_MARGIN, holdTreeForOverwriteSync, overwriteDetached, shredSeams } from "./shred.js";
+import { NoRoomToZero, ZERO_ROOM_MARGIN, holdTreeForOverwriteSync, overwriteDetached, shredSeams, stillNamedSync } from "./shred.js";
 
 let dir: string;
 const opened: number[] = [];
@@ -56,6 +56,16 @@ function fdsOn(ino: bigint): string[] {
   }
   return out;
 }
+/** FR-891: what the hold's list says of the file at `p` now (its path, identity and change time). */
+const idOf = (p: string) => {
+  const st = lstatSync(p, { bigint: true });
+  return { path: p, dev: st.dev, ino: st.ino, ctimeNs: st.ctimeNs };
+};
+const folderId = (p: string) => {
+  const st = lstatSync(p, { bigint: true });
+  return { dev: st.dev, ino: st.ino };
+};
+const byPath = <T extends { path: string }>(l: T[]) => [...l].sort((a, b) => (a.path < b.path ? -1 : 1));
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "ao-fr828-held-"));
@@ -251,6 +261,10 @@ describe("FR-828 Part 0: holdTreeForOverwriteSync (the opens inside the lock)", 
     const held = r.fds.map(inoOf);
     expect(held).toContain(statSync(join(w, last), { bigint: true }).ino);
     expect(held).toContain(statSync(join(w, second), { bigint: true }).ino);
+    // FR-891: the list names exactly the 17 files over the cap, and the folder walked.
+    expect(byPath(r.notHeld)).toEqual(byPath(order.filter((n) => !held.includes(statSync(join(w, n), { bigint: true }).ino)).map((n) => idOf(join(w, n)))));
+    expect(r.notHeld).toHaveLength(r.plain);
+    expect(r.root).toEqual(folderId(w));
   });
 
   it("a cap of 0 opens nothing and counts every file as plain", () => {
@@ -258,7 +272,8 @@ describe("FR-828 Part 0: holdTreeForOverwriteSync (the opens inside the lock)", 
     writeFileSync(join(dir, "b"), "b");
     const r = holdTreeForOverwriteSync(dir, 0);
     keep(r.fds);
-    expect(r).toEqual({ fds: [], plain: 2 });
+    expect({ ...r, notHeld: byPath(r.notHeld) }).toEqual({ fds: [], plain: 2, notHeld: [idOf(join(dir, "a")), idOf(join(dir, "b"))], root: folderId(dir) });
+    expect(r.root).toBeDefined();
   });
 
   it("B1: a file with a second name is never opened (counted as plain); the others are", () => {
@@ -271,6 +286,8 @@ describe("FR-828 Part 0: holdTreeForOverwriteSync (the opens inside the lock)", 
     keep(r.fds);
     expect(r.plain).toBe(1);
     expect(r.fds.map(inoOf)).toEqual([statSync(join(w, "own"), { bigint: true }).ino]);
+    expect(r.notHeld).toEqual([idOf(join(w, "linked"))]);
+    expect(r.root).toEqual(folderId(w));
   });
 
   it("B2: a symbolic link (to a file or to a folder) is neither followed nor opened", () => {
@@ -312,6 +329,8 @@ describe("FR-828 Part 0: holdTreeForOverwriteSync (the opens inside the lock)", 
     keep(r.fds);
     expect(r.plain).toBe(1);
     expect(r.fds.map(inoOf)).toEqual([statSync(join(w, "own"), { bigint: true }).ino]);
+    expect(r.notHeld).toEqual([idOf(join(w, "swapped"))]);
+    expect(r.root).toEqual(folderId(w));
   });
 
   it("a refused file does not take a place under the cap (the next largest is held instead)", () => {
@@ -325,6 +344,7 @@ describe("FR-828 Part 0: holdTreeForOverwriteSync (the opens inside the lock)", 
     keep(r.fds);
     expect(r.fds.map(inoOf)).toEqual([statSync(join(w, "mid"), { bigint: true }).ino]);
     expect(r.plain).toBe(2);
+    expect(byPath(r.notHeld)).toEqual([idOf(join(w, "big-refused")), idOf(join(w, "small"))]);
   });
 
   it("stops descending at 16 folders below the start: a file deeper is not opened (its folder counted as plain)", () => {
@@ -336,6 +356,9 @@ describe("FR-828 Part 0: holdTreeForOverwriteSync (the opens inside the lock)", 
     keep(r.fds);
     expect(r.fds.map(inoOf)).toEqual([statSync(join(dir, "w", ...parts16, "at16"), { bigint: true }).ino]);
     expect(r.plain).toBe(1);
+    // FR-891: the folder too deep is counted but not listed (seeing it again says nothing of the files below it).
+    expect(r.notHeld).toEqual([]);
+    expect(r.root).toEqual(folderId(join(dir, "w")));
   });
 
   it("a single file is held as one; a missing path holds nothing; nothing ever throws", () => {
@@ -343,7 +366,16 @@ describe("FR-828 Part 0: holdTreeForOverwriteSync (the opens inside the lock)", 
     const r = holdTreeForOverwriteSync(join(dir, "one"), 64);
     keep(r.fds);
     expect(r.fds.map(inoOf)).toEqual([statSync(join(dir, "one"), { bigint: true }).ino]);
-    expect(holdTreeForOverwriteSync(join(dir, "none"), 64)).toEqual({ fds: [], plain: 0 });
+    expect(r.plain).toBe(0);
+    expect(r.notHeld).toEqual([]);
+    expect(r.root).toBeUndefined(); // FR-891: a root only for a folder
+    const none = holdTreeForOverwriteSync(join(dir, "none"), 64);
+    expect(none).toEqual({ fds: [], plain: 0, notHeld: [] });
+    expect(none.root).toBeUndefined();
+    // A single file over the cap is listed, still with no root (so it is never taken for a file the removal left).
+    const over = holdTreeForOverwriteSync(join(dir, "one"), 0);
+    expect(over).toEqual({ fds: [], plain: 1, notHeld: [idOf(join(dir, "one"))] });
+    expect(over.root).toBeUndefined();
   });
 
   it("B19 (W16, unit): on Windows nothing is opened", () => {
@@ -358,7 +390,9 @@ describe("FR-828 Part 0: holdTreeForOverwriteSync (the opens inside the lock)", 
       Object.defineProperty(process, "platform", real);
     }
     keep(r.fds);
-    expect(r).toEqual({ fds: [], plain: 0 });
+    expect(r).toEqual({ fds: [], plain: 0, notHeld: [] });
+    expect(r.notHeld).toHaveLength(r.plain);
+    expect(r.root).toBeUndefined();
     expect(fdsOn(ino)).toEqual([]);
   });
 
@@ -372,5 +406,96 @@ describe("FR-828 Part 0: holdTreeForOverwriteSync (the opens inside the lock)", 
     expect(inos.flatMap(fdsOn)).toHaveLength(2);
     for (const fd of r.fds) closeSync(fd);
     expect(inos.flatMap(fdsOn)).toEqual([]);
+  });
+});
+
+describe("FR-891: stillNamedSync (which of the files not held the removal left under their names)", () => {
+  /** A work folder `w` with files `a` and `b`, as the hold with a cap of 0 lists them. */
+  function listed() {
+    const w = join(dir, "w");
+    mkdirSync(w);
+    writeFileSync(join(w, "a"), "AAAA");
+    writeFileSync(join(w, "b"), "BBBB");
+    const r = holdTreeForOverwriteSync(w, 0);
+    expect(r.plain).toBe(2);
+    expect(r.notHeld).toHaveLength(2);
+    return { w, a: join(w, "a"), b: join(w, "b"), root: r.root, notHeld: r.notHeld };
+  }
+
+  it("counts the files that are still there, the same files, untouched, in the same folder", () => {
+    const { w, b, root, notHeld } = listed();
+    expect(stillNamedSync(w, root, notHeld)).toBe(2);
+    unlinkSync(b);
+    expect(stillNamedSync(w, root, notHeld)).toBe(1);
+  });
+
+  it("a file that is gone, and a folder that is gone, count nothing", () => {
+    const { w, a, b, root, notHeld } = listed();
+    unlinkSync(a);
+    unlinkSync(b);
+    expect(stillNamedSync(w, root, notHeld)).toBe(0);
+    rmSync(w, { recursive: true });
+    expect(stillNamedSync(w, root, notHeld)).toBe(0);
+  });
+
+  it("another file under the name is not the file (the first one kept alive under a name elsewhere)", () => {
+    const { w, a, root, notHeld } = listed();
+    renameSync(a, join(dir, "moved-away"));
+    writeFileSync(a, "AAAA");
+    expect(stillNamedSync(w, root, notHeld)).toBe(1); // only `b`
+  });
+
+  it("the same file touched since the walk (its change time moved) is not taken for untouched", async () => {
+    const { w, a, root, notHeld } = listed();
+    const before = lstatSync(a, { bigint: true });
+    // The system's clock for the change time is coarse (a few milliseconds): wait until a change shows.
+    for (let i = 0; i < 400 && lstatSync(a, { bigint: true }).ctimeNs === before.ctimeNs; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+      chmodSync(a, i % 2 === 0 ? 0o600 : 0o644);
+    }
+    const after = lstatSync(a, { bigint: true });
+    expect(after.ino).toBe(before.ino);
+    expect(after.ctimeNs).not.toBe(before.ctimeNs);
+    expect(stillNamedSync(w, root, notHeld)).toBe(1); // only `b`
+  });
+
+  it("a symbolic link under the name is not the file", () => {
+    const { w, a, root, notHeld } = listed();
+    renameSync(a, join(dir, "moved-away"));
+    symlinkSync(join(dir, "moved-away"), a);
+    expect(stillNamedSync(w, root, notHeld)).toBe(1);
+  });
+
+  it("the work path now a FILE: nothing is looked at, 0, no throw (also for an item at the work path itself)", () => {
+    const { w, root, notHeld } = listed();
+    rmSync(w, { recursive: true });
+    writeFileSync(w, "");
+    expect(stillNamedSync(w, root, notHeld)).toBe(0);
+    // An item whose path IS the work path, the very file that is there now: never taken out.
+    expect(stillNamedSync(w, folderId(w), [idOf(w)])).toBe(0);
+    expect(stillNamedSync(w, root, [idOf(w)])).toBe(0);
+  });
+
+  it("the work path now ANOTHER folder (the files moved into it, still the same files): 0", () => {
+    const { w, root, notHeld } = listed();
+    const other = join(dir, "other");
+    mkdirSync(other);
+    expect(stillNamedSync(w, folderId(other), notHeld)).toBe(0);
+    expect(stillNamedSync(w, root, notHeld)).toBe(2); // the same items, with the folder the walk saw
+  });
+
+  it("no root (the hold walked a single file, or nothing): 0; an empty list: 0", () => {
+    const { w, root, notHeld } = listed();
+    expect(stillNamedSync(w, undefined, notHeld)).toBe(0);
+    expect(stillNamedSync(w, root, [])).toBe(0);
+  });
+
+  it("an lstat that throws (a path below a file) counts nothing and does not throw", () => {
+    const { w, a, b, root, notHeld } = listed();
+    const below = { ...idOf(a), path: join(b, "below") };
+    expect(() => lstatSync(below.path, { bigint: true, throwIfNoEntry: false })).toThrow(); // ENOTDIR, also with throwIfNoEntry false
+    expect(stillNamedSync(w, root, [below])).toBe(0);
+    expect(stillNamedSync(w, root, [below, ...notHeld])).toBe(2);
+    expect(stillNamedSync(join(b, "below"), root, notHeld)).toBe(0); // the look at the work path itself throws
   });
 });

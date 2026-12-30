@@ -12,6 +12,12 @@
  * service's standard error, which the app's shell writes to its log). A quit counts as a crash for what is left
  * (P0-5): blocks not yet zeroed stay un-overwritten.
  *
+ * FR-891: a copy that was NOT held and that the removal LEFT under its name (the removal failed, or left it) was not
+ * deleted, and is not counted at all: after the removal the call looks again (`stillNamedSync`) and takes out of the
+ * count each such file it sees again, the same file, unchanged, in the same folder. (A HELD copy that keeps its name
+ * is never written and is counted as a failed overwrite, as before.) The line has no number for a file left, so the
+ * log says nothing of it.
+ *
  * FR-886 holds for every caller alike: the job's work folder at a lock, and a destruction's set-aside folders met by a
  * lock (destroy-jobs.ts). There too a file with holes that has no room is left un-overwritten and counted as only
  * deleted; the destruction hears of neither outcome (`overwritesSettled` answers only what is still pending), as it
@@ -22,7 +28,7 @@
  */
 import { close, closeSync } from "node:fs";
 import { dirname } from "node:path";
-import { NoRoomToZero, holdTreeForOverwriteSync, overwriteDetached } from "./fs/shred.js";
+import { NoRoomToZero, holdTreeForOverwriteSync, overwriteDetached, stillNamedSync, type FileId, type NotHeldFile } from "./fs/shred.js";
 import { statfsFree } from "./import/sqlite-copy.js";
 
 /** P0-3: at most this many descriptors held for one work folder; the rest only deleted, as before. */
@@ -48,7 +54,10 @@ interface Entry {
   dir: string;
   projectId: string;
   fds: number[];
-  /** Copies only deleted (over a cap, refused at the open, or with holes the disk has no room to zero: FR-886). */
+  /**
+   * Copies only deleted (over a cap, refused at the open, or with holes the disk has no room to zero: FR-886). FR-891:
+   * not those the removal left under their names (taken out before the entry is made).
+   */
   plain: number;
   /** Zeroings that failed. */
   failed: number;
@@ -128,17 +137,24 @@ function closeFd(fd: number): Promise<void> {
  * The one call at a lock (judge F4): opens the files under `path` (largest first, under the caps), runs `remove` (the
  * names MUST go, whatever happens to the hold), and registers what it holds, to be zeroed at `meta.at + meta.boundMs`.
  * NEVER throws; if anything fails, every descriptor it opened is closed (those copies are then only deleted, counted).
+ * FR-891: after the removal, a file that was not held and is still there under its name is taken out of the count of
+ * those only deleted (it was not deleted). The removal is not trusted for that, thrown or not: the call looks.
  * Synchronous: it runs inside `lockProject`. Returns nothing the caller must keep.
  */
 export function holdRemoveAndOwn(path: string, remove: () => void, meta: LockOverwriteMeta): void {
   const dir = dirname(path); // the removal takes `path` away; its parent stays
   let fds: number[] = [];
   let plain = 0;
+  // FR-891: the files not held and the folder walked; kept in this call only (never logged, stored or returned).
+  let notHeld: NotHeldFile[] = [];
+  let walked: FileId | undefined;
   try {
     const room = Math.max(0, Math.min(capPerFolder(), capTotal() - heldNow));
     const held = holdTreeForOverwriteSync(path, room);
     fds = held.fds;
     plain = held.plain;
+    notHeld = held.notHeld;
+    walked = held.root;
     heldNow += fds.length;
     if (testing()) lockOverwriteSeams.onHold?.(path);
   } catch {
@@ -149,7 +165,13 @@ export function holdRemoveAndOwn(path: string, remove: () => void, meta: LockOve
   try {
     remove();
   } catch {
-    // what keeps a name is never written (its link count stays above 0): counted at the zeroing
+    // a HELD file that keeps its name is never written (its link count stays above 0): counted at the zeroing
+  }
+  try {
+    // FR-891: a file not held that the removal left under its name was not deleted: not counted.
+    plain = Math.max(0, plain - stillNamedSync(path, walked, notHeld));
+  } catch {
+    // the count stays as it was
   }
   if (fds.length === 0) {
     report(plain, 0);
