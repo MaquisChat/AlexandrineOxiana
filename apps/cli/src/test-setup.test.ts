@@ -29,4 +29,16 @@ describe("the command line's tests and the password store (FR-1270)", () => {
     // Cleared here, so that these deliberate reaches do not fail the test in the set-up's afterEach.
     seen.__aoKeyringReached = 0;
   });
+
+  // The enforcing half, by its effect: this test's body cannot fail (it expects nothing), so it fails only when
+  // the set-up's afterEach fails it; were that taken out, `fails` would turn the passing test red.
+  it.fails("a test that reaches the system keyring and says nothing is failed by the set-up", async () => {
+    _setSecretBackend(null);
+    await getSecret("zotero-api-key").catch(() => undefined);
+  });
+
+  it("and the test after it starts clean: the count at nought, the in-memory store back", async () => {
+    expect(seen.__aoKeyringReached).toBe(0);
+    expect(await getSecret("zotero-api-key")).toBeNull();
+  });
 });

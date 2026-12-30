@@ -22,11 +22,13 @@ import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import { ZOTERO_WEB_REASONS } from "@ao/library";
-import { aoNodeArgs } from "../tests/ao-child.js";
+import { AO_ENTRY, aoNodeArgs } from "../tests/ao-child.js";
 
 const SRC = fileURLToPath(new URL("./", import.meta.url));
 const TESTS = fileURLToPath(new URL("../tests/", import.meta.url));
 const NO_NETWORK = new URL("../tests/no-network.mts", import.meta.url).href;
+const OS_BACKEND = new URL("../tests/os-backend.mts", import.meta.url).href;
+const MEMORY_SECRETS = new URL("../tests/memory-secrets.mts", import.meta.url).href;
 const TEST_FILE = /\.test\.[cm]?[jt]sx?$/u;
 /** The entry point's file name, put together here so that this file does not name it as a file to start. */
 const ENTRY_NAME = ["index", "ts"].join(".");
@@ -35,6 +37,8 @@ const PROCESSES = ["node", "child_process"].join(":");
 /** How a test would start the entry point by hand: the entry named as a file, or the loader written out. */
 const HANDWRITTEN = [`apps/cli/src/${ENTRY_NAME}`, `new URL("./${ENTRY_NAME}"`, `new URL("../${ENTRY_NAME}"`, ['"--import"', '"tsx"'].join(", ")];
 const HELPER_CALL = ["aoNodeArgs", "("].join("");
+/** The loader's two arguments, put together so that this file does not write them out as a start by hand does. */
+const LOADER = ["--import"].concat("tsx");
 
 function walk(dir: string, out: string[]): void {
   for (const name of readdirSync(dir)) {
@@ -76,6 +80,14 @@ export function preloadBeforeEntry(helper: string): boolean {
   const list = helper.slice(at, helper.indexOf("\n", at));
   const preload = list.indexOf("MEMORY_SECRETS");
   return preload !== -1 && preload < list.indexOf("AO_ENTRY");
+}
+
+/**
+ * Whether `args`, as the helper returned them, load the memory preload first of ours (right after the loader, so
+ * before every preload a test hands over) and end with the entry point `entry`.
+ */
+export function storeFirst(args: string[], memory: string, entry: string): boolean {
+  return args[0] === "--import" && args[2] === "--import" && args[3] === memory && args.indexOf(memory) === args.lastIndexOf(memory) && args.at(-1) === entry && args.indexOf(entry) === args.length - 1;
 }
 
 interface Result {
@@ -136,6 +148,28 @@ describe("FR-1270: tests that start the command line hand it a password store in
     expect(preload).toContain("useNoSecretStore()");
     expect(preload).toContain('"none"');
   });
+
+  it("made-up arguments: the memory preload stands first of ours, once, and the entry point last", () => {
+    expect(storeFirst([...LOADER, "--import", "file:///m", "/e"], "file:///m", "/e")).toBe(true);
+    expect(storeFirst([...LOADER, "--import", "file:///m", "--import", "file:///p", "/e"], "file:///m", "/e")).toBe(true);
+    expect(storeFirst([...LOADER, "--import", "file:///p", "--import", "file:///m", "/e"], "file:///m", "/e")).toBe(false);
+    expect(storeFirst([...LOADER, "/e"], "file:///m", "/e")).toBe(false);
+    expect(storeFirst([...LOADER, "--import", "file:///p", "/e"], "file:///m", "/e")).toBe(false);
+    expect(storeFirst([...LOADER, "--import", "file:///m", "/e", "--import", "file:///p"], "file:///m", "/e")).toBe(false);
+  });
+
+  it("what the helper returns: the memory preload first, with a test's own preloads and without any", () => {
+    expect(aoNodeArgs()).toEqual([...LOADER, "--import", MEMORY_SECRETS, AO_ENTRY]);
+    expect(storeFirst(aoNodeArgs(), MEMORY_SECRETS, AO_ENTRY)).toBe(true);
+    expect(aoNodeArgs(NO_NETWORK, OS_BACKEND)).toEqual([...LOADER, "--import", MEMORY_SECRETS, "--import", NO_NETWORK, "--import", OS_BACKEND, AO_ENTRY]);
+  });
+
+  it("the preload that refuses the network for the reading runs does refuse it (by its text)", () => {
+    const text = readFileSync(join(TESTS, "no-network.mts"), "utf8");
+    expect(text).toContain(".disableNetConnect();");
+    expect(text).toMatch(/^setGlobalDispatcher\(refuseAll\);$/mu);
+    expect(text).not.toContain("enableNetConnect");
+  });
 });
 
 describe("FR-1270, by behaviour: the command line started through the helper keeps its keys in memory", () => {
@@ -160,8 +194,10 @@ describe("FR-1270, by behaviour: the command line started through the helper kee
   }
 
   // Reading comes before writing: were the helper or the preload broken on a computer with a password store, the
-  // first two runs fail (they end alike with the real store, whatever it holds) before anything is written to it.
-  // Those two runs cannot reach a host either (tests/no-network.mts): a saved key would otherwise be sent with one.
+  // reading runs fail (the first two end alike with the real store, whatever it holds) before anything is written
+  // to it. No reading run can reach a host either (tests/no-network.mts, in `reading`, the only place that hands
+  // the dry run over): a saved key would otherwise be sent with one. Nothing here deletes before the write: on
+  // such a computer `secrets delete` would remove the person's key.
   it("no store → the refusal; the memory store, empty → \"save a key first\"; a saved key is gone with its process; the key is nowhere", async () => {
     const SECRET = "zk-MADE-UP-guard-of-fr1270-0001";
     const all: string[] = [];
@@ -170,19 +206,39 @@ describe("FR-1270, by behaviour: the command line started through the helper kee
       all.push(r.stdout, r.stderr);
       return r;
     };
+    // Before any start: the helper's arguments as they are now, with and without a preload of the test's own.
+    expect(storeFirst(aoNodeArgs(), MEMORY_SECRETS, AO_ENTRY)).toBe(true);
+    expect(storeFirst(aoNodeArgs(NO_NETWORK), MEMORY_SECRETS, AO_ENTRY)).toBe(true);
     const created = await run([], ["library", "create", join(tmp, "Lib"), "--name", "Lib"]);
     expect(created.code, created.stderr).toBe(0);
     const project = await run([], ["project", "create", "Keys", "--not-identifiable"]);
     expect(project.code, project.stderr).toBe(0);
 
-    const dry = ["import", "zotero", "--project", "Keys", "--web", "user:42", "--dry-run"];
-    const noStore = await run([NO_NETWORK], dry, { AO_TEST_SECRET_STORE: "none" });
+    const reading = (more: NodeJS.ProcessEnv = {}, ...preloads: string[]): Promise<Result> => run([NO_NETWORK, ...preloads], ["import", "zotero", "--project", "Keys", "--web", "user:42", "--dry-run"], more);
+    const noStore = await reading({ AO_TEST_SECRET_STORE: "none" });
     expect(noStore.code, noStore.stderr).toBe(1);
     expect(noStore.stderr).toContain(ZOTERO_WEB_REASONS.noStore);
-    const empty = await run([NO_NETWORK], dry);
+    const empty = await reading();
     expect(empty.code, empty.stderr).toBe(4);
     expect(empty.stderr).toContain(ZOTERO_WEB_REASONS.noKey);
     expect(empty.stderr).toContain("ao secrets set zotero-api-key");
+
+    // A store nobody chose: any other value of the test's variable, the empty one too, ends the child in the
+    // preload, before the program runs (the sentence is the preload's own; the program never names the variable).
+    for (const other of ["keyring", ""]) {
+      const refused = await reading({ AO_TEST_SECRET_STORE: other });
+      expect(refused.code, other).toBe(1);
+      expect(refused.stdout, other).toBe("");
+      expect(refused.stderr, other).toContain("AO_TEST_SECRET_STORE may only be");
+    }
+
+    // The child's code puts the OS backend back (tests/os-backend.mts, loaded after the memory preload): it finds
+    // "no store", and it was the keyring's stand-in that refused, not this machine's lack of a store.
+    const mark = join(tmp, "keyring-reached");
+    const osBackend = await reading({ AO_TEST_KEYRING_MARK: mark }, OS_BACKEND);
+    expect(osBackend.code, osBackend.stderr).toBe(1);
+    expect(osBackend.stderr).toContain(ZOTERO_WEB_REASONS.noStore);
+    expect(Number(readFileSync(mark, "utf8"))).toBeGreaterThan(0);
 
     // Only now a write: it goes to the child's memory and is gone with the child.
     const saved = await run([], ["--json", "secrets", "set", "zotero-api-key"], { AO_ZOTERO_API_KEY: SECRET });
@@ -194,5 +250,5 @@ describe("FR-1270, by behaviour: the command line started through the helper kee
 
     expect(all.some((text) => text.includes(SECRET))).toBe(false);
     expect(filesUnder(tmp).some((bytes) => bytes.includes(SECRET))).toBe(false);
-  }, 300_000); // six starts of the command line, each a few seconds, far more on a loaded machine
+  }, 300_000); // nine starts of the command line, each a few seconds, far more on a loaded machine
 });
