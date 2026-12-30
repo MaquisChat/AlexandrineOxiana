@@ -165,6 +165,17 @@ describe("FR-1299: a batch's start and end come from the repository's clock", ()
     expect(rec.finishedAt).toBe(T2);
   });
 
+  it("one run: the end is read when the run ends, not when it is made", async () => {
+    const p = await project();
+    const h = await bulk.startBatch(p.id, folderAdapter(await threePdfs()));
+    // The run exists and its record is saved; the clock moves on while it works.
+    now = T2;
+    expect((await h.done).state).toBe("finished");
+    const rec = (await findBatch(repo, p.id, h.batchId))!;
+    expect(rec.startedAt).toBe(T1);
+    expect(rec.finishedAt).toBe(T2);
+  });
+
   it("a saved batch cancelled from its record takes its end from the repository's clock", async () => {
     const p = await project();
     const batchId = await pausedOnDisk(p.id);
