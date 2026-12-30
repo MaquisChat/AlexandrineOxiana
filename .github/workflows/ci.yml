@@ -54,8 +54,29 @@ jobs:
         run: pnpm setup:py
         env:
           PYTHON: python
+      # The pinned test files are kept between runs (FR-1311): two of them come from raw.pixls.us, and
+      # while that site did not answer, every run ended at "Pinned test fixtures". The script checks
+      # each restored file's sha256 and fetches again whatever is absent or wrong, so a restored folder
+      # is a help, never trusted; with a full one the step needs no network. The key is the script's
+      # content; an older folder (restore-keys) still spares the files whose pins did not change.
+      # Saved straight after the fetch, not by actions/cache's own post step, which saves only after
+      # a successful job; and only when the fetch succeeded, so a folder with a file missing is never saved.
+      - name: Restore the pinned test fixtures
+        id: fixtures-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: tests/fixtures/downloaded
+          key: test-fixtures-${{ hashFiles('scripts/fetch-fixtures.mjs') }}
+          restore-keys: |
+            test-fixtures-
       - name: Pinned test fixtures
         run: pnpm fetch-fixtures
+      - name: Save the pinned test fixtures (straight after fetching them)
+        if: steps.fixtures-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: tests/fixtures/downloaded
+          key: ${{ steps.fixtures-cache.outputs.cache-primary-key }}
       - name: CSL styles and locales (pinned commits + sha256; generated, not committed)
         run: pnpm fetch-csl
       - run: pnpm -r typecheck
@@ -325,8 +346,24 @@ jobs:
         timeout-minutes: 15
         run: |
           bash scripts/ci-apt-install.sh --no-install-recommends tesseract-ocr ffmpeg
+      # Kept between runs as in the job "test" above (FR-1311): the same folder under the same key, so
+      # either job finds what the other saved; the script still checks every restored file.
+      - name: Restore the pinned test fixtures
+        id: fixtures-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: tests/fixtures/downloaded
+          key: test-fixtures-${{ hashFiles('scripts/fetch-fixtures.mjs') }}
+          restore-keys: |
+            test-fixtures-
       - name: Pinned test fixtures
         run: node scripts/fetch-fixtures.mjs
+      - name: Save the pinned test fixtures (straight after fetching them)
+        if: steps.fixtures-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: tests/fixtures/downloaded
+          key: ${{ steps.fixtures-cache.outputs.cache-primary-key }}
       - name: The tiny speech model for the smoke test (outside the bundle)
         uses: actions/cache@v4
         with:
