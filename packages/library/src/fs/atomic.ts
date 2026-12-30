@@ -182,24 +182,25 @@ export async function writeFileAtomic(
  * write itself. Same guarantees: temp file, fsync, rename, directory fsync (best effort).
  */
 export function writeFileAtomicSync(path: string, data: Uint8Array | string, opts: WriteOptions & SyncPlaceGuard = {}): void {
+  if (process.platform === "win32" || _renameRetry.force) {
+    // The Windows retry needs to wait between attempts: keep the asynchronous path's behaviour.
+    // Asked before the temporary file is made, so that nothing is left beside the destination (FR-1320).
+    throw new SyncRenameUnavailable();
+  }
   const tmp = tempPathFor(path);
   const fd = fs.openSync(tmp, "wx", opts.mode);
   try {
     try {
-      if (opts.mode !== undefined && process.platform !== "win32") fs.fchmodSync(fd, opts.mode);
+      // Never on Windows (see above), so the mode can always be set on the open file.
+      if (opts.mode !== undefined) fs.fchmodSync(fd, opts.mode);
       fs.writeFileSync(fd, data);
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
     }
-    if (process.platform === "win32" || _renameRetry.force) {
-      // The Windows retry needs to wait between attempts: keep the asynchronous path's behaviour.
-      throw new SyncRenameUnavailable();
-    }
     opts[beforePlaceSync]?.();
     fs.renameSync(tmp, path);
   } catch (err) {
-    if (err instanceof SyncRenameUnavailable) throw err;
     try {
       fs.unlinkSync(tmp);
     } catch {
