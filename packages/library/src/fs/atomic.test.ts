@@ -25,7 +25,8 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 });
 
 // Every file stream copyFileAtomic makes is recorded (the R454 tests hold the temp file's chmod until it has closed).
-const made = vi.hoisted(() => ({ raw: undefined as import("node:stream").Readable | undefined }));
+// `steps` (FR-1291 (1)): while a test has set it, the synchronous save's sync, close and rename are noted in it, in order.
+const made = vi.hoisted(() => ({ raw: undefined as import("node:stream").Readable | undefined, steps: undefined as string[] | undefined }));
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   const createReadStream = ((...a: Parameters<typeof actual.createReadStream>) => {
@@ -33,7 +34,14 @@ vi.mock("node:fs", async (importOriginal) => {
     made.raw = s;
     return s;
   }) as typeof actual.createReadStream;
-  return { ...actual, default: { ...actual, createReadStream }, createReadStream };
+  const noted = <K extends "fsyncSync" | "closeSync" | "renameSync">(name: K, word: string): (typeof actual)[K] =>
+    ((...a: unknown[]) => {
+      const out = (actual[name] as (...x: unknown[]) => unknown)(...a);
+      made.steps?.push(word);
+      return out;
+    }) as (typeof actual)[K];
+  const sync = { fsyncSync: noted("fsyncSync", "sync"), closeSync: noted("closeSync", "close"), renameSync: noted("renameSync", "rename") };
+  return { ...actual, default: { ...actual, createReadStream, ...sync }, createReadStream, ...sync };
 });
 
 const { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } = realFs;
@@ -350,7 +358,54 @@ describe("writeSmallFileAtomic: a check directly before the file goes to its pla
     vi.mocked(realFs.unlink).mockClear();
     vi.mocked(realFs.open).mockClear();
     _renameRetry.force = false;
+    made.steps = undefined;
     await rm(dir, { recursive: true, force: true });
+  });
+
+  // The comparison a writer makes in the check is only as late as the check: with the sync still to come, the time
+  // of the sync would lie open between the check and the rename again.
+  it.skipIf(!posix)("the synchronous path: the check comes after the temporary file's sync and close, and the rename directly after it", async () => {
+    const p = join(dir, "s.json");
+    await writeFile(p, "old");
+    const steps: string[] = [];
+    made.steps = steps;
+    await writeSmallFileAtomic(p, "new", { [beforePlaceSync]: () => void steps.push("check") });
+    made.steps = undefined;
+    // After the rename: the folder's own sync and close.
+    expect(steps).toEqual(["sync", "close", "check", "rename", "sync", "close"]);
+    expect(await readFile(p, "utf8")).toBe("new");
+  });
+
+  it("the path Windows takes: the check comes after the temporary file's sync and close, and the rename directly after it", async () => {
+    _renameRetry.force = true;
+    const p = join(dir, "s.json");
+    await writeFile(p, "old");
+    const steps: string[] = [];
+    const open = vi.mocked(realFs.open);
+    const plain = open.getMockImplementation()!;
+    open.mockImplementationOnce(async (...a) => {
+      const fh = await plain(...a);
+      const sync = fh.sync.bind(fh);
+      const close = fh.close.bind(fh);
+      fh.sync = async () => {
+        await sync();
+        steps.push("sync");
+      };
+      fh.close = async () => {
+        await close();
+        steps.push("close");
+      };
+      return fh;
+    });
+    const rename = vi.mocked(realFs.rename);
+    const plainRename = rename.getMockImplementation()!;
+    rename.mockImplementationOnce(async (...a) => {
+      steps.push("rename");
+      return plainRename(...a);
+    });
+    await writeSmallFileAtomic(p, "new", { [beforePlaceSync]: () => void steps.push("check") });
+    expect(steps).toEqual(["sync", "close", "check", "rename"]);
+    expect(await readFile(p, "utf8")).toBe("new");
   });
 
   for (const forced of [false, true]) {
