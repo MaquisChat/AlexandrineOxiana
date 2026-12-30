@@ -27,6 +27,29 @@ function threadCpu(): () => number {
   };
 }
 
+// FR-1290 (1): holds the copy of the clock above. The same block stands in naming.test.ts and in participant-names.compare.test.ts.
+describe("threadCpu, this file's copy of the clock", () => {
+  it("counts the thread's own work in milliseconds, from where it was started", () => {
+    const own = threadCpu();
+    const from = process.threadCpuUsage();
+    let d = process.threadCpuUsage(from);
+    while (d.user + d.system < 200_000) d = process.threadCpuUsage(from); // 200 ms of work, whatever else runs
+    const ownMs = own();
+    expect(ownMs).toBeGreaterThanOrEqual(200);
+    expect(ownMs).toBeLessThan(400); // a clock that says twice the truth says 400 or more
+    // The thread has now worked 200 ms or more: a clock started here has seen none of it.
+    expect(threadCpu()()).toBeLessThan(100);
+  }, 120_000);
+
+  it("does not count the time the thread waits", () => {
+    const own = threadCpu();
+    const woken = Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300); // 300 ms asleep, no work
+    const ownMs = own();
+    expect(woken).toBe("timed-out");
+    expect(ownMs).toBeLessThan(100);
+  }, 120_000);
+});
+
 describe("sourceFolderName", () => {
   it("formats year, creator, title and short id", () => {
     expect(
