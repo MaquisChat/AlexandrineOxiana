@@ -103,6 +103,7 @@ import {
   projectPolicyOrDefault,
   repoLibrary,
   type Repo,
+  honouredDecision,
   projectDateZone,
   repoClock,
   recoveryPendingProjects,
@@ -3622,7 +3623,10 @@ async function dryRunPolicy(repo: Repo, projectId: string, kind: ImportBatch["so
     { ...base, action: "capture" as const, capture: { method } },
     { ...base, action: "store" as const, store: { identifiable, hasLocation: false, ...(legalBasis ? { legalBasis } : {}) } },
   ]) {
-    const d = evaluate(policy, req);
+    // FR-1287: a Zotero Web preview asks Zotero's server (with the saved key), so it takes the start's last step
+    // too: a condition the project cannot honour (encryption, the pseudonym map) refuses it here, before the scan.
+    // The other kinds ask no server; their previews are as they were (the start refuses).
+    const d = kind === "zotero-web" ? honouredDecision(repo, projectId, req.action, evaluate(policy, req)) : evaluate(policy, req);
     if (d.result === "deny") throw new BatchRefusedError(d.reason, true, undefined, await missingDefaultBasis(repo, projectId, legalCategory(method), { method }));
   }
 }

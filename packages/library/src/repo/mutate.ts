@@ -431,8 +431,10 @@ function denyOf(reason: string, warnings: string[] = []): PolicyDecision {
  * FR-1073: the location condition of an `export` is not honoured by encryption, so it is no refusal there: the export takes
  * the place out of its own copies, or leaves the file out, by the condition's mode, which the decision still carries
  * (export/project-export.ts, the only export that asks with `hasLocation: true`). Whoever adds another one must do the same.
+ *
+ * Exported (package-internal) only for `honouredDecision` (FR-1287: a Zotero Web import's preview); nothing here changes.
  */
-function enforceConditions(core: RepoCore, st: ProjectState, action: PolicyRequest["action"], d: PolicyDecision, locationUnread = false): PolicyDecision {
+export function enforceConditions(core: RepoCore, st: ProjectState, action: PolicyRequest["action"], d: PolicyDecision, locationUnread = false): PolicyDecision {
   if (d.result !== "allow_with_conditions") return d;
   const encrypted = core.encrypted(st);
   if (!encrypted && action !== "export" && d.conditions.some((c) => c.type === "location")) {
